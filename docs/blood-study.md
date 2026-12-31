@@ -197,3 +197,25 @@ form:
 Not adopted yet: Blood's per-thread free lists and slabs, profile
 guided optimization, and CPU targeting. Those belong to the native
 backend iteration, measured then, not guessed now.
+
+## Revisit, iteration 4: language and text
+
+Blood's language reference was revisited for richer data. Three
+mechanisms were applied in numeric form:
+
+- **Build text in place.** Blood builds a `str` with push and
+  push_i64 and has no `+` on strings; its Bytes buffer is the
+  growable hot-loop form. Machina gained a builder type with reused
+  capacity (610-614) beside an explicit concat (607). Measured:
+  building 10000 characters took the builder 1 allocation and about
+  1.8 ms; concat in a loop took 20001 allocations, about 50 MB
+  copied, and about 3.6 ms.
+- **Structs with declared fields.** A Blood struct declares fields
+  once; copy versus affine is declared once per type. Machina
+  shapes are declared once in the sealed program (3001), fields are
+  numbers, and a record is affine: move it, clone it explicitly, or
+  split it to take owned fields out.
+- **No hidden copies.** Blood borrows views and clones explicitly.
+  Machina record reads borrow and copy only copy fields; taking an
+  owned field out requires splitting the record, so the move is
+  visible in the numbers.

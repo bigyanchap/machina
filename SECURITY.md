@@ -22,7 +22,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.2 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.3 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and
@@ -48,8 +48,9 @@ Stated plainly, so nobody over-trusts it:
   that were checked; it does not prove who wrote them. Author
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
-- **Ownership covers strings and arrays only.** There are no other
-  heap types yet. When records, maps, or file handles arrive, they
+- **Ownership covers strings, arrays, builders, and records.**
+  Record nesting is capped at depth 256 so drop and clone recursion
+  cannot overflow the stack. When maps or file handles arrive, they
   must enter as owned or linear types under the same checker, or the
   guarantee weakens.
 - **The checker is young.** It verifies types, stack shape, definite

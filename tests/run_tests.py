@@ -34,7 +34,7 @@ def program(body, locals_=0, effects=1, ret=0, params=()):
     """One entry function. body is a list of instruction token lists."""
     header = [2001, 1, len(params)] + list(params) + \
         [locals_, ret, effects, len(body)]
-    lines = ["1001 2 1 1 0 0 0 0", "", " ".join(map(str, header))]
+    lines = ["1001 3 1 1 0 0 0 0 0", "", " ".join(map(str, header))]
     lines += ["  " + " ".join(map(str, ins)) for ins in body]
     lines.append("2999")
     return "\n".join(lines) + "\n"
@@ -74,6 +74,7 @@ def main():
         "array": "150\n",
         "types": "7\ntrue\n7\n",
         "ownership": "ownedowned\n24\n",
+        "records": "30\nBigyan 2026\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -96,7 +97,7 @@ def main():
 
         # Letters are not Machina.
         path = tmp / "letters.machina"
-        path.write_text("1001 2 1 1 0 0 0 0 hello\n")
+        path.write_text("1001 3 1 1 0 0 0 0 0 hello\n")
         result = run(["check", str(path)])
         check("letters rejected", result.returncode != 0
               and "E001" in result.stderr, result.stderr)
@@ -194,7 +195,7 @@ def main():
         # Pack strips dead functions; the packed program still runs.
         dead = tmp / "dead.machina"
         dead.write_text(
-            "1001 2 1 2 0 0 0 0\n\n"
+            "1001 3 1 2 0 0 0 0 0\n\n"
             "2001 1 0 0 0 1 4\n"
             "  101 0 7\n  701\n  705\n  505\n2999\n\n"
             "2001 2 0 0 0 0 3\n"
@@ -206,6 +207,65 @@ def main():
               and "1 of 2 functions" in result.stdout, result.stdout)
         got = run(["run", str(dead_packed)])
         check("stripped packed runs", got.stdout == "7\n", got.stdout)
+
+        # String building and records.
+        _, got = seal_and_run(tmp, "concat", program([
+            [104, 3, 66, 105, 103], [104, 3, 121, 97, 110], [607],
+            [704], [105], [705], [505]]))
+        check("string concat", got is not None
+              and got.stdout == "Bigyan\n", got.stdout if got else "no run")
+        _, got = seal_and_run(tmp, "int to string", program([
+            push_int(-42), [609], [704], [105], [705], [505]]))
+        check("int to string", got is not None
+              and got.stdout == "-42\n", got.stdout if got else "no run")
+
+        def shaped(body, shape_line="3001 1 2 4 1", locals_=1):
+            header = [2001, 1, 0, locals_, 0, 1, len(body)]
+            lines = ["1001 3 1 1 1 0 0 0 0", "", shape_line, "",
+                     " ".join(map(str, header))]
+            lines += ["  " + " ".join(map(str, ins)) for ins in body]
+            lines.append("2999")
+            return "\n".join(lines) + "\n"
+
+        _, got = seal_and_run(tmp, "record split", shaped([
+            [104, 2, 104, 105], push_int(7), [620, 1], [402, 0],
+            [401, 0], [621, 1], [701], [705], [402, 0],
+            [401, 0], [623], [105], [704], [105], [705], [505]]))
+        check("record get and split", got is not None
+              and got.stdout == "7\nhi\n", got.stdout if got else "no run")
+        expect_seal_reject(tmp, "record get owned field", shaped([
+            [104, 1, 65], push_int(1), [620, 1], [621, 0],
+            [105], [105], [505]]), "E226")
+        expect_seal_reject(tmp, "record field type mismatch", shaped([
+            push_int(1), push_int(2), [620, 1], [105], [505]]), "E223")
+        expect_seal_reject(tmp, "record leak", shaped([
+            [104, 1, 65], push_int(1), [620, 1], [402, 0], [505]]),
+            "E212")
+        expect_seal_reject(tmp, "dup record", shaped([
+            [104, 1, 65], push_int(1), [620, 1], [106],
+            [105], [105], [505]]), "E210")
+        _, got = seal_and_run(tmp, "record clone set", shaped([
+            [104, 1, 65], push_int(1), [620, 1], [108],
+            push_int(9), [622, 1], [621, 1], [701], [705],
+            [402, 0], [105], [404, 0], [505]]))
+        check("record clone and set", got is not None
+              and got.stdout == "9\n", got.stdout if got else "no run")
+
+        # Builder: one allocation builds what concat builds in many.
+        builder_body = [push_int(1024), [610], push_int(0), [402, 1]]
+        builder_body += [
+            [401, 1], push_int(1000), [303], [502, 16],
+            [104, 1, 120], [611], [105],
+            [401, 1], push_int(1), [201], [402, 1], [501, 4],
+            [614], [605], [107], [105], [701], [705], [505]]
+        _, got = seal_and_run(tmp, "builder loop",
+                              program(builder_body, locals_=2))
+        check("builder builds 1000 chars", got is not None
+              and got.stdout == "1000\n", got.stdout if got else "no run")
+        got = run(["run", "--stats", str(tmp / "builder loop.machina")])
+        check("builder reuses capacity", "allocations" in got.stderr
+              and int(got.stderr.split("steps, ")[1].split(" ")[0]) < 1100,
+              got.stderr)
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"

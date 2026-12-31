@@ -1,5 +1,5 @@
 /*
- * Machina v0.2
+ * Machina v0.3
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -35,12 +35,18 @@
 /* ------------------------------------------------------------------ */
 
 #define MACHINA_FORMAT   1001ULL
-#define MACHINA_VERSION  2ULL
+#define MACHINA_VERSION  3ULL
 #define FUNC_BEGIN       2001ULL
 #define FUNC_END         2999ULL
+#define SHAPE_BEGIN      3001ULL
+#define MAX_SHAPES       240
+#define MAX_FIELDS       64
+#define RECORD_TYPE_BASE 16   /* internal type code: 16 + shape index */
+#define RECORD_TYPE_TOKEN 100 /* source type token: 100 + shape id */
 
 enum {
-    T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4, T_ARRAY = 5
+    T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
+    T_ARRAY = 5, T_BUILDER = 6
 };
 
 enum {
@@ -65,6 +71,12 @@ enum {
     OP_PRINT_INT = 701, OP_PRINT_FLOAT = 702, OP_PRINT_BOOL = 703,
     OP_PRINT_STRING = 704, OP_PRINT_NEWLINE = 705,
     OP_CLOCK_MS = 706, OP_RANDOM_INT = 707,
+    OP_STRING_CONCAT = 607, OP_STRING_PUSH = 608, OP_INT_TO_STRING = 609,
+    OP_BUILDER_NEW = 610, OP_BUILDER_PUSH_STRING = 611,
+    OP_BUILDER_PUSH_INT = 612, OP_BUILDER_PUSH_CP = 613,
+    OP_BUILDER_FINISH = 614,
+    OP_RECORD_NEW = 620, OP_RECORD_GET = 621, OP_RECORD_SET = 622,
+    OP_RECORD_SPLIT = 623,
     OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802
 };
 
@@ -79,7 +91,7 @@ enum {
 #define DEFAULT_MAX_ALLOCS 10000000ULL
 #define MAX_FILE_BYTES    (64ULL * 1024 * 1024)
 #define MAX_TOKENS        2000000ULL
-#define HEADER_TOKENS     8
+#define HEADER_TOKENS     9
 /* Effects a run grants by default: console, clock, random. Anything
    stronger (file, graphics, network, audio) needs an explicit
    --allow-effects grant from the person running the program. */
@@ -122,13 +134,17 @@ static const char *type_name(int t) {
         case T_BOOL: return "bool";
         case T_STRING: return "string";
         case T_ARRAY: return "array";
-        default: return "unknown";
+        case T_BUILDER: return "builder";
+        default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
 
 /* Owned types hold heap memory and have exactly one owner at a time.
    Copy types are cheap scalars and copy freely. */
-static bool is_owned(int t) { return t == T_STRING || t == T_ARRAY; }
+static bool is_owned(int t) {
+    return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
+           t >= RECORD_TYPE_BASE;
+}
 
 static const char *opcode_name(uint64_t op) {
     switch (op) {
@@ -177,6 +193,18 @@ static const char *opcode_name(uint64_t op) {
         case OP_CLOCK_MS: return "CLOCK_MS";
         case OP_RANDOM_INT: return "RANDOM_INT";
         case OP_INT_TO_FLOAT: return "INT_TO_FLOAT";
+        case OP_STRING_CONCAT: return "STRING_CONCAT";
+        case OP_STRING_PUSH: return "STRING_PUSH";
+        case OP_INT_TO_STRING: return "INT_TO_STRING";
+        case OP_BUILDER_NEW: return "BUILDER_NEW";
+        case OP_BUILDER_PUSH_STRING: return "BUILDER_PUSH_STRING";
+        case OP_BUILDER_PUSH_INT: return "BUILDER_PUSH_INT";
+        case OP_BUILDER_PUSH_CP: return "BUILDER_PUSH_CP";
+        case OP_BUILDER_FINISH: return "BUILDER_FINISH";
+        case OP_RECORD_NEW: return "RECORD_NEW";
+        case OP_RECORD_GET: return "RECORD_GET";
+        case OP_RECORD_SET: return "RECORD_SET";
+        case OP_RECORD_SPLIT: return "RECORD_SPLIT";
         case OP_FLOAT_TO_INT: return "FLOAT_TO_INT";
         default: return "UNKNOWN";
     }
@@ -191,6 +219,7 @@ static int operand_count(uint64_t op) {
         case OP_PUSH_STRING: return -1;
         case OP_LOAD: case OP_STORE: case OP_DROP_LOCAL:
         case OP_JMP: case OP_JMP_IF_FALSE:
+        case OP_RECORD_NEW: case OP_RECORD_GET: case OP_RECORD_SET:
             return 1;
         case OP_CALL: return 2;
         case OP_POP: case OP_DUP: case OP_SWAP: case OP_CLONE:
@@ -201,6 +230,10 @@ static int operand_count(uint64_t op) {
         case OP_RETURN: case OP_HALT:
         case OP_ARRAY_NEW: case OP_ARRAY_GET: case OP_ARRAY_SET:
         case OP_ARRAY_LEN: case OP_STRING_LEN: case OP_STRING_GET:
+        case OP_STRING_CONCAT: case OP_STRING_PUSH: case OP_INT_TO_STRING:
+        case OP_BUILDER_NEW: case OP_BUILDER_PUSH_STRING:
+        case OP_BUILDER_PUSH_INT: case OP_BUILDER_PUSH_CP:
+        case OP_BUILDER_FINISH: case OP_RECORD_SPLIT:
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
@@ -404,14 +437,14 @@ static void sha256_final(Sha256 *s, unsigned char out[32]) {
 static void digest_tokens(const Tokens *t, uint64_t out[4]) {
     Sha256 s;
     sha256_init(&s);
-    static const char domain[] = "machina-v2-seal";
+    static const char domain[] = "machina-v3-seal";
     sha256_update(&s, (const unsigned char *)domain, sizeof(domain));
-    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS + 4 : 0;
+    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS + 5 : 0;
     unsigned char buf[8];
     for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(count >> (b * 8));
     sha256_update(&s, buf, 8);
     for (size_t i = 0; i < t->count; i++) {
-        if (i >= 4 && i < HEADER_TOKENS) continue; /* the seal itself */
+        if (i >= 5 && i < HEADER_TOKENS) continue; /* the seal itself */
         uint64_t v = t->values[i];
         for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(v >> (b * 8));
         sha256_update(&s, buf, 8);
@@ -504,14 +537,54 @@ typedef struct {
     int max_depth;      /* set by the checker; sizes the VM stack */
 } Function;
 
+/* A record shape: numbered fields with fixed types, declared once.
+   Like a Blood struct, but the field names are numbers and the
+   declaration is part of the sealed program. */
+typedef struct {
+    uint64_t id;
+    int field_count;
+    int field_types[MAX_FIELDS]; /* internal type codes */
+} Shape;
+
 typedef struct {
     uint64_t entry_id;
     uint64_t digest[4];
     Function *funcs;
     size_t func_count;
+    Shape *shapes;
+    size_t shape_count;
     Function **index;   /* open-addressing map from numeric id */
     size_t index_cap;
 } Program;
+
+static Shape *find_shape(Program *p, uint64_t id) {
+    for (size_t i = 0; i < p->shape_count; i++) {
+        if (p->shapes[i].id == id) return &p->shapes[i];
+    }
+    return NULL;
+}
+
+/* Source type token to internal type code, or -1 if invalid.
+   Base types are 0-6; a record shape is 100 + shape id. */
+static int resolve_type(Program *p, uint64_t token, bool allow_void) {
+    if (token <= T_BUILDER) {
+        if (token == T_VOID && !allow_void) return -1;
+        return (int)token;
+    }
+    if (token >= RECORD_TYPE_TOKEN) {
+        Shape *shape = find_shape(p, token - RECORD_TYPE_TOKEN);
+        if (shape) return RECORD_TYPE_BASE + (int)(shape - p->shapes);
+    }
+    return -1;
+}
+
+/* Internal type code back to source token, for packing. */
+static uint64_t type_token(Program *p, int code) {
+    if (code >= RECORD_TYPE_BASE) {
+        return RECORD_TYPE_TOKEN + p->shapes[code - RECORD_TYPE_BASE].id;
+    }
+    return (uint64_t)code;
+}
 
 /* Function ids are numbers, so lookup is a hash probe, never a scan.
    Blood's perf guide says replace loop scans with a map; here the
@@ -579,8 +652,54 @@ static int parse_program(const Tokens *t, Program *prog) {
     if (func_count == 0 || func_count > MAX_FUNCTIONS) {
         return fail("E013: function count %" PRIu64 " out of range", func_count);
     }
+    uint64_t shape_count;
+    if (next_token(&p, &shape_count, "shape count") != 0) return -1;
+    if (shape_count > MAX_SHAPES) {
+        return fail("E028: shape count %" PRIu64 " out of range", shape_count);
+    }
     for (int i = 0; i < 4; i++) {
         if (next_token(&p, &prog->digest[i], "seal digest") != 0) return -1;
+    }
+
+    prog->shapes = xcalloc(shape_count ? (size_t)shape_count : 1,
+                           sizeof(Shape));
+    prog->shape_count = (size_t)shape_count;
+    for (size_t si = 0; si < prog->shape_count; si++) {
+        Shape *shape = &prog->shapes[si];
+        if (next_token(&p, &v, "shape begin 3001") != 0) return -1;
+        if (v != SHAPE_BEGIN) {
+            return fail("E029: expected 3001 to begin a shape, "
+                        "found %" PRIu64 " at token %zu", v, p.pos - 1);
+        }
+        if (next_token(&p, &shape->id, "shape id") != 0) return -1;
+        for (size_t k = 0; k < si; k++) {
+            if (prog->shapes[k].id == shape->id) {
+                return fail("E030: duplicate shape id %" PRIu64, shape->id);
+            }
+        }
+        uint64_t fc;
+        if (next_token(&p, &fc, "field count") != 0) return -1;
+        if (fc == 0 || fc > MAX_FIELDS) {
+            return fail("E031: shape %" PRIu64 " field count out of range",
+                        shape->id);
+        }
+        shape->field_count = (int)fc;
+        for (int i = 0; i < shape->field_count; i++) {
+            if (next_token(&p, &v, "field type") != 0) return -1;
+            shape->field_types[i] = (int)v; /* token, resolved below */
+        }
+    }
+    for (size_t si = 0; si < prog->shape_count; si++) {
+        Shape *shape = &prog->shapes[si];
+        for (int i = 0; i < shape->field_count; i++) {
+            int code = resolve_type(prog,
+                                    (uint64_t)shape->field_types[i], false);
+            if (code < 0) {
+                return fail("E032: bad field type in shape %" PRIu64,
+                            shape->id);
+            }
+            shape->field_types[i] = code;
+        }
     }
 
     prog->funcs = xcalloc((size_t)func_count, sizeof(Function));
@@ -609,11 +728,12 @@ static int parse_program(const Tokens *t, Program *prog) {
         fn->param_count = (int)pc;
         for (int i = 0; i < fn->param_count; i++) {
             if (next_token(&p, &v, "parameter type") != 0) return -1;
-            if (v < T_INT || v > T_ARRAY) {
+            int code = resolve_type(prog, v, false);
+            if (code < 0) {
                 return fail("E017: bad parameter type %" PRIu64
                             " in function %" PRIu64, v, fn->id);
             }
-            fn->param_types[i] = (int)v;
+            fn->param_types[i] = code;
         }
         uint64_t lc;
         if (next_token(&p, &lc, "local count") != 0) return -1;
@@ -624,10 +744,11 @@ static int parse_program(const Tokens *t, Program *prog) {
         fn->local_count = (int)lc;
         fn->total_slots = fn->param_count + fn->local_count;
         if (next_token(&p, &v, "return type") != 0) return -1;
-        if (v > T_ARRAY) {
+        int rcode = resolve_type(prog, v, true);
+        if (rcode < 0) {
             return fail("E019: bad return type %" PRIu64, v);
         }
-        fn->return_type = (int)v;
+        fn->return_type = rcode;
         if (next_token(&p, &fn->effects, "effect mask") != 0) return -1;
         if (fn->effects & ~EFFECTS_KNOWN) {
             return fail("E020: function %" PRIu64
@@ -706,6 +827,7 @@ static void free_program(Program *p) {
         free(p->funcs[i].instrs);
     }
     free(p->funcs);
+    free(p->shapes);
     free(p->index);
     memset(p, 0, sizeof(*p));
 }
@@ -716,28 +838,30 @@ static void free_program(Program *p) {
 /* before the program is allowed to run.                               */
 /* ------------------------------------------------------------------ */
 
-/* Checker state is byte-packed, because numbers are small: one byte
-   per stack entry (a type code) and one byte per local slot (type in
-   the low bits, assigned/held in bit 3). A state per instruction
-   stays cheap even for large functions with many slots. */
+/* Checker state is packed, because numbers are small: one byte per
+   stack entry (a type code) and two bytes per local slot (type code
+   plus an assigned/held bit). A state per instruction stays cheap
+   even for large functions with many slots. */
 typedef struct {
     bool visited;
     int depth;
     int stack_cap;     /* allocated size of stack, grows with depth */
     uint8_t *stack;    /* type codes, sized by actual depth */
-    uint8_t *locals;   /* total_slots: type | (assigned ? 8 : 0) */
+    uint16_t *locals;  /* total_slots: type | (assigned ? 256 : 0) */
 } CheckState;
 
-static int slot_type(const CheckState *s, int i) { return s->locals[i] & 7; }
+static int slot_type(const CheckState *s, int i) {
+    return s->locals[i] & 255;
+}
 static bool slot_assigned(const CheckState *s, int i) {
-    return (s->locals[i] & 8) != 0;
+    return (s->locals[i] & 256) != 0;
 }
 static void slot_set_type(CheckState *s, int i, int t) {
-    s->locals[i] = (uint8_t)((s->locals[i] & 8) | (t & 7));
+    s->locals[i] = (uint16_t)((s->locals[i] & 256) | (t & 255));
 }
 static void slot_set_assigned(CheckState *s, int i, bool held) {
-    s->locals[i] = held ? (uint8_t)(s->locals[i] | 8)
-                        : (uint8_t)(s->locals[i] & ~8);
+    s->locals[i] = held ? (uint16_t)(s->locals[i] | 256)
+                        : (uint16_t)(s->locals[i] & ~256);
 }
 
 static int g_warnings;
@@ -757,7 +881,8 @@ static void state_init(CheckState *s, Function *fn) {
     s->depth = 0;
     s->stack_cap = 0;
     s->stack = NULL;
-    s->locals = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1), 1);
+    s->locals = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
+                        sizeof(uint16_t));
 }
 
 /* Grow the type stack only as deep as the program actually goes.
@@ -777,7 +902,8 @@ static void state_copy(CheckState *dst, const CheckState *src, Function *fn) {
     if (src->depth > 0) {
         memcpy(dst->stack, src->stack, (size_t)src->depth);
     }
-    memcpy(dst->locals, src->locals, (size_t)fn->total_slots);
+    memcpy(dst->locals, src->locals,
+           (size_t)fn->total_slots * sizeof(uint16_t));
 }
 
 /* Merge src into dst. Returns 1 if dst changed, 0 if same, -1 on error. */
@@ -971,7 +1097,8 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 CPUSH(a); break;
             case OP_EQ: case OP_NE:
                 CPOP(b); CPOP(a);
-                if (a != b || a == T_ARRAY) {
+                if (a != b || a == T_ARRAY || a == T_BUILDER ||
+                    a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
                 }
@@ -1180,6 +1307,131 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     goto done;
                 }
                 CPUSH(T_STRING); CPUSH(T_INT); break;
+            case OP_STRING_CONCAT:
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_STRING) {
+                    check_fail(fn, pc, "E215: STRING_CONCAT needs two "
+                        "strings"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_STRING_PUSH:
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_INT) {
+                    check_fail(fn, pc, "E216: STRING_PUSH needs string, "
+                        "codepoint int"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_INT_TO_STRING:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E217: INT_TO_STRING needs an int");
+                    goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_BUILDER_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E218: BUILDER_NEW needs an int "
+                        "capacity"); goto done;
+                }
+                CPUSH(T_BUILDER); break;
+            case OP_BUILDER_PUSH_STRING:
+                CPOP(b); CPOP(a);
+                if (a != T_BUILDER || b != T_STRING) {
+                    check_fail(fn, pc, "E219: BUILDER_PUSH_STRING needs "
+                        "builder, string"); goto done;
+                }
+                CPUSH(T_BUILDER); CPUSH(T_STRING); break;
+            case OP_BUILDER_PUSH_INT: case OP_BUILDER_PUSH_CP:
+                CPOP(b); CPOP(a);
+                if (a != T_BUILDER || b != T_INT) {
+                    check_fail(fn, pc, "E220: builder push needs builder, "
+                        "int"); goto done;
+                }
+                CPUSH(T_BUILDER); break;
+            case OP_BUILDER_FINISH:
+                CPOP(a);
+                if (a != T_BUILDER) {
+                    check_fail(fn, pc, "E221: BUILDER_FINISH needs a "
+                        "builder"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_RECORD_NEW: {
+                Shape *shape = find_shape(prog, in->ops[0]);
+                if (!shape) {
+                    check_fail(fn, pc, "E222: unknown shape %" PRIu64,
+                        in->ops[0]); goto done;
+                }
+                if (work.depth < shape->field_count) {
+                    check_fail(fn, pc, "E111: stack underflow"); goto done;
+                }
+                for (int i = 0; i < shape->field_count; i++) {
+                    int got = work.stack[work.depth - shape->field_count + i];
+                    if (got != shape->field_types[i]) {
+                        check_fail(fn, pc, "E223: field %d of shape %"
+                            PRIu64 " must be %s, got %s", i, shape->id,
+                            type_name(shape->field_types[i]),
+                            type_name(got));
+                        goto done;
+                    }
+                }
+                work.depth -= shape->field_count;
+                CPUSH(RECORD_TYPE_BASE + (int)(shape - prog->shapes));
+                break;
+            }
+            case OP_RECORD_GET: case OP_RECORD_SET: {
+                if (work.depth < 1) {
+                    check_fail(fn, pc, "E111: stack underflow"); goto done;
+                }
+                int rec = in->op == OP_RECORD_GET
+                              ? work.stack[work.depth - 1]
+                              : (work.depth >= 2
+                                     ? work.stack[work.depth - 2] : -1);
+                if (rec < RECORD_TYPE_BASE) {
+                    check_fail(fn, pc, "E224: record operation needs a "
+                        "record"); goto done;
+                }
+                Shape *shape = &prog->shapes[rec - RECORD_TYPE_BASE];
+                if (in->ops[0] >= (uint64_t)shape->field_count) {
+                    check_fail(fn, pc, "E225: shape %" PRIu64 " has no "
+                        "field %" PRIu64, shape->id, in->ops[0]);
+                    goto done;
+                }
+                int field_type = shape->field_types[in->ops[0]];
+                if (in->op == OP_RECORD_GET) {
+                    if (is_owned(field_type)) {
+                        check_fail(fn, pc, "E226: field %" PRIu64 " is "
+                            "owned; RECORD_SPLIT (623) moves it out, "
+                            "RECORD_GET only copies copy fields",
+                            in->ops[0]);
+                        goto done;
+                    }
+                    CPUSH(field_type);
+                } else {
+                    CPOP(a); CPOP(b);
+                    if (a != field_type) {
+                        check_fail(fn, pc, "E227: field %" PRIu64 " of "
+                            "shape %" PRIu64 " must be %s, got %s",
+                            in->ops[0], shape->id, type_name(field_type),
+                            type_name(a));
+                        goto done;
+                    }
+                    CPUSH(rec);
+                }
+                break;
+            }
+            case OP_RECORD_SPLIT: {
+                CPOP(a);
+                if (a < RECORD_TYPE_BASE) {
+                    check_fail(fn, pc, "E224: RECORD_SPLIT needs a record");
+                    goto done;
+                }
+                Shape *shape = &prog->shapes[a - RECORD_TYPE_BASE];
+                for (int i = 0; i < shape->field_count; i++) {
+                    CPUSH(shape->field_types[i]);
+                }
+                break;
+            }
             case OP_PRINT_INT: case OP_PRINT_FLOAT:
             case OP_PRINT_BOOL: case OP_PRINT_STRING: {
                 if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
@@ -1325,6 +1577,18 @@ typedef struct {
     int64_t data[];
 } MArray;
 
+/* Growable string builder: capacity is reused across pushes, so
+   building a long string is one allocation, not one per piece.
+   Header layout lets BUILDER_FINISH turn it into a string in place. */
+typedef struct {
+    size_t byte_len;
+    size_t cp_len;
+    size_t cap;
+    char bytes[];
+} MBuilder;
+
+typedef struct MRecord MRecord;
+
 typedef struct {
     int type;
     union {
@@ -1333,8 +1597,16 @@ typedef struct {
         bool b;
         MString *s;
         MArray *a;
+        MBuilder *bd;
+        MRecord *r;
     } v;
 } Value;
+
+struct MRecord {
+    Shape *shape;
+    int depth;          /* nesting depth, capped at construction */
+    Value fields[];
+};
 
 static Value value_int(int64_t i) { Value x = { T_INT, { .i = i } }; return x; }
 static Value value_float(double f) { Value x = { T_FLOAT, { .f = f } }; return x; }
@@ -1346,6 +1618,13 @@ static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 static void value_drop(Value x) {
     if (x.type == T_STRING) free(x.v.s);
     else if (x.type == T_ARRAY) free(x.v.a);
+    else if (x.type == T_BUILDER) free(x.v.bd);
+    else if (x.type >= RECORD_TYPE_BASE) {
+        for (int i = 0; i < x.v.r->shape->field_count; i++) {
+            value_drop(x.v.r->fields[i]);
+        }
+        free(x.v.r);
+    }
 }
 
 /* Deep copy for CLONE (108): the only way to get a second owner,
@@ -1359,11 +1638,33 @@ static Value value_clone(Value x) {
         Value y = { T_STRING, { .s = s } };
         return y;
     }
-    MArray *arr = xmalloc(sizeof(MArray) +
-                          (size_t)x.v.a->len * sizeof(int64_t));
-    arr->len = x.v.a->len;
-    memcpy(arr->data, x.v.a->data, (size_t)arr->len * sizeof(int64_t));
-    Value y = { T_ARRAY, { .a = arr } };
+    if (x.type == T_ARRAY) {
+        MArray *arr = xmalloc(sizeof(MArray) +
+                              (size_t)x.v.a->len * sizeof(int64_t));
+        arr->len = x.v.a->len;
+        memcpy(arr->data, x.v.a->data, (size_t)arr->len * sizeof(int64_t));
+        Value y = { T_ARRAY, { .a = arr } };
+        return y;
+    }
+    if (x.type == T_BUILDER) {
+        MBuilder *bd = xmalloc(sizeof(MBuilder) + x.v.bd->byte_len + 1);
+        bd->byte_len = x.v.bd->byte_len;
+        bd->cp_len = x.v.bd->cp_len;
+        bd->cap = x.v.bd->byte_len;
+        memcpy(bd->bytes, x.v.bd->bytes, bd->byte_len + 1);
+        Value y = { T_BUILDER, { .bd = bd } };
+        return y;
+    }
+    /* Record: deep copy, field by field. */
+    MRecord *rec = xmalloc(sizeof(MRecord) +
+        (size_t)x.v.r->shape->field_count * sizeof(Value));
+    rec->shape = x.v.r->shape;
+    rec->depth = x.v.r->depth;
+    for (int i = 0; i < rec->shape->field_count; i++) {
+        Value f = x.v.r->fields[i];
+        rec->fields[i] = is_owned(f.type) ? value_clone(f) : f;
+    }
+    Value y = { x.type, { .r = rec } };
     return y;
 }
 
@@ -1451,6 +1752,15 @@ static int64_t clock_ms(void) {
 
 #define VPUSH(x) do { frame->stack[frame->depth++] = (x); } while (0)
 #define VPOP() (frame->stack[--frame->depth])
+
+static MBuilder *builder_reserve(MBuilder *bd, size_t extra) {
+    if (bd->byte_len + extra <= bd->cap) return bd;
+    size_t cap = bd->cap ? bd->cap : 16;
+    while (cap < bd->byte_len + extra) cap *= 2;
+    bd = xrealloc(bd, sizeof(MBuilder) + cap + 1);
+    bd->cap = cap;
+    return bd;
+}
 
 /* Allocation budget and stats, after Blood's @budget and profile:
    a run can be capped on heap allocations, and --stats reports what
@@ -1746,6 +2056,208 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 }
                 VPUSH(value_int(string_codepoint_at(a.v.s, b.v.i)));
                 break;
+            case OP_STRING_CONCAT: {
+                b = VPOP(); a = VPOP();
+                if (!count_alloc(sizeof(MString) + a.v.s->byte_len +
+                                 b.v.s->byte_len + 1)) {
+                    value_drop(a); value_drop(b);
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) + a.v.s->byte_len +
+                                       b.v.s->byte_len + 1);
+                str->byte_len = a.v.s->byte_len + b.v.s->byte_len;
+                str->cp_len = a.v.s->cp_len + b.v.s->cp_len;
+                memcpy(str->bytes, a.v.s->bytes, a.v.s->byte_len);
+                memcpy(str->bytes + a.v.s->byte_len, b.v.s->bytes,
+                       b.v.s->byte_len + 1);
+                value_drop(a); value_drop(b);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_PUSH: {
+                b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i > 0x10FFFF ||
+                    (b.v.i >= 0xD800 && b.v.i <= 0xDFFF)) {
+                    value_drop(a);
+                    fail("R012: bad codepoint %" PRId64, b.v.i);
+                    goto done;
+                }
+                if (!count_alloc(sizeof(MString) + a.v.s->byte_len + 5)) {
+                    value_drop(a);
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) +
+                                       a.v.s->byte_len + 5);
+                memcpy(str->bytes, a.v.s->bytes, a.v.s->byte_len);
+                int w = encode_utf8((uint64_t)b.v.i,
+                                    str->bytes + a.v.s->byte_len);
+                str->byte_len = a.v.s->byte_len + (size_t)w;
+                str->cp_len = a.v.s->cp_len + 1;
+                str->bytes[str->byte_len] = '\0';
+                value_drop(a);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_INT_TO_STRING: {
+                a = VPOP();
+                char buf[32];
+                int len = snprintf(buf, sizeof(buf), "%" PRId64, a.v.i);
+                if (!count_alloc(sizeof(MString) + (size_t)len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) + (size_t)len + 1);
+                str->byte_len = (size_t)len;
+                str->cp_len = (size_t)len;
+                memcpy(str->bytes, buf, (size_t)len + 1);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_BUILDER_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > 100000000) {
+                    fail("R013: builder capacity %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                if (!count_alloc(sizeof(MBuilder) + (size_t)a.v.i + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MBuilder *bd = xmalloc(sizeof(MBuilder) +
+                                       (size_t)a.v.i + 1);
+                bd->byte_len = 0; bd->cp_len = 0;
+                bd->cap = (size_t)a.v.i;
+                bd->bytes[0] = '\0';
+                Value y = { T_BUILDER, { .bd = bd } };
+                VPUSH(y);
+                break;
+            }
+            case OP_BUILDER_PUSH_STRING: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                MBuilder *bd = a.v.bd;
+                if (bd->byte_len + b.v.s->byte_len > bd->cap &&
+                    !count_alloc(sizeof(MBuilder) + bd->byte_len +
+                                 b.v.s->byte_len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                bd = builder_reserve(bd, b.v.s->byte_len);
+                memcpy(bd->bytes + bd->byte_len, b.v.s->bytes,
+                       b.v.s->byte_len + 1);
+                bd->byte_len += b.v.s->byte_len;
+                bd->cp_len += b.v.s->cp_len;
+                frame->stack[frame->depth - 2].v.bd = bd;
+                break;
+            }
+            case OP_BUILDER_PUSH_INT: case OP_BUILDER_PUSH_CP: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                char buf[32];
+                int len;
+                if (in->op == OP_BUILDER_PUSH_INT) {
+                    len = snprintf(buf, sizeof(buf), "%" PRId64, b.v.i);
+                } else {
+                    if (b.v.i < 0 || b.v.i > 0x10FFFF ||
+                        (b.v.i >= 0xD800 && b.v.i <= 0xDFFF)) {
+                        fail("R012: bad codepoint %" PRId64, b.v.i);
+                        goto done;
+                    }
+                    len = encode_utf8((uint64_t)b.v.i, buf);
+                }
+                MBuilder *bd = a.v.bd;
+                if (bd->byte_len + (size_t)len > bd->cap &&
+                    !count_alloc(sizeof(MBuilder) + bd->byte_len +
+                                 (size_t)len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                bd = builder_reserve(bd, (size_t)len);
+                memcpy(bd->bytes + bd->byte_len, buf, (size_t)len);
+                bd->byte_len += (size_t)len;
+                bd->cp_len += in->op == OP_BUILDER_PUSH_CP
+                                  ? 1 : (size_t)len;
+                bd->bytes[bd->byte_len] = '\0';
+                frame->stack[frame->depth - 1].v.bd = bd;
+                break;
+            }
+            case OP_BUILDER_FINISH: {
+                a = VPOP();
+                MBuilder *bd = a.v.bd;
+                /* Same allocation becomes the string: drop the cap
+                   field by shifting the bytes over it. */
+                MString *str = (MString *)bd;
+                memmove(str->bytes, bd->bytes, bd->byte_len + 1);
+                str->byte_len = bd->byte_len;
+                str->cp_len = bd->cp_len;
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_RECORD_NEW: {
+                Shape *shape = find_shape(prog, in->ops[0]);
+                int depth = 1;
+                for (int i = 0; i < shape->field_count; i++) {
+                    Value f = frame->stack[frame->depth -
+                                           shape->field_count + i];
+                    if (f.type >= RECORD_TYPE_BASE &&
+                        f.v.r->depth + 1 > depth) {
+                        depth = f.v.r->depth + 1;
+                    }
+                }
+                if (depth > 256) {
+                    fail("R014: record nesting deeper than 256");
+                    goto done;
+                }
+                if (!count_alloc(sizeof(MRecord) +
+                    (size_t)shape->field_count * sizeof(Value))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MRecord *rec = xmalloc(sizeof(MRecord) +
+                    (size_t)shape->field_count * sizeof(Value));
+                rec->shape = shape;
+                rec->depth = depth;
+                for (int i = shape->field_count - 1; i >= 0; i--) {
+                    rec->fields[i] = VPOP();
+                }
+                Value y = { RECORD_TYPE_BASE + (int)(shape - prog->shapes),
+                            { .r = rec } };
+                VPUSH(y);
+                break;
+            }
+            case OP_RECORD_GET:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(a.v.r->fields[in->ops[0]]);
+                break;
+            case OP_RECORD_SET: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                value_drop(a.v.r->fields[in->ops[0]]);
+                a.v.r->fields[in->ops[0]] = b;
+                break;
+            }
+            case OP_RECORD_SPLIT: {
+                a = VPOP();
+                for (int i = 0; i < a.v.r->shape->field_count; i++) {
+                    VPUSH(a.v.r->fields[i]);
+                }
+                free(a.v.r);
+                break;
+            }
             case OP_PRINT_INT:
                 a = VPOP(); printf("%" PRId64, a.v.i); break;
             case OP_PRINT_FLOAT:
@@ -1812,6 +2324,20 @@ done:
 static void explain_program(Program *prog) {
     printf("Machina version %" PRIu64 ", entry function %" PRIu64 "\n",
            (uint64_t)MACHINA_VERSION, prog->entry_id);
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        Shape *shape = &prog->shapes[i];
+        printf("\nshape %" PRIu64 " (", shape->id);
+        for (int fi = 0; fi < shape->field_count; fi++) {
+            int code = shape->field_types[fi];
+            if (code >= RECORD_TYPE_BASE) {
+                printf("%srecord %" PRIu64, fi ? ", " : "",
+                       prog->shapes[code - RECORD_TYPE_BASE].id);
+            } else {
+                printf("%s%s", fi ? ", " : "", type_name(code));
+            }
+        }
+        printf(")\n");
+    }
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
         printf("\nfunction %" PRIu64 " (", fn->id);
@@ -1914,17 +2440,66 @@ static int cmd_pack(const char *in_path, const char *out_path) {
         } \
         out.values[out.count++] = (uint64_t)(v); \
     } while (0)
+    /* Shapes used by kept functions, transitively through fields.
+       Dead shapes cost zero bytes too. */
+    bool *shape_used = xcalloc(prog.shape_count ? prog.shape_count : 1,
+                               sizeof(bool));
+    for (size_t i = 0; i < prog.func_count; i++) {
+        if (!reachable[i]) continue;
+        Function *fn = &prog.funcs[i];
+        for (int pi = 0; pi < fn->param_count; pi++) {
+            if (fn->param_types[pi] >= RECORD_TYPE_BASE) {
+                shape_used[fn->param_types[pi] - RECORD_TYPE_BASE] = true;
+            }
+        }
+        if (fn->return_type >= RECORD_TYPE_BASE) {
+            shape_used[fn->return_type - RECORD_TYPE_BASE] = true;
+        }
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            if (fn->instrs[pc].op == OP_RECORD_NEW) {
+                Shape *shape = find_shape(&prog, fn->instrs[pc].ops[0]);
+                shape_used[shape - prog.shapes] = true;
+            }
+        }
+    }
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t i = 0; i < prog.shape_count; i++) {
+            if (!shape_used[i]) continue;
+            for (int fi = 0; fi < prog.shapes[i].field_count; fi++) {
+                int code = prog.shapes[i].field_types[fi];
+                if (code >= RECORD_TYPE_BASE &&
+                    !shape_used[code - RECORD_TYPE_BASE]) {
+                    shape_used[code - RECORD_TYPE_BASE] = true;
+                    grew = true;
+                }
+            }
+        }
+    }
+    size_t shapes_kept = 0;
+    for (size_t i = 0; i < prog.shape_count; i++) {
+        if (shape_used[i]) shapes_kept++;
+    }
     EMIT(MACHINA_FORMAT); EMIT(MACHINA_VERSION);
-    EMIT(prog.entry_id); EMIT(kept);
+    EMIT(prog.entry_id); EMIT(kept); EMIT(shapes_kept);
     EMIT(0); EMIT(0); EMIT(0); EMIT(0);
+    for (size_t i = 0; i < prog.shape_count; i++) {
+        if (!shape_used[i]) continue;
+        Shape *shape = &prog.shapes[i];
+        EMIT(SHAPE_BEGIN); EMIT(shape->id); EMIT(shape->field_count);
+        for (int fi = 0; fi < shape->field_count; fi++) {
+            EMIT(type_token(&prog, shape->field_types[fi]));
+        }
+    }
+    free(shape_used);
     for (size_t i = 0; i < prog.func_count; i++) {
         if (!reachable[i]) continue;
         Function *fn = &prog.funcs[i];
         EMIT(FUNC_BEGIN); EMIT(fn->id); EMIT(fn->param_count);
         for (int pi = 0; pi < fn->param_count; pi++) {
-            EMIT(fn->param_types[pi]);
+            EMIT(type_token(&prog, fn->param_types[pi]));
         }
-        EMIT(fn->local_count); EMIT(fn->return_type);
+        EMIT(fn->local_count); EMIT(type_token(&prog, fn->return_type));
         EMIT(fn->effects); EMIT(fn->instr_count);
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             Instr *in = &fn->instrs[pc];
@@ -1945,7 +2520,7 @@ static int cmd_pack(const char *in_path, const char *out_path) {
     free(reachable);
     uint64_t digest[4];
     digest_tokens(&out, digest);
-    for (int i = 0; i < 4; i++) out.values[4 + i] = digest[i];
+    for (int i = 0; i < 4; i++) out.values[5 + i] = digest[i];
 
     FILE *f = fopen(out_path, "wb");
     if (!f) {
@@ -2039,9 +2614,9 @@ static int cmd_seal(const char *path) {
         free(src); free_tokens(&tokens);
         return fail("cannot write %s", path);
     }
-    fwrite(src, 1, tokens.span_start[4], f);
+    fwrite(src, 1, tokens.span_start[5], f);
     fputs(digest_text, f);
-    fwrite(src + tokens.span_end[7], 1, len - tokens.span_end[7], f);
+    fwrite(src + tokens.span_end[8], 1, len - tokens.span_end[8], f);
     fclose(f);
     printf("sealed %s\n", path);
     free(src);
@@ -2050,7 +2625,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.2, a programming language in full numbers,\n"
+    printf("Machina 0.3, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -2071,7 +2646,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.2 (language version 2)\n");
+        printf("machina 0.3 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {

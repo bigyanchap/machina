@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.2
+## Done: version 0.3
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -25,9 +25,8 @@ blueprint is in [blueprint.md](blueprint.md).
 
 ## Next iterations
 
-1. **Richer data.** String building and comparison, float arrays,
-   records as numbered fields, maps. Each addition is new numbers in
-   the dictionary, never changed meanings.
+1. **Richer data, continued.** Float arrays, maps, string slicing
+   and search. Records and the string builder landed in iteration 4.
 2. **Stronger checking.** Refinement types (a value with a range),
    linear resource types for files and tasks, contracts on functions,
    property tests written in Machina itself, incremental rechecking

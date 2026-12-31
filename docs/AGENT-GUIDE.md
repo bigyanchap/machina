@@ -29,7 +29,7 @@ numbers that run are exactly the numbers that were checked.
 ## Program shape
 
 ```text
-1001 2 <entry function id> <function count> <seal: four numbers>
+1001 3 <entry function id> <function count> <shape count> <seal: four numbers>
 
 2001 <id> <parameter count> <parameter types...> <local count>
      <return type> <effect mask> <instruction count>
@@ -38,7 +38,7 @@ numbers that run are exactly the numbers that were checked.
 2999
 ```
 
-- Line 1 is the header. `1001` is the format number, `2` is the
+- Line 1 is the header. `1001` is the format number, `3` is the
   language version. Write `0 0 0 0` as the seal; `machina seal` replaces
   it with the real SHA-256 digest.
 - Each function begins with `2001` and ends with `2999`.
@@ -49,7 +49,11 @@ numbers that run are exactly the numbers that were checked.
 - Whitespace is free. One instruction per line is the house style,
   because it keeps programs diffable.
 
-Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array.
+Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
+`6` builder, and `100 + shape id` for a record shape. Shapes are
+declared after the header, before the functions:
+`3001 <shape id> <field count> <field types...>`. The header shape
+count must match. See `examples/records.machina`.
 
 Effects: a function declares what it touches, as a sum of
 `1` console, `2` input, `4` clock, `8` random, `16` file,
@@ -64,7 +68,7 @@ function `2` computes. Function 2 declares no effects because it
 touches nothing outside itself.
 
 ```text
-1001 2 1 2 0 0 0 0
+1001 3 1 2 0 0 0 0 0
 
 2001 1 0 0 0 1 5
   101 0 20
@@ -129,6 +133,14 @@ This program is `examples/fib.machina`. It prints `6765`.
   it with POP (105) or DROP_LOCAL (404). At RETURN or HALT no owned
   local may still be held. See the ownership section of
   [language.md](language.md).
+- Build long strings with a builder (610-614), not concat in a loop:
+  one allocation with reused capacity against one allocation per
+  piece. Concat (607) is for joining two finished strings.
+- Records: RECORD_NEW (620) takes the shape id and moves field values
+  in, in order. RECORD_GET (621) copies a copy field and borrows the
+  record. RECORD_SET (622) replaces a field and drops the old value.
+  RECORD_SPLIT (623) consumes the record and moves every field out;
+  it is the way to take an owned field.
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

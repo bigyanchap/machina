@@ -49,7 +49,7 @@ the contracts between functions, before the program runs at all.
    function, slots exist, string codepoints are valid Unicode, effect
    masks use only known effects.
 
-Unreachable instructions produce a warning, not an error, in version 2.
+Unreachable instructions produce a warning, not an error, in version 3.
 
 ## What is not checked yet
 
@@ -84,6 +84,7 @@ opcode when it can.
 | E180-E187 | Return shape wrong, HALT outside the entry function, control falls off the end, no reachable exit, bad entry function. |
 | E190-E198 | Array, string, print, random, or conversion on wrong types. |
 | E210-E214 | Ownership: DUP of an owned value, CLONE of a copy type, owned local still held at return or halt, ownership disagreement between paths, use after move or drop. |
+| E215-E227 | String building, builder, and record operations on wrong types, unknown shape, field type mismatch, or copying an owned field out. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |
@@ -92,3 +93,4 @@ opcode when it can.
 | R008 | Random bound not positive. |
 | R009 | Float out of int range on conversion. |
 | R011 | Allocation budget exceeded. |
+| R012-R014 | Bad codepoint, builder capacity out of range, record nesting too deep. |

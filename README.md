@@ -16,7 +16,7 @@ documentation in [docs/](docs/), starting with
 This is `examples/hello.machina`. It prints `Hello from Machina`.
 
 ```text
-1001 2 1 1 9270853095347668984 6868593423003650574 9071855167833098944 13995493006918080833
+1001 3 1 1 0 7767166167242305876 17994570565426817518 12602910870119194846 8809032250881157535
 
 2001 1 0 0 0 1 5
   104 18 72 101 108 108 111 32 102 114 111 109 32 77 97 99 104 105 110 97
@@ -87,10 +87,11 @@ It is a reading tool. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.2 is a working reference implementation: lexer, parser,
+Version 0.3 is a working reference implementation: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
-arrays, functions, recursion, loops, compile-time ownership with no
+arrays, records with numbered fields, a string builder, functions,
+recursion, loops, compile-time ownership with no
 garbage collector and no reference counting, declared effects with
 explicit run-time grants, instruction and allocation budgets, a
 SHA-256 integrity seal, and a packed distribution form about 2.4

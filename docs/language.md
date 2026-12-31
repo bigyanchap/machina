@@ -1,7 +1,7 @@
 # The Machina dictionary
 
 Every number in Machina has one fixed meaning. This document is the
-complete dictionary for language version 2. If a number is not defined
+complete dictionary for language version 3. If a number is not defined
 here, it is not Machina, and the checker rejects it.
 
 ## Source form
@@ -16,9 +16,11 @@ Markdown documentation.
 | Number | Meaning |
 |---|---|
 | `1001` | Format number. Every program starts with it. |
-| next | Language version. This document defines version `2`. |
+| next | Language version. This document defines version `3`. |
 | next | Entry function id. Execution starts here. |
 | next | Function count. |
+| next | Shape count. |
+| `3001` | Begin a record shape: `3001 <shape id> <field count> <field types...>`. Shapes come after the header, before functions. |
 | next four | SHA-256 integrity seal over all following numbers, as four numbers. Written by `machina seal`. Write `0 0 0 0` before sealing. |
 | `2001` | Begin a function. |
 | `2999` | End a function. |
@@ -41,6 +43,8 @@ return becomes the process exit code.
 | 3 | bool | 0 or 1 when pushed. |
 | 4 | string | Unicode codepoints, stored as UTF-8. |
 | 5 | array | Fixed-length array of ints, zero-filled at creation. |
+| 6 | builder | Growable string builder with reused capacity. |
+| 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
 
@@ -57,14 +61,14 @@ A function declares what it touches outside itself, as a sum of:
 | 64 | network |
 | 128 | audio |
 
-In version 2, console, clock, and random have instructions. The other
+In version 3, console, clock, and random have instructions. The other
 effects are reserved numbers so programs written today keep their
 meaning when those instructions arrive. A caller must declare every
 effect its callees use.
 
 ## Ownership
 
-Strings and arrays are owned types. Every owned value has exactly
+Strings, arrays, builders, and records are owned types. Every owned value has exactly
 one owner at a time: a stack position, a local slot, or a parameter.
 Ints, floats, and bools are copy types and copy freely.
 
@@ -165,6 +169,18 @@ written on every path to the read.
 | 604 | `array -> array int` | Array length. Borrows. |
 | 605 | `string -> string int` | String length in codepoints. Borrows. |
 | 606 | `string int -> string int` | Codepoint at index. Borrows. |
+| 607 | `string string -> string` | Concatenate. Consumes both. |
+| 608 | `string int -> string` | Append one codepoint. Consumes the string. |
+| 609 | `int -> string` | Decimal text of an int. |
+| 610 | `int -> builder` | New builder with the given byte capacity. |
+| 611 | `builder string -> builder string` | Append a string. Borrows the string. |
+| 612 | `builder int -> builder` | Append an int in decimal. |
+| 613 | `builder int -> builder` | Append one codepoint. |
+| 614 | `builder -> string` | Finish: the builder allocation becomes the string. |
+| 620 | shape id | `fields... -> record` | New record; field values move in, in order. |
+| 621 | field | `record -> record field` | Copy a copy field out. Borrows the record. Owned fields use RECORD_SPLIT. |
+| 622 | field | `record value -> record` | Replace a field; the old value is dropped. |
+| 623 | | `record -> fields...` | Split: consume the record, move every field out in order. |
 
 Index out of bounds is a runtime error.
 
@@ -180,7 +196,7 @@ Each requires its effect declared in the function.
 | 704 | console | `string -> string` | Print string. Borrows: the string stays on the stack. |
 | 705 | console | | Print newline. |
 | 706 | clock | `-> int` | Monotonic clock, milliseconds. |
-| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 2, so demo programs reproduce exactly. |
+| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 3, so demo programs reproduce exactly. |
 
 ### Conversion
 
@@ -189,9 +205,11 @@ Each requires its effect declared in the function.
 | 801 | `int -> float` | Convert. |
 | 802 | `float -> int` | Convert, truncating toward zero. Out of range is a runtime error. |
 
-## Limits in version 2
+## Limits in version 3
 
-- 1024 functions, 16 parameters per function, 256 slots per function
+- 1024 functions, 240 shapes, 64 fields per shape, record nesting
+  depth at most 256
+- 16 parameters per function, 256 slots per function
 - 100000 instructions per function, stack depth 1024, call depth 256
 - Array length at most 10000000
 - Default instruction budget 100000000 per run, set with
@@ -217,7 +235,7 @@ floods; see [../SECURITY.md](../SECURITY.md).
 
 Before version 1.0 of the tool, the dictionary may still break, and
 each break takes a new language version number in the header and is
-recorded in ITERATIONS.md. Version 2 broke version 1 for ownership:
-reads borrow instead of consuming, and owned values move. From 1.0,
+recorded in ITERATIONS.md. Version 2 broke version 1 for ownership, and version 3 added the
+shape count to the header for records. From 1.0,
 a number that means something keeps that meaning in every later
 version, so sealed programs stay valid.

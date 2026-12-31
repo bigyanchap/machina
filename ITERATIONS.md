@@ -118,3 +118,38 @@ Ownership landed, and reference counting is gone:
 Toolchain binary is now about 55 KB, up from 50 KB, for ownership,
 the function index, budgets, and pack stripping. Recorded here per
 the lightness budget.
+
+## Iteration 4: 2026-12-31, richer data, string building and records
+
+Blood's language reference was revisited first: build text in place
+with push, no plus on strings, a growable Bytes buffer for hot
+loops, structs with fields declared once, copy versus affine
+declared once per type. Recorded in docs/blood-study.md.
+
+- String building: STRING_CONCAT (607) consumes both strings,
+  STRING_PUSH (608) appends a codepoint, INT_TO_STRING (609), and a
+  builder type (6) with BUILDER_NEW, PUSH_STRING, PUSH_INT, PUSH_CP,
+  and FINISH (610-614). Builder capacity is reused across pushes and
+  finishing turns the same allocation into the string. Measured
+  building 10000 characters: builder 1 allocation, about 16 KB,
+  about 1.8 ms; concat in a loop 20001 allocations, about 50 MB
+  copied, about 3.6 ms, interleaved runs on the build machine.
+- Records: shapes declared in the program (3001, field types as
+  numbers, record type token 100 + shape id). RECORD_NEW (620)
+  moves fields in, RECORD_GET (621) copies copy fields and borrows,
+  RECORD_SET (622) replaces and drops the old value, RECORD_SPLIT
+  (623) consumes the record and moves every field out. Records are
+  owned: clone is deep and explicit, leaks and use after move are
+  checker errors, nesting is capped at depth 256 so drop and clone
+  recursion cannot overflow the stack. Packing strips dead shapes
+  as well as dead functions.
+- The header gained a shape count, so the language is version 3 and
+  the tool is 0.3. Checker local state widened to two bytes per slot
+  to carry record type codes.
+- New demo: examples/records.machina builds a name with a builder,
+  stores it in a record, reads a field, splits the record. Tests
+  grew to 64, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer.
+
+Toolchain binary is now about 67 KB, up from 55 KB, for shapes,
+builder, and records. Recorded here per the lightness budget.
