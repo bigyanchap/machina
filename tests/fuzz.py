@@ -6,7 +6,8 @@ Two campaigns, both seeded and deterministic:
 1. Valid programs. A structured generator writes sealed numeric
    programs covering expressions, locals, branches, bounded loops,
    functions, recursion, arrays, float arrays, builders, records,
-   maps, ownership clone/drop, contracts, and framebuffer drawing.
+   maps, sets, string power, math, ownership clone/drop,
+   contracts, and framebuffer drawing.
    Each program runs in the interpreter and as an emitted linux-x64
    binary on an x86_64 host; stdout and exit code must match exactly.
    Pack/unpack roundtrip output and explain (exit 0, no "unknown")
@@ -44,7 +45,8 @@ EXAMPLES = sorted((ROOT / "examples").glob("*.machina"))
 ACC, I, J, TMP, FACC, B = 0, 1, 2, 3, 4, 5
 S, S2, A, A2, FA, M, BD, FB, FB2 = 6, 7, 8, 9, 10, 11, 12, 13, 14
 R, R2, R3, M2, R4 = 15, 16, 17, 18, 19
-LOCALS = 20
+SET, SET2 = 20, 21
+LOCALS = 22
 
 WORDS = ["machina", "numbers", "car", "road", "speed", "light",
          "x", "hello world", "a b c", "engine", "turbo", ""]
@@ -119,7 +121,8 @@ class Gen:
         choices = ["lit", "lit", "acc", "i"]
         if depth < 3:
             choices += ["add", "sub", "mul", "div", "mod", "neg",
-                        "call", "arrget", "strlen", "convert"]
+                        "call", "arrget", "strlen", "convert",
+                        "absint", "minmaxint", "find", "parseint"]
         kind = rng.choice(choices)
         if kind == "lit":
             push_int(b, rng.choice([0, 1, -1, 2, 3, 7, 10, 42, -17,
@@ -164,13 +167,34 @@ class Gen:
         elif kind == "convert":
             self.float_expr(depth + 1)
             b.emit(802)
+        elif kind == "absint":
+            self.int_expr(depth + 1)
+            push_int(b, 100000)
+            b.emit(205)
+            b.emit(820)
+        elif kind == "minmaxint":
+            self.int_expr(depth + 1)
+            self.int_expr(depth + 1)
+            b.emit(rng.choice([822, 823]))
+        elif kind == "find":
+            push_str(b, rng.choice(WORDS) + " machina")
+            push_str(b, rng.choice(WORDS + ["machina", "z", ""]))
+            b.emit(651)  # string string index
+            b.emit(107); b.emit(105)
+            b.emit(107); b.emit(105)
+        elif kind == "parseint":
+            push_str(b, rng.choice(
+                ["42", "-7", "+100", "12x", "", "9999999999999999999"]))
+            b.emit(657)  # string value ok
+            b.emit(105)  # pop ok
+            b.emit(107); b.emit(105)  # pop string, keep value
 
     def float_expr(self, depth=0):
         rng, b = self.rng, self.b
         choices = ["lit", "lit", "facc"]
         if depth < 3:
             choices += ["add", "sub", "mul", "div", "neg", "call",
-                        "fromint"]
+                        "fromint", "math1", "math2", "parsefloat"]
         kind = rng.choice(choices)
         if kind == "lit":
             push_float(b, rng.choice([0, 1, 15, 25, 314, 1000, 7,
@@ -193,10 +217,30 @@ class Gen:
         elif kind == "fromint":
             self.int_expr(depth + 1)
             b.emit(801)
+        elif kind == "math1":
+            # Bounded input so sin, cos, exp, log, sqrt stay in
+            # their stated accurate domains and finite.
+            push_float(b, rng.randrange(0, 2000), 2,
+                       rng.choice([0, 1]))
+            b.emit(rng.choice([821, 826, 827, 828, 829, 831,
+                               832, 834]))
+        elif kind == "math2":
+            push_float(b, rng.randrange(1, 500), 2)
+            push_float(b, rng.randrange(0, 300), 2,
+                       rng.choice([0, 1]))
+            b.emit(rng.choice([824, 825, 833, 836]))
+        elif kind == "parsefloat":
+            push_str(b, rng.choice(
+                ["2.5", "-0.75e2", ".5", "inf", "nan", "1e999",
+                 "3x", "0.125"]))
+            b.emit(658)  # string value ok
+            b.emit(105)
+            b.emit(107); b.emit(105)
 
     def bool_expr(self, depth=0):
         rng, b = self.rng, self.b
-        choices = ["lit", "icmp", "fcmp", "eq", "seq"]
+        choices = ["lit", "icmp", "fcmp", "eq", "seq", "affix",
+                   "sethas"]
         if depth < 2:
             choices += ["and", "or", "not"]
         kind = rng.choice(choices)
@@ -217,6 +261,21 @@ class Gen:
             push_str(b, rng.choice(WORDS))
             push_str(b, rng.choice(WORDS))
             b.emit(rng.choice([301, 302]))
+        elif kind == "affix":
+            push_str(b, rng.choice(WORDS) + " machina")
+            push_str(b, rng.choice(WORDS + ["machina", ""]))
+            b.emit(rng.choice([652, 653]))
+            b.emit(107); b.emit(105)
+            b.emit(107); b.emit(105)
+        elif kind == "sethas":
+            push_int(b, rng.choice([0, 4]))
+            b.emit(670)
+            push_int(b, rng.randrange(-5, 20))
+            b.emit(671)  # set inserted
+            b.emit(105)
+            push_int(b, rng.randrange(-5, 20))
+            b.emit(673)  # set has
+            b.emit(107); b.emit(105)
         elif kind in ("and", "or"):
             self.bool_expr(depth + 1)
             self.bool_expr(depth + 1)
@@ -229,7 +288,9 @@ class Gen:
         rng, b = self.rng, self.b
         choices = ["lit", "lit", "int2str"]
         if depth < 2:
-            choices += ["concat", "pushcp", "call"]
+            choices += ["concat", "pushcp", "call", "slice",
+                        "trimcase", "repeat", "replace",
+                        "float2str"]
         kind = rng.choice(choices)
         if kind == "lit":
             s = rng.choice(WORDS)
@@ -250,13 +311,39 @@ class Gen:
         elif kind == "call":
             self.string_expr(depth + 1)
             b.emit(503, 4, 1)
+        elif kind == "slice":
+            self.string_expr(depth + 1)
+            push_int(b, rng.randrange(-3, 8))
+            push_int(b, rng.randrange(-3, 12))
+            b.emit(650)  # string slice
+            b.emit(107); b.emit(105)
+        elif kind == "trimcase":
+            push_str(b, "  " + rng.choice(WORDS) + " \t")
+            b.emit(rng.choice([654, 655, 656]))
+            b.emit(107); b.emit(105)
+        elif kind == "repeat":
+            push_str(b, rng.choice(["ab", "x", "machina ", ""]))
+            push_int(b, rng.randrange(0, 5))
+            b.emit(660)  # string repeated
+            b.emit(107); b.emit(105)
+        elif kind == "replace":
+            push_str(b, rng.choice(WORDS) + " a a")
+            push_str(b, rng.choice(["a", "machina", "", "z"]))
+            push_str(b, rng.choice(["b", "M", ""]))
+            b.emit(661)  # s old new result
+            b.emit(107); b.emit(105)
+            b.emit(107); b.emit(105)
+            b.emit(107); b.emit(105)
+        elif kind == "float2str":
+            self.float_expr(depth + 1)
+            b.emit(659)
 
     # ---------- statements: stack empty before and after ----------
     def stmt(self, depth=0):
         rng = self.rng
         choices = ["acc", "facc", "bool", "string", "array", "farray",
                    "map", "builder", "record", "gfx", "contract",
-                   "recurse"]
+                   "recurse", "set", "power"]
         if depth < 2:
             choices += ["branch", "loop"]
         kind = rng.choice(choices)
@@ -660,6 +747,100 @@ class Gen:
         b.emit(601)
         b.emit(503, 6, 1)
 
+    def stmt_set(self, depth):
+        rng, b = self.rng, self.b
+        push_int(b, rng.choice([0, 4, 16]))
+        b.emit(670)
+        store(b, SET)
+        values = [rng.randrange(-20, 60)
+                  for _ in range(rng.randrange(1, 12))]
+        for value in values:
+            load(b, SET)
+            push_int(b, value)
+            b.emit(671)  # set inserted
+            b.emit(703)
+            newline(b)
+            store(b, SET)
+        load(b, SET)
+        b.emit(108)
+        store(b, SET2)
+        store(b, SET)
+        for value in values[:3] + [999999]:
+            load(b, SET)
+            push_int(b, value)
+            b.emit(673)
+            b.emit(703)
+            newline(b)
+            store(b, SET)
+        if values:
+            load(b, SET)
+            push_int(b, values[0])
+            b.emit(672)
+            b.emit(703)
+            newline(b)
+            store(b, SET)
+        for slot in (SET, SET2):
+            load(b, slot)
+            b.emit(674)
+            print_int(b)
+            store(b, slot)
+        load(b, SET)
+        b.emit(675)
+        b.emit(674)
+        print_int(b)
+        store(b, SET)
+        b.emit(404, SET2)
+        b.emit(404, SET)
+        # Set nested in a record shape 4, split and dropped.
+        push_int(b, 0)
+        b.emit(670)
+        push_int(b, rng.randrange(-9, 10))
+        b.emit(671)
+        b.emit(105)
+        self.int_expr()
+        b.emit(620, 4)  # record set int
+        b.emit(623)  # set int
+        print_int(b)
+        b.emit(674)
+        print_int(b)
+        b.emit(105)
+
+    def stmt_power(self, depth):
+        rng, b = self.rng, self.b
+        # String power with owners stored back, math printed.
+        self.string_expr()
+        store(b, S)
+        load(b, S)
+        push_int(b, rng.randrange(-2, 6))
+        push_int(b, rng.randrange(0, 14))
+        b.emit(650)  # s slice
+        b.emit(704); b.emit(105)
+        newline(b)
+        store(b, S)
+        load(b, S)
+        push_str(b, rng.choice(WORDS + ["a", ""]))
+        b.emit(651)  # s needle index
+        print_int(b)
+        b.emit(105)
+        store(b, S)
+        load(b, S)
+        b.emit(rng.choice([654, 655, 656]))
+        b.emit(704); b.emit(105)
+        newline(b)
+        store(b, S)
+        b.emit(404, S)
+        push_float(b, rng.randrange(0, 1000), 2,
+                   rng.choice([0, 1]))
+        b.emit(rng.choice([821, 826, 827, 828, 829, 830, 831,
+                           832, 834, 835]))
+        b.emit(702)
+        newline(b)
+        push_float(b, rng.randrange(1, 400), 2)
+        push_float(b, rng.randrange(0, 200), 2)
+        b.emit(rng.choice([824, 825, 833, 836]))
+        b.emit(702)
+        newline(b)
+
     def stmt_branch(self, depth):
         b = self.b
         self.bool_expr()
@@ -792,7 +973,7 @@ def gen_program(seed):
         # Trap tail: both backends must trap with the same exit code
         # after identical stdout.
         kind = rng.choice(["divzero", "overflow", "oob", "refine",
-                           "assert"])
+                           "assert", "repeat", "setcap", "absmin"])
         if kind == "divzero":
             load(b, ACC)
             push_int(b, 0)
@@ -818,6 +999,28 @@ def gen_program(seed):
             b.emit(503, 2, 2)  # unknown to checker, 150 at run time
             b.emit(813, 0, 0, 0, 10)
             print_int(b)
+        elif kind == "repeat":
+            push_str(b, "abcd")
+            push_int(b, 30000000)
+            load(b, ACC)
+            b.emit(820)
+            b.emit(201)
+            b.emit(660)
+            b.emit(105); b.emit(105)
+        elif kind == "setcap":
+            push_int(b, 100000001)
+            load(b, ACC)
+            b.emit(820)
+            b.emit(201)
+            b.emit(670)
+            b.emit(105)
+        elif kind == "absmin":
+            push_str(b, "-9223372036854775808")
+            b.emit(657)  # string value ok
+            b.emit(105)
+            b.emit(107); b.emit(105)
+            b.emit(820)
+            print_int(b)
         else:
             load(b, ACC)
             push_int(b, 1000001)
@@ -825,7 +1028,8 @@ def gen_program(seed):
     b.emit(505)
     entry = (1, [], LOCALS, 0, 33, b.finish())
     funcs = [entry] + helper_functions()
-    shapes = [(1, [1, 4, 5]), (2, [101, 2, 3]), (3, [8, 10, 6])]
+    shapes = [(1, [1, 4, 5]), (2, [101, 2, 3]), (3, [8, 10, 6]),
+              (4, [13, 1])]
     lines = [f"1001 3 1 {len(funcs)} {len(shapes)} 0 0 0 0", ""]
     for shape_id, fields in shapes:
         lines.append(" ".join(map(str, [3001, shape_id, len(fields)]

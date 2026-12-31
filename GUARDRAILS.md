@@ -75,7 +75,11 @@ stranger test.
   keeps its exact old bytes, proved in tests. Float printing reached parity in iteration 20:
   one exact integer formatter, mirrored in emitted code,
   byte-identical %.15g text on every backend, and verify
-  passes the types example on native parity. Two
+  passes the types example on native parity. String, math,
+  and set power land in iteration 25 native on all four
+  emit-bin targets, with math one shared definition and no
+  libm transcendental, so interpreter and native results are
+  bit-identical; emit-asm refuses that power by name. Two
   differences are documented,
   never silent: native files are confined to the current
   directory subtree always, stricter than a wider interpreter
@@ -103,12 +107,17 @@ stranger test.
 
 An agent working on Machina keeps going until the whole goal is
 met, not until one task feels finished. The goal, from Bigyan's
-blueprint: a numeric language only AI understands, fast, memory
-efficient, lightweight, strong checking, working on Mac,
-Linux, and Windows, iterated with demo programs proving each
-step until the compiler is error-free by proof, ending with a
-beautiful car racing
-game built in Machina on a MacBook. The racing game lives in
+blueprint and his later direction: a numeric language only AI
+understands, fast, memory efficient, lightweight, strong
+checking, working on Mac, Linux, and Windows, iterated with
+demo programs proving each step until the compiler is
+error-free by proof. Machina is general-purpose: useful for
+everything Python and Rust are useful for, not just for one
+game. The beautiful car racing game built in Machina on a
+MacBook is a proof demo, not the limit. Roadmap domains: CLI
+and automation, data and text processing, servers under the
+locked network rule, concurrency, modules and packages, JSON
+and dates, GUI, and systems programs. The racing game lives in
 its own separate GitHub repository, never in this repo.
 Bigyan creates that repository himself; agents build the game
 using Machina, the language, and upload it into that repository.
@@ -144,5 +153,5 @@ the language only.
   Developer ID, not notarization. The Windows binary is
   unsigned and imports kernel32 functions only as the
   program uses them, plus BCryptGenRandom from bcrypt.dll
-  only in map and random programs, named in SECURITY.md;
+  only in map, set, and random programs, named in SECURITY.md;
   that import surface is the trust boundary.

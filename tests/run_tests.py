@@ -86,6 +86,11 @@ def main():
         "records": "30\nBigyan 2026\n",
         "maps": "3\n2\n10\n",
         "contracts": "84\n",
+        "power": "machina numbers\nMACHINA\n6\nmachina\n"
+                 "true\n42\ntrue\n2.5\n3.14159265358979\n"
+                 "ababab\n1 two 1\n0.841470984807897\n"
+                 "1.4142135623731\n1024\ntrue\ntrue\nfalse\n"
+                 "true\n3\ntrue\ntrue\n2\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -157,7 +162,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 16,
+          explain_ok == len(example_files) == 17,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -2295,7 +2300,7 @@ def main():
               and b"WM_PROTOCOLS" in elf
               and b"WM_DELETE_WINDOW" in elf
               and b"DISPLAY=" in elf
-              and len(elf) == 63608,
+              and len(elf) == 63824,
               got.stdout + got.stderr + f" ph {ph_types} "
               f"len {len(elf)}")
         win_linux2 = tmp / "win-linux2.bin"
@@ -2803,7 +2808,7 @@ def main():
             for i in range(phnum)]
         check("emit-bin audio linux static OSS ELF",
               elf[:4] == b"\x7fELF" and ph_types == [1]
-              and b"/dev/dsp" in elf and len(elf) == 10138,
+              and b"/dev/dsp" in elf and len(elf) == 10354,
               f"ph {ph_types} len {len(elf)}")
         mac = aud_bins["macos-arm64"]
         ncmds, sizeofcmds = _struct.unpack_from("<2I", mac, 16)
@@ -2826,21 +2831,22 @@ def main():
                                 "waveOutReset", "waveOutClose"]}
               and len(aud_bins["windows-x64"]) == 15872,
               str(aud_imports))
-        # Pins updated in iteration 24: R009 and R004 trap stubs
-        # and the call depth check joined every native binary.
+        # Pins updated in iteration 25: R017 and R018 trap stubs
+        # joined every native binary, and set clone and drop
+        # handling joined the heap runtime.
         pinned = {
-            ("fib", "linux-arm64"): (1872,
-                "1ccace8103810d271bed211f7645da907a8fd296834414ede516ff0e84411801"),
+            ("fib", "linux-arm64"): (1976,
+                "6e79ae5ea52d453d23e9852f3ee6ca7342dec05f133514b8151114aa9ddd2b0c"),
             ("fib", "macos-arm64"): (16540,
-                "6b7b7846e212b14e2f9f79b14c50b5cff0906314f516cefe3931269cf4f562c2"),
-            ("fib", "windows-x64"): (3584,
-                "77437f057288a167bfb9bc14f37719a155163cf2836fe3563585e1c3f286981d"),
-            ("hello", "linux-arm64"): (6336,
-                "2fa20eddcb3ce452f12229419dee2e0edced7f40125e83cc14cfd655f6e54932"),
+                "953a16b210e54aa30faacfe0491e5cf5ae7cb3c70f6248cb24798bd2e4495f2f"),
+            ("fib", "windows-x64"): (4096,
+                "4ec43afd8e5244fe7eff5cdf679cc05c59373997f0c41028b9e73d55ad5c9dd2"),
+            ("hello", "linux-arm64"): (6560,
+                "07234157e3fece2f32a939b5b063e1cbf55eb9e9f79172f445185caaf08e9e2d"),
             ("hello", "macos-arm64"): (16540,
-                "42a8931a51745682084b353cd290956387ee9c9c8faa06a72fc1a9932272b4df"),
+                "918a01fe4d65004a2df55d8df9b3f7d4d04e0690d27882938b2d9d9b53d1faa9"),
             ("hello", "windows-x64"): (8704,
-                "63c4caa24a9f1f7693b209b646ed57ac4ae5d2738b95fa9187533a25c19af7bb"),
+                "4f783521ea574b54331007cbe7807ca4afd2a7d1fed448c3738ab37da553262b"),
         }
         for (name, target), (size, digest) in pinned.items():
             out = tmp / f"pin-{name}-{target}.bin"
@@ -3077,12 +3083,12 @@ def main():
         # The formatter is emitted only when PRINT_FLOAT is used:
         # hello and fib keep their exact pre-iteration sizes.
         pinned_sizes = {
-            ("hello", "linux-arm64"): 6336,
+            ("hello", "linux-arm64"): 6560,
             ("hello", "macos-arm64"): 16540,
             ("hello", "windows-x64"): 8704,
-            ("fib", "linux-arm64"): 1872,
+            ("fib", "linux-arm64"): 1976,
             ("fib", "macos-arm64"): 16540,
-            ("fib", "windows-x64"): 3584,
+            ("fib", "windows-x64"): 4096,
         }
         sizes_ok = True
         for (name, target), want in pinned_sizes.items():
@@ -3606,6 +3612,480 @@ def main():
                     crashes += 1
         check("fuzz mutations never crash", crashes == 0,
               f"{crashes} crashes in 300 mutants")
+
+        # Iteration 25: string, math, and set power. Every crafted
+        # program runs in the interpreter and as a linux-x64 native
+        # binary; stdout and exit code must match exactly.
+        def push_str(text):
+            return [104, len(text)] + [ord(ch) for ch in text]
+
+        def push_float(mantissa, scale=0, sign=0):
+            return [102, sign, mantissa, scale]
+
+        def power_diff(name, text, want=None):
+            path = tmp / f"{name}.machina"
+            path.write_text(text)
+            sealed = run(["seal", str(path)])
+            if sealed.returncode != 0:
+                check(name, False, sealed.stderr)
+                return None
+            interp = run(["run", str(path)])
+            native_path = tmp / f"{name}.native"
+            emitted = run(["emit-bin", "--target", "linux-x64",
+                           str(path), str(native_path)])
+            native = None
+            if emitted.returncode == 0 and native_path.exists():
+                native = subprocess.run([str(native_path)],
+                                        capture_output=True,
+                                        text=True, errors="replace")
+            ok = (native is not None
+                  and interp.stdout == native.stdout
+                  and interp.returncode == native.returncode
+                  and (want is None or interp.stdout == want))
+            check(name, ok,
+                  f"interp rc={interp.returncode} {interp.stdout!r} "
+                  f"{interp.stderr!r}; native "
+                  f"{native.returncode if native else None} "
+                  f"{native.stdout if native else None!r} "
+                  f"{emitted.stderr!r}")
+            return path
+
+        body = []
+        def add(*ins):
+            body.extend(ins)
+        def show_str():
+            add([704], [105], [705])
+        def show_int():
+            add([701], [705])
+        def show_bool():
+            add([703], [705])
+        # Trim, slice with clamping and Unicode, find, affixes.
+        add(push_str(" \t Hello, Machina world \n"), [654])
+        show_str(); add([105])
+        add(push_str("héllo world"), push_int(1), push_int(4), [650])
+        show_str(); add([105])
+        add(push_str("héllo"), push_int(-5), push_int(99), [650])
+        show_str(); add([105])
+        add(push_str("hello"), push_int(3), push_int(1), [650])
+        show_str(); add([105])
+        add(push_str("\u00a0x\u00a0"), [654])
+        show_str(); add([105])
+        for text, needle in (("héllo world", "world"),
+                             ("hello", "z"), ("hello", ""),
+                             ("hi", "hello")):
+            add(push_str(text), push_str(needle), [651])
+            show_int(); add([105], [105])
+        for text, needle, opcode in (("hello", "he", 652),
+                                     ("hello", "", 652),
+                                     ("hello", "lo", 653),
+                                     ("hello", "hello!", 653)):
+            add(push_str(text), push_str(needle), [opcode])
+            show_bool(); add([105], [105])
+        add(push_str("aBc9é"), [655]); show_str(); add([105])
+        add(push_str("aBc9É"), [656]); show_str(); add([105])
+        for text in ("-42", "+7", "-9223372036854775808",
+                     "9223372036854775808", "12x", "", " 12"):
+            add(push_str(text), [657])
+            show_bool(); show_int(); add([105])
+        for text in ("2.5e2", ".5", "inf", "-inf", "nan", "+inf",
+                     "1e999", "0e999999", "-1e-999", "1.5x",
+                     "0x10", "1_000", "12345678901234567890",
+                     "0.12345678901234567890"):
+            add(push_str(text), [658])
+            show_bool(); add([702], [705], [105])
+        add(push_float(15, 1), [659]); show_str()
+        add(push_float(1, 10), [659]); show_str()
+        add(push_float(0, 0, 1), [659]); show_str()
+        add(push_str("ab"), push_int(3), [660])
+        show_str(); add([105])
+        add(push_str("ab"), push_int(0), [660])
+        show_str(); add([105])
+        add(push_str(""), push_int(1000000000000), [660])
+        show_str(); add([105])
+        for text, old, new in (("aaa", "aa", "b"),
+                               ("hello", "", "x"),
+                               ("hello world hello", "hello", "hi"),
+                               ("héllo", "é", "e"),
+                               ("aaaa", "aa", "")):
+            add(push_str(text), push_str(old), push_str(new), [661])
+            show_str(); add([105], [105], [105])
+        add([505])
+        power_diff("power strings native parity", program(body),
+                   "Hello, Machina world\néll\nhéllo\n\n"
+                   "\u00a0x\u00a0\n6\n-1\n0\n-1\n"
+                   "true\ntrue\ntrue\nfalse\nABC9é\nabc9É\n"
+                   "true\n-42\ntrue\n7\ntrue\n-9223372036854775808\n"
+                   "false\n0\nfalse\n0\nfalse\n0\nfalse\n0\n"
+                   "true\n250\ntrue\n0.5\ntrue\ninf\ntrue\n-inf\n"
+                   "true\nnan\nfalse\n0\nfalse\n0\ntrue\n0\n"
+                   "true\n-0\nfalse\n0\nfalse\n0\nfalse\n0\n"
+                   "true\n1.23456789012346e+19\n"
+                   "true\n0.123456789012346\n"
+                   "1.5\n1e-10\n-0\nababab\n\n\nba\nhello\n"
+                   "hi world hi\nhello\n\n")
+
+        # Hostile string sizes trap R017 on both backends.
+        for name, bad_body in (
+                ("repeat negative traps",
+                 [push_str("ab"), push_int(-1), [660], [105],
+                  [105], [505]]),
+                ("repeat huge traps",
+                 [push_str("abcd"), push_int(30000000), [660],
+                  [105], [105], [505]]),
+                ("replace huge traps",
+                 [push_str("a"), push_int(100000), [660], [107],
+                  [105], push_str("a"), push_str("b"),
+                  push_int(2000), [660], [107], [105], [661],
+                  [105], [105], [105], [105], [505]])):
+            path = tmp / (name.replace(" ", "-") + ".machina")
+            path.write_text(program(bad_body))
+            run(["seal", str(path)])
+            interp = run(["run", str(path)])
+            native_path = tmp / (name.replace(" ", "-") + ".native")
+            run(["emit-bin", "--target", "linux-x64", str(path),
+                 str(native_path)])
+            native = subprocess.run([str(native_path)],
+                                    capture_output=True, text=True,
+                                    errors="replace")
+            check(name,
+                  interp.returncode != 0 and native.returncode != 0
+                  and "R017" in interp.stderr
+                  and "R017" in native.stderr,
+                  f"{interp.returncode} {interp.stderr!r} "
+                  f"{native.returncode} {native.stderr!r}")
+
+        # Sets: basics, growth, tombstone reuse, clone, record
+        # nesting. The loop adds 2000 values, removes the even
+        # ones, then adds 2000 fresh values, which forces growth
+        # past tombstones on both backends.
+        body = [push_int(0), [670], [402, 0]]
+        def set_loop(limit, action):
+            # local1 counts 0..limit-1; action uses local1 value.
+            start = len(body)
+            body.extend([push_int(0), [402, 1]])
+            loop_at = len(body)
+            body.extend([[401, 1], push_int(limit), [303],
+                         [502, 0]])
+            jump_at = len(body) - 1
+            body.extend(action)
+            body.extend([[401, 1], push_int(1), [201], [402, 1],
+                         [501, loop_at]])
+            body[jump_at] = [502, len(body)]
+            return start
+        set_loop(2000, [[401, 0], [401, 1], [671], [105],
+                        [402, 0]])
+        body.extend([[401, 0], [674], [701], [705], [402, 0]])
+        set_loop(1000, [[401, 0], [401, 1], push_int(2), [203],
+                        [672], [105], [402, 0]])
+        body.extend([[401, 0], [674], [701], [705], [402, 0]])
+        set_loop(2000, [[401, 0], [401, 1], push_int(5000),
+                        [201], [671], [105], [402, 0]])
+        body.extend([[401, 0], [674], [701], [705], [402, 0]])
+        for probe in (1, 2, 5001, 6999, 7000):
+            body.extend([[401, 0], push_int(probe), [673],
+                         [703], [705], [402, 0]])
+        body.extend([[401, 0], [108], [402, 2], [402, 0],
+                     [401, 0], push_int(424242), [671], [105],
+                     [402, 0],
+                     [401, 2], push_int(424242), [673], [703],
+                     [705], [402, 2],
+                     [401, 0], [675], [674], [701], [705],
+                     [402, 0],
+                     [404, 0], [404, 2], [505]])
+        power_diff("power sets growth tombstones clone",
+                   program(body, locals_=3),
+                   "2000\n1000\n3000\ntrue\nfalse\ntrue\ntrue\n"
+                   "false\nfalse\n0\n")
+
+        # Set nested in a record: clone the record, split it,
+        # mutate the split set, prove the original is unchanged.
+        body = [push_int(0), [670], push_int(11), [671], [105],
+                [620, 1], [402, 0],
+                [401, 0], [108], [402, 1], [402, 0],
+                [401, 0], [623], push_int(22), [671], [105],
+                [674], [701], [705], [105],
+                [401, 1], [623], push_int(22), [673], [703],
+                [705], [105],
+                [505]]
+        power_diff("power set in record clone split",
+                   program(body, locals_=2,
+                           shapes=((1, (13,)),)),
+                   "2\nfalse\n")
+
+        # Set capacity hint traps R018 on both backends.
+        for hint in (-1, 100000001):
+            path = tmp / f"set-cap-{hint}.machina"
+            path.write_text(program([push_int(hint), [670], [105],
+                                     [505]]))
+            run(["seal", str(path)])
+            interp = run(["run", str(path)])
+            native_path = tmp / f"set-cap-{hint}.native"
+            run(["emit-bin", "--target", "linux-x64", str(path),
+                 str(native_path)])
+            native = subprocess.run([str(native_path)],
+                                    capture_output=True, text=True,
+                                    errors="replace")
+            check(f"set capacity {hint} traps R018",
+                  interp.returncode != 0 and native.returncode != 0
+                  and "R018" in interp.stderr
+                  and "R018" in native.stderr,
+                  f"{interp.stderr!r} {native.stderr!r}")
+
+        # Math: exact parity program, then accuracy against the
+        # Python math library as the libm reference.
+        body = []
+        def unary(mantissa, scale, sign, opcode):
+            body.extend([push_float(mantissa, scale, sign),
+                         [opcode], [702], [705]])
+        def binary(a, b, opcode):
+            body.extend([push_float(*a), push_float(*b), [opcode],
+                         [702], [705]])
+        body.extend([push_int(-42), [820], [701], [705],
+                     push_int(3), push_int(-7), [822], [701], [705],
+                     push_int(3), push_int(-7), [823], [701], [705]])
+        unary(5, 0, 1, 821)
+        unary(15, 1, 1, 826)
+        unary(15, 1, 1, 827)
+        unary(25, 1, 1, 828)
+        unary(25, 1, 0, 828)
+        unary(29, 1, 1, 829)
+        unary(2, 0, 0, 830)
+        unary(1, 0, 1, 830)
+        unary(0, 0, 1, 830)
+        unary(1, 0, 0, 831)
+        unary(1, 0, 0, 832)
+        unary(1000000, 0, 0, 831)
+        unary(1000000, 0, 0, 832)
+        unary(1, 0, 0, 834)
+        unary(1000, 0, 0, 834)
+        unary(1000, 0, 1, 834)
+        unary(2718281828459045, 15, 0, 835)
+        unary(0, 0, 0, 835)
+        unary(1, 0, 1, 835)
+        binary((0, 0, 0), (0, 0, 1), 824)
+        binary((0, 0, 0), (0, 0, 1), 825)
+        binary((1, 0, 0), (1, 0, 0), 833)
+        binary((1, 0, 1), (1, 0, 1), 833)
+        binary((0, 0, 0), (1, 0, 1), 833)
+        binary((2, 0, 0), (10, 0, 0), 836)
+        binary((2, 0, 0), (5, 1, 0), 836)
+        binary((8, 0, 0), (3333333333333333, 16, 0), 836)
+        binary((2, 0, 1), (3, 0, 0), 836)
+        binary((2, 0, 1), (5, 1, 0), 836)
+        binary((0, 0, 0), (0, 0, 0), 836)
+        binary((0, 0, 1), (3, 0, 0), 836)
+        body.append([505])
+        power_diff("power math native parity", program(body))
+
+        # Abs of the smallest int traps R003 on both backends.
+        path = tmp / "abs-min.machina"
+        path.write_text(program([
+            push_str("-9223372036854775808"), [657], [105],
+            [107], [105], [820], [701], [705], [505]]))
+        run(["seal", str(path)])
+        interp = run(["run", str(path)])
+        native_path = tmp / "abs-min.native"
+        run(["emit-bin", "--target", "linux-x64", str(path),
+             str(native_path)])
+        native = subprocess.run([str(native_path)],
+                                capture_output=True, text=True,
+                                errors="replace")
+        check("abs int min traps R003",
+              interp.returncode != 0 and native.returncode != 0
+              and "R003" in interp.stderr
+              and "R003" in native.stderr,
+              f"{interp.stderr!r} {native.stderr!r}")
+
+        # Accuracy: deterministic samples through the interpreter,
+        # compared with Python math. Inputs pass through parse
+        # float with 16 significant digits and output through the
+        # 15 digit print form, so tolerances sit above that
+        # quantization, which dominates for large sin and cos
+        # inputs and for exp.
+        import math as _math
+        rng_math = random.Random(20261231)
+        samples = []
+        for _ in range(40):
+            samples.append(rng_math.uniform(-1000000, 1000000))
+        for _ in range(40):
+            samples.append(rng_math.uniform(-700, 700))
+        body = []
+        for value in samples:
+            body.extend([push_str(repr(value)), [658], [105],
+                         [107], [105], [831], [702], [705]])
+        for value in samples:
+            body.extend([push_str(repr(value)), [658], [105],
+                         [107], [105], [832], [702], [705]])
+        exp_values = [rng_math.uniform(-700, 700)
+                      for _ in range(40)]
+        for value in exp_values:
+            body.extend([push_str(repr(value)), [658], [105],
+                         [107], [105], [834], [702], [705]])
+        log_values = [10 ** rng_math.uniform(-300, 300)
+                      for _ in range(40)]
+        for value in log_values:
+            body.extend([push_str(repr(value)), [658], [105],
+                         [107], [105], [835], [702], [705]])
+        atan_pairs = [(rng_math.uniform(-1000, 1000),
+                       rng_math.uniform(-1000, 1000))
+                      for _ in range(40)]
+        for y, x in atan_pairs:
+            body.extend([push_str(repr(y)), [658], [105],
+                         [107], [105],
+                         push_str(repr(x)), [658], [105],
+                         [107], [105],
+                         [833], [702], [705]])
+        pow_pairs = [(10 ** rng_math.uniform(-10, 10),
+                      rng_math.uniform(-10, 10))
+                     for _ in range(40)]
+        for x, y in pow_pairs:
+            body.extend([push_str(repr(x)), [658], [105],
+                         [107], [105],
+                         push_str(repr(y)), [658], [105],
+                         [107], [105],
+                         [836], [702], [705]])
+        body.append([505])
+        path = tmp / "math-accuracy.machina"
+        path.write_text(program(body))
+        run(["seal", str(path)])
+        got = run(["run", str(path)])
+        lines = got.stdout.strip().split("\n")
+        worst = {"sin": 0.0, "cos": 0.0, "exp": 0.0, "log": 0.0,
+                 "atan2": 0.0, "pow": 0.0}
+        if len(lines) == 320:
+            at = 0
+            for value in samples:
+                worst["sin"] = max(
+                    worst["sin"],
+                    abs(float(lines[at]) - _math.sin(value)))
+                at += 1
+            for value in samples:
+                worst["cos"] = max(
+                    worst["cos"],
+                    abs(float(lines[at]) - _math.cos(value)))
+                at += 1
+            for value in exp_values:
+                want = _math.exp(value)
+                worst["exp"] = max(
+                    worst["exp"],
+                    abs(float(lines[at]) - want) / want)
+                at += 1
+            for value in log_values:
+                want = _math.log(value)
+                worst["log"] = max(
+                    worst["log"],
+                    abs(float(lines[at]) - want)
+                    / max(1.0, abs(want)))
+                at += 1
+            for y, x in atan_pairs:
+                worst["atan2"] = max(
+                    worst["atan2"],
+                    abs(float(lines[at]) - _math.atan2(y, x)))
+                at += 1
+            for x, y in pow_pairs:
+                want = x ** y
+                worst["pow"] = max(
+                    worst["pow"],
+                    abs(float(lines[at]) - want) / want)
+                at += 1
+        check("math accuracy vs libm",
+              len(lines) == 320
+              and worst["sin"] < 2e-10 and worst["cos"] < 2e-10
+              and worst["exp"] < 2e-13 and worst["log"] < 1e-13
+              and worst["atan2"] < 1e-14
+              and worst["pow"] < 1e-11,
+              f"lines {len(lines)} worst {worst}")
+        print("math accuracy worst:", worst)
+
+        # Checker rejections E270 to E284 and set equality.
+        reject_cases = [
+            ("slice wrong type", [push_int(1), push_int(0),
+                                  push_int(1), [650], [105],
+                                  [105], [505]], "E270"),
+            ("find wrong type", [push_str("a"), push_int(1),
+                                 [651], [105], [105], [105],
+                                 [505]], "E271"),
+            ("trim wrong type", [push_int(1), [654], [105],
+                                 [105], [505]], "E272"),
+            ("parse wrong type", [push_int(1), [657], [105],
+                                  [105], [105], [505]], "E273"),
+            ("float to string wrong type",
+             [push_int(1), [659], [105], [505]], "E274"),
+            ("repeat wrong type", [push_str("a"), push_str("b"),
+                                   [660], [105], [105], [505]],
+             "E275"),
+            ("replace wrong type",
+             [push_str("a"), push_str("b"), push_int(1), [661],
+              [105], [105], [105], [105], [505]], "E276"),
+            ("set new wrong type", [push_str("a"), [670], [105],
+                                    [505]], "E277"),
+            ("set add wrong type", [push_int(0), [670],
+                                    push_str("a"), [671], [105],
+                                    [105], [505]], "E278"),
+            ("set len wrong type", [push_int(1), [674], [105],
+                                    [105], [505]], "E279"),
+            ("set clear wrong type", [push_int(1), [675], [105],
+                                      [505]], "E280"),
+            ("abs int wrong type", [push_float(1), [820], [105],
+                                    [505]], "E281"),
+            ("min int wrong type", [push_int(1), push_float(1),
+                                    [822], [105], [505]], "E282"),
+            ("sin wrong type", [push_int(1), [831], [105],
+                                [505]], "E283"),
+            ("pow wrong type", [push_float(1), push_int(1),
+                                [836], [105], [505]], "E284"),
+            ("set equality rejected",
+             [push_int(0), [670], push_int(0), [670], [301],
+              [105], [105], [105], [505]], "E"),
+        ]
+        for name, bad_body, code in reject_cases:
+            expect_seal_reject(tmp, name, program(bad_body), code)
+
+        # Emit-asm refuses the new power by name; emit-bin takes
+        # it on every target. Windows set programs carry the
+        # bcrypt import for the hash seed.
+        power_path = power_diff(
+            "power all ops emit targets",
+            program([push_str(" Hello "), [654], [704], [105],
+                     [705], [105],
+                     push_float(1), [831], [702], [705],
+                     push_int(0), [670], push_int(3), [671],
+                     [703], [705], [674], [701], [705], [105],
+                     [505]]),
+            "Hello\n0.841470984807897\ntrue\n1\n")
+        if power_path is not None:
+            asm_out = tmp / "power-asm.s"
+            got = run(["emit-asm", "--target", "linux-arm64",
+                       str(power_path), str(asm_out)])
+            check("emit-asm refuses string math set power",
+                  got.returncode != 0
+                  and ("STRING_TRIM" in got.stderr
+                       or "SIN" in got.stderr
+                       or "SET_NEW" in got.stderr),
+                  got.stderr)
+            for target in ("linux-arm64", "macos-arm64",
+                           "windows-x64"):
+                out = tmp / f"power-{target}.bin"
+                got = run(["emit-bin", "--target", target,
+                           str(power_path), str(out)])
+                check(f"emit-bin power {target}",
+                      got.returncode == 0 and out.exists()
+                      and out.stat().st_size > 0, got.stderr)
+            win_data = (tmp / "power-windows-x64.bin").read_bytes()
+            check("windows set program imports bcrypt",
+                  b"bcrypt.dll" in win_data
+                  and b"BCryptGenRandom" in win_data)
+            explained = run(["explain", str(power_path)])
+            check("explain power no unknown",
+                  explained.returncode == 0
+                  and "unknown" not in explained.stdout.lower(),
+                  explained.stdout + explained.stderr)
+            verified = run(["verify", str(power_path)])
+            check("verify power native parity",
+                  verified.returncode == 0
+                  and "PASS" in verified.stdout,
+                  verified.stdout + verified.stderr)
+
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

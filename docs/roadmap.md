@@ -2,10 +2,18 @@
 
 The goal, in the founder's words: a programming language in full
 numbers such that AI only understands it, fast, memory efficient,
-lightweight software, with strong checking mechanisms, iterated at
-least 100 times through demo programs, ending with a beautiful car
-racing game as a Mac desktop app made using Machina. The full
-blueprint is in [blueprint.md](blueprint.md).
+lightweight software, with strong checking mechanisms, iterated
+through demo programs until the compiler is error-free by proof.
+The full blueprint is in [blueprint.md](blueprint.md).
+
+Machina is a general-purpose language. It is not just for the
+racing game: it should be useful for everything Python and Rust
+are useful for. The beautiful car racing game as a Mac desktop
+app is a proof demo, not the limit. Roadmap domains, named
+honestly as future work and not claimed as done: CLI and
+automation, data and text processing, servers under the locked
+network rule below, concurrency, modules and packages, JSON and
+dates, GUI, and systems programs.
 
 ## Done so far
 
@@ -143,6 +151,25 @@ blueprint is in [blueprint.md](blueprint.md).
   interpreter. ARM64 and Windows native code still cannot run
   on the build machine; those paths keep encoding and structure
   checks.
+- String, math, and set power (iteration 25): slice, find,
+  starts-with, ends-with, trim, ASCII upper and lower, parse
+  int and float with ok, float-to-string through the exact
+  formatter, repeat, and replace (650 to 661), an owned int
+  set type 13 with add, remove, has, length, and clear (670
+  to 675), and math 820 to 836: abs, min, max, floor, ceil,
+  round, trunc, sqrt, sin, cos, atan2, exp, log, and pow.
+  Math is one definition shared by the interpreter and the
+  emitted ARM64 and x86-64 code, no libm transcendental
+  anywhere, bit-identical on every backend, accuracy
+  measured against libm in tests. Sets use open addressing
+  with a keyed splitmix64 hash and growth on used entries
+  including tombstones; the same used-based growth fixed a
+  map bug where tombstones could fill the table. Repeat and
+  replace results over 100000000 bytes trap R017 before
+  allocating. Native in emit-bin on all four targets;
+  emit-asm refuses the new power by name. Graphics triangle
+  and gradient primitives were skipped in this batch rather
+  than rushed.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -158,8 +185,11 @@ blueprint is in [blueprint.md](blueprint.md).
 
 ## Next iterations
 
-1. **Richer data, continued.** String slicing and search, sets,
-   map values beyond int.
+1. **General-purpose power, continued.** Map values beyond int,
+   string split and join, JSON and dates, modules and packages,
+   concurrency, CLI and automation helpers, data and text
+   processing, GUI depth, systems programs, and servers only
+   under the locked network rule in item 3.
 2. **Stronger checking, continued.** Property tests written in
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.
@@ -169,8 +199,8 @@ blueprint is in [blueprint.md](blueprint.md).
    native binaries since iterations 18, 19, and 21, and
    audio landed in iteration 22. Next in this area: ALSA on
    Linux, so a machine with only ALSA stops getting a dummy.
-   Network comes later, after graphics and the racing game,
-   and never as a general unrestricted socket like Node or
+   Network comes later, as part of the general-purpose server
+   domain, and never as a general unrestricted socket like Node or
    Go. Network is a locked capability: the program declares
    the network effect (64), the runner grants only an
    approved host, port, and protocol, explain shows the

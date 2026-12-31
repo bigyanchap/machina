@@ -57,7 +57,7 @@ source is a security bug, not a cosmetic bug.
   stays the safe default for untrusted programs.
 - **The native allocator is emitted code, not a library.**
   Heap types (owned string, int array, float array, builder,
-  records, and maps) compile to native code on all four
+  records, maps, and sets) compile to native code on all four
   emit-bin targets. The
   allocator is written in emitted instructions: a first-fit
   free list with splitting, then bump allocation inside arena
@@ -98,12 +98,12 @@ source is a security bug, not a cosmetic bug.
   ReadFile. Files add CloseHandle, CreateFileW,
   GetFinalPathNameByHandleW, and GetCurrentDirectoryW, the
   last two for confinement checks. The clock adds
-  GetTickCount64. A program that hashes map keys or uses
+  GetTickCount64. A program that hashes map keys or set values or uses
   random also imports BCryptGenRandom from bcrypt.dll, for
   the seed source. That is added surface, weighed and kept
   narrow: one function, one 8 byte buffer, system preferred
   random source, and no bcrypt import at all in programs
-  without maps or random. The import table is written by
+  without maps, sets, or random. The import table is written by
   Machina, and those names are the whole surface. The test
   suite parses the import table back and checks the exact
   name list per feature. Every address in
@@ -139,20 +139,44 @@ source is a security bug, not a cosmetic bug.
   rejects a provably false contract, a literal outside its refined
   range, and division by a literal zero before the program runs.
   Contracts are not proofs for unknown values.
-- **Map hashing is keyed.** Map keys hash with a per-process seed,
-  so untrusted keys cannot be precomputed to collide and degrade
-  lookups. Iteration order is not exposed, so outputs stay
-  deterministic. Native map programs seed from the operating
-  system: getrandom on Linux, getentropy on macOS, and
-  BCryptGenRandom on Windows. If that call fails, native code
-  falls back to mixing process and address values, with the
-  time stamp counter on Windows. That fallback is weaker than
-  the operating system source and exists only so a failed seed
-  call cannot make maps unusable. Native maps use open
-  addressing, tombstones, owned key copies, and growth before
+- **Map and set hashing is keyed.** Map keys and set values hash
+  with a per-process seed, so untrusted keys cannot be
+  precomputed to collide and degrade lookups. Iteration order
+  is not exposed, so outputs stay deterministic. Native map
+  and set programs seed from the operating system: getrandom
+  on Linux, getentropy on macOS, and BCryptGenRandom on
+  Windows. If that call fails, native code falls back to
+  mixing process and address values, with the time stamp
+  counter on Windows. That fallback is weaker than the
+  operating system source and exists only so a failed seed
+  call cannot make maps or sets unusable. Native maps and
+  sets use open addressing, tombstones, and growth before
   lookup when live plus tombstone entries reach 70 percent.
   Counting tombstones in the growth rule keeps a remove and
-  insert cycle from filling the table with tombstones.
+  insert cycle from filling the table with tombstones; the
+  interpreter map growth rule was fixed to count tombstones
+  the same way in iteration 25.
+- **String power is bounded before allocating.** Repeat and
+  replace compute the result size with overflow-safe checks
+  and trap R017 past 100000000 bytes, or on a negative repeat
+  count, before any allocation. Slice clamps its codepoint
+  range and never reads outside the string. Find, affixes,
+  trim, and case scan only inside the borrowed string. Parse
+  int and parse float accept one strict decimal grammar, no
+  spaces, no hex, no underscores, and answer ok false instead
+  of trapping; float parse overflow is ok false, underflow is
+  signed zero. Each owned string result counts exactly one
+  allocation against the budget. No new effect is granted by
+  string, set, or math operations, and network stays reserved
+  with no instructions.
+- **Math has no hidden library.** Transcendentals are one
+  polynomial definition in the interpreter, mirrored in
+  emitted ARM64 and x86-64 code with the same constants and
+  operation order. No libm is linked into the interpreter for
+  them and no math library is imported by native binaries.
+  NaN, infinity, and signed-zero rules are fixed in the
+  dictionary, so hostile float inputs produce defined
+  results, never traps or platform differences.
 - **Files are confined.** Granting the file effect reaches only the
   `--allow-dir` subtree, default the current directory. Absolute
   paths, parent components, embedded NULs, and symlink escapes are
@@ -372,7 +396,7 @@ Stated plainly, so nobody over-trusts it:
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
 - **Ownership covers strings, arrays, builders, records, files,
-  maps, and float arrays.** Record nesting is capped at depth 256 so drop and clone
+  maps, float arrays, and sets.** Record nesting is capped at depth 256 so drop and clone
   recursion cannot overflow the stack. When maps or network handles
   arrive, they must enter as owned or linear types under the same
   checker, or the guarantee weakens.

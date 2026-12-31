@@ -135,7 +135,10 @@ disassembly with `--raw`. Machina code is still written in numbers.
 This is a working reference implementation, still being built: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
-arrays, records with numbered fields, a string builder, functions,
+arrays, records with numbered fields, a string builder, maps,
+int sets, string slicing, search, trim, case, parse, repeat and
+replace, math including sin, cos, atan2, exp, log, and pow with
+one definition on every backend and no libm, functions,
 recursion, loops, compile-time ownership with no
 garbage collector and no reference counting, declared effects with
 explicit run-time grants, instruction and allocation budgets, a
@@ -153,7 +156,8 @@ emit-bin goes further: Machina computes every instruction
 itself and writes the whole executable itself, no assembly
 letters, no assembler, no linker. It also compiles the heap
 types: owned strings, int arrays, float arrays, the string
-builder, records, and maps, with an allocator written in
+builder, records, maps, and sets, plus string power and math,
+with an allocator written in
 emitted instructions and the same allocation budget as the
 interpreter. Input, files, clock, and random compile too. So does the
 graphics framebuffer: programs draw into a picture in
@@ -187,9 +191,9 @@ system, where the interpreter is deterministic so demos
 reproduce. Float printing compiles too, with exact parity:
 one integer-only formatter, mirrored in emitted code, so
 every backend prints byte-identical %.15g text.
-For Linux it writes ELF; the hello program is a 6224 byte
+For Linux it writes ELF; the hello program is a 6560 byte
 executable, most of it the heap runtime its string needs, and
-fib, which needs no heap, is 1728 bytes. Echo is 9512 bytes,
+fib, which needs no heap, is 1976 bytes. Echo is 9512 bytes,
 files is 9952 bytes, and effects is 9496 bytes, most of it
 the input, file, clock, and random runtime. For the Mac it
 writes Mach-O with an ad-hoc code signature computed by
@@ -201,14 +205,14 @@ ExitProcess, VirtualAlloc, and VirtualFree. Imports grow
 only with the features a program uses: ReadFile for input,
 CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
 GetCurrentDirectoryW for files, GetTickCount64 for the
-clock, and BCryptGenRandom from bcrypt.dll for map seeds
-and random, user32 with gdi32 for window programs, and
+clock, and BCryptGenRandom from bcrypt.dll for map and set
+seeds and random, user32 with gdi32 for window programs, and
 winmm for audio programs.
 Hello is 8192 bytes, much of it PE section
 padding; files is 15360 bytes. For x86-64 Linux,
 emit-bin --target linux-x64 writes a static ELF with raw
-syscalls, no libc, and no imports: fib is 2024 bytes, hello
-is 6872 bytes, window is 77552 bytes, audio is 11641 bytes.
+syscalls, no libc, and no imports: fib is 2304 bytes and
+hello is 7264 bytes.
 That target runs on the build machine, so the test suite
 emits every example for linux-x64 and runs it, comparing
 output with the interpreter: the first native run proof in
@@ -220,9 +224,11 @@ every Mac signature page hash is recomputed and checked, and
 the PE headers, imports, and RIP-relative targets are parsed
 back and checked. Fast, memory efficient, lightweight is the
 direction; the roadmap in
-[docs/roadmap.md](docs/roadmap.md) says how Machina gets there,
-ending with the final proof: a beautiful car racing game as a Mac
-desktop app, made using Machina.
+[docs/roadmap.md](docs/roadmap.md) says how Machina gets there.
+Machina is general-purpose, useful for everything Python and
+Rust are useful for. A beautiful car racing game as a Mac
+desktop app, made using Machina, is a proof demo, not the
+limit.
 
 Machina is built by iteration: check the language, check the code's
 authenticity by writing demo programs, look at the output, adjust

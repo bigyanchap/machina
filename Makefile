@@ -1,5 +1,7 @@
 CC ?= cc
-CFLAGS ?= -O2 -std=c11 -Wall -Wextra
+# No fused multiply-add contraction: interpreter math must match
+# the emitted native math operation for operation (iteration 25).
+CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # dlopen: the macOS interpreter window loads AppKit at run time.
 # Harmless on Linux, where dlopen is in the C library or libdl.
 # The Linux interpreter window speaks X11 over a Unix socket and
@@ -16,7 +18,7 @@ test: machina
 	python3 tests/run_tests.py
 
 machina-asan: src/machina.c
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
 
 test-asan: machina-asan
 	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py

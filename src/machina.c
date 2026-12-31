@@ -73,7 +73,7 @@
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
     T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9,
-    T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12
+    T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12, T_SET = 13
 };
 
 enum {
@@ -112,9 +112,23 @@ enum {
     OP_MAP_REMOVE = 633, OP_MAP_LEN = 634,
     OP_FARRAY_NEW = 640, OP_FARRAY_GET = 641, OP_FARRAY_SET = 642,
     OP_FARRAY_LEN = 643, OP_FARRAY_PUSH = 644, OP_FARRAY_POP = 645,
+    OP_STRING_SLICE = 650, OP_STRING_FIND = 651,
+    OP_STRING_STARTS_WITH = 652, OP_STRING_ENDS_WITH = 653,
+    OP_STRING_TRIM = 654, OP_STRING_UPPER = 655,
+    OP_STRING_LOWER = 656, OP_STRING_PARSE_INT = 657,
+    OP_STRING_PARSE_FLOAT = 658, OP_FLOAT_TO_STRING = 659,
+    OP_STRING_REPEAT = 660, OP_STRING_REPLACE = 661,
+    OP_SET_NEW = 670, OP_SET_ADD = 671, OP_SET_REMOVE = 672,
+    OP_SET_HAS = 673, OP_SET_LEN = 674, OP_SET_CLEAR = 675,
     OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802,
     OP_ASSERT = 810, OP_REQUIRE = 811, OP_ENSURE = 812,
     OP_REFINE_RANGE = 813, OP_CHECK_RANGE = 814,
+    OP_ABS_INT = 820, OP_ABS_FLOAT = 821,
+    OP_MIN_INT = 822, OP_MAX_INT = 823,
+    OP_MIN_FLOAT = 824, OP_MAX_FLOAT = 825,
+    OP_FLOOR = 826, OP_CEIL = 827, OP_ROUND = 828,
+    OP_TRUNC = 829, OP_SQRT = 830, OP_SIN = 831, OP_COS = 832,
+    OP_ATAN2 = 833, OP_EXP = 834, OP_LOG = 835, OP_POW = 836,
     OP_GFX_NEW = 901, OP_GFX_CLEAR = 902, OP_GFX_SET = 903,
     OP_GFX_RECT = 904, OP_GFX_LINE = 905, OP_GFX_DISC = 906,
     OP_GFX_GET = 907, OP_GFX_WIDTH = 908, OP_GFX_HEIGHT = 909,
@@ -350,6 +364,339 @@ static int format_float_g15(double v, char *out) {
     return pos;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Math (iteration 25): one definition, every backend. The           */
+/* interpreter runs the C below. The ARM64 and x86-64 emitters       */
+/* emit the same operations in the same order, with the same         */
+/* constants, so a native result is bit-identical to the             */
+/* interpreter result. No libm transcendental is used: sin, cos,     */
+/* atan2, exp, log, and pow are range reduction plus a polynomial    */
+/* defined here. Sqrt is the hardware IEEE square root on every      */
+/* backend, which is correctly rounded. Accuracy against libm is     */
+/* measured in the test suite: about one unit in the last place      */
+/* for sin, cos, atan2, exp, and log in their stated domains, and    */
+/* pow within a few parts in 10^13 in the measured sample.           */
+/*                                                                   */
+/* Edge rules, same everywhere: any NaN input gives the canonical    */
+/* positive quiet NaN, except POW with exponent 0 or base 1 gives    */
+/* 1. Infinities follow IEEE rules per operation. SQRT of a          */
+/* negative gives NaN, never a trap. LOG of 0 is -inf, of a          */
+/* negative is NaN. EXP overflow is inf, underflow is 0. SIN and     */
+/* COS of an infinity are NaN. Their range reduction is accurate     */
+/* for |x| up to 1000000; beyond that the result stays finite and    */
+/* identical on every backend, but accuracy fades as |x| grows.      */
+/* ROUND is half away from zero. MIN_FLOAT and MAX_FLOAT return      */
+/* -0 and +0 respectively when the inputs are opposite zeros.        */
+/* ------------------------------------------------------------------ */
+
+static uint64_t double_bits(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    return bits;
+}
+static double bits_double(uint64_t bits) {
+    double v;
+    memcpy(&v, &bits, 8);
+    return v;
+}
+static bool math_is_nan(double v) {
+    uint64_t bits = double_bits(v);
+    return (bits & 0x7ff0000000000000ULL) ==
+               0x7ff0000000000000ULL &&
+           (bits & 0x000fffffffffffffULL) != 0;
+}
+static bool math_is_inf(double v) {
+    return (double_bits(v) & 0x7fffffffffffffffULL) ==
+           0x7ff0000000000000ULL;
+}
+static double math_nan(void) {
+    return bits_double(0x7ff8000000000000ULL);
+}
+static double math_inf(bool negative) {
+    return bits_double(negative ? 0xfff0000000000000ULL
+                                : 0x7ff0000000000000ULL);
+}
+
+static double machina_trunc(double x) {
+    if (math_is_nan(x)) return math_nan();
+    if (math_is_inf(x)) return x;
+    double ax = bits_double(double_bits(x) &
+                            0x7fffffffffffffffULL);
+    if (ax >= 4503599627370496.0) return x;   /* 2^52 */
+    return (double)(int64_t)x;
+}
+static double machina_floor(double x) {
+    if (math_is_nan(x)) return math_nan();
+    double t = machina_trunc(x);
+    return x < t ? t - 1.0 : t;
+}
+static double machina_ceil(double x) {
+    if (math_is_nan(x)) return math_nan();
+    double t = machina_trunc(x);
+    return t < x ? t + 1.0 : t;
+}
+static double machina_round(double x) {
+    if (math_is_nan(x)) return math_nan();
+    double t = machina_trunc(x);
+    double f = x - t;
+    if (f >= 0.5) return t + 1.0;
+    if (f <= -0.5) return t - 1.0;
+    return t;
+}
+static double machina_abs_float(double x) {
+    if (math_is_nan(x)) return math_nan();
+    return bits_double(double_bits(x) & 0x7fffffffffffffffULL);
+}
+static double machina_min_float(double a, double b) {
+    if (math_is_nan(a) || math_is_nan(b)) return math_nan();
+    if (a < b) return a;
+    if (b < a) return b;
+    /* Equal: opposite zeros give -0, anything else is itself. */
+    return bits_double(double_bits(a) | double_bits(b));
+}
+static double machina_max_float(double a, double b) {
+    if (math_is_nan(a) || math_is_nan(b)) return math_nan();
+    if (a > b) return a;
+    if (b > a) return b;
+    return bits_double(double_bits(a) & double_bits(b));
+}
+static double machina_sqrt(double x) {
+    if (math_is_nan(x)) return math_nan();
+    if (x < 0.0) return math_nan();
+    return sqrt(x);   /* hardware IEEE root, correctly rounded */
+}
+
+/* pi/2 in three pieces: hi holds 32 mantissa bits so k * hi is
+   exact for the stated domain, mid and lo carry the rest. */
+#define M_PIO2_HI  0x1.921fb54400000p+0
+#define M_PIO2_MID 0x1.0b4611a626331p-34
+#define M_PIO2_LO  0x1.1701b839a2520p-88
+#define M_INV_PIO2 0x1.45f306dc9c883p-1
+#define M_PI       0x1.921fb54442d18p+1
+#define M_LN2_HI   0x1.62e42fef00000p-1
+#define M_LN2_LO   0x1.473de6af278edp-34
+#define M_INV_LN2  0x1.71547652b82fep+0
+#define M_SQRT2    0x1.6a09e667f3bcdp+0
+
+static double machina_sin_poly(double r) {
+    double z = r * r;
+    double p = 0x1.952c77030ad4ap-49;          /* 1/17! */
+    p = p * z - 0x1.ae7f3e733b81fp-41;         /* 1/15! */
+    p = p * z + 0x1.6124613a86d09p-33;         /* 1/13! */
+    p = p * z - 0x1.ae64567f544e4p-26;         /* 1/11! */
+    p = p * z + 0x1.71de3a556c734p-19;         /* 1/9! */
+    p = p * z - 0x1.a01a01a01a01ap-13;         /* 1/7! */
+    p = p * z + 0x1.1111111111111p-7;          /* 1/5! */
+    p = p * z - 0x1.5555555555555p-3;          /* 1/3! */
+    p = p * z + 1.0;
+    return r * p;
+}
+static double machina_cos_poly(double r) {
+    double z = r * r;
+    double p = -0x1.6827863b97d97p-53;         /* 1/18! */
+    p = p * z + 0x1.ae64567f544e4p-45;         /* 1/16! */
+    p = p * z - 0x1.93974a8c07c9dp-37;         /* 1/14! */
+    p = p * z + 0x1.1eed8eff8d898p-29;         /* 1/12! */
+    p = p * z - 0x1.27e4fb7789f5cp-22;         /* 1/10! */
+    p = p * z + 0x1.a01a01a01a01ap-16;         /* 1/8! */
+    p = p * z - 0x1.6c16c16c16c17p-10;         /* 1/6! */
+    p = p * z + 0x1.5555555555555p-5;          /* 1/4! */
+    p = p * z - 0.5;
+    p = p * z + 1.0;
+    return p;
+}
+static double machina_sin_cos(double x, bool want_cos) {
+    if (math_is_nan(x) || math_is_inf(x)) return math_nan();
+    if (x == 0.0) return want_cos ? 1.0 : x;
+    double k = machina_round(x * M_INV_PIO2);
+    double quarter = machina_trunc(k * 0.25);
+    double rem = k - quarter * 4.0;
+    int quadrant = (int)rem;
+    if (quadrant < 0) quadrant += 4;
+    double r = x - k * M_PIO2_HI;
+    r = r - k * M_PIO2_MID;
+    r = r - k * M_PIO2_LO;
+    double s = machina_sin_poly(r);
+    double c = machina_cos_poly(r);
+    if (want_cos) {
+        return quadrant == 0 ? c : quadrant == 1 ? -s
+             : quadrant == 2 ? -c : s;
+    }
+    return quadrant == 0 ? s : quadrant == 1 ? c
+         : quadrant == 2 ? -s : -c;
+}
+
+static double machina_exp_poly(double r) {
+    double p = 0x1.6124613a86d09p-33;          /* 1/13! */
+    p = p * r + 0x1.1eed8eff8d898p-29;         /* 1/12! */
+    p = p * r + 0x1.ae64567f544e4p-26;         /* 1/11! */
+    p = p * r + 0x1.27e4fb7789f5cp-22;         /* 1/10! */
+    p = p * r + 0x1.71de3a556c734p-19;         /* 1/9! */
+    p = p * r + 0x1.a01a01a01a01ap-16;         /* 1/8! */
+    p = p * r + 0x1.a01a01a01a01ap-13;         /* 1/7! */
+    p = p * r + 0x1.6c16c16c16c17p-10;         /* 1/6! */
+    p = p * r + 0x1.1111111111111p-7;          /* 1/5! */
+    p = p * r + 0x1.5555555555555p-5;          /* 1/4! */
+    p = p * r + 0x1.5555555555555p-3;          /* 1/3! */
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    p = p * r + 1.0;
+    return p;
+}
+static double machina_exp(double x) {
+    if (math_is_nan(x)) return math_nan();
+    if (math_is_inf(x)) return x > 0.0 ? x : 0.0;
+    if (x > 709.782712893384) return math_inf(false);
+    if (x < -745.1332191019411) return 0.0;
+    double k = machina_round(x * M_INV_LN2);
+    double r = x - k * M_LN2_HI;
+    r = r - k * M_LN2_LO;
+    double y = machina_exp_poly(r);
+    int64_t ki = (int64_t)k;
+    if (ki > 1023) {
+        y = y * bits_double(0x5ff0000000000000ULL);  /* 2^512 */
+        ki -= 512;
+    }
+    if (ki < -1022) {
+        y = y * bits_double(0x1ff0000000000000ULL);  /* 2^-512 */
+        ki += 512;
+    }
+    uint64_t scale_bits = (uint64_t)(ki + 1023) << 52;
+    return y * bits_double(scale_bits);
+}
+static double machina_log(double x) {
+    if (math_is_nan(x) || x < 0.0) return math_nan();
+    if (x == 0.0) return math_inf(true);
+    if (math_is_inf(x)) return x;
+    int64_t e = 0;
+    double m = x;
+    if ((double_bits(m) & 0x7ff0000000000000ULL) == 0) {
+        m = m * bits_double(0x43f0000000000000ULL);  /* 2^64 */
+        e -= 64;
+    }
+    uint64_t bits = double_bits(m);
+    e += (int64_t)((bits >> 52) & 0x7ff) - 1023;
+    m = bits_double((bits & 0x800fffffffffffffULL) |
+                    0x3ff0000000000000ULL);           /* [1, 2) */
+    if (m > M_SQRT2) {
+        m = m * 0.5;
+        e += 1;
+    }
+    double z = (m - 1.0) / (m + 1.0);
+    double z2 = z * z;
+    double p = 0x1.af286bca1af28p-5;           /* 1/19 */
+    p = p * z2 + 0x1.e1e1e1e1e1e1ep-5;         /* 1/17 */
+    p = p * z2 + 0x1.1111111111111p-4;         /* 1/15 */
+    p = p * z2 + 0x1.3b13b13b13b14p-4;         /* 1/13 */
+    p = p * z2 + 0x1.745d1745d1746p-4;         /* 1/11 */
+    p = p * z2 + 0x1.c71c71c71c71cp-4;         /* 1/9 */
+    p = p * z2 + 0x1.2492492492492p-3;         /* 1/7 */
+    p = p * z2 + 0x1.999999999999ap-3;         /* 1/5 */
+    p = p * z2 + 0x1.5555555555555p-2;         /* 1/3 */
+    p = p * z2 + 1.0;
+    double ed = (double)e;
+    return ed * M_LN2_HI + ((2.0 * z) * p + ed * M_LN2_LO);
+}
+static double machina_atan_abs(double z) {
+    /* z >= 0, may be inf. Half-angle three times, then Taylor. */
+    if (math_is_inf(z)) return M_PIO2_HI + M_PIO2_MID;
+    bool invert = false;
+    if (z > 1.0) {
+        invert = true;
+        z = 1.0 / z;
+    }
+    double t = z;
+    for (int i = 0; i < 3; i++) {
+        t = t / (1.0 + machina_sqrt(1.0 + t * t));
+    }
+    double z2 = t * t;
+    double p = 0x1.3b13b13b13b14p-4;           /* 1/13 */
+    p = p * z2 - 0x1.745d1745d1746p-4;         /* 1/11 */
+    p = p * z2 + 0x1.c71c71c71c71cp-4;         /* 1/9 */
+    p = p * z2 - 0x1.2492492492492p-3;         /* 1/7 */
+    p = p * z2 + 0x1.999999999999ap-3;         /* 1/5 */
+    p = p * z2 - 0x1.5555555555555p-2;         /* 1/3 */
+    p = p * z2 + 1.0;
+    double a = (t * p) * 8.0;
+    if (invert) a = (M_PIO2_HI + M_PIO2_MID) - a;
+    return a;
+}
+static double machina_atan2(double y, double x) {
+    if (math_is_nan(y) || math_is_nan(x)) return math_nan();
+    bool y_neg = (double_bits(y) >> 63) != 0;
+    bool x_neg = (double_bits(x) >> 63) != 0;
+    if (y == 0.0) {
+        if (!x_neg) return y;
+        return y_neg ? -M_PI : M_PI;
+    }
+    if (x == 0.0) {
+        double half = M_PIO2_HI + M_PIO2_MID;
+        return y_neg ? -half : half;
+    }
+    if (math_is_inf(y)) {
+        if (math_is_inf(x)) {
+            double quarter = M_PI * 0.25;
+            double a = x_neg ? M_PI - quarter : quarter;
+            return y_neg ? -a : a;
+        }
+        double half = M_PIO2_HI + M_PIO2_MID;
+        return y_neg ? -half : half;
+    }
+    if (math_is_inf(x)) {
+        if (!x_neg) return y_neg ? -0.0 : 0.0;
+        return y_neg ? -M_PI : M_PI;
+    }
+    double ratio = y / x;
+    double a = machina_atan_abs(machina_abs_float(ratio));
+    if (ratio < 0.0) a = -a;
+    if (!x_neg) return a;
+    return y_neg ? a - M_PI : a + M_PI;
+}
+static bool math_is_odd_integer(double y) {
+    if (math_is_nan(y) || math_is_inf(y)) return false;
+    double ay = machina_abs_float(y);
+    if (ay >= 4503599627370496.0) return false;
+    int64_t n = (int64_t)ay;
+    return (double)n == ay && (n & 1) != 0;
+}
+static double machina_pow(double x, double y) {
+    if (y == 0.0) return 1.0;
+    if (x == 1.0) return 1.0;
+    if (math_is_nan(x) || math_is_nan(y)) return math_nan();
+    bool x_neg = (double_bits(x) >> 63) != 0;
+    if (x == 0.0) {
+        bool odd = math_is_odd_integer(y);
+        if (y > 0.0) return x_neg && odd ? -0.0 : 0.0;
+        return x_neg && odd ? math_inf(true) : math_inf(false);
+    }
+    if (math_is_inf(y)) {
+        double ax = machina_abs_float(x);
+        if (ax == 1.0) return 1.0;
+        if (y > 0.0) return ax > 1.0 ? math_inf(false) : 0.0;
+        return ax > 1.0 ? 0.0 : math_inf(false);
+    }
+    bool y_integer = y == machina_trunc(y);
+    if (y_integer && machina_abs_float(y) <= 10000.0) {
+        int64_t n = (int64_t)machina_abs_float(y);
+        double result = 1.0;
+        double base = x;
+        while (n > 0) {
+            if (n & 1) result = result * base;
+            n >>= 1;
+            if (n > 0) base = base * base;
+        }
+        if (y < 0.0) result = 1.0 / result;
+        if (math_is_nan(result)) return math_nan();
+        return result;
+    }
+    if (math_is_inf(x)) {
+        return y > 0.0 ? math_inf(false) : 0.0;
+    }
+    if (x < 0.0) return math_nan();
+    return machina_exp(y * machina_log(x));
+}
+
 static const char *type_name(int t) {
     switch (t) {
         case T_VOID: return "void";
@@ -365,6 +712,7 @@ static const char *type_name(int t) {
         case T_FRAMEBUFFER: return "framebuffer";
         case T_WINDOW: return "window";
         case T_AUDIO: return "audio";
+        case T_SET: return "set";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -375,7 +723,7 @@ static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
-           t >= RECORD_TYPE_BASE;
+           t == T_SET || t >= RECORD_TYPE_BASE;
 }
 
 /* Linear types must be consumed exactly once: a file handle, a
@@ -491,6 +839,41 @@ static const char *opcode_name(uint64_t op) {
         case OP_AUDIO_SPACE: return "AUDIO_SPACE";
         case OP_AUDIO_CLOSE: return "AUDIO_CLOSE";
         case OP_AUDIO_TONE: return "AUDIO_TONE";
+        case OP_STRING_SLICE: return "STRING_SLICE";
+        case OP_STRING_FIND: return "STRING_FIND";
+        case OP_STRING_STARTS_WITH: return "STRING_STARTS_WITH";
+        case OP_STRING_ENDS_WITH: return "STRING_ENDS_WITH";
+        case OP_STRING_TRIM: return "STRING_TRIM";
+        case OP_STRING_UPPER: return "STRING_UPPER";
+        case OP_STRING_LOWER: return "STRING_LOWER";
+        case OP_STRING_PARSE_INT: return "STRING_PARSE_INT";
+        case OP_STRING_PARSE_FLOAT: return "STRING_PARSE_FLOAT";
+        case OP_FLOAT_TO_STRING: return "FLOAT_TO_STRING";
+        case OP_STRING_REPEAT: return "STRING_REPEAT";
+        case OP_STRING_REPLACE: return "STRING_REPLACE";
+        case OP_SET_NEW: return "SET_NEW";
+        case OP_SET_ADD: return "SET_ADD";
+        case OP_SET_REMOVE: return "SET_REMOVE";
+        case OP_SET_HAS: return "SET_HAS";
+        case OP_SET_LEN: return "SET_LEN";
+        case OP_SET_CLEAR: return "SET_CLEAR";
+        case OP_ABS_INT: return "ABS_INT";
+        case OP_ABS_FLOAT: return "ABS_FLOAT";
+        case OP_MIN_INT: return "MIN_INT";
+        case OP_MAX_INT: return "MAX_INT";
+        case OP_MIN_FLOAT: return "MIN_FLOAT";
+        case OP_MAX_FLOAT: return "MAX_FLOAT";
+        case OP_FLOOR: return "FLOOR";
+        case OP_CEIL: return "CEIL";
+        case OP_ROUND: return "ROUND";
+        case OP_TRUNC: return "TRUNC";
+        case OP_SQRT: return "SQRT";
+        case OP_SIN: return "SIN";
+        case OP_COS: return "COS";
+        case OP_ATAN2: return "ATAN2";
+        case OP_EXP: return "EXP";
+        case OP_LOG: return "LOG";
+        case OP_POW: return "POW";
         default: return "UNKNOWN";
     }
 }
@@ -543,6 +926,20 @@ static int operand_count(uint64_t op) {
         case OP_AUDIO_OPEN: case OP_AUDIO_WRITE:
         case OP_AUDIO_SPACE: case OP_AUDIO_CLOSE:
         case OP_AUDIO_TONE:
+        case OP_STRING_SLICE: case OP_STRING_FIND:
+        case OP_STRING_STARTS_WITH: case OP_STRING_ENDS_WITH:
+        case OP_STRING_TRIM: case OP_STRING_UPPER:
+        case OP_STRING_LOWER: case OP_STRING_PARSE_INT:
+        case OP_STRING_PARSE_FLOAT: case OP_FLOAT_TO_STRING:
+        case OP_STRING_REPEAT: case OP_STRING_REPLACE:
+        case OP_SET_NEW: case OP_SET_ADD: case OP_SET_REMOVE:
+        case OP_SET_HAS: case OP_SET_LEN: case OP_SET_CLEAR:
+        case OP_ABS_INT: case OP_ABS_FLOAT:
+        case OP_MIN_INT: case OP_MAX_INT:
+        case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+        case OP_FLOOR: case OP_CEIL: case OP_ROUND: case OP_TRUNC:
+        case OP_SQRT: case OP_SIN: case OP_COS: case OP_ATAN2:
+        case OP_EXP: case OP_LOG: case OP_POW:
             return 0;
         default: return -2;
     }
@@ -885,9 +1282,9 @@ static Shape *find_shape(Program *p, uint64_t id) {
 }
 
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-12; a record shape is 100 + shape id. */
+   Base types are 0-13; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_AUDIO) {
+    if (token <= T_SET) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -1536,7 +1933,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 CPOP(b); CPOP(a);
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
                     a == T_MAP || a == T_FARRAY || a == T_FRAMEBUFFER ||
-                    a == T_WINDOW || a == T_AUDIO ||
+                    a == T_WINDOW || a == T_AUDIO || a == T_SET ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -2006,6 +2403,128 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 CPUSH(T_FLOAT); CPUSH(T_BOOL); break;
 
+
+            case OP_STRING_SLICE:
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_STRING ||
+                    work.stack[work.depth - 2] != T_INT ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E270: STRING_SLICE needs "
+                        "string, start int, end int"); goto done;
+                }
+                work.depth -= 2; CPUSH(T_STRING); break;
+            case OP_STRING_FIND: case OP_STRING_STARTS_WITH:
+            case OP_STRING_ENDS_WITH:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E271: %s needs string, "
+                        "needle string", opcode_name(in->op));
+                    goto done;
+                }
+                CPUSH(in->op == OP_STRING_FIND ? T_INT : T_BOOL);
+                break;
+            case OP_STRING_TRIM: case OP_STRING_UPPER:
+            case OP_STRING_LOWER:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E272: %s needs a string",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_STRING_PARSE_INT: case OP_STRING_PARSE_FLOAT:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E273: %s needs a string",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(in->op == OP_STRING_PARSE_INT ? T_INT : T_FLOAT);
+                CPUSH(T_BOOL); break;
+            case OP_FLOAT_TO_STRING:
+                CPOP(a);
+                if (a != T_FLOAT) {
+                    check_fail(fn, pc, "E274: FLOAT_TO_STRING needs "
+                        "a float"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_STRING_REPEAT:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E275: STRING_REPEAT needs "
+                        "string, count int"); goto done;
+                }
+                work.depth -= 1; CPUSH(T_STRING); break;
+            case OP_STRING_REPLACE:
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_STRING ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E276: STRING_REPLACE needs "
+                        "string, old string, new string"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_SET_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E277: SET_NEW needs an int "
+                        "capacity"); goto done;
+                }
+                CPUSH(T_SET); break;
+            case OP_SET_ADD: case OP_SET_REMOVE: case OP_SET_HAS:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_SET ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E278: %s needs set, int",
+                               opcode_name(in->op)); goto done;
+                }
+                work.depth -= 1; CPUSH(T_BOOL); break;
+            case OP_SET_LEN:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_SET) {
+                    check_fail(fn, pc, "E279: SET_LEN needs a set");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_SET_CLEAR:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_SET) {
+                    check_fail(fn, pc, "E280: SET_CLEAR needs a set");
+                    goto done;
+                }
+                break;
+            case OP_ABS_INT:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E281: ABS_INT needs an int");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_MIN_INT: case OP_MAX_INT:
+                CPOP(b); CPOP(a);
+                if (a != T_INT || b != T_INT) {
+                    check_fail(fn, pc, "E282: %s needs two ints",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_ABS_FLOAT: case OP_FLOOR: case OP_CEIL:
+            case OP_ROUND: case OP_TRUNC: case OP_SQRT:
+            case OP_SIN: case OP_COS: case OP_EXP: case OP_LOG:
+                CPOP(a);
+                if (a != T_FLOAT) {
+                    check_fail(fn, pc, "E283: %s needs a float",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_FLOAT); break;
+            case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+            case OP_ATAN2: case OP_POW:
+                CPOP(b); CPOP(a);
+                if (a != T_FLOAT || b != T_FLOAT) {
+                    check_fail(fn, pc, "E284: %s needs two floats",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_FLOAT); break;
+
             case OP_GFX_NEW:
                 if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
                     goto done;
@@ -2466,8 +2985,24 @@ typedef struct {
 typedef struct {
     size_t count;
     size_t cap;
+    size_t used;        /* live plus tombstones */
     MapEntry *entries;
 } MMap;
+
+/* Integer set (type 13, iteration 25): open addressing like the
+   map, keyed hash of the integer, tombstones on remove, grows at
+   70 percent load. State 0 empty, 1 live, 2 tombstone. */
+typedef struct {
+    int64_t value;
+    int64_t state;
+} SetEntry;
+
+typedef struct {
+    size_t count;
+    size_t cap;
+    size_t used;        /* live plus tombstones */
+    SetEntry *entries;
+} MSet;
 
 /* Growable string builder: capacity is reused across pushes, so
    building a long string is one allocation, not one per piece.
@@ -2571,6 +3106,7 @@ typedef struct {
         MRecord *r;
         MFile *file;
         MMap *map;
+        MSet *set;
         MFArray *fa;
         MFramebuffer *fb;
         MWindow *win;
@@ -2613,6 +3149,10 @@ static void value_drop(Value x) {
         }
         free(x.v.map->entries);
         free(x.v.map);
+    }
+    else if (x.type == T_SET) {
+        free(x.v.set->entries);
+        free(x.v.set);
     }
     else if (x.type >= RECORD_TYPE_BASE) {
         for (int i = 0; i < x.v.r->shape->field_count; i++) {
@@ -2680,6 +3220,7 @@ static Value value_clone(Value x) {
         MMap *map = xmalloc(sizeof(MMap));
         map->count = x.v.map->count;
         map->cap = x.v.map->cap;
+        map->used = x.v.map->count;
         map->entries = xcalloc(map->cap, sizeof(MapEntry));
         for (size_t i = 0; i < map->cap; i++) {
             MString *key = x.v.map->entries[i].key;
@@ -2693,6 +3234,20 @@ static Value value_clone(Value x) {
             }
         }
         Value y = { T_MAP, { .map = map } };
+        return y;
+    }
+    if (x.type == T_SET) {
+        MSet *set = xmalloc(sizeof(MSet));
+        set->count = x.v.set->count;
+        set->cap = x.v.set->cap;
+        set->used = x.v.set->count;
+        set->entries = xcalloc(set->cap, sizeof(SetEntry));
+        for (size_t i = 0; i < set->cap; i++) {
+            if (x.v.set->entries[i].state == 1) {
+                set->entries[i] = x.v.set->entries[i];
+            }
+        }
+        Value y = { T_SET, { .set = set } };
         return y;
     }
     if (x.type == T_BUILDER) {
@@ -2989,6 +3544,7 @@ static void map_grow(MMap *map) {
     size_t ocap = map->cap;
     map->entries = entries;
     map->cap = ncap;
+    map->used = map->count;
     for (size_t i = 0; i < ocap; i++) {
         MString *key = old[i].key;
         if (key && key != (MString *)1) {
@@ -2999,6 +3555,237 @@ static void map_grow(MMap *map) {
         }
     }
     free(old);
+}
+
+
+/* Set hashing: splitmix64 of the value keyed with the same
+   per-process seed the map uses, so an attacker who knows the
+   values still cannot precompute collisions. */
+static uint64_t set_hash(int64_t value) {
+    uint64_t h = (uint64_t)value ^ map_hash_seed();
+    h += 0x9e3779b97f4a7c15ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+static size_t set_slot(MSet *set, int64_t value, bool *found) {
+    size_t mask = set->cap - 1;
+    size_t i = (size_t)set_hash(value) & mask;
+    size_t reusable = SIZE_MAX;
+    for (;;) {
+        int64_t state = set->entries[i].state;
+        if (state == 0) {
+            *found = false;
+            return reusable != SIZE_MAX ? reusable : i;
+        }
+        if (state == 2) {
+            if (reusable == SIZE_MAX) reusable = i;
+        } else if (set->entries[i].value == value) {
+            *found = true;
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+}
+static void set_grow(MSet *set) {
+    size_t ncap = set->cap * 2;
+    SetEntry *entries = xcalloc(ncap, sizeof(SetEntry));
+    SetEntry *old = set->entries;
+    size_t ocap = set->cap;
+    set->entries = entries;
+    set->cap = ncap;
+    set->used = set->count;
+    for (size_t i = 0; i < ocap; i++) {
+        if (old[i].state == 1) {
+            bool found;
+            size_t slot = set_slot(set, old[i].value, &found);
+            set->entries[slot] = old[i];
+        }
+    }
+    free(old);
+}
+
+/* String power helpers (iteration 25). Strings are UTF-8 bytes
+   with a codepoint count. A codepoint index becomes a byte
+   offset by counting leading bytes; substring search works on
+   bytes because UTF-8 is self-synchronizing, so a byte match
+   always starts on a codepoint boundary. Result strings are
+   one allocation each, counted by the caller. */
+#define MAX_STRING_BYTES 100000000ULL
+static MString *make_string_bytes(const char *bytes, size_t byte_len,
+                                  size_t cp_len) {
+    MString *str = xmalloc(sizeof(MString) + byte_len + 1);
+    str->byte_len = byte_len;
+    str->cp_len = cp_len;
+    if (byte_len > 0) memcpy(str->bytes, bytes, byte_len);
+    str->bytes[byte_len] = '\0';
+    return str;
+}
+static size_t string_cp_byte_offset(const MString *str, int64_t cp) {
+    if (cp <= 0) return 0;
+    size_t pos = 0;
+    int64_t seen = 0;
+    while (pos < str->byte_len && seen < cp) {
+        unsigned char c = (unsigned char)str->bytes[pos];
+        pos += c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        seen++;
+    }
+    return pos;
+}
+static int64_t string_find_bytes(const MString *str,
+                                 const MString *needle) {
+    if (needle->byte_len == 0) return 0;
+    if (needle->byte_len > str->byte_len) return -1;
+    size_t last = str->byte_len - needle->byte_len;
+    for (size_t i = 0; i <= last; i++) {
+        if (str->bytes[i] == needle->bytes[0] &&
+            memcmp(str->bytes + i, needle->bytes,
+                   needle->byte_len) == 0) {
+            int64_t cp = 0;
+            for (size_t j = 0; j < i; j++) {
+                if (((unsigned char)str->bytes[j] & 0xC0) != 0x80)
+                    cp++;
+            }
+            return cp;
+        }
+    }
+    return -1;
+}
+static bool parse_int_text(const MString *str, int64_t *out) {
+    size_t i = 0;
+    bool negative = false;
+    if (i < str->byte_len &&
+        (str->bytes[i] == '-' || str->bytes[i] == '+')) {
+        negative = str->bytes[i] == '-';
+        i++;
+    }
+    if (i >= str->byte_len) return false;
+    uint64_t limit = negative ? 9223372036854775808ULL
+                              : 9223372036854775807ULL;
+    uint64_t value = 0;
+    for (; i < str->byte_len; i++) {
+        unsigned char c = (unsigned char)str->bytes[i];
+        if (c < '0' || c > '9') return false;
+        uint64_t digit = (uint64_t)(c - '0');
+        if (value > (limit - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    *out = negative
+        ? (value == 9223372036854775808ULL ? INT64_MIN
+                                           : -(int64_t)value)
+        : (int64_t)value;
+    return true;
+}
+/* Decimal float parse, one definition for every backend: the
+   first 16 significant digits form the mantissa, the rest only
+   move the decimal exponent, then scaling by powers of ten in
+   binary steps. Accepts inf, -inf, and nan so FLOAT_TO_STRING
+   output parses back. Overflow is not ok; underflow to zero
+   is ok. No spaces, no hex, no underscores. */
+static bool parse_float_text(const MString *str, double *out) {
+    size_t len = str->byte_len;
+    const char *b = str->bytes;
+    if (len == 3 && memcmp(b, "inf", 3) == 0) {
+        *out = math_inf(false);
+        return true;
+    }
+    if (len == 4 && memcmp(b, "-inf", 4) == 0) {
+        *out = math_inf(true);
+        return true;
+    }
+    if (len == 3 && memcmp(b, "nan", 3) == 0) {
+        *out = math_nan();
+        return true;
+    }
+    size_t i = 0;
+    bool negative = false;
+    if (i < len && (b[i] == '-' || b[i] == '+')) {
+        negative = b[i] == '-';
+        i++;
+    }
+    double mantissa = 0.0;
+    int64_t exp10 = 0;
+    int significant = 0;
+    bool seen_nonzero = false;
+    bool any_digit = false;
+    while (i < len && b[i] >= '0' && b[i] <= '9') {
+        any_digit = true;
+        int digit = b[i] - '0';
+        if (digit != 0 || seen_nonzero) {
+            seen_nonzero = true;
+            if (significant < 16) {
+                mantissa = mantissa * 10.0 + (double)digit;
+                significant++;
+            } else {
+                exp10++;
+            }
+        }
+        i++;
+    }
+    if (i < len && b[i] == '.') {
+        i++;
+        while (i < len && b[i] >= '0' && b[i] <= '9') {
+            any_digit = true;
+            int digit = b[i] - '0';
+            if (!seen_nonzero && digit == 0) {
+                exp10--;
+            } else {
+                seen_nonzero = true;
+                if (significant < 16) {
+                    mantissa = mantissa * 10.0 + (double)digit;
+                    significant++;
+                    exp10--;
+                }
+            }
+            i++;
+        }
+    }
+    if (!any_digit) return false;
+    if (i < len && (b[i] == 'e' || b[i] == 'E')) {
+        i++;
+        bool exp_negative = false;
+        if (i < len && (b[i] == '-' || b[i] == '+')) {
+            exp_negative = b[i] == '-';
+            i++;
+        }
+        if (i >= len) return false;
+        int64_t exponent = 0;
+        bool any_exp_digit = false;
+        while (i < len && b[i] >= '0' && b[i] <= '9') {
+            any_exp_digit = true;
+            if (exponent < 100000) {
+                exponent = exponent * 10 + (b[i] - '0');
+            }
+            i++;
+        }
+        if (!any_exp_digit) return false;
+        exp10 += exp_negative ? -exponent : exponent;
+    }
+    if (i != len) return false;
+    if (mantissa == 0.0) {
+        *out = negative ? -0.0 : 0.0;
+        return true;
+    }
+    if (exp10 > 400) return false;
+    if (exp10 < -400) {
+        *out = negative ? -0.0 : 0.0;
+        return true;
+    }
+    static const double pow10_steps[9] = {
+        1e1, 1e2, 1e4, 1e8, 1e16, 1e32, 1e64, 1e128, 1e256
+    };
+    double value = mantissa;
+    int64_t magnitude = exp10 < 0 ? -exp10 : exp10;
+    for (int bit = 0; bit < 9; bit++) {
+        if (magnitude & (1LL << bit)) {
+            if (exp10 > 0) value = value * pow10_steps[bit];
+            else value = value / pow10_steps[bit];
+        }
+    }
+    if (math_is_inf(value)) return false;
+    *out = negative ? -value : value;
+    return true;
 }
 
 static int compare_int64(const void *a, const void *b) {
@@ -5692,6 +6479,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 MMap *map = xmalloc(sizeof(MMap));
                 map->count = 0;
                 map->cap = cap;
+                map->used = 0;
                 map->entries = xcalloc(cap, sizeof(MapEntry));
                 Value y = { T_MAP, { .map = map } };
                 VPUSH(y);
@@ -5702,13 +6490,14 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 b = frame->stack[frame->depth - 1];
                 a = frame->stack[frame->depth - 2];
                 MMap *map = a.v.map;
-                if ((map->count + 1) * 10 >= map->cap * 7) {
+                if ((map->used + 1) * 10 >= map->cap * 7) {
                     count_alloc(map->cap * 2 * sizeof(MapEntry));
                     map_grow(map);
                 }
                 bool found;
                 size_t slot = map_slot(map, b.v.s, &found);
                 if (!found) {
+                    if (!map->entries[slot].key) map->used++;
                     MString *key = xmalloc(sizeof(MString) +
                                            b.v.s->byte_len + 1);
                     *key = *b.v.s;
@@ -5818,6 +6607,310 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 bool ok = a.v.fa->len > 0;
                 double value = ok ? a.v.fa->data[--a.v.fa->len] : 0.0;
                 VPUSH(value_float(value)); VPUSH(value_bool(ok));
+                break;
+            }
+
+            case OP_STRING_SLICE: {
+                Value endv = VPOP(); Value startv = VPOP();
+                a = frame->stack[frame->depth - 1];
+                int64_t cp_len = (int64_t)a.v.s->cp_len;
+                int64_t start = startv.v.i < 0 ? 0
+                    : startv.v.i > cp_len ? cp_len : startv.v.i;
+                int64_t end = endv.v.i < 0 ? 0
+                    : endv.v.i > cp_len ? cp_len : endv.v.i;
+                if (end < start) end = start;
+                size_t from = string_cp_byte_offset(a.v.s, start);
+                size_t to = string_cp_byte_offset(a.v.s, end);
+                if (!count_alloc(sizeof(MString) + (to - from) + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = make_string_bytes(
+                    a.v.s->bytes + from, to - from,
+                    (size_t)(end - start));
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_FIND:
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                VPUSH(value_int(string_find_bytes(a.v.s, b.v.s)));
+                break;
+            case OP_STRING_STARTS_WITH: case OP_STRING_ENDS_WITH: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool ok = b.v.s->byte_len <= a.v.s->byte_len;
+                if (ok && in->op == OP_STRING_STARTS_WITH) {
+                    ok = memcmp(a.v.s->bytes, b.v.s->bytes,
+                                b.v.s->byte_len) == 0;
+                } else if (ok) {
+                    ok = memcmp(a.v.s->bytes + a.v.s->byte_len -
+                                    b.v.s->byte_len,
+                                b.v.s->bytes, b.v.s->byte_len) == 0;
+                }
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_STRING_TRIM: {
+                a = frame->stack[frame->depth - 1];
+                size_t from = 0;
+                size_t to = a.v.s->byte_len;
+                while (from < to) {
+                    char ch = a.v.s->bytes[from];
+                    if (ch != ' ' && ch != '\t' && ch != '\n' &&
+                        ch != '\v' && ch != '\f' && ch != '\r')
+                        break;
+                    from++;
+                }
+                while (to > from) {
+                    char ch = a.v.s->bytes[to - 1];
+                    if (ch != ' ' && ch != '\t' && ch != '\n' &&
+                        ch != '\v' && ch != '\f' && ch != '\r')
+                        break;
+                    to--;
+                }
+                size_t trimmed = from + (a.v.s->byte_len - to);
+                if (!count_alloc(sizeof(MString) + (to - from) + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = make_string_bytes(
+                    a.v.s->bytes + from, to - from,
+                    a.v.s->cp_len - trimmed);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_UPPER: case OP_STRING_LOWER: {
+                a = frame->stack[frame->depth - 1];
+                if (!count_alloc(sizeof(MString) +
+                                 a.v.s->byte_len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = make_string_bytes(
+                    a.v.s->bytes, a.v.s->byte_len, a.v.s->cp_len);
+                for (size_t i = 0; i < str->byte_len; i++) {
+                    char ch = str->bytes[i];
+                    if (in->op == OP_STRING_UPPER &&
+                        ch >= 'a' && ch <= 'z') {
+                        str->bytes[i] = (char)(ch - 'a' + 'A');
+                    } else if (in->op == OP_STRING_LOWER &&
+                               ch >= 'A' && ch <= 'Z') {
+                        str->bytes[i] = (char)(ch - 'A' + 'a');
+                    }
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_PARSE_INT: {
+                a = frame->stack[frame->depth - 1];
+                int64_t value = 0;
+                bool ok = parse_int_text(a.v.s, &value);
+                VPUSH(value_int(ok ? value : 0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_STRING_PARSE_FLOAT: {
+                a = frame->stack[frame->depth - 1];
+                double value = 0.0;
+                bool ok = parse_float_text(a.v.s, &value);
+                VPUSH(value_float(ok ? value : 0.0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FLOAT_TO_STRING: {
+                a = VPOP();
+                char buf[64];
+                int len = format_float_g15(a.v.f, buf);
+                if (!count_alloc(sizeof(MString) + (size_t)len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = make_string_bytes(
+                    buf, (size_t)len, (size_t)len);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_REPEAT: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                if (b.v.i < 0 ||
+                    (a.v.s->byte_len > 0 &&
+                     (uint64_t)b.v.i >
+                         MAX_STRING_BYTES / a.v.s->byte_len)) {
+                    fail("R017: string repeat count %" PRId64
+                         " out of range", b.v.i);
+                    goto done;
+                }
+                size_t byte_len = a.v.s->byte_len * (size_t)b.v.i;
+                if (!count_alloc(sizeof(MString) + byte_len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) + byte_len + 1);
+                str->byte_len = byte_len;
+                str->cp_len = a.v.s->cp_len * (size_t)b.v.i;
+                if (byte_len > 0) {
+                    memcpy(str->bytes, a.v.s->bytes,
+                           a.v.s->byte_len);
+                    size_t filled = a.v.s->byte_len;
+                    while (filled < byte_len) {
+                        size_t chunk = filled;
+                        if (chunk > byte_len - filled) {
+                            chunk = byte_len - filled;
+                        }
+                        memcpy(str->bytes + filled, str->bytes,
+                               chunk);
+                        filled += chunk;
+                    }
+                }
+                str->bytes[byte_len] = '\0';
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_REPLACE: {
+                Value newv = frame->stack[frame->depth - 1];
+                Value oldv = frame->stack[frame->depth - 2];
+                a = frame->stack[frame->depth - 3];
+                MString *src = a.v.s;
+                MString *old = oldv.v.s;
+                MString *neu = newv.v.s;
+                size_t occurrences = 0;
+                if (old->byte_len > 0 &&
+                    old->byte_len <= src->byte_len) {
+                    size_t i = 0;
+                    while (i + old->byte_len <= src->byte_len) {
+                        if (memcmp(src->bytes + i, old->bytes,
+                                   old->byte_len) == 0) {
+                            occurrences++;
+                            i += old->byte_len;
+                        } else {
+                            i++;
+                        }
+                    }
+                }
+                __int128 result_bytes = (__int128)src->byte_len +
+                    (__int128)occurrences *
+                        ((__int128)neu->byte_len -
+                         (__int128)old->byte_len);
+                if (result_bytes > (__int128)MAX_STRING_BYTES) {
+                    fail("R017: string replace result too large");
+                    goto done;
+                }
+                size_t byte_len = (size_t)result_bytes;
+                if (!count_alloc(sizeof(MString) + byte_len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) + byte_len + 1);
+                str->byte_len = byte_len;
+                str->cp_len = (size_t)((__int128)src->cp_len +
+                    (__int128)occurrences *
+                        ((__int128)neu->cp_len -
+                         (__int128)old->cp_len));
+                size_t read_pos = 0;
+                size_t write_pos = 0;
+                if (old->byte_len == 0) {
+                    memcpy(str->bytes, src->bytes, src->byte_len);
+                    write_pos = src->byte_len;
+                } else {
+                    while (read_pos < src->byte_len) {
+                        if (read_pos + old->byte_len <=
+                                src->byte_len &&
+                            memcmp(src->bytes + read_pos,
+                                   old->bytes,
+                                   old->byte_len) == 0) {
+                            memcpy(str->bytes + write_pos,
+                                   neu->bytes, neu->byte_len);
+                            write_pos += neu->byte_len;
+                            read_pos += old->byte_len;
+                        } else {
+                            str->bytes[write_pos++] =
+                                src->bytes[read_pos++];
+                        }
+                    }
+                }
+                str->bytes[byte_len] = '\0';
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_SET_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > 100000000) {
+                    fail("R018: set capacity %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                size_t cap = 16;
+                while (cap < (size_t)a.v.i * 2) cap *= 2;
+                if (!count_alloc(sizeof(MSet) +
+                                 cap * sizeof(SetEntry))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MSet *set = xmalloc(sizeof(MSet));
+                set->count = 0;
+                set->cap = cap;
+                set->used = 0;
+                set->entries = xcalloc(cap, sizeof(SetEntry));
+                Value y = { T_SET, { .set = set } };
+                VPUSH(y);
+                break;
+            }
+            case OP_SET_ADD: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                MSet *set = a.v.set;
+                if ((set->used + 1) * 10 >= set->cap * 7) {
+                    count_alloc(set->cap * 2 * sizeof(SetEntry));
+                    set_grow(set);
+                }
+                bool found;
+                size_t slot = set_slot(set, b.v.i, &found);
+                if (!found) {
+                    if (set->entries[slot].state == 0) set->used++;
+                    set->entries[slot].value = b.v.i;
+                    set->entries[slot].state = 1;
+                    set->count++;
+                }
+                VPUSH(value_bool(!found));
+                break;
+            }
+            case OP_SET_REMOVE: case OP_SET_HAS: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool found;
+                size_t slot = set_slot(a.v.set, b.v.i, &found);
+                if (found && in->op == OP_SET_REMOVE) {
+                    a.v.set->entries[slot].state = 2;
+                    a.v.set->count--;
+                }
+                VPUSH(value_bool(found));
+                break;
+            }
+            case OP_SET_LEN:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int((int64_t)a.v.set->count));
+                break;
+            case OP_SET_CLEAR: {
+                a = frame->stack[frame->depth - 1];
+                memset(a.v.set->entries, 0,
+                       a.v.set->cap * sizeof(SetEntry));
+                a.v.set->count = 0;
+                a.v.set->used = 0;
                 break;
             }
             case OP_READ_LINE: {
@@ -6201,6 +7294,54 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 }
                 VPUSH(value_int((int64_t)a.v.f));
                 break;
+
+            case OP_ABS_INT:
+                a = VPOP();
+                if (a.v.i == INT64_MIN) {
+                    fail("R003: integer overflow");
+                    goto done;
+                }
+                VPUSH(value_int(a.v.i < 0 ? -a.v.i : a.v.i));
+                break;
+            case OP_MIN_INT: case OP_MAX_INT:
+                b = VPOP(); a = VPOP();
+                VPUSH(value_int(in->op == OP_MIN_INT
+                    ? (a.v.i < b.v.i ? a.v.i : b.v.i)
+                    : (a.v.i > b.v.i ? a.v.i : b.v.i)));
+                break;
+            case OP_ABS_FLOAT: case OP_FLOOR: case OP_CEIL:
+            case OP_ROUND: case OP_TRUNC: case OP_SQRT:
+            case OP_SIN: case OP_COS: case OP_EXP: case OP_LOG: {
+                a = VPOP();
+                double r = in->op == OP_ABS_FLOAT
+                        ? machina_abs_float(a.v.f)
+                    : in->op == OP_FLOOR ? machina_floor(a.v.f)
+                    : in->op == OP_CEIL ? machina_ceil(a.v.f)
+                    : in->op == OP_ROUND ? machina_round(a.v.f)
+                    : in->op == OP_TRUNC ? machina_trunc(a.v.f)
+                    : in->op == OP_SQRT ? machina_sqrt(a.v.f)
+                    : in->op == OP_SIN
+                        ? machina_sin_cos(a.v.f, false)
+                    : in->op == OP_COS
+                        ? machina_sin_cos(a.v.f, true)
+                    : in->op == OP_EXP ? machina_exp(a.v.f)
+                    : machina_log(a.v.f);
+                VPUSH(value_float(r));
+                break;
+            }
+            case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+            case OP_ATAN2: case OP_POW: {
+                b = VPOP(); a = VPOP();
+                double r = in->op == OP_MIN_FLOAT
+                        ? machina_min_float(a.v.f, b.v.f)
+                    : in->op == OP_MAX_FLOAT
+                        ? machina_max_float(a.v.f, b.v.f)
+                    : in->op == OP_ATAN2
+                        ? machina_atan2(a.v.f, b.v.f)
+                    : machina_pow(a.v.f, b.v.f);
+                VPUSH(value_float(r));
+                break;
+            }
             default:
                 fail("R010: unhandled opcode %" PRIu64, in->op);
                 goto done;
@@ -6304,6 +7445,7 @@ static char *x_type_words(Program *prog, int t) {
         case T_FRAMEBUFFER: return x_strdup("framebuffer picture");
         case T_WINDOW: return x_strdup("window");
         case T_AUDIO: return x_strdup("audio device");
+        case T_SET: return x_strdup("set of integers");
         default:
             if (t >= RECORD_TYPE_BASE &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
@@ -7096,17 +8238,20 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_line(ctx, indent, "stop");
             return 0;
         case OP_ARRAY_NEW: case OP_FARRAY_NEW:
-        case OP_BUILDER_NEW: case OP_MAP_NEW: {
+        case OP_BUILDER_NEW: case OP_MAP_NEW: case OP_SET_NEW: {
             XExpr *a = x_stack_pop(stack);
             const char *what = op == OP_ARRAY_NEW ? "new array of integers"
                 : op == OP_FARRAY_NEW ? "new array of floats"
                 : op == OP_BUILDER_NEW ? "new string builder"
+                : op == OP_SET_NEW ? "new set of integers"
                 : "new map";
             const char *arg = op == OP_BUILDER_NEW ||
-                              op == OP_MAP_NEW ? "capacity " : "length ";
+                              op == OP_MAP_NEW ||
+                              op == OP_SET_NEW ? "capacity " : "length ";
             int type = op == OP_ARRAY_NEW ? T_ARRAY
                 : op == OP_FARRAY_NEW ? T_FARRAY
-                : op == OP_BUILDER_NEW ? T_BUILDER : T_MAP;
+                : op == OP_BUILDER_NEW ? T_BUILDER
+                : op == OP_SET_NEW ? T_SET : T_MAP;
             XExpr *e = x_expr(x_fmt("%s (%s%s)", what, arg, a->text),
                               5, type);
             e->side_effect = a->side_effect;
@@ -7139,10 +8284,11 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             return 0;
         }
         case OP_ARRAY_LEN: case OP_FARRAY_LEN:
-        case OP_STRING_LEN: case OP_MAP_LEN: {
+        case OP_STRING_LEN: case OP_MAP_LEN: case OP_SET_LEN: {
             XExpr *owner = x_stack_pop(stack);
             x_borrow_owner(ctx, indent, owner);
-            const char *what = op == OP_MAP_LEN ? "entry count of"
+            const char *what = op == OP_MAP_LEN || op == OP_SET_LEN
+                                               ? "entry count of"
                                                : "length of";
             XExpr *e = x_expr(x_fmt("%s %s", what, owner->text), 5, T_INT);
             x_stack_push(stack, owner);
@@ -7369,6 +8515,196 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_stack_push(stack, key);
             x_push_flag(stack, flag_text, statement,
                         "found flag ignored", false);
+            return 0;
+        }
+
+        case OP_STRING_SLICE: {
+            XExpr *end = x_stack_pop(stack);
+            XExpr *start = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "characters %s to %s of %s, ends clamped",
+                start->text, end->text, owner->text), 5, T_STRING);
+            e->side_effect = start->side_effect || end->side_effect;
+            x_expr_free(start);
+            x_expr_free(end);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_FIND: case OP_STRING_STARTS_WITH:
+        case OP_STRING_ENDS_WITH: {
+            XExpr *needle = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what = op == OP_STRING_FIND
+                ? "character index of %s in %s, or -1"
+                : op == OP_STRING_STARTS_WITH
+                ? "%s starts with %s" : "%s ends with %s";
+            XExpr *e = op == OP_STRING_FIND
+                ? x_expr(x_fmt(what, needle->text, owner->text), 5,
+                         T_INT)
+                : x_expr(x_fmt(what, owner->text, needle->text), 5,
+                         T_BOOL);
+            e->side_effect = needle->side_effect;
+            needle->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, needle);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_TRIM: case OP_STRING_UPPER:
+        case OP_STRING_LOWER: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what = op == OP_STRING_TRIM
+                ? "%s with blank ends trimmed"
+                : op == OP_STRING_UPPER
+                ? "%s in ASCII upper case"
+                : "%s in ASCII lower case";
+            XExpr *e = x_expr(x_fmt(what, owner->text), 5, T_STRING);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_PARSE_INT: case OP_STRING_PARSE_FLOAT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            bool is_int = op == OP_STRING_PARSE_INT;
+            XExpr *e = x_expr(x_fmt(is_int
+                ? "integer parsed from %s"
+                : "float parsed from %s", owner->text), 5,
+                is_int ? T_INT : T_FLOAT);
+            e->side_effect = true;
+            char *flag_text = x_fmt("parsing %s succeeded",
+                                    owner->text);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "parse flag ignored; value is 0 if it failed",
+                        true);
+            return 0;
+        }
+        case OP_FLOAT_TO_STRING: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("text of %s", a->text), 5,
+                              T_STRING);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_REPEAT: {
+            XExpr *count = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("%s repeated %s times",
+                                    owner->text, count->text), 5,
+                              T_STRING);
+            e->side_effect = count->side_effect;
+            x_expr_free(count);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_REPLACE: {
+            XExpr *neu = x_stack_pop(stack);
+            XExpr *old = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "%s with every %s replaced by %s",
+                owner->text, old->text, neu->text), 5, T_STRING);
+            e->side_effect = old->side_effect || neu->side_effect;
+            old->silent_drop = true;
+            neu->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, old);
+            x_stack_push(stack, neu);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_SET_ADD: case OP_SET_REMOVE: case OP_SET_HAS: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (op == OP_SET_HAS) {
+                x_borrow_owner(ctx, indent, owner);
+                XExpr *e = x_expr(x_fmt("%s is in %s", value->text,
+                                        owner->text), 5, T_BOOL);
+                e->side_effect = value->side_effect;
+                x_expr_free(value);
+                x_stack_push(stack, owner);
+                x_stack_push(stack, e);
+                return 0;
+            }
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            bool is_add = op == OP_SET_ADD;
+            char *statement = x_fmt(is_add ? "add %s to %s"
+                                           : "remove %s from %s",
+                                    value->text, owner->text);
+            char *flag_text = x_fmt(is_add
+                ? "adding %s to %s inserted a new entry"
+                : "removing %s from %s found an entry",
+                value->text, owner->text);
+            x_expr_free(value);
+            x_stack_push(stack, owner);
+            x_push_flag(stack, flag_text, statement,
+                        "result flag ignored", false);
+            return 0;
+        }
+        case OP_SET_CLEAR: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "clear every entry from %s",
+                   owner->text);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_ABS_INT: case OP_ABS_FLOAT: case OP_FLOOR:
+        case OP_CEIL: case OP_ROUND: case OP_TRUNC: case OP_SQRT:
+        case OP_SIN: case OP_COS: case OP_EXP: case OP_LOG: {
+            XExpr *a = x_stack_pop(stack);
+            const char *what = op == OP_ABS_INT ||
+                               op == OP_ABS_FLOAT
+                    ? "absolute value of %s"
+                : op == OP_FLOOR ? "floor of %s"
+                : op == OP_CEIL ? "ceiling of %s"
+                : op == OP_ROUND ? "%s rounded half away from zero"
+                : op == OP_TRUNC ? "%s truncated toward zero"
+                : op == OP_SQRT ? "square root of %s"
+                : op == OP_SIN ? "sine of %s radians"
+                : op == OP_COS ? "cosine of %s radians"
+                : op == OP_EXP ? "e to the power %s"
+                : "natural logarithm of %s";
+            XExpr *e = x_expr(x_fmt(what, a->text), 5,
+                              op == OP_ABS_INT ? T_INT : T_FLOAT);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_MIN_INT: case OP_MAX_INT:
+        case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+        case OP_ATAN2: case OP_POW: {
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            const char *what = op == OP_MIN_INT ||
+                               op == OP_MIN_FLOAT
+                    ? "smaller of %s and %s"
+                : op == OP_MAX_INT || op == OP_MAX_FLOAT
+                    ? "larger of %s and %s"
+                : op == OP_ATAN2
+                    ? "angle from atan2 of y %s and x %s, in radians"
+                : "%s to the power %s";
+            int type = op == OP_MIN_INT || op == OP_MAX_INT
+                           ? T_INT : T_FLOAT;
+            XExpr *e = x_expr(x_fmt(what, a->text, b->text), 5,
+                              type);
+            e->side_effect = a->side_effect || b->side_effect;
+            x_expr_free(a);
+            x_expr_free(b);
+            x_stack_push(stack, e);
             return 0;
         }
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL: {
@@ -8227,6 +9563,20 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         case OP_RECORD_SPLIT:
         case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
         case OP_MAP_REMOVE: case OP_MAP_LEN:
+        case OP_STRING_SLICE: case OP_STRING_FIND:
+        case OP_STRING_STARTS_WITH: case OP_STRING_ENDS_WITH:
+        case OP_STRING_TRIM: case OP_STRING_UPPER:
+        case OP_STRING_LOWER: case OP_STRING_PARSE_INT:
+        case OP_STRING_PARSE_FLOAT: case OP_FLOAT_TO_STRING:
+        case OP_STRING_REPEAT: case OP_STRING_REPLACE:
+        case OP_SET_NEW: case OP_SET_ADD: case OP_SET_REMOVE:
+        case OP_SET_HAS: case OP_SET_LEN: case OP_SET_CLEAR:
+        case OP_ABS_INT: case OP_ABS_FLOAT:
+        case OP_MIN_INT: case OP_MAX_INT:
+        case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+        case OP_FLOOR: case OP_CEIL: case OP_ROUND: case OP_TRUNC:
+        case OP_SQRT: case OP_SIN: case OP_COS: case OP_ATAN2:
+        case OP_EXP: case OP_LOG: case OP_POW:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
         case OP_READ_LINE: case OP_READ_INT:
         case OP_FILE_OPEN: case OP_FILE_READ_LINE:
@@ -8248,7 +9598,7 @@ static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
-           t >= RECORD_TYPE_BASE;
+           t == T_SET || t >= RECORD_TYPE_BASE;
 }
 
 /* Which host services a program needs natively. Imports and
@@ -8275,7 +9625,46 @@ static bool prog_uses_random(Program *prog) {
     return prog_uses_op(prog, OP_RANDOM_INT, 0, 0, 0);
 }
 static bool prog_uses_print_float(Program *prog) {
-    return prog_uses_op(prog, OP_PRINT_FLOAT, 0, 0, 0);
+    return prog_uses_op(prog, OP_PRINT_FLOAT,
+                        OP_FLOAT_TO_STRING, 0, 0);
+}
+static bool prog_uses_math(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_ABS_INT && op <= OP_POW) return true;
+        }
+    }
+    return false;
+}
+static bool prog_uses_string_power(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_STRING_SLICE && op <= OP_STRING_REPLACE)
+                return true;
+        }
+    }
+    return false;
+}
+static bool prog_uses_sets(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_SET_NEW && op <= OP_SET_CLEAR)
+                return true;
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        for (int f = 0; f < prog->shapes[i].field_count; f++) {
+            if (prog->shapes[i].field_types[f] == T_SET)
+                return true;
+        }
+    }
+    return false;
 }
 /* Files: any file instruction, or a file value crossing a
    boundary or sitting in a record, because dropping it must
@@ -8399,6 +9788,8 @@ static bool prog_uses_maps(Program *prog) {
             switch (fn->instrs[pc].op) {
                 case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
                 case OP_MAP_REMOVE:
+                case OP_SET_NEW: case OP_SET_ADD:
+                case OP_SET_REMOVE: case OP_SET_HAS:
                     return true;
                 default:
                     break;
@@ -8441,6 +9832,17 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_RECORD_SET: case OP_RECORD_SPLIT:
                 case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
                 case OP_MAP_REMOVE: case OP_MAP_LEN:
+                case OP_STRING_SLICE: case OP_STRING_FIND:
+                case OP_STRING_STARTS_WITH:
+                case OP_STRING_ENDS_WITH: case OP_STRING_TRIM:
+                case OP_STRING_UPPER: case OP_STRING_LOWER:
+                case OP_STRING_PARSE_INT:
+                case OP_STRING_PARSE_FLOAT:
+                case OP_FLOAT_TO_STRING: case OP_STRING_REPEAT:
+                case OP_STRING_REPLACE:
+                case OP_SET_NEW: case OP_SET_ADD:
+                case OP_SET_REMOVE: case OP_SET_HAS:
+                case OP_SET_LEN: case OP_SET_CLEAR:
                 case OP_READ_LINE: case OP_READ_INT:
                 case OP_FILE_OPEN: case OP_FILE_READ_LINE:
                 case OP_FILE_WRITE_STRING: case OP_FILE_CLOSE:
@@ -8543,7 +9945,40 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_ARRAY_SET: case OP_FARRAY_SET: d -= 2; break;
                 case OP_ARRAY_LEN: case OP_STRING_LEN:
                 case OP_FARRAY_LEN: case OP_MAP_LEN:
+                case OP_SET_LEN:
                     cur[d++] = T_INT; break;
+                case OP_STRING_SLICE:
+                    d -= 2; cur[d++] = T_STRING; break;
+                case OP_STRING_FIND:
+                    cur[d++] = T_INT; break;
+                case OP_STRING_STARTS_WITH:
+                case OP_STRING_ENDS_WITH:
+                    cur[d++] = T_BOOL; break;
+                case OP_STRING_TRIM: case OP_STRING_UPPER:
+                case OP_STRING_LOWER: case OP_STRING_REPLACE:
+                    cur[d++] = T_STRING; break;
+                case OP_STRING_PARSE_INT:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_STRING_PARSE_FLOAT:
+                    cur[d++] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_FLOAT_TO_STRING:
+                    cur[d - 1] = T_STRING; break;
+                case OP_STRING_REPEAT:
+                    d -= 1; cur[d++] = T_STRING; break;
+                case OP_SET_NEW: cur[d - 1] = T_SET; break;
+                case OP_SET_ADD: case OP_SET_REMOVE:
+                case OP_SET_HAS:
+                    d -= 1; cur[d++] = T_BOOL; break;
+                case OP_SET_CLEAR: break;
+                case OP_ABS_INT: case OP_ABS_FLOAT:
+                case OP_FLOOR: case OP_CEIL: case OP_ROUND:
+                case OP_TRUNC: case OP_SQRT: case OP_SIN:
+                case OP_COS: case OP_EXP: case OP_LOG:
+                    break;
+                case OP_MIN_INT: case OP_MAX_INT:
+                case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+                case OP_ATAN2: case OP_POW:
+                    d--; break;
                 case OP_STRING_CONCAT: case OP_STRING_PUSH:
                 case OP_ARRAY_PUSH: case OP_FARRAY_PUSH:
                     d--; break;
@@ -10100,7 +11535,46 @@ static void bin_lsr_reg(BinCode *c, int rd, int rn, int rm) {
     bin_word(c, 0x9AC02400u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rd);
 }
-
+/* Double helpers for math and float parsing (iteration 25).
+   Register numbers are d registers unless named x. */
+static void bin_fmov_d_x(BinCode *c, int dd, int xn) {
+    bin_word(c, 0x9E670000u | ((uint32_t)xn << 5) | (uint32_t)dd);
+}
+static void bin_fmov_x_d(BinCode *c, int xd, int dn) {
+    bin_word(c, 0x9E660000u | ((uint32_t)dn << 5) | (uint32_t)xd);
+}
+static void bin_fmov_d_d(BinCode *c, int dd, int dn) {
+    bin_word(c, 0x1E604000u | ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fadd(BinCode *c, int dd, int dn, int dm) {
+    bin_word(c, 0x1E602800u | ((uint32_t)dm << 16) |
+             ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fsub(BinCode *c, int dd, int dn, int dm) {
+    bin_word(c, 0x1E603800u | ((uint32_t)dm << 16) |
+             ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fmul(BinCode *c, int dd, int dn, int dm) {
+    bin_word(c, 0x1E600800u | ((uint32_t)dm << 16) |
+             ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fdiv(BinCode *c, int dd, int dn, int dm) {
+    bin_word(c, 0x1E601800u | ((uint32_t)dm << 16) |
+             ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fsqrt(BinCode *c, int dd, int dn) {
+    bin_word(c, 0x1E61C000u | ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fneg(BinCode *c, int dd, int dn) {
+    bin_word(c, 0x1E614000u | ((uint32_t)dn << 5) | (uint32_t)dd);
+}
+static void bin_fcvtzs(BinCode *c, int xd, int dn) {
+    bin_word(c, 0x9E780000u | ((uint32_t)dn << 5) | (uint32_t)xd);
+}
+static void bin_fconst(BinCode *c, int dd, uint64_t bits) {
+    bin_imm(c, 15, bits);
+    bin_fmov_d_x(c, dd, 15);
+}
 /* Condition codes. */
 enum { CC_EQ = 0, CC_NE = 1, CC_HS = 2, CC_LO = 3, CC_VS = 6,
        CC_HI = 8, CC_LS = 9, CC_GE = 10, CC_LT = 11,
@@ -10114,7 +11588,8 @@ enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
        DATA_MSG_ALLOC_BUDGET, DATA_MSG_BAD_CP, DATA_MSG_BUILDER_CAP,
        DATA_MSG_ALLOC_FAIL, DATA_MSG_RECORD_DEPTH,
        DATA_MSG_MAP_CAP, DATA_MSG_RANDOM_BOUND, DATA_MSG_FLOAT_RANGE,
-       DATA_MSG_CALL_DEPTH,
+       DATA_MSG_CALL_DEPTH, DATA_MSG_STRING_SIZE,
+       DATA_MSG_SET_CAP,
        DATA_FIXED_COUNT };
 
 /* Trap stub indexes, in message order from DATA_MSG_OVERFLOW. */
@@ -10123,7 +11598,7 @@ enum { TRAP_OVERFLOW = 0, TRAP_DIVZERO, TRAP_ASSERT, TRAP_REQUIRE,
        TRAP_STRING_INDEX, TRAP_ALLOC_BUDGET, TRAP_BAD_CP,
        TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_RECORD_DEPTH,
        TRAP_MAP_CAP, TRAP_RANDOM_BOUND, TRAP_FLOAT_RANGE,
-       TRAP_CALL_DEPTH,
+       TRAP_CALL_DEPTH, TRAP_STRING_SIZE, TRAP_SET_CAP,
        TRAP_COUNT };
 
 static const char *const bin_messages[] = {
@@ -10146,6 +11621,8 @@ static const char *const bin_messages[] = {
     "machina: R008: RANDOM_INT bound must be positive\n",
     "machina: R009: float out of int range\n",
     "machina: R004: call depth above 256\n",
+    "machina: R017: string result too large\n",
+    "machina: R018: set capacity out of range\n",
 };
 
 
@@ -10198,7 +11675,18 @@ enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
        HEAP_ARRAY_NEW, HEAP_ARRAY_PUSH, HEAP_ARRAY_SORT,
        HEAP_STRING_GET, HEAP_STR_EQ, HEAP_MAP_NEW, HEAP_MAP_HASH,
        HEAP_MAP_SLOT, HEAP_MAP_GROW, HEAP_MAP_PUT, HEAP_MAP_GET,
-       HEAP_MAP_REMOVE, HEAP_COUNT };
+       HEAP_MAP_REMOVE,
+       HEAP_STR_SLICE, HEAP_STR_FIND, HEAP_STR_AFFIX,
+       HEAP_STR_TRIM, HEAP_STR_CASE, HEAP_PARSE_INT,
+       HEAP_PARSE_FLOAT, HEAP_STR_REPEAT, HEAP_STR_REPLACE,
+       HEAP_SET_NEW, HEAP_SET_HASH, HEAP_SET_SLOT, HEAP_SET_GROW,
+       HEAP_SET_ADD, HEAP_SET_REMOVE, HEAP_SET_HAS,
+       HEAP_COUNT };
+enum { MATH_ABS_FLOAT = 0, MATH_MIN_FLOAT, MATH_MAX_FLOAT,
+       MATH_TRUNC, MATH_FLOOR, MATH_CEIL, MATH_ROUND, MATH_SQRT,
+       MATH_SIN_POLY, MATH_COS_POLY, MATH_SIN_COS, MATH_EXP_POLY,
+       MATH_EXP, MATH_LOG, MATH_ATAN_ABS, MATH_ATAN2, MATH_POW,
+       MATH_COUNT };
 
 /* Emit the ARM64 heap runtime. Helpers take arguments in x0-x2,
    return in x0, clobber x0-x15, and preserve x19-x22, x29, and
@@ -10272,8 +11760,20 @@ static void pf_store_limb(BinCode *c, int val, int index) {
 }
 
 static void bin_emit_print_float(BinCode *c, bool macos,
-                                 size_t label) {
-    bin_set_label(c, label);
+                                 size_t label, size_t label_str,
+                                 size_t heap_str_from,
+                                 bool uses_float_to_string) {
+    if (uses_float_to_string) {
+        size_t body = bin_new_label(c);
+        bin_set_label(c, label);
+        bin_movz(c, 9, 0, 0);                /* print mode */
+        bin_b(c, body);
+        bin_set_label(c, label_str);
+        bin_movz(c, 9, 1, 0);                /* string mode */
+        bin_set_label(c, body);
+    } else {
+        bin_set_label(c, label);
+    }
     size_t l_nosign = bin_new_label(c);
     size_t l_finite = bin_new_label(c);
     size_t l_inf = bin_new_label(c);
@@ -10332,6 +11832,10 @@ static void bin_emit_print_float(BinCode *c, bool macos,
     size_t l_ff_loop = bin_new_label(c);
 
     bin_sp_adjust(c, 2048, true);
+    if (uses_float_to_string) {
+        bin_str_off(c, 9, 31, 2032);         /* mode */
+        bin_str_off(c, 30, 31, 2040);        /* saved link */
+    }
     bin_mov_reg(c, 11, 0);              /* bits */
     bin_lsr_imm(c, 9, 11, 63);         /* sign */
     bin_lsr_imm(c, 10, 11, 52);
@@ -10675,20 +12179,1011 @@ static void bin_emit_print_float(BinCode *c, bool macos,
     bin_add_imm(c, 3, 3, 1);
     bin_b(c, l_ff_loop);
     bin_set_label(c, l_write);
-    bin_add_imm(c, 1, 31, 0);          /* buffer */
-    bin_mov_reg(c, 2, 17);              /* length */
-    bin_movz(c, 0, 1, 0);
-    bin_syscall(c, macos, 64, 4);       /* write(1, buf, len) */
-    bin_sp_adjust(c, 2048, false);
+    if (uses_float_to_string) {
+        size_t print_path = bin_new_label(c);
+        size_t ret_path = bin_new_label(c);
+        bin_ldr_off(c, 9, 31, 2032);
+        bin_cbz(c, 9, print_path);
+        bin_add_imm(c, 0, 31, 0);            /* buffer */
+        bin_mov_reg(c, 1, 17);
+        bin_mov_reg(c, 2, 17);
+        bin_bl(c, heap_str_from);
+        bin_b(c, ret_path);
+        bin_set_label(c, print_path);
+        bin_add_imm(c, 1, 31, 0);
+        bin_mov_reg(c, 2, 17);
+        bin_movz(c, 0, 1, 0);
+        bin_syscall(c, macos, 64, 4);
+        bin_set_label(c, ret_path);
+        bin_ldr_off(c, 30, 31, 2040);
+        bin_sp_adjust(c, 2048, false);
+        bin_ret(c);
+    } else {
+        bin_add_imm(c, 1, 31, 0);          /* buffer */
+        bin_mov_reg(c, 2, 17);              /* length */
+        bin_movz(c, 0, 1, 0);
+        bin_syscall(c, macos, 64, 4);       /* write(1, buf, len) */
+        bin_sp_adjust(c, 2048, false);
+        bin_ret(c);
+    }
+}
+
+
+/* Native math (iteration 25), ARM64. One definition with the
+   interpreter: same constants, same operation order, no fused
+   multiply-add, so results are bit-identical. Arguments are
+   double bits in x0 and x1; the result is double bits in x0.
+   Helpers clobber x0-x15 and d0-d7 and preserve x19-x24, x29,
+   and the value stack. NaN is canonicalized exactly as in C. */
+static void bin_math_nan_check(BinCode *c, int xreg, size_t nan_label) {
+    /* Branch to nan_label when xreg holds a NaN. Clobbers x13. */
+    bin_imm(c, 13, 0x7ff0000000000000ULL);
+    bin_and_reg(c, 13, xreg, 13);
+    bin_imm(c, 14, 0x7ff0000000000000ULL);
+    bin_cmp_reg(c, 13, 14);
+    size_t not_nan = bin_new_label(c);
+    bin_bcond(c, CC_NE, not_nan);
+    bin_and_mask(c, 13, xreg, 52);
+    bin_cbnz(c, 13, nan_label);
+    bin_set_label(c, not_nan);
+}
+static void bin_math_inf_check(BinCode *c, int xreg, size_t inf_label) {
+    bin_and_mask(c, 13, xreg, 63);
+    bin_imm(c, 14, 0x7ff0000000000000ULL);
+    bin_cmp_reg(c, 13, 14);
+    bin_bcond(c, CC_EQ, inf_label);
+}
+static void bin_math_return_nan(BinCode *c) {
+    bin_imm(c, 0, 0x7ff8000000000000ULL);
     bin_ret(c);
 }
+static void bin_math_poly(BinCode *c, const uint64_t *coeffs,
+                          int count, int zreg) {
+    /* d0 = Horner(coeffs, dz). Clobbers d1 and x15. */
+    bin_fconst(c, 0, coeffs[0]);
+    for (int i = 1; i < count; i++) {
+        bin_fmul(c, 0, 0, zreg);
+        bin_fconst(c, 1, coeffs[i]);
+        bin_fadd(c, 0, 0, 1);
+    }
+}
+
+static void bin_emit_math(BinCode *c, size_t *math) {
+    static const uint64_t sin_coeffs[] = {
+        0x3ce952c77030ad4aULL, 0xbd6ae7f3e733b81fULL,
+        0x3de6124613a86d09ULL, 0xbe5ae64567f544e4ULL,
+        0x3ec71de3a556c734ULL, 0xbf2a01a01a01a01aULL,
+        0x3f81111111111111ULL, 0xbfc5555555555555ULL,
+        0x3ff0000000000000ULL
+    };
+    static const uint64_t cos_coeffs[] = {
+        0xbca6827863b97d97ULL, 0x3d2ae64567f544e4ULL,
+        0xbda93974a8c07c9dULL, 0x3e21eed8eff8d898ULL,
+        0xbe927e4fb7789f5cULL, 0x3efa01a01a01a01aULL,
+        0xbf56c16c16c16c17ULL, 0x3fa5555555555555ULL,
+        0xbfe0000000000000ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t exp_coeffs[] = {
+        0x3de6124613a86d09ULL, 0x3e21eed8eff8d898ULL,
+        0x3e5ae64567f544e4ULL, 0x3e927e4fb7789f5cULL,
+        0x3ec71de3a556c734ULL, 0x3efa01a01a01a01aULL,
+        0x3f2a01a01a01a01aULL, 0x3f56c16c16c16c17ULL,
+        0x3f81111111111111ULL, 0x3fa5555555555555ULL,
+        0x3fc5555555555555ULL, 0x3fe0000000000000ULL,
+        0x3ff0000000000000ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t log_coeffs[] = {
+        0x3faaf286bca1af28ULL, 0x3fae1e1e1e1e1e1eULL,
+        0x3fb1111111111111ULL, 0x3fb3b13b13b13b14ULL,
+        0x3fb745d1745d1746ULL, 0x3fbc71c71c71c71cULL,
+        0x3fc2492492492492ULL, 0x3fc999999999999aULL,
+        0x3fd5555555555555ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t atan_coeffs[] = {
+        0x3fb3b13b13b13b14ULL, 0xbfb745d1745d1746ULL,
+        0x3fbc71c71c71c71cULL, 0xbfc2492492492492ULL,
+        0x3fc999999999999aULL, 0xbfd5555555555555ULL,
+        0x3ff0000000000000ULL
+    };
+
+    /* abs_float(x0) */
+    bin_set_label(c, math[MATH_ABS_FLOAT]);
+    {
+        size_t nan = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_and_mask(c, 0, 0, 63);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_math_return_nan(c);
+    }
+
+    /* min_float(x0, x1) and max_float(x0, x1) */
+    for (int which = 0; which < 2; which++) {
+        bin_set_label(c, math[which ? MATH_MAX_FLOAT
+                                    : MATH_MIN_FLOAT]);
+        size_t nan = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t equal = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_nan_check(c, 1, nan);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fmov_d_x(c, 1, 1);
+        bin_fcmp_d(c, 0, 1);
+        /* min: a < b keeps a; max: a > b keeps a. */
+        bin_bcond(c, which ? CC_GT : CC_LT, done);
+        bin_bcond(c, CC_EQ, equal);
+        bin_mov_reg(c, 0, 1);
+        bin_b(c, done);
+        bin_set_label(c, equal);
+        if (which) bin_and_reg(c, 0, 0, 1);
+        else bin_orr_reg(c, 0, 0, 1);
+        bin_set_label(c, done);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_math_return_nan(c);
+    }
+
+    /* trunc(x0) */
+    bin_set_label(c, math[MATH_TRUNC]);
+    {
+        size_t nan = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_inf_check(c, 0, done);
+        bin_and_mask(c, 9, 0, 63);
+        bin_imm(c, 10, 0x4330000000000000ULL);   /* 2^52 */
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, done);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fcvtzs(c, 9, 0);
+        bin_scvtf(c, 0, 9);
+        bin_fmov_x_d(c, 0, 0);
+        bin_set_label(c, done);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_math_return_nan(c);
+    }
+
+    /* floor, ceil, round: build on trunc exactly as in C. */
+    for (int which = 0; which < 3; which++) {
+        bin_set_label(c, math[which == 0 ? MATH_FLOOR
+                              : which == 1 ? MATH_CEIL
+                                           : MATH_ROUND]);
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 32);
+        bin_str_off(c, 0, 31, 0);            /* x */
+        size_t nan = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_bl(c, math[MATH_TRUNC]);
+        bin_str_off(c, 0, 31, 8);            /* t */
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);               /* x */
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 1, 9);               /* t */
+        size_t keep = bin_new_label(c);
+        size_t adjust = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        if (which == 0) {
+            bin_fcmp_d(c, 0, 1);             /* x < t */
+            bin_bcond(c, CC_LT, adjust);
+            bin_b(c, keep);
+            bin_set_label(c, adjust);
+            bin_fconst(c, 2, 0x3ff0000000000000ULL);
+            bin_fsub(c, 0, 1, 2);
+            bin_b(c, done);
+        } else if (which == 1) {
+            bin_fcmp_d(c, 1, 0);             /* t < x */
+            bin_bcond(c, CC_LT, adjust);
+            bin_b(c, keep);
+            bin_set_label(c, adjust);
+            bin_fconst(c, 2, 0x3ff0000000000000ULL);
+            bin_fadd(c, 0, 1, 2);
+            bin_b(c, done);
+        } else {
+            bin_fsub(c, 2, 0, 1);            /* f = x - t */
+            bin_fconst(c, 3, 0x3fe0000000000000ULL);
+            bin_fcmp_d(c, 2, 3);
+            size_t up = bin_new_label(c);
+            size_t down_check = bin_new_label(c);
+            bin_bcond(c, CC_GE, up);
+            bin_b(c, down_check);
+            bin_set_label(c, up);
+            bin_fconst(c, 3, 0x3ff0000000000000ULL);
+            bin_fadd(c, 0, 1, 3);
+            bin_b(c, done);
+            bin_set_label(c, down_check);
+            bin_fconst(c, 3, 0xbfe0000000000000ULL);
+            bin_fcmp_d(c, 2, 3);
+            bin_bcond(c, CC_LE, adjust);
+            bin_b(c, keep);
+            bin_set_label(c, adjust);
+            bin_fconst(c, 3, 0x3ff0000000000000ULL);
+            bin_fsub(c, 0, 1, 3);
+            bin_b(c, done);
+        }
+        size_t done_bits = bin_new_label(c);
+        bin_set_label(c, keep);
+        bin_ldr_off(c, 0, 31, 8);
+        bin_b(c, done_bits);
+        bin_set_label(c, done);
+        bin_fmov_x_d(c, 0, 0);
+        bin_set_label(c, done_bits);
+        bin_add_imm(c, 31, 31, 32);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 32);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+
+    /* sqrt(x0): hardware root, negative gives NaN. */
+    bin_set_label(c, math[MATH_SQRT]);
+    {
+        size_t nan = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fcmp_d_zero(c, 0);
+        bin_bcond(c, CC_LT, nan);
+        bin_fsqrt(c, 0, 0);
+        bin_fmov_x_d(c, 0, 0);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_math_return_nan(c);
+    }
+
+    /* sin_poly(d0 = r) -> d0, cos_poly(d0 = r) -> d0.
+       Internal register convention, called only from sin_cos. */
+    bin_set_label(c, math[MATH_SIN_POLY]);
+    bin_fmov_d_d(c, 3, 0);                   /* r */
+    bin_fmul(c, 2, 0, 0);                    /* z */
+    bin_math_poly(c, sin_coeffs, 9, 2);
+    bin_fmul(c, 0, 3, 0);
+    bin_ret(c);
+    bin_set_label(c, math[MATH_COS_POLY]);
+    bin_fmul(c, 2, 0, 0);
+    bin_math_poly(c, cos_coeffs, 10, 2);
+    bin_ret(c);
+
+    /* sin_cos(x0 bits, x1 want_cos) */
+    bin_set_label(c, math[MATH_SIN_COS]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 96);
+        bin_str_off(c, 0, 31, 0);            /* x bits */
+        bin_str_off(c, 1, 31, 8);            /* want_cos */
+        size_t nan = bin_new_label(c);
+        size_t zero = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_inf_check(c, 0, nan);
+        bin_and_mask(c, 9, 0, 63);
+        bin_cbz(c, 9, zero);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x3fe45f306dc9c883ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_bl(c, math[MATH_ROUND]);         /* k bits */
+        bin_str_off(c, 0, 31, 16);           /* k */
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x3fd0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_bl(c, math[MATH_TRUNC]);         /* quarter bits */
+        bin_str_off(c, 0, 31, 24);
+        bin_ldr_off(c, 9, 31, 16);
+        bin_fmov_d_x(c, 0, 9);               /* k */
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);               /* quarter */
+        bin_fconst(c, 2, 0x4010000000000000ULL);
+        bin_fmul(c, 1, 1, 2);
+        bin_fsub(c, 1, 0, 1);                /* rem */
+        bin_fcvtzs(c, 9, 1);                 /* quadrant */
+        bin_cmp_imm0(c, 9);
+        size_t quad_ok = bin_new_label(c);
+        bin_bcond(c, CC_GE, quad_ok);
+        bin_add_imm(c, 9, 9, 4);
+        bin_set_label(c, quad_ok);
+        bin_str_off(c, 9, 31, 32);
+        /* r = x - k*hi - k*mid - k*lo, in that order. */
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);               /* x */
+        bin_ldr_off(c, 9, 31, 16);
+        bin_fmov_d_x(c, 1, 9);               /* k */
+        bin_fconst(c, 2, 0x3ff921fb54400000ULL);
+        bin_fmul(c, 2, 1, 2);
+        bin_fsub(c, 0, 0, 2);
+        bin_fconst(c, 2, 0x3dd0b4611a626331ULL);
+        bin_fmul(c, 2, 1, 2);
+        bin_fsub(c, 0, 0, 2);
+        bin_fconst(c, 2, 0x3a71701b839a2520ULL);
+        bin_fmul(c, 2, 1, 2);
+        bin_fsub(c, 0, 0, 2);                /* r */
+        bin_str_d_off(c, 0, 31, 40);
+        bin_bl(c, math[MATH_SIN_POLY]);
+        bin_str_d_off(c, 0, 31, 48);         /* s */
+        bin_ldr_d_off(c, 0, 31, 40);
+        bin_bl(c, math[MATH_COS_POLY]);
+        bin_str_d_off(c, 0, 31, 56);         /* c */
+        bin_ldr_off(c, 9, 31, 32);           /* quadrant */
+        bin_ldr_off(c, 10, 31, 8);           /* want_cos */
+        /* Pick s or c, then negate by quadrant and want_cos:
+           sin: q0 +s, q1 +c, q2 -s, q3 -c.
+           cos: q0 +c, q1 -s, q2 -c, q3 +s.
+           use_c = (q odd) xor want_cos; negate = q>=2 xor
+           (want_cos and q odd). */
+        bin_and_mask(c, 11, 9, 1);           /* q odd */
+        bin_eor_reg(c, 12, 11, 10);          /* use_c */
+        bin_cmp_imm(c, 9, 2);
+        bin_cset(c, 13, CC_GE);              /* q >= 2 */
+        bin_and_reg(c, 14, 10, 11);
+        bin_eor_reg(c, 13, 13, 14);          /* negate */
+        size_t quad_s = bin_new_label(c);
+        size_t quad_sign = bin_new_label(c);
+        size_t quad_done = bin_new_label(c);
+        bin_cbz(c, 12, quad_s);
+        bin_ldr_d_off(c, 0, 31, 56);
+        bin_b(c, quad_sign);
+        bin_set_label(c, quad_s);
+        bin_ldr_d_off(c, 0, 31, 48);
+        bin_set_label(c, quad_sign);
+        bin_cbz(c, 13, quad_done);
+        bin_fneg(c, 0, 0);
+        bin_set_label(c, quad_done);
+        bin_fmov_x_d(c, 0, 0);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, zero);
+        bin_ldr_off(c, 10, 31, 8);
+        size_t zero_sin = bin_new_label(c);
+        size_t zero_done = bin_new_label(c);
+        bin_cbz(c, 10, zero_sin);
+        bin_imm(c, 0, 0x3ff0000000000000ULL);
+        bin_b(c, zero_done);
+        bin_set_label(c, zero_sin);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_set_label(c, zero_done);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+
+    /* exp_poly(d0 = r) -> d0, internal. */
+    bin_set_label(c, math[MATH_EXP_POLY]);
+    bin_fmov_d_d(c, 2, 0);                   /* r */
+    bin_math_poly(c, exp_coeffs, 14, 2);
+    bin_ret(c);
+
+    /* exp(x0) */
+    bin_set_label(c, math[MATH_EXP]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 64);
+        bin_str_off(c, 0, 31, 0);
+        size_t nan = bin_new_label(c);
+        size_t inf = bin_new_label(c);
+        size_t over = bin_new_label(c);
+        size_t under = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_inf_check(c, 0, inf);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x40862e42fefa39efULL);
+        bin_fcmp_d(c, 0, 1);
+        bin_bcond(c, CC_GT, over);
+        bin_fconst(c, 1, 0xc0874910d52d3051ULL);
+        bin_fcmp_d(c, 0, 1);
+        bin_bcond(c, CC_LT, under);
+        bin_fconst(c, 1, 0x3ff71547652b82feULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_bl(c, math[MATH_ROUND]);         /* k bits */
+        bin_str_off(c, 0, 31, 8);
+        bin_fmov_d_x(c, 1, 0);               /* k */
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);               /* x */
+        bin_fconst(c, 2, 0x3fe62e42fef00000ULL);
+        bin_fmul(c, 2, 1, 2);
+        bin_fsub(c, 0, 0, 2);
+        bin_fconst(c, 2, 0x3dd473de6af278edULL);
+        bin_fmul(c, 2, 1, 2);
+        bin_fsub(c, 0, 0, 2);                /* r */
+        bin_bl(c, math[MATH_EXP_POLY]);      /* y in d0 */
+        bin_str_d_off(c, 0, 31, 16);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fcvtzs(c, 9, 1);                 /* ki */
+        bin_cmp_imm(c, 9, 1023);
+        size_t no_big = bin_new_label(c);
+        bin_bcond(c, CC_LE, no_big);
+        bin_ldr_d_off(c, 0, 31, 16);
+        bin_fconst(c, 1, 0x5ff0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_str_d_off(c, 0, 31, 16);
+        bin_sub_imm(c, 9, 9, 512);
+        bin_set_label(c, no_big);
+        bin_imm(c, 10, (uint64_t)-1022);
+        bin_cmp_reg(c, 9, 10);
+        size_t no_small = bin_new_label(c);
+        bin_bcond(c, CC_GE, no_small);
+        bin_ldr_d_off(c, 0, 31, 16);
+        bin_fconst(c, 1, 0x1ff0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_str_d_off(c, 0, 31, 16);
+        bin_add_imm(c, 9, 9, 512);
+        bin_set_label(c, no_small);
+        bin_add_imm(c, 9, 9, 1023);
+        bin_lsl_imm(c, 9, 9, 52);
+        bin_ldr_d_off(c, 0, 31, 16);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, inf);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_lsr_imm(c, 9, 0, 63);
+        bin_cbz(c, 9, done);
+        bin_movz(c, 0, 0, 0);
+        bin_b(c, done);
+        bin_set_label(c, over);
+        bin_imm(c, 0, 0x7ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, under);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, done);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+
+    /* log(x0) */
+    bin_set_label(c, math[MATH_LOG]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 64);
+        bin_str_off(c, 0, 31, 0);
+        size_t nan = bin_new_label(c);
+        size_t zero = bin_new_label(c);
+        size_t inf = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fcmp_d_zero(c, 0);
+        bin_bcond(c, CC_LT, nan);
+        bin_bcond(c, CC_EQ, zero);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_math_inf_check(c, 0, inf);
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 8);            /* e */
+        bin_str_off(c, 0, 31, 16);           /* m bits */
+        bin_imm(c, 10, 0x7ff0000000000000ULL);
+        bin_and_reg(c, 10, 0, 10);
+        size_t normal = bin_new_label(c);
+        bin_cbnz(c, 10, normal);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x43f0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_str_off(c, 0, 31, 16);
+        bin_imm(c, 9, (uint64_t)-64);
+        bin_str_off(c, 9, 31, 8);
+        bin_set_label(c, normal);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_lsr_imm(c, 10, 0, 52);
+        bin_and_mask(c, 10, 10, 11);
+        bin_sub_imm(c, 10, 10, 1023);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_add_reg(c, 9, 9, 10);
+        bin_str_off(c, 9, 31, 8);            /* e */
+        bin_imm(c, 10, 0x800fffffffffffffULL);
+        bin_and_reg(c, 0, 0, 10);
+        bin_imm(c, 10, 0x3ff0000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_str_off(c, 0, 31, 16);           /* m in [1,2) */
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x3ff6a09e667f3bcdULL);
+        bin_fcmp_d(c, 0, 1);
+        size_t centered = bin_new_label(c);
+        bin_bcond(c, CC_LE, centered);
+        bin_fconst(c, 1, 0x3fe0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_str_d_off(c, 0, 31, 16);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_add_imm(c, 9, 9, 1);
+        bin_str_off(c, 9, 31, 8);
+        bin_set_label(c, centered);
+        bin_ldr_d_off(c, 0, 31, 16);         /* m */
+        bin_fconst(c, 1, 0x3ff0000000000000ULL);
+        bin_fsub(c, 2, 0, 1);
+        bin_fadd(c, 3, 0, 1);
+        bin_fdiv(c, 2, 2, 3);                /* z */
+        bin_str_d_off(c, 2, 31, 24);
+        bin_fmul(c, 3, 2, 2);                /* z2 */
+        bin_math_poly(c, log_coeffs, 10, 3); /* p in d0 */
+        bin_ldr_d_off(c, 2, 31, 24);
+        bin_fconst(c, 3, 0x4000000000000000ULL);
+        bin_fmul(c, 3, 3, 2);                /* 2z */
+        bin_fmul(c, 3, 3, 0);                /* (2z)*p */
+        bin_ldr_off(c, 9, 31, 8);
+        bin_scvtf(c, 4, 9);                  /* ed */
+        bin_fconst(c, 5, 0x3dd473de6af278edULL);
+        bin_fmul(c, 5, 4, 5);                /* ed*lo */
+        bin_fadd(c, 3, 3, 5);
+        bin_fconst(c, 5, 0x3fe62e42fef00000ULL);
+        bin_fmul(c, 4, 4, 5);                /* ed*hi */
+        bin_fadd(c, 0, 4, 3);
+        bin_fmov_x_d(c, 0, 0);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, zero);
+        bin_imm(c, 0, 0xfff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, inf);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_set_label(c, done);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+
+    /* atan_abs(x0 bits, z >= 0) -> bits */
+    bin_set_label(c, math[MATH_ATAN_ABS]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 64);
+        bin_str_off(c, 0, 31, 0);
+        size_t inf = bin_new_label(c);
+        bin_math_inf_check(c, 0, inf);
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 8);            /* invert */
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x3ff0000000000000ULL);
+        bin_fcmp_d(c, 0, 1);
+        size_t half = bin_new_label(c);
+        bin_bcond(c, CC_LE, half);
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 8);
+        bin_fdiv(c, 0, 1, 0);                /* 1/z */
+        bin_set_label(c, half);
+        for (int i = 0; i < 3; i++) {
+            bin_str_d_off(c, 0, 31, 16);     /* t */
+            bin_fmul(c, 1, 0, 0);
+            bin_fconst(c, 2, 0x3ff0000000000000ULL);
+            bin_fadd(c, 1, 2, 1);
+            bin_fsqrt(c, 1, 1);
+            bin_fadd(c, 1, 2, 1);            /* 1 + sqrt(...) */
+            bin_ldr_d_off(c, 0, 31, 16);
+            bin_fdiv(c, 0, 0, 1);
+        }
+        bin_str_d_off(c, 0, 31, 16);         /* t */
+        bin_fmul(c, 3, 0, 0);                /* z2 */
+        bin_math_poly(c, atan_coeffs, 7, 3);
+        bin_ldr_d_off(c, 1, 31, 16);
+        bin_fmul(c, 0, 1, 0);                /* t*p */
+        bin_fconst(c, 1, 0x4020000000000000ULL);
+        bin_fmul(c, 0, 0, 1);                /* a */
+        bin_ldr_off(c, 9, 31, 8);
+        size_t done = bin_new_label(c);
+        bin_cbz(c, 9, done);
+        bin_str_d_off(c, 0, 31, 24);
+        bin_fconst(c, 0, 0x3ff921fb54400000ULL);
+        bin_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        bin_fadd(c, 0, 0, 1);                /* pi/2 pieces */
+        bin_ldr_d_off(c, 1, 31, 24);
+        bin_fsub(c, 0, 0, 1);
+        bin_set_label(c, done);
+        bin_fmov_x_d(c, 0, 0);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, inf);
+        bin_fconst(c, 0, 0x3ff921fb54400000ULL);
+        bin_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_add_imm(c, 31, 31, 64);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+    }
+
+    /* atan2(x0 y bits, x1 x bits) */
+    bin_set_label(c, math[MATH_ATAN2]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 96);
+        bin_str_off(c, 0, 31, 0);            /* y */
+        bin_str_off(c, 1, 31, 8);            /* x */
+        size_t nan = bin_new_label(c);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_nan_check(c, 1, nan);
+        bin_lsr_imm(c, 9, 0, 63);
+        bin_str_off(c, 9, 31, 16);           /* y_neg */
+        bin_lsr_imm(c, 9, 1, 63);
+        bin_str_off(c, 9, 31, 24);           /* x_neg */
+        size_t done = bin_new_label(c);
+        /* y == 0 */
+        bin_and_mask(c, 9, 0, 63);
+        size_t y_nonzero = bin_new_label(c);
+        bin_cbnz(c, 9, y_nonzero);
+        bin_ldr_off(c, 9, 31, 24);
+        size_t y_zero_xneg = bin_new_label(c);
+        bin_cbnz(c, 9, y_zero_xneg);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_b(c, done);
+        bin_set_label(c, y_zero_xneg);
+        bin_imm(c, 0, 0x400921fb54442d18ULL);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t y_zero_done = bin_new_label(c);
+        bin_cbz(c, 9, y_zero_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, y_zero_done);
+        bin_b(c, done);
+        bin_set_label(c, y_nonzero);
+        /* x == 0 */
+        bin_ldr_off(c, 1, 31, 8);
+        bin_and_mask(c, 9, 1, 63);
+        size_t x_nonzero = bin_new_label(c);
+        bin_cbnz(c, 9, x_nonzero);
+        bin_fconst(c, 0, 0x3ff921fb54400000ULL);
+        bin_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t x_zero_done = bin_new_label(c);
+        bin_cbz(c, 9, x_zero_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, x_zero_done);
+        bin_b(c, done);
+        bin_set_label(c, x_nonzero);
+        /* inf y */
+        bin_ldr_off(c, 0, 31, 0);
+        size_t y_finite = bin_new_label(c);
+        size_t y_inf = bin_new_label(c);
+        bin_math_inf_check(c, 0, y_inf);
+        bin_b(c, y_finite);
+        bin_set_label(c, y_inf);
+        bin_ldr_off(c, 1, 31, 8);
+        size_t y_inf_x_finite = bin_new_label(c);
+        size_t y_inf_both = bin_new_label(c);
+        bin_math_inf_check(c, 1, y_inf_both);
+        bin_b(c, y_inf_x_finite);
+        bin_set_label(c, y_inf_both);
+        bin_fconst(c, 0, 0x400921fb54442d18ULL);
+        bin_fconst(c, 1, 0x3fd0000000000000ULL);
+        bin_fmul(c, 0, 0, 1);                /* quarter */
+        bin_ldr_off(c, 9, 31, 24);
+        size_t both_sign = bin_new_label(c);
+        bin_cbz(c, 9, both_sign);
+        bin_str_d_off(c, 0, 31, 32);
+        bin_fconst(c, 0, 0x400921fb54442d18ULL);
+        bin_ldr_d_off(c, 1, 31, 32);
+        bin_fsub(c, 0, 0, 1);
+        bin_set_label(c, both_sign);
+        bin_fmov_x_d(c, 0, 0);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t both_done = bin_new_label(c);
+        bin_cbz(c, 9, both_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, both_done);
+        bin_b(c, done);
+        bin_set_label(c, y_inf_x_finite);
+        bin_fconst(c, 0, 0x3ff921fb54400000ULL);
+        bin_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t y_inf_done = bin_new_label(c);
+        bin_cbz(c, 9, y_inf_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, y_inf_done);
+        bin_b(c, done);
+        bin_set_label(c, y_finite);
+        /* inf x */
+        bin_ldr_off(c, 1, 31, 8);
+        size_t x_finite = bin_new_label(c);
+        size_t x_inf = bin_new_label(c);
+        bin_math_inf_check(c, 1, x_inf);
+        bin_b(c, x_finite);
+        bin_set_label(c, x_inf);
+        bin_ldr_off(c, 9, 31, 24);
+        size_t x_inf_neg = bin_new_label(c);
+        bin_cbnz(c, 9, x_inf_neg);
+        bin_movz(c, 0, 0, 0);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t x_inf_done = bin_new_label(c);
+        bin_cbz(c, 9, x_inf_done);
+        bin_imm(c, 0, 0x8000000000000000ULL);
+        bin_set_label(c, x_inf_done);
+        bin_b(c, done);
+        bin_set_label(c, x_inf_neg);
+        bin_imm(c, 0, 0x400921fb54442d18ULL);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t x_inf_neg_done = bin_new_label(c);
+        bin_cbz(c, 9, x_inf_neg_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, x_inf_neg_done);
+        bin_b(c, done);
+        bin_set_label(c, x_finite);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fdiv(c, 0, 0, 1);                /* ratio */
+        bin_str_d_off(c, 0, 31, 32);
+        bin_fmov_x_d(c, 0, 0);
+        bin_bl(c, math[MATH_ABS_FLOAT]);
+        bin_bl(c, math[MATH_ATAN_ABS]);      /* a bits */
+        bin_str_off(c, 0, 31, 40);
+        bin_ldr_d_off(c, 1, 31, 32);
+        bin_fcmp_d_zero(c, 1);
+        size_t ratio_ok = bin_new_label(c);
+        bin_bcond(c, CC_GE, ratio_ok);
+        bin_ldr_off(c, 0, 31, 40);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_eor_reg(c, 0, 0, 10);
+        bin_str_off(c, 0, 31, 40);
+        bin_set_label(c, ratio_ok);
+        bin_ldr_off(c, 9, 31, 24);
+        size_t x_pos_done = bin_new_label(c);
+        bin_cbz(c, 9, x_pos_done);
+        bin_ldr_off(c, 0, 31, 40);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x400921fb54442d18ULL);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t add_pi = bin_new_label(c);
+        bin_cbz(c, 9, add_pi);
+        bin_fsub(c, 0, 0, 1);
+        size_t pi_done = bin_new_label(c);
+        bin_b(c, pi_done);
+        bin_set_label(c, add_pi);
+        bin_fadd(c, 0, 0, 1);
+        bin_set_label(c, pi_done);
+        bin_fmov_x_d(c, 0, 0);
+        bin_b(c, done);
+        bin_set_label(c, x_pos_done);
+        bin_ldr_off(c, 0, 31, 40);
+        bin_set_label(c, done);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+
+    /* pow(x0 base bits, x1 exponent bits) */
+    bin_set_label(c, math[MATH_POW]);
+    {
+        bin_stp_pre(c, 29, 30);
+        bin_mov_reg(c, 29, 31);
+        bin_sub_imm(c, 31, 31, 96);
+        bin_str_off(c, 0, 31, 0);            /* x */
+        bin_str_off(c, 1, 31, 8);            /* y */
+        size_t done = bin_new_label(c);
+        size_t nan = bin_new_label(c);
+        /* y == 0 or x == 1 gives 1, even with NaN. */
+        bin_and_mask(c, 9, 1, 63);
+        size_t y_nonzero = bin_new_label(c);
+        bin_cbnz(c, 9, y_nonzero);
+        bin_imm(c, 0, 0x3ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, y_nonzero);
+        bin_imm(c, 9, 0x3ff0000000000000ULL);
+        bin_cmp_reg(c, 0, 9);
+        size_t x_not_one = bin_new_label(c);
+        bin_bcond(c, CC_NE, x_not_one);
+        bin_imm(c, 0, 0x3ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, x_not_one);
+        bin_math_nan_check(c, 0, nan);
+        bin_math_nan_check(c, 1, nan);
+        bin_lsr_imm(c, 9, 0, 63);
+        bin_str_off(c, 9, 31, 16);           /* x_neg */
+        /* odd integer exponent, for zero base sign. */
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 24);           /* odd */
+        bin_ldr_off(c, 1, 31, 8);
+        size_t odd_done = bin_new_label(c);
+        bin_math_inf_check(c, 1, odd_done);
+        bin_and_mask(c, 9, 1, 63);
+        bin_imm(c, 10, 0x4330000000000000ULL);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, odd_done);
+        bin_fmov_d_x(c, 0, 9);
+        bin_fcvtzs(c, 9, 0);
+        bin_scvtf(c, 1, 9);
+        bin_fcmp_d(c, 1, 0);
+        bin_bcond(c, CC_NE, odd_done);
+        bin_and_mask(c, 9, 9, 1);
+        bin_str_off(c, 9, 31, 24);
+        bin_set_label(c, odd_done);
+        /* x == 0 */
+        bin_ldr_off(c, 0, 31, 0);
+        bin_and_mask(c, 9, 0, 63);
+        size_t x_nonzero = bin_new_label(c);
+        bin_cbnz(c, 9, x_nonzero);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_fmov_d_x(c, 0, 1);
+        bin_fcmp_d_zero(c, 0);
+        size_t zero_neg_exp = bin_new_label(c);
+        bin_bcond(c, CC_LT, zero_neg_exp);
+        bin_movz(c, 0, 0, 0);
+        bin_ldr_off(c, 9, 31, 16);
+        bin_ldr_off(c, 10, 31, 24);
+        bin_and_reg(c, 9, 9, 10);
+        size_t zero_done = bin_new_label(c);
+        bin_cbz(c, 9, zero_done);
+        bin_imm(c, 0, 0x8000000000000000ULL);
+        bin_set_label(c, zero_done);
+        bin_b(c, done);
+        bin_set_label(c, zero_neg_exp);
+        bin_imm(c, 0, 0x7ff0000000000000ULL);
+        bin_ldr_off(c, 9, 31, 16);
+        bin_ldr_off(c, 10, 31, 24);
+        bin_and_reg(c, 9, 9, 10);
+        size_t zero_inf_done = bin_new_label(c);
+        bin_cbz(c, 9, zero_inf_done);
+        bin_imm(c, 10, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 10);
+        bin_set_label(c, zero_inf_done);
+        bin_b(c, done);
+        bin_set_label(c, x_nonzero);
+        /* inf y */
+        bin_ldr_off(c, 1, 31, 8);
+        size_t y_finite = bin_new_label(c);
+        size_t y_inf = bin_new_label(c);
+        bin_math_inf_check(c, 1, y_inf);
+        bin_b(c, y_finite);
+        bin_set_label(c, y_inf);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_and_mask(c, 9, 0, 63);           /* ax bits */
+        bin_imm(c, 10, 0x3ff0000000000000ULL);
+        bin_cmp_reg(c, 9, 10);
+        size_t ax_not_one = bin_new_label(c);
+        bin_bcond(c, CC_NE, ax_not_one);
+        bin_imm(c, 0, 0x3ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, ax_not_one);
+        bin_cmp_reg(c, 9, 10);
+        bin_cset(c, 11, CC_HI);              /* ax > 1 */
+        bin_ldr_off(c, 1, 31, 8);
+        bin_lsr_imm(c, 12, 1, 63);           /* y negative */
+        bin_eor_reg(c, 11, 11, 12);          /* want inf */
+        size_t y_inf_zero = bin_new_label(c);
+        bin_cbz(c, 11, y_inf_zero);
+        bin_imm(c, 0, 0x7ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, y_inf_zero);
+        bin_movz(c, 0, 0, 0);
+        bin_b(c, done);
+        bin_set_label(c, y_finite);
+        /* integer exponent up to 10000: squaring, fixed order. */
+        bin_ldr_off(c, 1, 31, 8);
+        bin_mov_reg(c, 0, 1);
+        bin_bl(c, math[MATH_TRUNC]);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_cmp_reg(c, 0, 1);
+        size_t not_integer = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_integer);
+        bin_and_mask(c, 9, 1, 63);
+        bin_imm(c, 10, 0x40c3880000000000ULL);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HI, not_integer);
+        bin_fmov_d_x(c, 0, 9);
+        bin_fcvtzs(c, 9, 0);                 /* n */
+        bin_str_off(c, 9, 31, 32);
+        bin_fconst(c, 0, 0x3ff0000000000000ULL);
+        bin_str_d_off(c, 0, 31, 40);         /* result */
+        bin_ldr_off(c, 9, 31, 0);
+        bin_str_off(c, 9, 31, 48);           /* base bits */
+        size_t pow_loop = bin_new_label(c);
+        size_t pow_loop_done = bin_new_label(c);
+        bin_set_label(c, pow_loop);
+        bin_ldr_off(c, 9, 31, 32);
+        bin_cbz(c, 9, pow_loop_done);
+        bin_and_mask(c, 10, 9, 1);
+        size_t pow_shift = bin_new_label(c);
+        bin_cbz(c, 10, pow_shift);
+        bin_ldr_d_off(c, 0, 31, 40);
+        bin_ldr_d_off(c, 1, 31, 48);
+        bin_fmul(c, 0, 0, 1);
+        bin_str_d_off(c, 0, 31, 40);
+        bin_set_label(c, pow_shift);
+        bin_ldr_off(c, 9, 31, 32);
+        bin_lsr_imm(c, 9, 9, 1);
+        bin_str_off(c, 9, 31, 32);
+        bin_cbz(c, 9, pow_loop);
+        bin_ldr_d_off(c, 0, 31, 48);
+        bin_fmul(c, 0, 0, 0);
+        bin_str_d_off(c, 0, 31, 48);
+        bin_b(c, pow_loop);
+        bin_set_label(c, pow_loop_done);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_lsr_imm(c, 9, 1, 63);
+        size_t pow_sign_done = bin_new_label(c);
+        bin_cbz(c, 9, pow_sign_done);
+        bin_fconst(c, 0, 0x3ff0000000000000ULL);
+        bin_ldr_d_off(c, 1, 31, 40);
+        bin_fdiv(c, 0, 0, 1);
+        bin_str_d_off(c, 0, 31, 40);
+        bin_set_label(c, pow_sign_done);
+        bin_ldr_off(c, 0, 31, 40);
+        bin_math_nan_check(c, 0, nan);
+        bin_b(c, done);
+        bin_set_label(c, not_integer);
+        /* inf x, negative x, then exp(y * log(x)). */
+        bin_ldr_off(c, 0, 31, 0);
+        size_t x_finite = bin_new_label(c);
+        size_t x_inf = bin_new_label(c);
+        bin_math_inf_check(c, 0, x_inf);
+        bin_b(c, x_finite);
+        bin_set_label(c, x_inf);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_fmov_d_x(c, 0, 1);
+        bin_fcmp_d_zero(c, 0);
+        size_t x_inf_zero = bin_new_label(c);
+        bin_bcond(c, CC_LT, x_inf_zero);
+        bin_imm(c, 0, 0x7ff0000000000000ULL);
+        bin_b(c, done);
+        bin_set_label(c, x_inf_zero);
+        bin_movz(c, 0, 0, 0);
+        bin_b(c, done);
+        bin_set_label(c, x_finite);
+        bin_ldr_off(c, 9, 31, 16);
+        size_t x_positive = bin_new_label(c);
+        bin_cbz(c, 9, x_positive);
+        bin_b(c, nan);
+        bin_set_label(c, x_positive);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_bl(c, math[MATH_LOG]);
+        bin_fmov_d_x(c, 1, 0);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 0, 9);
+        bin_fmul(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_bl(c, math[MATH_EXP]);
+        bin_set_label(c, done);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, nan);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_math_return_nan(c);
+    }
+}
+
 
 static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
                           size_t shape_meta_label, bool uses_maps,
                           const size_t *io, bool uses_files,
                           const size_t *win, bool uses_window,
-                          const size_t *aud, bool uses_audio) {
+                          const size_t *aud, bool uses_audio,
+                          bool uses_string_power, bool uses_sets) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -11419,8 +13914,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldr_off(c, 3, 0, 24);             /* kind */
     bin_cmp_imm(c, 3, T_MAP);
     size_t clone_not_map = bin_new_label(c);
+    size_t clone_table_size = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_table_size);
+    bin_cmp_imm(c, 3, T_SET);
     bin_bcond(c, CC_NE, clone_not_map);
-    bin_ldr_off(c, 2, 0, 8);              /* map capacity */
+    bin_set_label(c, clone_table_size);
+    bin_ldr_off(c, 2, 0, 8);              /* table capacity */
     bin_lsl_imm(c, 2, 2, 4);
     bin_add_imm(c, 2, 2, 32);
     size_t clone_have_size = bin_new_label(c);
@@ -11472,6 +13971,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bl(c, heap[HEAP_MEMCPY]);
     bin_ldr_off(c, 0, 31, 16);
     bin_ldr_off(c, 3, 0, 24);             /* kind */
+    bin_cmp_imm(c, 3, T_SET);
+    size_t clone_set = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_set);
     bin_cmp_imm(c, 3, T_MAP);
     size_t clone_map = bin_new_label(c);
     bin_bcond(c, CC_EQ, clone_map);
@@ -11484,6 +13986,31 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldr_off(c, 1, 0, 0);
     bin_str_off(c, 1, 0, 8);              /* cap = len */
     bin_b(c, clone_done);
+    bin_set_label(c, clone_set);
+    bin_ldr_off(c, 1, 0, 0);              /* live count */
+    bin_str_off(c, 1, 0, 16);             /* used = count */
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 32);            /* index */
+    size_t clone_set_loop = bin_new_label(c);
+    bin_set_label(c, clone_set_loop);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 0, 8);              /* capacity */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, clone_done);
+    bin_lsl_imm(c, 2, 1, 4);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);              /* entry */
+    bin_ldr_off(c, 3, 2, 8);              /* state */
+    bin_cmp_imm(c, 3, 1);
+    size_t clone_set_next = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_set_next);
+    bin_str_off(c, 31, 2, 8);             /* tombstone to empty */
+    bin_set_label(c, clone_set_next);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, clone_set_loop);
     bin_set_label(c, clone_map);
     bin_ldr_off(c, 1, 0, 0);              /* live count */
     bin_str_off(c, 1, 0, 16);             /* used = count */
@@ -11552,6 +14079,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, T_FARRAY);
     bin_bcond(c, CC_EQ, clone_field_owned);
     bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_SET);
     bin_bcond(c, CC_EQ, clone_field_owned);
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_LO, clone_field_next);
@@ -11911,6 +14440,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, T_FRAMEBUFFER);
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, T_WINDOW);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_SET);
     bin_bcond(c, CC_EQ, drop_field_owned);
     if (uses_audio) {
         bin_cmp_imm(c, 3, T_AUDIO);
@@ -12272,6 +14803,1454 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 64);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
+    if (uses_string_power) {
+    /* String power helpers (iteration 25). Borrowed owners are
+       never freed; every owned result is one counted allocation
+       through str_from or the counted allocator, matching the
+       interpreter. Indexes are codepoints; case and trim are
+       ASCII only, documented in the dictionary. */
+    size_t str_cp_offset = bin_new_label(c);
+    size_t str_find_from = bin_new_label(c);
+    size_t str_memcmp = bin_new_label(c);
+
+    /* cp_offset(x0 string, x1 codepoint) -> byte offset.
+       The codepoint is already clamped to the string. */
+    bin_set_label(c, str_cp_offset);
+    bin_add_imm(c, 2, 0, 32);                /* bytes */
+    bin_movz(c, 3, 0, 0);                    /* pos */
+    bin_movz(c, 4, 0, 0);                    /* seen */
+    {
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t w1 = bin_new_label(c);
+        size_t w2 = bin_new_label(c);
+        size_t w3 = bin_new_label(c);
+        size_t have = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 4, 1);
+        bin_bcond(c, CC_HS, done);
+        bin_ldrb_reg(c, 5, 2, 3);
+        bin_cmp_imm(c, 5, 0x80);
+        bin_bcond(c, CC_LO, w1);
+        bin_cmp_imm(c, 5, 0xE0);
+        bin_bcond(c, CC_LO, w2);
+        bin_cmp_imm(c, 5, 0xF0);
+        bin_bcond(c, CC_LO, w3);
+        bin_movz(c, 5, 4, 0);
+        bin_b(c, have);
+        bin_set_label(c, w3);
+        bin_movz(c, 5, 3, 0);
+        bin_b(c, have);
+        bin_set_label(c, w2);
+        bin_movz(c, 5, 2, 0);
+        bin_b(c, have);
+        bin_set_label(c, w1);
+        bin_movz(c, 5, 1, 0);
+        bin_set_label(c, have);
+        bin_add_reg(c, 3, 3, 5);
+        bin_add_imm(c, 4, 4, 1);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    }
+    bin_mov_reg(c, 0, 3);
+    bin_ret(c);
+
+    /* find_from(x0 string, x1 needle, x2 start byte)
+       -> byte index or -1. Byte search is exact for UTF-8:
+       a match always starts on a codepoint boundary. */
+    bin_set_label(c, str_find_from);
+    bin_ldr_off(c, 3, 0, 0);                 /* string bytes */
+    bin_ldr_off(c, 4, 1, 0);                 /* needle bytes */
+    bin_add_imm(c, 5, 0, 32);
+    bin_add_imm(c, 6, 1, 32);
+    {
+        size_t absent = bin_new_label(c);
+        size_t find_empty = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t inner = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_cbz(c, 4, find_empty);
+        bin_cmp_reg(c, 2, 3);
+        bin_bcond(c, CC_HI, absent);
+        bin_sub_reg(c, 7, 3, 2);
+        bin_cmp_reg(c, 4, 7);
+        bin_bcond(c, CC_HI, absent);
+        bin_sub_reg(c, 7, 3, 4);             /* last start */
+        bin_mov_reg(c, 8, 2);                /* i */
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 8, 7);
+        bin_bcond(c, CC_HI, absent);
+        bin_movz(c, 9, 0, 0);                /* j */
+        bin_set_label(c, inner);
+        bin_cmp_reg(c, 9, 4);
+        size_t found = bin_new_label(c);
+        bin_bcond(c, CC_HS, found);
+        bin_add_reg(c, 10, 8, 9);
+        bin_ldrb_reg(c, 11, 5, 10);
+        bin_ldrb_reg(c, 12, 6, 9);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_NE, next);
+        bin_add_imm(c, 9, 9, 1);
+        bin_b(c, inner);
+        bin_set_label(c, found);
+        bin_mov_reg(c, 0, 8);
+        bin_ret(c);
+        bin_set_label(c, next);
+        bin_add_imm(c, 8, 8, 1);
+        bin_b(c, loop);
+        bin_set_label(c, find_empty);
+        bin_mov_reg(c, 0, 2);
+        bin_ret(c);
+        bin_set_label(c, absent);
+    }
+    bin_imm(c, 0, UINT64_MAX);
+    bin_ret(c);
+
+    /* memcmp_bytes(x0 ptr, x1 ptr, x2 length) -> 1 equal, 0 not */
+    bin_set_label(c, str_memcmp);
+    bin_movz(c, 3, 0, 0);
+    {
+        size_t loop = bin_new_label(c);
+        size_t yes = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 3, 2);
+        bin_bcond(c, CC_HS, yes);
+        bin_ldrb_reg(c, 4, 0, 3);
+        bin_ldrb_reg(c, 5, 1, 3);
+        bin_cmp_reg(c, 4, 5);
+        size_t no = bin_new_label(c);
+        bin_bcond(c, CC_NE, no);
+        bin_add_imm(c, 3, 3, 1);
+        bin_b(c, loop);
+        bin_set_label(c, yes);
+        bin_movz(c, 0, 1, 0);
+        bin_ret(c);
+        bin_set_label(c, no);
+    }
+    bin_movz(c, 0, 0, 0);
+    bin_ret(c);
+
+    /* slice(x0 string, x1 start cp, x2 end cp) -> new string.
+       Both ends clamp to the string; a reversed range is empty. */
+    bin_set_label(c, heap[HEAP_STR_SLICE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 0, 16);                /* cp length */
+    bin_str_off(c, 3, 31, 24);
+    for (int which = 0; which < 2; which++) {
+        int off = which ? 16 : 8;
+        size_t low_ok = bin_new_label(c);
+        size_t high_ok = bin_new_label(c);
+        bin_ldr_off(c, 4, 31, off);
+        bin_cmp_imm0(c, 4);
+        bin_bcond(c, CC_GE, low_ok);
+        bin_movz(c, 4, 0, 0);
+        bin_str_off(c, 4, 31, off);
+        bin_set_label(c, low_ok);
+        bin_ldr_off(c, 4, 31, off);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_LE, high_ok);
+        bin_str_off(c, 3, 31, off);
+        bin_set_label(c, high_ok);
+    }
+    {
+        size_t order_ok = bin_new_label(c);
+        bin_ldr_off(c, 4, 31, 8);
+        bin_ldr_off(c, 5, 31, 16);
+        bin_cmp_reg(c, 5, 4);
+        bin_bcond(c, CC_GE, order_ok);
+        bin_str_off(c, 4, 31, 16);
+        bin_set_label(c, order_ok);
+    }
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, str_cp_offset);
+    bin_str_off(c, 0, 31, 32);               /* start byte */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_bl(c, str_cp_offset);
+    bin_str_off(c, 0, 31, 40);               /* end byte */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_add_reg(c, 0, 0, 3);
+    bin_ldr_off(c, 1, 31, 40);
+    bin_sub_reg(c, 1, 1, 3);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 31, 8);
+    bin_sub_reg(c, 2, 2, 3);
+    bin_bl(c, heap[HEAP_STR_FROM]);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* find(x0 string, x1 needle) -> codepoint index or -1 */
+    bin_set_label(c, heap[HEAP_STR_FIND]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 48);
+    bin_str_off(c, 0, 31, 0);
+    bin_movz(c, 2, 0, 0);
+    bin_bl(c, str_find_from);
+    bin_str_off(c, 0, 31, 8);                /* byte index */
+    {
+        size_t done = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);            /* bytes */
+        bin_movz(c, 3, 0, 0);                /* i */
+        bin_movz(c, 4, 0, 0);                /* cp */
+        bin_ldr_off(c, 5, 31, 8);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 3, 5);
+        size_t counted = bin_new_label(c);
+        bin_bcond(c, CC_HS, counted);
+        bin_ldrb_reg(c, 6, 2, 3);
+        bin_movz(c, 7, 0xC0, 0);
+        bin_and_reg(c, 6, 6, 7);
+        bin_cmp_imm(c, 6, 0x80);
+        size_t next = bin_new_label(c);
+        bin_bcond(c, CC_EQ, next);
+        bin_add_imm(c, 4, 4, 1);
+        bin_set_label(c, next);
+        bin_add_imm(c, 3, 3, 1);
+        bin_b(c, loop);
+        bin_set_label(c, counted);
+        bin_mov_reg(c, 0, 4);
+        bin_b(c, done);
+        bin_set_label(c, done);
+    }
+    bin_add_imm(c, 31, 31, 48);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* affix(x0 string, x1 needle, x2 ends) -> bool */
+    bin_set_label(c, heap[HEAP_STR_AFFIX]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_ldr_off(c, 4, 1, 0);
+    {
+        size_t no = bin_new_label(c);
+        size_t offset_ready = bin_new_label(c);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HI, no);
+        bin_movz(c, 5, 0, 0);                /* offset */
+        bin_cbz(c, 2, offset_ready);
+        bin_sub_reg(c, 5, 3, 4);
+        bin_set_label(c, offset_ready);
+        bin_str_off(c, 5, 31, 24);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 0, 32);
+        bin_add_reg(c, 0, 0, 5);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_add_imm(c, 1, 1, 32);
+        bin_ldr_off(c, 2, 31, 8);
+        bin_ldr_off(c, 2, 2, 0);
+        bin_bl(c, str_memcmp);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, no);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, done);
+    }
+    bin_add_imm(c, 31, 31, 48);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* trim(x0 string) -> new string, ASCII whitespace only */
+    bin_set_label(c, heap[HEAP_STR_TRIM]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_str_off(c, 3, 31, 8);                /* byte length */
+    bin_movz(c, 4, 0, 0);
+    bin_str_off(c, 4, 31, 16);               /* start */
+    bin_str_off(c, 3, 31, 24);               /* end */
+    {
+        size_t start_loop = bin_new_label(c);
+        size_t start_done = bin_new_label(c);
+        bin_set_label(c, start_loop);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, start_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        size_t is_ws = bin_new_label(c);
+        bin_cmp_imm(c, 5, 32);
+        bin_bcond(c, CC_EQ, is_ws);
+        bin_cmp_imm(c, 5, 9);
+        bin_bcond(c, CC_LO, start_done);
+        bin_cmp_imm(c, 5, 13);
+        bin_bcond(c, CC_HI, start_done);
+        bin_set_label(c, is_ws);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_b(c, start_loop);
+        bin_set_label(c, start_done);
+        size_t end_loop = bin_new_label(c);
+        size_t end_done = bin_new_label(c);
+        bin_set_label(c, end_loop);
+        bin_ldr_off(c, 5, 31, 24);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_cmp_reg(c, 5, 4);
+        bin_bcond(c, CC_LS, end_done);
+        bin_sub_imm(c, 6, 5, 1);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 7, 2, 6);
+        size_t end_ws = bin_new_label(c);
+        bin_cmp_imm(c, 7, 32);
+        bin_bcond(c, CC_EQ, end_ws);
+        bin_cmp_imm(c, 7, 9);
+        bin_bcond(c, CC_LO, end_done);
+        bin_cmp_imm(c, 7, 13);
+        bin_bcond(c, CC_HI, end_done);
+        bin_set_label(c, end_ws);
+        bin_str_off(c, 6, 31, 24);
+        bin_b(c, end_loop);
+        bin_set_label(c, end_done);
+    }
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, 16);                /* cp length */
+    bin_ldr_off(c, 4, 31, 16);
+    bin_sub_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 5, 31, 8);
+    bin_ldr_off(c, 6, 31, 24);
+    bin_sub_reg(c, 5, 5, 6);
+    bin_sub_reg(c, 2, 3, 5);                 /* result cp */
+    bin_add_imm(c, 0, 0, 32);
+    bin_add_reg(c, 0, 0, 4);
+    bin_sub_reg(c, 1, 6, 4);                 /* result bytes */
+    bin_bl(c, heap[HEAP_STR_FROM]);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* case(x0 string, x1 lower) -> new string, ASCII only */
+    bin_set_label(c, heap[HEAP_STR_CASE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 0, 0);
+    bin_ldr_off(c, 2, 0, 16);
+    bin_add_imm(c, 0, 0, 32);
+    bin_bl(c, heap[HEAP_STR_FROM]);
+    bin_str_off(c, 0, 31, 16);               /* result */
+    {
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_movz(c, 3, 0, 0);
+        bin_str_off(c, 3, 31, 24);           /* i */
+        bin_set_label(c, loop);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_ldr_off(c, 4, 0, 0);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_HS, done);
+        bin_add_imm(c, 2, 0, 32);
+        bin_ldrb_reg(c, 5, 2, 3);
+        bin_ldr_off(c, 6, 31, 8);
+        size_t lower = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_cbnz(c, 6, lower);
+        bin_cmp_imm(c, 5, 'a');
+        bin_bcond(c, CC_LO, next);
+        bin_cmp_imm(c, 5, 'z');
+        bin_bcond(c, CC_HI, next);
+        bin_sub_imm(c, 5, 5, 32);
+        bin_strb_reg(c, 5, 2, 3);
+        bin_b(c, next);
+        bin_set_label(c, lower);
+        bin_cmp_imm(c, 5, 'A');
+        bin_bcond(c, CC_LO, next);
+        bin_cmp_imm(c, 5, 'Z');
+        bin_bcond(c, CC_HI, next);
+        bin_add_imm(c, 5, 5, 32);
+        bin_strb_reg(c, 5, 2, 3);
+        bin_set_label(c, next);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 24);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    }
+    bin_ldr_off(c, 0, 31, 16);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* parse_int(x0 string) -> x0 value, x1 ok. Whole string,
+       optional sign, decimal digits, no spaces. */
+    bin_set_label(c, heap[HEAP_PARSE_INT]);
+    bin_ldr_off(c, 3, 0, 0);                 /* length */
+    bin_add_imm(c, 2, 0, 32);                /* bytes */
+    bin_movz(c, 4, 0, 0);                    /* i */
+    bin_movz(c, 5, 0, 0);                    /* negative */
+    {
+        size_t fail = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_cbz(c, 3, fail);
+        bin_ldrb_reg(c, 6, 2, 4);
+        size_t sign_done = bin_new_label(c);
+        bin_cmp_imm(c, 6, '-');
+        size_t is_minus = bin_new_label(c);
+        bin_bcond(c, CC_EQ, is_minus);
+        bin_cmp_imm(c, 6, '+');
+        bin_bcond(c, CC_NE, sign_done);
+        bin_add_imm(c, 4, 4, 1);
+        bin_b(c, sign_done);
+        bin_set_label(c, is_minus);
+        bin_movz(c, 5, 1, 0);
+        bin_add_imm(c, 4, 4, 1);
+        bin_set_label(c, sign_done);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, fail);
+        bin_imm(c, 7, 0x7fffffffffffffffULL);
+        size_t limit_ready = bin_new_label(c);
+        bin_cbz(c, 5, limit_ready);
+        bin_imm(c, 7, 0x8000000000000000ULL);
+        bin_set_label(c, limit_ready);
+        bin_movz(c, 8, 0, 0);                /* value */
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, done);
+        bin_ldrb_reg(c, 6, 2, 4);
+        bin_cmp_imm(c, 6, '0');
+        bin_bcond(c, CC_LO, fail);
+        bin_cmp_imm(c, 6, '9');
+        bin_bcond(c, CC_HI, fail);
+        bin_sub_imm(c, 6, 6, '0');           /* digit */
+        bin_sub_reg(c, 9, 7, 6);
+        bin_movz(c, 10, 10, 0);
+        bin_udiv_reg(c, 9, 9, 10);
+        bin_cmp_reg(c, 8, 9);
+        bin_bcond(c, CC_HI, fail);
+        bin_mul_reg(c, 8, 8, 10);
+        bin_add_reg(c, 8, 8, 6);
+        bin_add_imm(c, 4, 4, 1);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+        size_t positive = bin_new_label(c);
+        bin_cbz(c, 5, positive);
+        bin_imm(c, 9, 0x8000000000000000ULL);
+        bin_cmp_reg(c, 8, 9);
+        size_t negate = bin_new_label(c);
+        bin_bcond(c, CC_NE, negate);
+        bin_mov_reg(c, 0, 8);
+        size_t ok = bin_new_label(c);
+        bin_b(c, ok);
+        bin_set_label(c, negate);
+        bin_neg_reg(c, 0, 8);
+        bin_b(c, ok);
+        bin_set_label(c, positive);
+        bin_mov_reg(c, 0, 8);
+        bin_set_label(c, ok);
+        bin_movz(c, 1, 1, 0);
+        bin_ret(c);
+        bin_set_label(c, fail);
+    }
+    bin_movz(c, 0, 0, 0);
+    bin_movz(c, 1, 0, 0);
+    bin_ret(c);
+
+    /* repeat(x0 string, x1 count) -> new string.
+       Negative count or a result over 100000000 bytes traps
+       R017 before allocating. */
+    bin_set_label(c, heap[HEAP_STR_REPEAT]);
+    bin_cmp_imm0(c, 1);
+    bin_bcond(c, CC_LT, trap_stub[TRAP_STRING_SIZE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_str_off(c, 3, 31, 16);               /* byte length */
+    bin_ldr_off(c, 3, 0, 16);
+    bin_str_off(c, 3, 31, 24);               /* cp length */
+    {
+        size_t size_ok = bin_new_label(c);
+        bin_ldr_off(c, 3, 31, 16);
+        bin_cbz(c, 3, size_ok);
+        bin_imm(c, 4, 100000000ULL);
+        bin_udiv_reg(c, 4, 4, 3);
+        bin_ldr_off(c, 5, 31, 8);
+        bin_cmp_reg(c, 5, 4);
+        bin_bcond(c, CC_HI, trap_stub[TRAP_STRING_SIZE]);
+        bin_set_label(c, size_ok);
+    }
+    bin_ldr_off(c, 3, 31, 16);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 32);               /* result bytes */
+    bin_ldr_off(c, 3, 31, 24);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 40);               /* result cp */
+    bin_ldr_off(c, 0, 31, 32);
+    bin_add_imm(c, 0, 0, 33);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 48);               /* result */
+    bin_ldr_off(c, 3, 31, 32);
+    bin_str_off(c, 3, 0, 0);
+    bin_str_off(c, 3, 0, 8);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_str_off(c, 3, 0, 16);
+    bin_movz(c, 3, T_STRING, 0);
+    bin_str_off(c, 3, 0, 24);
+    {
+        size_t fill_done = bin_new_label(c);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_cbz(c, 3, fill_done);
+        bin_ldr_off(c, 0, 31, 48);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 1, 31, 0);
+        bin_add_imm(c, 1, 1, 32);
+        bin_ldr_off(c, 2, 31, 16);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 3, 31, 16);
+        bin_str_off(c, 3, 31, 56);           /* filled */
+        size_t fill_loop = bin_new_label(c);
+        bin_set_label(c, fill_loop);
+        bin_ldr_off(c, 3, 31, 56);
+        bin_ldr_off(c, 4, 31, 32);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_HS, fill_done);
+        bin_sub_reg(c, 5, 4, 3);             /* remaining */
+        bin_cmp_reg(c, 5, 3);
+        size_t chunk_ready = bin_new_label(c);
+        bin_bcond(c, CC_LS, chunk_ready);
+        bin_mov_reg(c, 5, 3);
+        bin_set_label(c, chunk_ready);
+        bin_str_off(c, 5, 31, 64);           /* chunk */
+        bin_ldr_off(c, 0, 31, 48);
+        bin_add_imm(c, 0, 0, 32);
+        bin_add_reg(c, 0, 0, 3);
+        bin_ldr_off(c, 1, 31, 48);
+        bin_add_imm(c, 1, 1, 32);
+        bin_mov_reg(c, 2, 5);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 3, 31, 56);
+        bin_ldr_off(c, 5, 31, 64);
+        bin_add_reg(c, 3, 3, 5);
+        bin_str_off(c, 3, 31, 56);
+        bin_b(c, fill_loop);
+        bin_set_label(c, fill_done);
+    }
+    bin_ldr_off(c, 0, 31, 48);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_add_imm(c, 4, 0, 32);
+    bin_add_reg(c, 4, 4, 3);
+    bin_strb_off(c, 31, 4, 0);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* parse_float(x0 string) -> x0 bits, x1 ok. Decimal syntax
+       only, plus exact inf, -inf, nan so float_to_string output
+       parses back. Same definition as the interpreter: first
+       16 significant digits, binary power-of-ten scaling. */
+    bin_set_label(c, heap[HEAP_PARSE_FLOAT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 160);
+    bin_str_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_str_off(c, 3, 31, 8);
+    {
+        size_t fail = bin_new_label(c);
+        size_t epilogue = bin_new_label(c);
+        size_t general = bin_new_label(c);
+        size_t signed_zero = bin_new_label(c);
+        /* Special spellings. A non-match falls into general. */
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_imm(c, 3, 3);
+        size_t check4 = bin_new_label(c);
+        bin_bcond(c, CC_NE, check4);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_movz(c, 4, 0, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'i');
+        size_t check_nan = bin_new_label(c);
+        bin_bcond(c, CC_NE, check_nan);
+        bin_movz(c, 4, 1, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'n');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 2, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'f');
+        bin_bcond(c, CC_NE, general);
+        bin_imm(c, 0, 0x7ff0000000000000ULL);
+        bin_movz(c, 1, 1, 0);
+        bin_b(c, epilogue);
+        bin_set_label(c, check_nan);
+        bin_cmp_imm(c, 5, 'n');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 1, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'a');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 2, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'n');
+        bin_bcond(c, CC_NE, general);
+        bin_imm(c, 0, 0x7ff8000000000000ULL);
+        bin_movz(c, 1, 1, 0);
+        bin_b(c, epilogue);
+        bin_set_label(c, check4);
+        bin_cmp_imm(c, 3, 4);
+        bin_bcond(c, CC_NE, general);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_movz(c, 4, 0, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '-');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 1, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'i');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 2, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'n');
+        bin_bcond(c, CC_NE, general);
+        bin_movz(c, 4, 3, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'f');
+        bin_bcond(c, CC_NE, general);
+        bin_imm(c, 0, 0xfff0000000000000ULL);
+        bin_movz(c, 1, 1, 0);
+        bin_b(c, epilogue);
+
+        bin_set_label(c, general);
+        bin_movz(c, 3, 0, 0);
+        bin_str_off(c, 3, 31, 16);           /* i */
+        bin_str_off(c, 3, 31, 24);           /* negative */
+        bin_str_off(c, 3, 31, 32);           /* mantissa bits */
+        bin_str_off(c, 3, 31, 40);           /* exp10 */
+        bin_str_off(c, 3, 31, 48);           /* significant */
+        bin_str_off(c, 3, 31, 56);           /* seen nonzero */
+        bin_str_off(c, 3, 31, 64);           /* any digit */
+        /* Optional sign. */
+        bin_ldr_off(c, 3, 31, 8);
+        size_t sign_done = bin_new_label(c);
+        bin_cbz(c, 3, sign_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_movz(c, 4, 0, 0);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '-');
+        size_t is_minus = bin_new_label(c);
+        bin_bcond(c, CC_EQ, is_minus);
+        bin_cmp_imm(c, 5, '+');
+        bin_bcond(c, CC_NE, sign_done);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 16);
+        bin_b(c, sign_done);
+        bin_set_label(c, is_minus);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 16);
+        bin_str_off(c, 3, 31, 24);
+        bin_set_label(c, sign_done);
+
+        /* Integer digits. */
+        size_t int_loop = bin_new_label(c);
+        size_t int_done = bin_new_label(c);
+        bin_set_label(c, int_loop);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, int_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '0');
+        bin_bcond(c, CC_LO, int_done);
+        bin_cmp_imm(c, 5, '9');
+        bin_bcond(c, CC_HI, int_done);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 64);
+        bin_sub_imm(c, 5, 5, '0');
+        bin_str_off(c, 5, 31, 104);          /* digit */
+        size_t int_significant = bin_new_label(c);
+        bin_cbnz(c, 5, int_significant);
+        bin_ldr_off(c, 3, 31, 56);
+        size_t int_next = bin_new_label(c);
+        bin_cbz(c, 3, int_next);
+        bin_set_label(c, int_significant);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 56);
+        bin_ldr_off(c, 3, 31, 48);
+        bin_cmp_imm(c, 3, 16);
+        size_t int_extra = bin_new_label(c);
+        bin_bcond(c, CC_HS, int_extra);
+        bin_ldr_off(c, 0, 31, 32);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x4024000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_ldr_off(c, 0, 31, 104);
+        bin_scvtf(c, 1, 0);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_str_off(c, 0, 31, 32);
+        bin_ldr_off(c, 3, 31, 48);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 48);
+        bin_b(c, int_next);
+        bin_set_label(c, int_extra);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 40);
+        bin_set_label(c, int_next);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_b(c, int_loop);
+        bin_set_label(c, int_done);
+
+        /* Fraction digits. */
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        size_t frac_done = bin_new_label(c);
+        bin_bcond(c, CC_HS, frac_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '.');
+        bin_bcond(c, CC_NE, frac_done);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        size_t frac_loop = bin_new_label(c);
+        bin_set_label(c, frac_loop);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, frac_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '0');
+        bin_bcond(c, CC_LO, frac_done);
+        bin_cmp_imm(c, 5, '9');
+        bin_bcond(c, CC_HI, frac_done);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 64);
+        bin_sub_imm(c, 5, 5, '0');
+        bin_str_off(c, 5, 31, 104);
+        bin_ldr_off(c, 3, 31, 56);
+        size_t frac_significant = bin_new_label(c);
+        bin_cbnz(c, 3, frac_significant);
+        bin_cbnz(c, 5, frac_significant);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_sub_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 40);
+        size_t frac_next = bin_new_label(c);
+        bin_b(c, frac_next);
+        bin_set_label(c, frac_significant);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 56);
+        bin_ldr_off(c, 3, 31, 48);
+        bin_cmp_imm(c, 3, 16);
+        bin_bcond(c, CC_HS, frac_next);
+        bin_ldr_off(c, 0, 31, 32);
+        bin_fmov_d_x(c, 0, 0);
+        bin_fconst(c, 1, 0x4024000000000000ULL);
+        bin_fmul(c, 0, 0, 1);
+        bin_ldr_off(c, 0, 31, 104);
+        bin_scvtf(c, 1, 0);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 0, 0);
+        bin_str_off(c, 0, 31, 32);
+        bin_ldr_off(c, 3, 31, 48);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 48);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_sub_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 40);
+        bin_set_label(c, frac_next);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_b(c, frac_loop);
+        bin_set_label(c, frac_done);
+
+        bin_ldr_off(c, 3, 31, 64);
+        bin_cbz(c, 3, fail);
+
+        /* Exponent. */
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        size_t exp_done = bin_new_label(c);
+        bin_bcond(c, CC_HS, exp_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, 'e');
+        size_t exp_start = bin_new_label(c);
+        bin_bcond(c, CC_EQ, exp_start);
+        bin_cmp_imm(c, 5, 'E');
+        bin_bcond(c, CC_NE, exp_done);
+        bin_set_label(c, exp_start);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_movz(c, 3, 0, 0);
+        bin_str_off(c, 3, 31, 72);           /* exponent value */
+        bin_str_off(c, 3, 31, 80);           /* exponent negative */
+        bin_str_off(c, 3, 31, 112);          /* any exponent digit */
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, fail);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '-');
+        size_t exp_minus = bin_new_label(c);
+        bin_bcond(c, CC_EQ, exp_minus);
+        bin_cmp_imm(c, 5, '+');
+        size_t exp_digits = bin_new_label(c);
+        bin_bcond(c, CC_NE, exp_digits);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_b(c, exp_digits);
+        bin_set_label(c, exp_minus);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 80);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_set_label(c, exp_digits);
+        size_t exp_loop = bin_new_label(c);
+        size_t exp_loop_done = bin_new_label(c);
+        bin_set_label(c, exp_loop);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_HS, exp_loop_done);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_add_imm(c, 2, 2, 32);
+        bin_ldrb_reg(c, 5, 2, 4);
+        bin_cmp_imm(c, 5, '0');
+        bin_bcond(c, CC_LO, exp_loop_done);
+        bin_cmp_imm(c, 5, '9');
+        bin_bcond(c, CC_HI, exp_loop_done);
+        bin_movz(c, 3, 1, 0);
+        bin_str_off(c, 3, 31, 112);
+        bin_sub_imm(c, 5, 5, '0');
+        bin_ldr_off(c, 3, 31, 72);
+        bin_imm(c, 6, 100000ULL);
+        bin_cmp_reg(c, 3, 6);
+        size_t exp_next = bin_new_label(c);
+        bin_bcond(c, CC_HS, exp_next);
+        bin_movz(c, 6, 10, 0);
+        bin_mul_reg(c, 3, 3, 6);
+        bin_add_reg(c, 3, 3, 5);
+        bin_str_off(c, 3, 31, 72);
+        bin_set_label(c, exp_next);
+        bin_add_imm(c, 4, 4, 1);
+        bin_str_off(c, 4, 31, 16);
+        bin_b(c, exp_loop);
+        bin_set_label(c, exp_loop_done);
+        bin_ldr_off(c, 3, 31, 112);
+        bin_cbz(c, 3, fail);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_ldr_off(c, 4, 31, 72);
+        bin_ldr_off(c, 5, 31, 80);
+        size_t exp_positive = bin_new_label(c);
+        bin_cbz(c, 5, exp_positive);
+        bin_sub_reg(c, 3, 3, 4);
+        size_t exp_applied = bin_new_label(c);
+        bin_b(c, exp_applied);
+        bin_set_label(c, exp_positive);
+        bin_add_reg(c, 3, 3, 4);
+        bin_set_label(c, exp_applied);
+        bin_str_off(c, 3, 31, 40);
+        bin_set_label(c, exp_done);
+
+        bin_ldr_off(c, 4, 31, 16);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cmp_reg(c, 4, 3);
+        bin_bcond(c, CC_NE, fail);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_cbz(c, 3, signed_zero);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_cmp_imm(c, 3, 400);
+        bin_bcond(c, CC_GT, fail);
+        bin_imm(c, 4, (uint64_t)-400);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_LT, signed_zero);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_str_off(c, 3, 31, 88);           /* value bits */
+        bin_ldr_off(c, 3, 31, 40);
+        bin_cmp_imm0(c, 3);
+        size_t magnitude_ready = bin_new_label(c);
+        bin_bcond(c, CC_GE, magnitude_ready);
+        bin_neg_reg(c, 3, 3);
+        bin_set_label(c, magnitude_ready);
+        bin_str_off(c, 3, 31, 96);
+        {
+            static const uint64_t pow10_steps[9] = {
+                0x4024000000000000ULL, 0x4059000000000000ULL,
+                0x40c3880000000000ULL, 0x4197d78400000000ULL,
+                0x4341c37937e08000ULL, 0x4693b8b5b5056e17ULL,
+                0x4d384f03e93ff9f5ULL, 0x5a827748f9301d32ULL,
+                0x75154fdd7f73bf3cULL
+            };
+            for (int bit = 0; bit < 9; bit++) {
+                size_t skip = bin_new_label(c);
+                bin_ldr_off(c, 3, 31, 96);
+                bin_lsr_imm(c, 3, 3, bit);
+                bin_and_mask(c, 3, 3, 1);
+                bin_cbz(c, 3, skip);
+                bin_ldr_off(c, 0, 31, 88);
+                bin_fmov_d_x(c, 0, 0);
+                bin_fconst(c, 1, pow10_steps[bit]);
+                bin_ldr_off(c, 3, 31, 40);
+                bin_cmp_imm0(c, 3);
+                size_t divide = bin_new_label(c);
+                bin_bcond(c, CC_LT, divide);
+                bin_fmul(c, 0, 0, 1);
+                size_t scaled = bin_new_label(c);
+                bin_b(c, scaled);
+                bin_set_label(c, divide);
+                bin_fdiv(c, 0, 0, 1);
+                bin_set_label(c, scaled);
+                bin_fmov_x_d(c, 0, 0);
+                bin_str_off(c, 0, 31, 88);
+                bin_set_label(c, skip);
+            }
+        }
+        bin_ldr_off(c, 0, 31, 88);
+        bin_and_mask(c, 3, 0, 63);
+        bin_imm(c, 4, 0x7ff0000000000000ULL);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_EQ, fail);
+        bin_ldr_off(c, 3, 31, 24);
+        size_t epilogue_ok = bin_new_label(c);
+        bin_cbz(c, 3, epilogue_ok);
+        bin_imm(c, 3, 0x8000000000000000ULL);
+        bin_orr_reg(c, 0, 0, 3);
+        bin_set_label(c, epilogue_ok);
+        bin_movz(c, 1, 1, 0);
+        bin_b(c, epilogue);
+        bin_set_label(c, signed_zero);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_lsl_imm(c, 0, 3, 63);
+        bin_movz(c, 1, 1, 0);
+        bin_b(c, epilogue);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_set_label(c, epilogue);
+    }
+    bin_add_imm(c, 31, 31, 160);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* replace(x0 string, x1 old, x2 new) -> new string.
+       Non-overlapping, left to right. Empty old copies the
+       original. A result over 100000000 bytes traps R017. */
+    bin_set_label(c, heap[HEAP_STR_REPLACE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 160);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    {
+        size_t done = bin_new_label(c);
+        bin_ldr_off(c, 3, 1, 0);
+        size_t nonempty = bin_new_label(c);
+        bin_cbnz(c, 3, nonempty);
+        bin_ldr_off(c, 1, 0, 0);
+        bin_ldr_off(c, 2, 0, 16);
+        bin_add_imm(c, 0, 0, 32);
+        bin_bl(c, heap[HEAP_STR_FROM]);
+        bin_b(c, done);
+        bin_set_label(c, nonempty);
+        bin_movz(c, 3, 0, 0);
+        bin_str_off(c, 3, 31, 24);           /* occurrences */
+        bin_str_off(c, 3, 31, 80);           /* pos */
+        size_t count_loop = bin_new_label(c);
+        size_t count_done = bin_new_label(c);
+        bin_set_label(c, count_loop);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_ldr_off(c, 2, 31, 80);
+        bin_bl(c, str_find_from);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, count_done);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 24);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_ldr_off(c, 3, 3, 0);
+        bin_add_reg(c, 0, 0, 3);
+        bin_str_off(c, 0, 31, 80);
+        bin_b(c, count_loop);
+        bin_set_label(c, count_done);
+        /* Result byte length with overflow-safe checks. */
+        bin_ldr_off(c, 3, 31, 0);
+        bin_ldr_off(c, 3, 3, 0);             /* string bytes */
+        bin_ldr_off(c, 4, 31, 8);
+        bin_ldr_off(c, 4, 4, 0);             /* old bytes */
+        bin_ldr_off(c, 5, 31, 16);
+        bin_ldr_off(c, 5, 5, 0);             /* new bytes */
+        bin_ldr_off(c, 6, 31, 24);           /* occurrences */
+        size_t bytes_ready = bin_new_label(c);
+        size_t store_bytes = bin_new_label(c);
+        bin_cbz(c, 6, store_bytes);
+        bin_cmp_reg(c, 5, 4);
+        size_t shrink = bin_new_label(c);
+        bin_bcond(c, CC_LO, shrink);
+        bin_bcond(c, CC_EQ, store_bytes);
+        bin_imm(c, 7, 100000000ULL);
+        bin_cmp_reg(c, 3, 7);
+        bin_bcond(c, CC_HI, trap_stub[TRAP_STRING_SIZE]);
+        bin_sub_reg(c, 7, 7, 3);
+        bin_sub_reg(c, 8, 5, 4);
+        bin_udiv_reg(c, 7, 7, 8);
+        bin_cmp_reg(c, 6, 7);
+        bin_bcond(c, CC_HI, trap_stub[TRAP_STRING_SIZE]);
+        bin_mul_reg(c, 8, 6, 8);
+        bin_add_reg(c, 3, 3, 8);
+        bin_b(c, bytes_ready);
+        bin_set_label(c, shrink);
+        bin_sub_reg(c, 8, 4, 5);
+        bin_mul_reg(c, 8, 6, 8);
+        bin_sub_reg(c, 3, 3, 8);
+        bin_b(c, bytes_ready);
+        bin_set_label(c, store_bytes);
+        bin_set_label(c, bytes_ready);
+        bin_imm(c, 7, 100000000ULL);
+        bin_cmp_reg(c, 3, 7);
+        bin_bcond(c, CC_HI, trap_stub[TRAP_STRING_SIZE]);
+        bin_str_off(c, 3, 31, 32);           /* result bytes */
+        bin_ldr_off(c, 3, 31, 0);
+        bin_ldr_off(c, 3, 3, 16);
+        bin_ldr_off(c, 4, 31, 8);
+        bin_ldr_off(c, 4, 4, 16);
+        bin_ldr_off(c, 5, 31, 16);
+        bin_ldr_off(c, 5, 5, 16);
+        bin_ldr_off(c, 6, 31, 24);
+        bin_sub_reg(c, 5, 5, 4);
+        bin_mul_reg(c, 5, 6, 5);
+        bin_add_reg(c, 3, 3, 5);
+        bin_str_off(c, 3, 31, 40);           /* result cp */
+        bin_ldr_off(c, 0, 31, 32);
+        bin_add_imm(c, 0, 0, 33);
+        bin_bl(c, heap[HEAP_ALLOC]);
+        bin_str_off(c, 0, 31, 48);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_str_off(c, 3, 0, 0);
+        bin_str_off(c, 3, 0, 8);
+        bin_ldr_off(c, 3, 31, 40);
+        bin_str_off(c, 3, 0, 16);
+        bin_movz(c, 3, T_STRING, 0);
+        bin_str_off(c, 3, 0, 24);
+        bin_movz(c, 3, 0, 0);
+        bin_str_off(c, 3, 31, 56);           /* src pos */
+        bin_str_off(c, 3, 31, 64);           /* dst pos */
+        size_t fill_loop = bin_new_label(c);
+        size_t fill_final = bin_new_label(c);
+        bin_set_label(c, fill_loop);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_ldr_off(c, 2, 31, 56);
+        bin_bl(c, str_find_from);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, fill_final);
+        bin_str_off(c, 0, 31, 72);           /* match */
+        bin_ldr_off(c, 3, 31, 56);
+        bin_sub_reg(c, 5, 0, 3);             /* segment length */
+        bin_str_off(c, 5, 31, 88);
+        bin_ldr_off(c, 0, 31, 48);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 4, 31, 64);
+        bin_add_reg(c, 0, 0, 4);
+        bin_ldr_off(c, 1, 31, 0);
+        bin_add_imm(c, 1, 1, 32);
+        bin_add_reg(c, 1, 1, 3);
+        bin_mov_reg(c, 2, 5);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 4, 31, 64);
+        bin_ldr_off(c, 5, 31, 88);
+        bin_add_reg(c, 4, 4, 5);
+        bin_str_off(c, 4, 31, 64);
+        bin_ldr_off(c, 0, 31, 48);
+        bin_add_imm(c, 0, 0, 32);
+        bin_add_reg(c, 0, 0, 4);
+        bin_ldr_off(c, 1, 31, 16);
+        bin_add_imm(c, 1, 1, 32);
+        bin_ldr_off(c, 2, 31, 16);
+        bin_ldr_off(c, 2, 2, 0);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 4, 31, 64);
+        bin_ldr_off(c, 3, 31, 16);
+        bin_ldr_off(c, 3, 3, 0);
+        bin_add_reg(c, 4, 4, 3);
+        bin_str_off(c, 4, 31, 64);
+        bin_ldr_off(c, 0, 31, 72);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_ldr_off(c, 3, 3, 0);
+        bin_add_reg(c, 0, 0, 3);
+        bin_str_off(c, 0, 31, 56);
+        bin_b(c, fill_loop);
+        bin_set_label(c, fill_final);
+        bin_ldr_off(c, 3, 31, 56);
+        bin_ldr_off(c, 4, 31, 0);
+        bin_ldr_off(c, 4, 4, 0);
+        bin_sub_reg(c, 5, 4, 3);
+        bin_ldr_off(c, 0, 31, 48);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 6, 31, 64);
+        bin_add_reg(c, 0, 0, 6);
+        bin_ldr_off(c, 1, 31, 0);
+        bin_add_imm(c, 1, 1, 32);
+        bin_add_reg(c, 1, 1, 3);
+        bin_mov_reg(c, 2, 5);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 0, 31, 48);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_add_imm(c, 4, 0, 32);
+        bin_add_reg(c, 4, 4, 3);
+        bin_strb_off(c, 31, 4, 0);
+        bin_set_label(c, done);
+    }
+    bin_add_imm(c, 31, 31, 160);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    }
+    if (uses_sets) {
+    /* Integer set helpers (iteration 25). Same object shape as
+       maps: [count][cap][used][kind][entries of value, state].
+       Open addressing, linear probing, keyed splitmix64 hash,
+       growth before lookup at 70 percent used so tombstones
+       can never fill the table. */
+    bin_set_label(c, heap[HEAP_SET_NEW]);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LT, trap_stub[TRAP_SET_CAP]);
+    bin_imm(c, 9, 100000000ULL);
+    bin_cmp_reg(c, 0, 9);
+    bin_bcond(c, CC_HI, trap_stub[TRAP_SET_CAP]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 32);
+    bin_lsl_imm(c, 9, 0, 1);
+    bin_movz(c, 10, 16, 0);
+    {
+        size_t cap_loop = bin_new_label(c);
+        size_t cap_done = bin_new_label(c);
+        bin_set_label(c, cap_loop);
+        bin_cmp_reg(c, 10, 9);
+        bin_bcond(c, CC_HS, cap_done);
+        bin_lsl_imm(c, 10, 10, 1);
+        bin_b(c, cap_loop);
+        bin_set_label(c, cap_done);
+    }
+    bin_str_off(c, 10, 31, 0);
+    bin_lsl_imm(c, 0, 10, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 8);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_str_off(c, 31, 0, 0);
+    bin_ldr_off(c, 10, 31, 0);
+    bin_str_off(c, 10, 0, 8);
+    bin_str_off(c, 31, 0, 16);
+    bin_movz(c, 10, T_SET, 0);
+    bin_str_off(c, 10, 0, 24);
+    bin_add_imm(c, 31, 31, 32);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* set_hash(x0 value) -> hash, keyed with the seed slot */
+    bin_set_label(c, heap[HEAP_SET_HASH]);
+    bin_ldr_off(c, 9, 22, 32);
+    bin_eor_reg(c, 0, 0, 9);
+    bin_imm(c, 9, 0x9e3779b97f4a7c15ULL);
+    bin_add_reg(c, 0, 0, 9);
+    bin_lsr_imm(c, 9, 0, 30);
+    bin_eor_reg(c, 0, 0, 9);
+    bin_imm(c, 9, 0xbf58476d1ce4e5b9ULL);
+    bin_mul_reg(c, 0, 0, 9);
+    bin_lsr_imm(c, 9, 0, 27);
+    bin_eor_reg(c, 0, 0, 9);
+    bin_imm(c, 9, 0x94d049bb133111ebULL);
+    bin_mul_reg(c, 0, 0, 9);
+    bin_lsr_imm(c, 9, 0, 31);
+    bin_eor_reg(c, 0, 0, 9);
+    bin_ret(c);
+
+    /* set_slot(x0 set, x1 value) -> x0 slot, x1 found */
+    bin_set_label(c, heap[HEAP_SET_SLOT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 0, 8);
+    bin_sub_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 16);               /* mask */
+    bin_mov_reg(c, 0, 1);
+    bin_bl(c, heap[HEAP_SET_HASH]);
+    bin_ldr_off(c, 3, 31, 16);
+    bin_and_reg(c, 0, 0, 3);
+    bin_str_off(c, 0, 31, 24);               /* index */
+    bin_imm(c, 3, UINT64_MAX);
+    bin_str_off(c, 3, 31, 32);               /* reusable */
+    {
+        size_t loop = bin_new_label(c);
+        size_t absent = bin_new_label(c);
+        size_t found = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 4, 31, 24);
+        bin_lsl_imm(c, 5, 4, 4);
+        bin_add_reg(c, 0, 0, 5);             /* entry */
+        bin_ldr_off(c, 6, 0, 8);             /* state */
+        bin_cbz(c, 6, absent);
+        bin_cmp_imm(c, 6, 2);
+        size_t live = bin_new_label(c);
+        bin_bcond(c, CC_NE, live);
+        bin_ldr_off(c, 7, 31, 32);
+        bin_cmp_imm0(c, 7);
+        size_t next = bin_new_label(c);
+        bin_bcond(c, CC_GE, next);
+        bin_str_off(c, 4, 31, 32);
+        bin_b(c, next);
+        bin_set_label(c, live);
+        bin_ldr_off(c, 7, 0, 0);
+        bin_ldr_off(c, 8, 31, 8);
+        bin_cmp_reg(c, 7, 8);
+        bin_bcond(c, CC_EQ, found);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 4, 31, 24);
+        bin_add_imm(c, 4, 4, 1);
+        bin_ldr_off(c, 3, 31, 16);
+        bin_and_reg(c, 4, 4, 3);
+        bin_str_off(c, 4, 31, 24);
+        bin_b(c, loop);
+        bin_set_label(c, absent);
+        bin_ldr_off(c, 7, 31, 32);
+        bin_cmp_imm0(c, 7);
+        size_t absent_done = bin_new_label(c);
+        bin_bcond(c, CC_LT, absent_done);
+        bin_str_off(c, 7, 31, 24);
+        bin_set_label(c, absent_done);
+        bin_ldr_off(c, 0, 31, 24);
+        bin_movz(c, 1, 0, 0);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, found);
+        bin_ldr_off(c, 0, 31, 24);
+        bin_movz(c, 1, 1, 0);
+        bin_set_label(c, done);
+    }
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* set_grow(x0 set) -> new set, double capacity */
+    bin_set_label(c, heap[HEAP_SET_GROW]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);                /* old */
+    bin_ldr_off(c, 3, 0, 8);
+    bin_lsl_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 8);                /* new cap */
+    bin_lsl_imm(c, 0, 3, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 16);
+    bin_bl(c, heap[HEAP_ALLOC_SOFT]);
+    bin_str_off(c, 0, 31, 24);               /* new */
+    bin_ldr_off(c, 1, 31, 16);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 31, 0);
+    bin_ldr_off(c, 4, 3, 0);
+    bin_str_off(c, 4, 0, 0);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_str_off(c, 4, 0, 8);
+    bin_ldr_off(c, 4, 3, 0);
+    bin_str_off(c, 4, 0, 16);
+    bin_movz(c, 4, T_SET, 0);
+    bin_str_off(c, 4, 0, 24);
+    bin_movz(c, 3, 0, 0);
+    bin_str_off(c, 3, 31, 32);               /* i */
+    {
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_ldr_off(c, 4, 31, 0);
+        bin_ldr_off(c, 4, 4, 8);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_HS, done);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 0, 32);
+        bin_lsl_imm(c, 5, 3, 4);
+        bin_add_reg(c, 0, 0, 5);
+        bin_ldr_off(c, 6, 0, 8);
+        bin_cmp_imm(c, 6, 1);
+        size_t next = bin_new_label(c);
+        bin_bcond(c, CC_NE, next);
+        bin_ldr_off(c, 7, 0, 0);
+        bin_str_off(c, 7, 31, 40);           /* value */
+        bin_ldr_off(c, 0, 31, 24);
+        bin_mov_reg(c, 1, 7);
+        bin_bl(c, heap[HEAP_SET_SLOT]);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_add_imm(c, 3, 3, 32);
+        bin_lsl_imm(c, 5, 0, 4);
+        bin_add_reg(c, 3, 3, 5);
+        bin_ldr_off(c, 7, 31, 40);
+        bin_str_off(c, 7, 3, 0);
+        bin_movz(c, 7, 1, 0);
+        bin_str_off(c, 7, 3, 8);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 32);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    }
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* set_add(x0 set, x1 value) -> x0 inserted, x1 set */
+    bin_set_label(c, heap[HEAP_SET_ADD]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    {
+        size_t no_grow = bin_new_label(c);
+        bin_ldr_off(c, 3, 0, 16);
+        bin_add_imm(c, 3, 3, 1);
+        bin_movz(c, 4, 10, 0);
+        bin_mul_reg(c, 3, 3, 4);
+        bin_ldr_off(c, 5, 0, 8);
+        bin_movz(c, 4, 7, 0);
+        bin_mul_reg(c, 5, 5, 4);
+        bin_cmp_reg(c, 3, 5);
+        bin_bcond(c, CC_LO, no_grow);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_bl(c, heap[HEAP_SET_GROW]);
+        bin_str_off(c, 0, 31, 0);
+        bin_set_label(c, no_grow);
+    }
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_SET_SLOT]);
+    bin_str_off(c, 0, 31, 16);               /* slot */
+    {
+        size_t done = bin_new_label(c);
+        size_t already = bin_new_label(c);
+        bin_cbnz(c, 1, already);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_lsl_imm(c, 5, 4, 4);
+        bin_add_reg(c, 0, 0, 5);             /* entry */
+        bin_ldr_off(c, 6, 0, 8);
+        bin_ldr_off(c, 7, 31, 8);
+        bin_str_off(c, 7, 0, 0);
+        bin_movz(c, 7, 1, 0);
+        bin_str_off(c, 7, 0, 8);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 3, 0, 0);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 0, 0);
+        size_t used_ready = bin_new_label(c);
+        bin_cbnz(c, 6, used_ready);
+        bin_ldr_off(c, 3, 0, 16);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 0, 16);
+        bin_set_label(c, used_ready);
+        bin_movz(c, 0, 1, 0);
+        bin_b(c, done);
+        bin_set_label(c, already);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, done);
+    }
+    bin_ldr_off(c, 1, 31, 0);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* set_remove(x0 set, x1 value) -> found */
+    bin_set_label(c, heap[HEAP_SET_REMOVE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_SET_SLOT]);
+    bin_str_off(c, 0, 31, 16);
+    bin_str_off(c, 1, 31, 24);
+    {
+        size_t done = bin_new_label(c);
+        bin_cbz(c, 1, done);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 0, 32);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_lsl_imm(c, 5, 4, 4);
+        bin_add_reg(c, 0, 0, 5);
+        bin_movz(c, 6, 2, 0);
+        bin_str_off(c, 6, 0, 8);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 3, 0, 0);
+        bin_sub_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 0, 0);
+        bin_set_label(c, done);
+    }
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* set_has(x0 set, x1 value) -> found */
+    bin_set_label(c, heap[HEAP_SET_HAS]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_bl(c, heap[HEAP_SET_SLOT]);
+    bin_mov_reg(c, 0, 1);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    }
 }
 
 
@@ -19037,6 +23016,50 @@ static void x_shr_imm(X64Code *c, int reg, int shift) {
     x_byte(c, x_modrm(3, 5, reg));
     x_byte(c, (uint8_t)shift);
 }
+/* SSE double helpers for math and float parsing (iteration 25).
+   xmm registers are 0 to 7 here. */
+static void x_movq_xmm_r(X64Code *c, int xmm, int reg) {
+    x_byte(c, 0x66);
+    x_rex(c, 1, xmm >= 8, 0, reg >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0x6E);
+    x_byte(c, x_modrm(3, xmm, reg));
+}
+static void x_movq_r_xmm(X64Code *c, int reg, int xmm) {
+    x_byte(c, 0x66);
+    x_rex(c, 1, xmm >= 8, 0, reg >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0x7E);
+    x_byte(c, x_modrm(3, xmm, reg));
+}
+static void x_fop(X64Code *c, uint8_t op, int dst, int src) {
+    /* addsd 58, mulsd 59, subsd 5C, divsd 5E, sqrtsd 51:
+       F2 0F op, dst is the reg field, src the rm field. */
+    x_byte(c, 0xF2);
+    if (dst >= 8 || src >= 8) x_rex(c, 0, dst >= 8, 0, src >= 8);
+    x_byte(c, 0x0F); x_byte(c, op);
+    x_byte(c, x_modrm(3, dst, src));
+}
+static void x_comisd(X64Code *c, int dst, int src) {
+    x_byte(c, 0x66);
+    if (dst >= 8 || src >= 8) x_rex(c, 0, dst >= 8, 0, src >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0x2F);
+    x_byte(c, x_modrm(3, dst, src));
+}
+static void x_cvttsd2si(X64Code *c, int reg, int xmm) {
+    x_byte(c, 0xF2);
+    x_rex(c, 1, reg >= 8, 0, xmm >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0x2C);
+    x_byte(c, x_modrm(3, reg, xmm));
+}
+static void x_cvtsi2sd(X64Code *c, int xmm, int reg) {
+    x_byte(c, 0xF2);
+    x_rex(c, 1, xmm >= 8, 0, reg >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0x2A);
+    x_byte(c, x_modrm(3, xmm, reg));
+}
+static void x_fconst(X64Code *c, int xmm, uint64_t bits) {
+    x_mov_ri(c, X_R11, bits);
+    x_movq_xmm_r(c, xmm, X_R11);
+}
 /* imul dst, src (64-bit) */
 static void x_imul_rr(X64Code *c, int dst, int src) {
     x_rex(c, 1, dst >= 8, 0, src >= 8);
@@ -19187,8 +23210,20 @@ static void xf_store_slot(X64Code *c, int reg, int off) {
 }
 
 static void x_emit_print_float(X64Code *c, size_t label,
-                               size_t lbl_write) {
-    x_set_label(c, label);
+                               size_t lbl_write, size_t label_str,
+                               size_t heap_str_from,
+                               bool uses_float_to_string) {
+    if (uses_float_to_string) {
+        size_t prologue = x_new_label(c);
+        x_set_label(c, label);
+        x_mov_ri(c, X_R8, 0);                /* print mode */
+        x_jmp(c, prologue);
+        x_set_label(c, label_str);
+        x_mov_ri(c, X_R8, 1);                /* string mode */
+        x_set_label(c, prologue);
+    } else {
+        x_set_label(c, label);
+    }
     size_t l_nosign = x_new_label(c);
     size_t l_finite = x_new_label(c);
     size_t l_inf = x_new_label(c);
@@ -19252,6 +23287,9 @@ static void x_emit_print_float(X64Code *c, size_t label,
     x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
     x_byte(c, 0xF0);                    /* and rsp, -16 */
     x_alu_ri(c, 5, X_RSP, 2048);
+    if (uses_float_to_string) {
+        x_store_mem(c, X_R8, X_RSP, 2032);   /* mode */
+    }
     x_mov_ri(c, X_R15, 0);              /* pos */
     x_mov_rr(c, X_R8, X_RAX);
     x_shr_imm(c, X_R8, 63);             /* sign */
@@ -19663,9 +23701,27 @@ static void x_emit_print_float(X64Code *c, size_t label,
     x_alu_ri(c, 0, X_RCX, 1);
     x_jmp(c, l_ff_loop);
     x_set_label(c, l_write);
-    x_lea_rsp(c, X_RCX, 0);
-    x_mov_rr(c, X_RDX, X_R15);
-    x_call(c, lbl_write);
+    if (uses_float_to_string) {
+        size_t print_path = x_new_label(c);
+        size_t ret_path = x_new_label(c);
+        x_load_mem(c, X_RAX, X_RSP, 2032);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, print_path);
+        x_lea_rsp(c, X_RCX, 0);
+        x_mov_rr(c, X_RDX, X_R15);
+        x_mov_rr(c, X_R8, X_R15);
+        x_call(c, heap_str_from);
+        x_jmp(c, ret_path);
+        x_set_label(c, print_path);
+        x_lea_rsp(c, X_RCX, 0);
+        x_mov_rr(c, X_RDX, X_R15);
+        x_call(c, lbl_write);
+        x_set_label(c, ret_path);
+    } else {
+        x_lea_rsp(c, X_RCX, 0);
+        x_mov_rr(c, X_RDX, X_R15);
+        x_call(c, lbl_write);
+    }
     x_lea_mem(c, X_RSP, X_RBP, -8);
     x_pop(c, X_R15);
     x_pop(c, X_RBP);
@@ -19685,12 +23741,1106 @@ static void x_emit_print_float(X64Code *c, size_t label,
 #undef XF_DIV
 #undef XF_RD
 
+
+/* Native math (iteration 25), x86-64. Same definition as the
+   interpreter and the ARM64 emitter: same constants, same
+   operation order, no fused multiply-add. Arguments are double
+   bits in rcx and rdx; the result is double bits in rax.
+   Helpers clobber rax, rcx, rdx, r8-r11, rsi, rdi, and xmm0-7,
+   and preserve rbx, r12-r15, and the value stack. */
+static void x_math_nan_check(X64Code *c, int reg, size_t nan_label) {
+    x_mov_ri(c, X_R10, 0x7ff0000000000000ULL);
+    x_alu_rr(c, 0x21, X_R10, reg);
+    x_mov_ri(c, X_R11, 0x7ff0000000000000ULL);
+    x_alu_rr(c, 0x39, X_R10, X_R11);
+    size_t not_nan = x_new_label(c);
+    x_jcc(c, XCC_NE, not_nan);
+    x_mov_rr(c, X_R10, reg);
+    x_mov_ri(c, X_R11, 0x000fffffffffffffULL);
+    x_alu_rr(c, 0x21, X_R10, X_R11);
+    x_alu_rr(c, 0x85, X_R10, X_R10);
+    x_jcc(c, XCC_NE, nan_label);
+    x_set_label(c, not_nan);
+}
+static void x_math_inf_check(X64Code *c, int reg, size_t inf_label) {
+    x_mov_rr(c, X_R10, reg);
+    x_mov_ri(c, X_R11, 0x7fffffffffffffffULL);
+    x_alu_rr(c, 0x21, X_R10, X_R11);
+    x_mov_ri(c, X_R11, 0x7ff0000000000000ULL);
+    x_alu_rr(c, 0x39, X_R10, X_R11);
+    x_jcc(c, XCC_E, inf_label);
+}
+static void x_math_poly(X64Code *c, const uint64_t *coeffs,
+                        int count, int zreg) {
+    x_fconst(c, 0, coeffs[0]);
+    for (int i = 1; i < count; i++) {
+        x_fop(c, 0x59, 0, zreg);             /* mulsd */
+        x_fconst(c, 1, coeffs[i]);
+        x_fop(c, 0x58, 0, 1);                /* addsd */
+    }
+}
+static void x_math_frame(X64Code *c, int bytes) {
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, bytes);
+}
+static void x_math_unframe(X64Code *c) {
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+}
+
+static void x_emit_math(X64Code *c, size_t *math) {
+    static const uint64_t sin_coeffs[] = {
+        0x3ce952c77030ad4aULL, 0xbd6ae7f3e733b81fULL,
+        0x3de6124613a86d09ULL, 0xbe5ae64567f544e4ULL,
+        0x3ec71de3a556c734ULL, 0xbf2a01a01a01a01aULL,
+        0x3f81111111111111ULL, 0xbfc5555555555555ULL,
+        0x3ff0000000000000ULL
+    };
+    static const uint64_t cos_coeffs[] = {
+        0xbca6827863b97d97ULL, 0x3d2ae64567f544e4ULL,
+        0xbda93974a8c07c9dULL, 0x3e21eed8eff8d898ULL,
+        0xbe927e4fb7789f5cULL, 0x3efa01a01a01a01aULL,
+        0xbf56c16c16c16c17ULL, 0x3fa5555555555555ULL,
+        0xbfe0000000000000ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t exp_coeffs[] = {
+        0x3de6124613a86d09ULL, 0x3e21eed8eff8d898ULL,
+        0x3e5ae64567f544e4ULL, 0x3e927e4fb7789f5cULL,
+        0x3ec71de3a556c734ULL, 0x3efa01a01a01a01aULL,
+        0x3f2a01a01a01a01aULL, 0x3f56c16c16c16c17ULL,
+        0x3f81111111111111ULL, 0x3fa5555555555555ULL,
+        0x3fc5555555555555ULL, 0x3fe0000000000000ULL,
+        0x3ff0000000000000ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t log_coeffs[] = {
+        0x3faaf286bca1af28ULL, 0x3fae1e1e1e1e1e1eULL,
+        0x3fb1111111111111ULL, 0x3fb3b13b13b13b14ULL,
+        0x3fb745d1745d1746ULL, 0x3fbc71c71c71c71cULL,
+        0x3fc2492492492492ULL, 0x3fc999999999999aULL,
+        0x3fd5555555555555ULL, 0x3ff0000000000000ULL
+    };
+    static const uint64_t atan_coeffs[] = {
+        0x3fb3b13b13b13b14ULL, 0xbfb745d1745d1746ULL,
+        0x3fbc71c71c71c71cULL, 0xbfc2492492492492ULL,
+        0x3fc999999999999aULL, 0xbfd5555555555555ULL,
+        0x3ff0000000000000ULL
+    };
+
+    /* abs_float(rcx) */
+    x_set_label(c, math[MATH_ABS_FLOAT]);
+    {
+        size_t nan = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* min_float(rcx, rdx) and max_float(rcx, rdx) */
+    for (int which = 0; which < 2; which++) {
+        x_set_label(c, math[which ? MATH_MAX_FLOAT
+                                  : MATH_MIN_FLOAT]);
+        size_t nan = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t equal = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_nan_check(c, X_RDX, nan);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_movq_xmm_r(c, 1, X_RDX);
+        x_comisd(c, 0, 1);
+        x_jcc(c, which ? XCC_A : XCC_B, done);
+        x_jcc(c, XCC_E, equal);
+        x_mov_rr(c, X_RCX, X_RDX);
+        x_jmp(c, done);
+        x_set_label(c, equal);
+        if (which) x_alu_rr(c, 0x21, X_RCX, X_RDX);
+        else x_alu_rr(c, 0x09, X_RCX, X_RDX);
+        x_set_label(c, done);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* trunc(rcx) */
+    x_set_label(c, math[MATH_TRUNC]);
+    {
+        size_t nan = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_inf_check(c, X_RCX, done);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_mov_ri(c, X_R10, 0x4330000000000000ULL);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        x_jcc(c, XCC_AE, done);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_cvttsd2si(c, X_RAX, 0);
+        x_cvtsi2sd(c, 0, X_RAX);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_ret(c);
+        x_set_label(c, done);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* floor, ceil, round on trunc, exactly as in C. */
+    for (int which = 0; which < 3; which++) {
+        x_set_label(c, math[which == 0 ? MATH_FLOOR
+                            : which == 1 ? MATH_CEIL
+                                         : MATH_ROUND]);
+        x_math_frame(c, 32);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        size_t nan = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_call(c, math[MATH_TRUNC]);
+        x_store_mem(c, X_RAX, X_RSP, 8);     /* t */
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_movq_xmm_r(c, 0, X_RCX);           /* x */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        x_movq_xmm_r(c, 1, X_RCX);           /* t */
+        size_t keep = x_new_label(c);
+        size_t adjust = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t done_bits = x_new_label(c);
+        if (which == 0) {
+            x_comisd(c, 0, 1);
+            x_jcc(c, XCC_B, adjust);
+            x_jmp(c, keep);
+            x_set_label(c, adjust);
+            x_fconst(c, 2, 0x3ff0000000000000ULL);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fop(c, 0x5C, 0, 2);            /* t - 1 */
+            x_jmp(c, done);
+        } else if (which == 1) {
+            x_comisd(c, 1, 0);
+            x_jcc(c, XCC_B, adjust);
+            x_jmp(c, keep);
+            x_set_label(c, adjust);
+            x_fconst(c, 2, 0x3ff0000000000000ULL);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fop(c, 0x58, 0, 2);            /* t + 1 */
+            x_jmp(c, done);
+        } else {
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_movq_xmm_r(c, 2, X_RAX);
+            x_fop(c, 0x5C, 2, 1);            /* f = x - t */
+            x_fconst(c, 3, 0x3fe0000000000000ULL);
+            x_comisd(c, 2, 3);
+            size_t up = x_new_label(c);
+            x_jcc(c, XCC_AE, up);
+            x_fconst(c, 3, 0xbfe0000000000000ULL);
+            x_comisd(c, 2, 3);
+            x_jcc(c, XCC_P, keep);           /* f is NaN: keep t */
+            x_jcc(c, XCC_BE, adjust);
+            x_jmp(c, keep);
+            x_set_label(c, up);
+            x_fconst(c, 3, 0x3ff0000000000000ULL);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fop(c, 0x58, 0, 3);
+            x_jmp(c, done);
+            x_set_label(c, adjust);
+            x_fconst(c, 3, 0x3ff0000000000000ULL);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fop(c, 0x5C, 0, 3);
+            x_jmp(c, done);
+        }
+        x_set_label(c, keep);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_jmp(c, done_bits);
+        x_set_label(c, done);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_set_label(c, done_bits);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* sqrt(rcx) */
+    x_set_label(c, math[MATH_SQRT]);
+    {
+        size_t nan = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_B, nan);
+        x_fop(c, 0x51, 0, 0);                /* sqrtsd */
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* sin_poly(xmm0 = r) -> xmm0, cos_poly likewise. Internal. */
+    x_set_label(c, math[MATH_SIN_POLY]);
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_movq_xmm_r(c, 3, X_RAX);               /* r */
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_movq_xmm_r(c, 2, X_RAX);
+    x_fop(c, 0x59, 2, 2);                    /* z = r*r in xmm2 */
+    /* z must be r*r: xmm2 held r, squaring it is exact. */
+    x_math_poly(c, sin_coeffs, 9, 2);
+    x_fop(c, 0x59, 3, 0);
+    x_movq_r_xmm(c, X_RAX, 3);
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_ret(c);
+    x_set_label(c, math[MATH_COS_POLY]);
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_movq_xmm_r(c, 2, X_RAX);
+    x_fop(c, 0x59, 2, 2);
+    x_math_poly(c, cos_coeffs, 10, 2);
+    x_ret(c);
+
+    /* sin_cos(rcx bits, rdx want_cos) */
+    x_set_label(c, math[MATH_SIN_COS]);
+    {
+        x_math_frame(c, 96);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        x_store_mem(c, X_RDX, X_RSP, 8);
+        size_t nan = x_new_label(c);
+        size_t zero = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_inf_check(c, X_RCX, nan);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, zero);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0x3fe45f306dc9c883ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RCX, 0);
+        x_call(c, math[MATH_ROUND]);
+        x_store_mem(c, X_RAX, X_RSP, 16);    /* k */
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x3fd0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RCX, 0);
+        x_call(c, math[MATH_TRUNC]);
+        x_store_mem(c, X_RAX, X_RSP, 24);    /* quarter */
+        x_load_mem(c, X_RCX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RCX);           /* k */
+        x_load_mem(c, X_RCX, X_RSP, 24);
+        x_movq_xmm_r(c, 1, X_RCX);
+        x_fconst(c, 2, 0x4010000000000000ULL);
+        x_fop(c, 0x59, 1, 2);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 3, X_RAX);
+        x_fop(c, 0x5C, 3, 1);                /* rem in xmm3 */
+        x_cvttsd2si(c, X_RAX, 3);
+        x_alu_ri(c, 7, X_RAX, 0);
+        size_t quad_ok = x_new_label(c);
+        x_jcc(c, XCC_GE, quad_ok);
+        x_alu_ri(c, 0, X_RAX, 4);
+        x_set_label(c, quad_ok);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_movq_xmm_r(c, 0, X_RCX);           /* x */
+        x_load_mem(c, X_RCX, X_RSP, 16);
+        x_movq_xmm_r(c, 1, X_RCX);           /* k */
+        x_fconst(c, 2, 0x3ff921fb54400000ULL);
+        x_fop(c, 0x59, 2, 1);
+        x_fop(c, 0x5C, 0, 2);
+        x_fconst(c, 2, 0x3dd0b4611a626331ULL);
+        x_fop(c, 0x59, 2, 1);
+        x_fop(c, 0x5C, 0, 2);
+        x_fconst(c, 2, 0x3a71701b839a2520ULL);
+        x_fop(c, 0x59, 2, 1);
+        x_fop(c, 0x5C, 0, 2);                /* r */
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_call(c, math[MATH_SIN_POLY]);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 48);    /* s */
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_call(c, math[MATH_COS_POLY]);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 56);    /* c */
+        x_load_mem(c, X_R8, X_RSP, 32);      /* quadrant */
+        x_load_mem(c, X_R9, X_RSP, 8);       /* want_cos */
+        x_mov_rr(c, X_R10, X_R8);
+        x_alu_ri(c, 4, X_R10, 1);            /* q odd */
+        x_mov_rr(c, X_R11, X_R10);
+        x_alu_rr(c, 0x31, X_R11, X_R9);      /* use_c */
+        x_mov_ri(c, X_RAX, 0);
+        x_alu_ri(c, 7, X_R8, 2);
+        size_t quad_ge = x_new_label(c);
+        x_jcc(c, XCC_L, quad_ge);
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, quad_ge);
+        x_mov_rr(c, X_RCX, X_R9);
+        x_alu_rr(c, 0x21, X_RCX, X_R10);
+        x_alu_rr(c, 0x31, X_RAX, X_RCX);     /* negate */
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        size_t quad_s = x_new_label(c);
+        size_t quad_sign = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R11, X_R11);
+        x_jcc(c, XCC_E, quad_s);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_jmp(c, quad_sign);
+        x_set_label(c, quad_s);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+        x_set_label(c, quad_sign);
+        x_load_mem(c, X_RCX, X_RSP, 64);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t quad_done = x_new_label(c);
+        x_jcc(c, XCC_E, quad_done);
+        x_mov_ri(c, X_RCX, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x31, X_RAX, X_RCX);
+        x_set_label(c, quad_done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, zero);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        size_t zero_sin = x_new_label(c);
+        x_jcc(c, XCC_E, zero_sin);
+        x_mov_ri(c, X_RAX, 0x3ff0000000000000ULL);
+        size_t zero_done = x_new_label(c);
+        x_jmp(c, zero_done);
+        x_set_label(c, zero_sin);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_set_label(c, zero_done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* exp_poly(xmm0 = r) -> xmm0, internal. */
+    x_set_label(c, math[MATH_EXP_POLY]);
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_movq_xmm_r(c, 2, X_RAX);
+    x_math_poly(c, exp_coeffs, 14, 2);
+    x_ret(c);
+
+    /* exp(rcx) */
+    x_set_label(c, math[MATH_EXP]);
+    {
+        x_math_frame(c, 64);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        size_t nan = x_new_label(c);
+        size_t inf = x_new_label(c);
+        size_t over = x_new_label(c);
+        size_t under = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_inf_check(c, X_RCX, inf);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0x40862e42fefa39efULL);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_A, over);
+        x_fconst(c, 1, 0xc0874910d52d3051ULL);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_B, under);
+        x_fconst(c, 1, 0x3ff71547652b82feULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RCX, 0);
+        x_call(c, math[MATH_ROUND]);
+        x_store_mem(c, X_RAX, X_RSP, 8);     /* k */
+        x_movq_xmm_r(c, 1, X_RAX);           /* k */
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_movq_xmm_r(c, 0, X_RCX);           /* x */
+        x_fconst(c, 2, 0x3fe62e42fef00000ULL);
+        x_fop(c, 0x59, 2, 1);
+        x_fop(c, 0x5C, 0, 2);
+        x_fconst(c, 2, 0x3dd473de6af278edULL);
+        x_fop(c, 0x59, 2, 1);
+        x_fop(c, 0x5C, 0, 2);                /* r */
+        x_call(c, math[MATH_EXP_POLY]);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);    /* y */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        x_movq_xmm_r(c, 1, X_RCX);
+        x_cvttsd2si(c, X_R8, 1);             /* ki */
+        x_alu_ri(c, 7, X_R8, 1023);
+        size_t no_big = x_new_label(c);
+        x_jcc(c, XCC_LE, no_big);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x5ff0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_alu_ri(c, 5, X_R8, 512);
+        x_set_label(c, no_big);
+        x_alu_ri(c, 7, X_R8, -1022);
+        size_t no_small = x_new_label(c);
+        x_jcc(c, XCC_GE, no_small);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x1ff0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_alu_ri(c, 0, X_R8, 512);
+        x_set_label(c, no_small);
+        x_alu_ri(c, 0, X_R8, 1023);
+        x_shl_imm(c, X_R8, 52);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_movq_xmm_r(c, 1, X_R8);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, inf);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_shr_imm(c, X_RAX, 63);
+        size_t inf_pos = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, inf_pos);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, inf_pos);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_jmp(c, done);
+        x_set_label(c, over);
+        x_mov_ri(c, X_RAX, 0x7ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, under);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* log(rcx) */
+    x_set_label(c, math[MATH_LOG]);
+    {
+        x_math_frame(c, 64);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        size_t nan = x_new_label(c);
+        size_t zero = x_new_label(c);
+        size_t inf = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_B, nan);
+        x_jcc(c, XCC_E, zero);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_math_inf_check(c, X_RCX, inf);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 8);     /* e */
+        x_store_mem(c, X_RCX, X_RSP, 16);    /* m */
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_mov_ri(c, X_R10, 0x7ff0000000000000ULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        size_t normal = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, normal);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0x43f0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_mov_ri(c, X_RAX, (uint64_t)-64);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_set_label(c, normal);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_mov_rr(c, X_R8, X_RAX);
+        x_shr_imm(c, X_R8, 52);
+        x_alu_ri(c, 4, X_R8, 2047);
+        x_alu_ri(c, 5, X_R8, 1023);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_rr(c, 0x01, X_R9, X_R8);
+        x_store_mem(c, X_R9, X_RSP, 8);
+        x_mov_ri(c, X_R10, 0x800fffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_mov_ri(c, X_R10, 0x3ff0000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x3ff6a09e667f3bcdULL);
+        x_comisd(c, 0, 1);
+        size_t centered = x_new_label(c);
+        x_jcc(c, XCC_BE, centered);
+        x_fconst(c, 1, 0x3fe0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 8);
+        x_set_label(c, centered);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);           /* m */
+        x_fconst(c, 1, 0x3ff0000000000000ULL);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_fop(c, 0x5C, 2, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 3, X_RAX);
+        x_fop(c, 0x58, 3, 1);
+        x_fop(c, 0x5E, 2, 3);                /* z */
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 3, X_RAX);
+        x_fop(c, 0x59, 3, 3);                /* z2 */
+        x_math_poly(c, log_coeffs, 10, 3);   /* p */
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_fconst(c, 3, 0x4000000000000000ULL);
+        x_fop(c, 0x59, 3, 2);
+        x_fop(c, 0x59, 3, 0);                /* (2z)*p */
+        x_load_mem(c, X_R8, X_RSP, 8);
+        x_cvtsi2sd(c, 4, X_R8);              /* ed */
+        x_fconst(c, 5, 0x3dd473de6af278edULL);
+        x_fop(c, 0x59, 5, 4);
+        x_fop(c, 0x58, 3, 5);
+        x_fconst(c, 5, 0x3fe62e42fef00000ULL);
+        x_fop(c, 0x59, 4, 5);
+        x_movq_r_xmm(c, X_RAX, 4);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fop(c, 0x58, 0, 3);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, zero);
+        x_mov_ri(c, X_RAX, 0xfff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, inf);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_set_label(c, done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* atan_abs(rcx bits, z >= 0) */
+    x_set_label(c, math[MATH_ATAN_ABS]);
+    {
+        x_math_frame(c, 64);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        size_t inf = x_new_label(c);
+        x_math_inf_check(c, X_RCX, inf);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 0, X_RCX);
+        x_fconst(c, 1, 0x3ff0000000000000ULL);
+        x_comisd(c, 0, 1);
+        size_t half = x_new_label(c);
+        x_jcc(c, XCC_BE, half);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_fconst(c, 2, 0x3ff0000000000000ULL);
+        x_fop(c, 0x5E, 2, 0);
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, half);
+        for (int i = 0; i < 3; i++) {
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 16);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x59, 1, 1);
+            x_fconst(c, 2, 0x3ff0000000000000ULL);
+            x_movq_r_xmm(c, X_RAX, 2);
+            x_movq_xmm_r(c, 3, X_RAX);
+            x_fop(c, 0x58, 3, 1);
+            x_fop(c, 0x51, 3, 3);
+            x_fop(c, 0x58, 2, 3);            /* 1 + sqrt */
+            x_load_mem(c, X_RAX, X_RSP, 16);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fop(c, 0x5E, 0, 2);
+        }
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 3, X_RAX);
+        x_fop(c, 0x59, 3, 3);
+        x_math_poly(c, atan_coeffs, 7, 3);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x59, 1, 0);
+        x_fconst(c, 2, 0x4020000000000000ULL);
+        x_fop(c, 0x59, 1, 2);                /* a */
+        x_load_mem(c, X_R8, X_RSP, 8);
+        size_t done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, done);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        x_fconst(c, 0, 0x3ff921fb54400000ULL);
+        x_fconst(c, 2, 0x3dd0b4611a626331ULL);
+        x_fop(c, 0x58, 0, 2);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5C, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, done);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, inf);
+        x_fconst(c, 0, 0x3ff921fb54400000ULL);
+        x_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        x_fop(c, 0x58, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_math_unframe(c);
+        x_ret(c);
+    }
+
+    /* atan2(rcx y bits, rdx x bits) */
+    x_set_label(c, math[MATH_ATAN2]);
+    {
+        x_math_frame(c, 96);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        x_store_mem(c, X_RDX, X_RSP, 8);
+        size_t nan = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_nan_check(c, X_RDX, nan);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_shr_imm(c, X_RAX, 63);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_mov_rr(c, X_RAX, X_RDX);
+        x_shr_imm(c, X_RAX, 63);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        /* y == 0 */
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        size_t y_nonzero = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, y_nonzero);
+        x_load_mem(c, X_R8, X_RSP, 24);
+        size_t y_zero_xneg = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_NE, y_zero_xneg);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_jmp(c, done);
+        x_set_label(c, y_zero_xneg);
+        x_mov_ri(c, X_RAX, 0x400921fb54442d18ULL);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t y_zero_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, y_zero_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, y_zero_done);
+        x_jmp(c, done);
+        x_set_label(c, y_nonzero);
+        /* x == 0 */
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        size_t x_nonzero = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, x_nonzero);
+        x_fconst(c, 0, 0x3ff921fb54400000ULL);
+        x_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        x_fop(c, 0x58, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t x_zero_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, x_zero_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, x_zero_done);
+        x_jmp(c, done);
+        x_set_label(c, x_nonzero);
+        /* inf y */
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        size_t y_finite = x_new_label(c);
+        size_t y_inf = x_new_label(c);
+        x_math_inf_check(c, X_RCX, y_inf);
+        x_jmp(c, y_finite);
+        x_set_label(c, y_inf);
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        size_t y_inf_x_finite = x_new_label(c);
+        size_t y_inf_both = x_new_label(c);
+        x_math_inf_check(c, X_RCX, y_inf_both);
+        x_jmp(c, y_inf_x_finite);
+        x_set_label(c, y_inf_both);
+        x_fconst(c, 0, 0x400921fb54442d18ULL);
+        x_fconst(c, 1, 0x3fd0000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_load_mem(c, X_R8, X_RSP, 24);
+        size_t both_sign = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, both_sign);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_fconst(c, 0, 0x400921fb54442d18ULL);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5C, 0, 1);
+        x_set_label(c, both_sign);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t both_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, both_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, both_done);
+        x_jmp(c, done);
+        x_set_label(c, y_inf_x_finite);
+        x_fconst(c, 0, 0x3ff921fb54400000ULL);
+        x_fconst(c, 1, 0x3dd0b4611a626331ULL);
+        x_fop(c, 0x58, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t y_inf_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, y_inf_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, y_inf_done);
+        x_jmp(c, done);
+        x_set_label(c, y_finite);
+        /* inf x */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        size_t x_finite = x_new_label(c);
+        size_t x_inf = x_new_label(c);
+        x_math_inf_check(c, X_RCX, x_inf);
+        x_jmp(c, x_finite);
+        x_set_label(c, x_inf);
+        x_load_mem(c, X_R8, X_RSP, 24);
+        size_t x_inf_neg = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_NE, x_inf_neg);
+        x_mov_ri(c, X_RAX, 0);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t x_inf_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, x_inf_done);
+        x_mov_ri(c, X_RAX, 0x8000000000000000ULL);
+        x_set_label(c, x_inf_done);
+        x_jmp(c, done);
+        x_set_label(c, x_inf_neg);
+        x_mov_ri(c, X_RAX, 0x400921fb54442d18ULL);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t x_inf_neg_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, x_inf_neg_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, x_inf_neg_done);
+        x_jmp(c, done);
+        x_set_label(c, x_finite);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5E, 0, 1);                /* ratio */
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, math[MATH_ABS_FLOAT]);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, math[MATH_ATAN_ABS]);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fconst(c, 2, 0);
+        x_comisd(c, 1, 2);
+        size_t ratio_ok = x_new_label(c);
+        x_jcc(c, XCC_AE, ratio_ok);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x31, X_RAX, X_R10);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_set_label(c, ratio_ok);
+        x_load_mem(c, X_R8, X_RSP, 24);
+        size_t x_pos_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, x_pos_done);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x400921fb54442d18ULL);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t add_pi = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, add_pi);
+        x_fop(c, 0x5C, 0, 1);
+        size_t pi_done = x_new_label(c);
+        x_jmp(c, pi_done);
+        x_set_label(c, add_pi);
+        x_fop(c, 0x58, 0, 1);
+        x_set_label(c, pi_done);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, x_pos_done);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_set_label(c, done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+
+    /* pow(rcx base bits, rdx exponent bits) */
+    x_set_label(c, math[MATH_POW]);
+    {
+        x_math_frame(c, 96);
+        x_store_mem(c, X_RCX, X_RSP, 0);
+        x_store_mem(c, X_RDX, X_RSP, 8);
+        size_t done = x_new_label(c);
+        size_t nan = x_new_label(c);
+        x_mov_rr(c, X_RAX, X_RDX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        size_t y_nonzero = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, y_nonzero);
+        x_mov_ri(c, X_RAX, 0x3ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, y_nonzero);
+        x_mov_ri(c, X_R10, 0x3ff0000000000000ULL);
+        x_alu_rr(c, 0x39, X_RCX, X_R10);
+        size_t x_not_one = x_new_label(c);
+        x_jcc(c, XCC_NE, x_not_one);
+        x_mov_ri(c, X_RAX, 0x3ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, x_not_one);
+        x_math_nan_check(c, X_RCX, nan);
+        x_math_nan_check(c, X_RDX, nan);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_shr_imm(c, X_RAX, 63);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 24);    /* odd */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        size_t odd_done = x_new_label(c);
+        x_math_inf_check(c, X_RCX, odd_done);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_mov_ri(c, X_R10, 0x4330000000000000ULL);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        x_jcc(c, XCC_AE, odd_done);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_cvttsd2si(c, X_R8, 0);
+        x_cvtsi2sd(c, 1, X_R8);
+        x_comisd(c, 1, 0);
+        x_jcc(c, XCC_NE, odd_done);
+        x_mov_rr(c, X_RAX, X_R8);
+        x_alu_ri(c, 4, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        x_set_label(c, odd_done);
+        /* x == 0 */
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        size_t x_nonzero = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, x_nonzero);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        size_t zero_neg_exp = x_new_label(c);
+        x_jcc(c, XCC_B, zero_neg_exp);
+        x_mov_ri(c, X_RAX, 0);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_rr(c, 0x21, X_R8, X_R9);
+        size_t zero_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, zero_done);
+        x_mov_ri(c, X_RAX, 0x8000000000000000ULL);
+        x_set_label(c, zero_done);
+        x_jmp(c, done);
+        x_set_label(c, zero_neg_exp);
+        x_mov_ri(c, X_RAX, 0x7ff0000000000000ULL);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_rr(c, 0x21, X_R8, X_R9);
+        size_t zero_inf_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, zero_inf_done);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R10);
+        x_set_label(c, zero_inf_done);
+        x_jmp(c, done);
+        x_set_label(c, x_nonzero);
+        /* inf y */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        size_t y_finite = x_new_label(c);
+        size_t y_inf = x_new_label(c);
+        x_math_inf_check(c, X_RCX, y_inf);
+        x_jmp(c, y_finite);
+        x_set_label(c, y_inf);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_mov_ri(c, X_R10, 0x3ff0000000000000ULL);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        size_t ax_not_one = x_new_label(c);
+        x_jcc(c, XCC_NE, ax_not_one);
+        x_mov_ri(c, X_RAX, 0x3ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, ax_not_one);
+        x_mov_ri(c, X_R8, 0);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        size_t ax_le = x_new_label(c);
+        x_jcc(c, XCC_BE, ax_le);
+        x_mov_ri(c, X_R8, 1);
+        x_set_label(c, ax_le);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_shr_imm(c, X_RAX, 63);
+        x_alu_rr(c, 0x31, X_R8, X_RAX);      /* want inf */
+        size_t y_inf_zero = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, y_inf_zero);
+        x_mov_ri(c, X_RAX, 0x7ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, y_inf_zero);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, y_finite);
+        /* integer exponent up to 10000 */
+        x_load_mem(c, X_RCX, X_RSP, 8);
+        x_call(c, math[MATH_TRUNC]);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t not_integer = x_new_label(c);
+        x_jcc(c, XCC_NE, not_integer);
+        x_mov_rr(c, X_RAX, X_RDX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_RAX, X_R10);
+        x_mov_ri(c, X_R10, 0x40c3880000000000ULL);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        x_jcc(c, XCC_A, not_integer);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_cvttsd2si(c, X_R8, 0);
+        x_store_mem(c, X_R8, X_RSP, 32);     /* n */
+        x_mov_ri(c, X_RAX, 0x3ff0000000000000ULL);
+        x_store_mem(c, X_RAX, X_RSP, 40);    /* result */
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_store_mem(c, X_RAX, X_RSP, 48);    /* base */
+        size_t pow_loop = x_new_label(c);
+        size_t pow_loop_done = x_new_label(c);
+        x_set_label(c, pow_loop);
+        x_load_mem(c, X_R8, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, pow_loop_done);
+        x_mov_rr(c, X_RAX, X_R8);
+        x_alu_ri(c, 4, X_RAX, 1);
+        size_t pow_shift = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, pow_shift);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_set_label(c, pow_shift);
+        x_load_mem(c, X_R8, X_RSP, 32);
+        x_shr_imm(c, X_R8, 1);
+        x_store_mem(c, X_R8, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, pow_loop);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fop(c, 0x59, 0, 0);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 48);
+        x_jmp(c, pow_loop);
+        x_set_label(c, pow_loop_done);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_shr_imm(c, X_RAX, 63);
+        size_t pow_sign_done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, pow_sign_done);
+        x_fconst(c, 0, 0x3ff0000000000000ULL);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5E, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_set_label(c, pow_sign_done);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_math_nan_check(c, X_RAX, nan);
+        x_jmp(c, done);
+        x_set_label(c, not_integer);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        size_t x_finite = x_new_label(c);
+        size_t x_inf = x_new_label(c);
+        x_math_inf_check(c, X_RCX, x_inf);
+        x_jmp(c, x_finite);
+        x_set_label(c, x_inf);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        size_t x_inf_zero = x_new_label(c);
+        x_jcc(c, XCC_B, x_inf_zero);
+        x_mov_ri(c, X_RAX, 0x7ff0000000000000ULL);
+        x_jmp(c, done);
+        x_set_label(c, x_inf_zero);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, done);
+        x_set_label(c, x_finite);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        size_t x_positive = x_new_label(c);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, x_positive);
+        x_jmp(c, nan);
+        x_set_label(c, x_positive);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_call(c, math[MATH_LOG]);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fop(c, 0x59, 0, 1);
+        x_movq_r_xmm(c, X_RCX, 0);
+        x_call(c, math[MATH_EXP]);
+        x_set_label(c, done);
+        x_math_unframe(c);
+        x_ret(c);
+        x_set_label(c, nan);
+        x_math_unframe(c);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_ret(c);
+    }
+}
+
+
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
                         bool uses_files, const size_t *win,
                         bool uses_window, const size_t *aud,
-                        bool uses_audio) {
+                        bool uses_audio, bool uses_string_power,
+                        bool uses_sets) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -20511,8 +25661,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_load_mem(c, X_R9, X_RCX, 24);       /* kind */
     x_alu_ri(c, 7, X_R9, T_MAP);
     size_t clone_not_map = x_new_label(c);
+    size_t clone_table_size = x_new_label(c);
+    x_jcc(c, XCC_E, clone_table_size);
+    x_alu_ri(c, 7, X_R9, T_SET);
     x_jcc(c, XCC_NE, clone_not_map);
-    x_load_mem(c, X_R8, X_RCX, 8);        /* map capacity */
+    x_set_label(c, clone_table_size);
+    x_load_mem(c, X_R8, X_RCX, 8);        /* table capacity */
     x_shl_imm(c, X_R8, 4);
     x_alu_ri(c, 0, X_R8, 32);
     size_t clone_have_size = x_new_label(c);
@@ -20566,6 +25720,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_call(c, heap[HEAP_MEMCPY]);
     x_load_mem(c, X_RAX, X_RSP, 16);
     x_load_mem(c, X_R9, X_RAX, 24);       /* kind */
+    x_alu_ri(c, 7, X_R9, T_SET);
+    size_t clone_set = x_new_label(c);
+    x_jcc(c, XCC_E, clone_set);
     x_alu_ri(c, 7, X_R9, T_MAP);
     size_t clone_map = x_new_label(c);
     x_jcc(c, XCC_E, clone_map);
@@ -20578,6 +25735,33 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_load_mem(c, X_RDX, X_RAX, 0);
     x_store_mem(c, X_RDX, X_RAX, 8);      /* cap = len */
     x_jmp(c, clone_done);
+    x_set_label(c, clone_set);
+    x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
+    x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);     /* index */
+    size_t clone_set_loop = x_new_label(c);
+    x_set_label(c, clone_set_loop);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_load_mem(c, X_R8, X_RAX, 8);        /* capacity */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, clone_done);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);       /* entry */
+    x_load_mem(c, X_R10, X_R9, 8);        /* state */
+    x_alu_ri(c, 7, X_R10, 1);
+    size_t clone_set_next = x_new_label(c);
+    x_jcc(c, XCC_E, clone_set_next);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_R9, 8);       /* tombstone to empty */
+    x_set_label(c, clone_set_next);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_jmp(c, clone_set_loop);
     x_set_label(c, clone_map);
     x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
     x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
@@ -20649,6 +25833,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R11, T_FARRAY);
     x_jcc(c, XCC_E, clone_field_owned);
     x_alu_ri(c, 7, X_R11, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_SET);
     x_jcc(c, XCC_E, clone_field_owned);
     x_alu_ri(c, 7, X_R11, RECORD_TYPE_BASE);
     x_jcc(c, XCC_B, clone_field_next);
@@ -21013,6 +26199,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R10, T_FARRAY);
     x_jcc(c, XCC_E, drop_field_owned);
     x_alu_ri(c, 7, X_R10, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_SET);
     x_jcc(c, XCC_E, drop_field_owned);
     if (uses_window) {
         x_alu_ri(c, 7, X_R10, T_WINDOW);
@@ -21398,6 +26586,1554 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
+    if (uses_string_power) {
+    /* String power helpers (iteration 25), mirroring ARM64.
+       Borrowed owners are never freed; every owned result is
+       one counted allocation. Indexes are codepoints; case
+       and trim are ASCII only. */
+    size_t str_cp_offset = x_new_label(c);
+    size_t str_find_from = x_new_label(c);
+    size_t str_memcmp = x_new_label(c);
+
+    /* cp_offset(rcx string, rdx codepoint) -> byte offset */
+    x_set_label(c, str_cp_offset);
+    x_lea_mem(c, X_R8, X_RCX, 32);
+    x_mov_ri(c, X_R9, 0);                    /* pos */
+    x_mov_ri(c, X_R10, 0);                   /* seen */
+    {
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t w1 = x_new_label(c);
+        size_t w2 = x_new_label(c);
+        size_t w3 = x_new_label(c);
+        size_t have = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_R10, X_RDX);
+        x_jcc(c, XCC_AE, done);
+        x_load_byte(c, X_R11, X_R8, X_R9);
+        x_alu_ri(c, 7, X_R11, 0x80);
+        x_jcc(c, XCC_B, w1);
+        x_alu_ri(c, 7, X_R11, 0xE0);
+        x_jcc(c, XCC_B, w2);
+        x_alu_ri(c, 7, X_R11, 0xF0);
+        x_jcc(c, XCC_B, w3);
+        x_mov_ri(c, X_R11, 4);
+        x_jmp(c, have);
+        x_set_label(c, w3);
+        x_mov_ri(c, X_R11, 3);
+        x_jmp(c, have);
+        x_set_label(c, w2);
+        x_mov_ri(c, X_R11, 2);
+        x_jmp(c, have);
+        x_set_label(c, w1);
+        x_mov_ri(c, X_R11, 1);
+        x_set_label(c, have);
+        x_alu_rr(c, 0x01, X_R9, X_R11);
+        x_alu_ri(c, 0, X_R10, 1);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    }
+    x_mov_rr(c, X_RAX, X_R9);
+    x_ret(c);
+
+    /* find_from(rcx string, rdx needle, r8 start) -> index/-1 */
+    x_set_label(c, str_find_from);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);         /* i */
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_store_mem(c, X_R9, X_RSP, 24);         /* string bytes */
+    x_load_mem(c, X_R9, X_RDX, 0);
+    x_store_mem(c, X_R9, X_RSP, 32);         /* needle bytes */
+    {
+        size_t absent = x_new_label(c);
+        size_t empty = x_new_label(c);
+        size_t loop = x_new_label(c);
+        size_t inner = x_new_label(c);
+        size_t next = x_new_label(c);
+        size_t found = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, empty);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 24);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_A, absent);
+        x_alu_rr(c, 0x29, X_R10, X_R9);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_A, absent);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_R10, X_RSP, 32);
+        x_alu_rr(c, 0x29, X_R9, X_R10);
+        x_store_mem(c, X_R9, X_RSP, 40);     /* last start */
+        x_set_label(c, loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 40);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_A, absent);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 48);     /* j */
+        x_set_label(c, inner);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_load_mem(c, X_R10, X_RSP, 32);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, found);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 48);
+        x_alu_rr(c, 0x01, X_R9, X_R10);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_load_byte(c, X_RSI, X_RDX, X_R10);
+        x_alu_rr(c, 0x39, X_R11, X_RSI);
+        x_jcc(c, XCC_NE, next);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 48);
+        x_jmp(c, inner);
+        x_set_label(c, found);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_jmp(c, done);
+        x_set_label(c, next);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, loop);
+        x_set_label(c, empty);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_jmp(c, done);
+        x_set_label(c, absent);
+        x_mov_ri(c, X_RAX, UINT64_MAX);
+        x_set_label(c, done);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* memcmp_bytes(rcx ptr, rdx ptr, r8 length) -> 1/0 */
+    x_set_label(c, str_memcmp);
+    x_mov_ri(c, X_R9, 0);
+    {
+        size_t loop = x_new_label(c);
+        size_t yes = x_new_label(c);
+        size_t no = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_R9, X_R8);
+        x_jcc(c, XCC_AE, yes);
+        x_load_byte(c, X_R10, X_RCX, X_R9);
+        x_load_byte(c, X_R11, X_RDX, X_R9);
+        x_alu_rr(c, 0x39, X_R10, X_R11);
+        x_jcc(c, XCC_NE, no);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_jmp(c, loop);
+        x_set_label(c, yes);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, done);
+        x_set_label(c, no);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, done);
+    }
+    x_ret(c);
+
+    /* slice(rcx string, rdx start cp, r8 end cp) -> new string */
+    x_set_label(c, heap[HEAP_STR_SLICE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RCX, 16);
+    x_store_mem(c, X_R9, X_RSP, 24);
+    for (int which = 0; which < 2; which++) {
+        int off = which ? 16 : 8;
+        size_t low_ok = x_new_label(c);
+        size_t high_ok = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, off);
+        x_alu_ri(c, 7, X_R9, 0);
+        x_jcc(c, XCC_GE, low_ok);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, off);
+        x_set_label(c, low_ok);
+        x_load_mem(c, X_R9, X_RSP, off);
+        x_load_mem(c, X_R10, X_RSP, 24);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_LE, high_ok);
+        x_store_mem(c, X_R10, X_RSP, off);
+        x_set_label(c, high_ok);
+    }
+    {
+        size_t order_ok = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_load_mem(c, X_R10, X_RSP, 16);
+        x_alu_rr(c, 0x39, X_R10, X_R9);
+        x_jcc(c, XCC_GE, order_ok);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_set_label(c, order_ok);
+    }
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, str_cp_offset);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_call(c, str_cp_offset);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_load_mem(c, X_R9, X_RSP, 32);
+    x_alu_rr(c, 0x01, X_RCX, X_R9);
+    x_load_mem(c, X_RDX, X_RSP, 40);
+    x_alu_rr(c, 0x29, X_RDX, X_R9);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RSP, 8);
+    x_alu_rr(c, 0x29, X_R8, X_R9);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* find(rcx string, rdx needle) -> codepoint index or -1 */
+    x_set_label(c, heap[HEAP_STR_FIND]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_call(c, str_find_from);
+    x_store_mem(c, X_RAX, X_RSP, 8);
+    {
+        size_t done = x_new_label(c);
+        size_t loop = x_new_label(c);
+        size_t counted = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_L, done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 16);     /* i */
+        x_store_mem(c, X_R9, X_RSP, 24);     /* cp */
+        x_set_label(c, loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, counted);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 4, X_R11, 0xC0);
+        x_alu_ri(c, 7, X_R11, 0x80);
+        x_jcc(c, XCC_E, next);
+        x_load_mem(c, X_R10, X_RSP, 24);
+        x_alu_ri(c, 0, X_R10, 1);
+        x_store_mem(c, X_R10, X_RSP, 24);
+        x_set_label(c, next);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, loop);
+        x_set_label(c, counted);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_set_label(c, done);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_ri(c, 7, X_R9, 0);
+        size_t keep = x_new_label(c);
+        x_jcc(c, XCC_GE, keep);
+        x_mov_ri(c, X_RAX, UINT64_MAX);
+        x_set_label(c, keep);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* affix(rcx string, rdx needle, r8 ends) -> bool */
+    x_set_label(c, heap[HEAP_STR_AFFIX]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_load_mem(c, X_R10, X_RDX, 0);
+    {
+        size_t no = x_new_label(c);
+        size_t offset_ready = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_alu_rr(c, 0x39, X_R10, X_R9);
+        x_jcc(c, XCC_A, no);
+        x_mov_ri(c, X_R11, 0);
+        x_alu_rr(c, 0x85, X_R8, X_R8);
+        x_jcc(c, XCC_E, offset_ready);
+        x_mov_rr(c, X_R11, X_R9);
+        x_alu_rr(c, 0x29, X_R11, X_R10);
+        x_set_label(c, offset_ready);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_alu_rr(c, 0x01, X_RCX, X_R11);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_load_mem(c, X_R8, X_RSP, 8);
+        x_load_mem(c, X_R8, X_R8, 0);
+        x_call(c, str_memcmp);
+        x_jmp(c, done);
+        x_set_label(c, no);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, done);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* trim(rcx string) -> new string, ASCII whitespace only */
+    x_set_label(c, heap[HEAP_STR_TRIM]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_store_mem(c, X_R9, X_RSP, 8);
+    x_mov_ri(c, X_R9, 0);
+    x_store_mem(c, X_R9, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RSP, 8);
+    x_store_mem(c, X_R9, X_RSP, 24);
+    {
+        size_t start_loop = x_new_label(c);
+        size_t start_done = x_new_label(c);
+        size_t is_ws = x_new_label(c);
+        x_set_label(c, start_loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, start_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 32);
+        x_jcc(c, XCC_E, is_ws);
+        x_alu_ri(c, 7, X_R11, 9);
+        x_jcc(c, XCC_B, start_done);
+        x_alu_ri(c, 7, X_R11, 13);
+        x_jcc(c, XCC_A, start_done);
+        x_set_label(c, is_ws);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, start_loop);
+        x_set_label(c, start_done);
+        size_t end_loop = x_new_label(c);
+        size_t end_done = x_new_label(c);
+        size_t end_ws = x_new_label(c);
+        x_set_label(c, end_loop);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_R10, X_RSP, 16);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_BE, end_done);
+        x_mov_rr(c, X_R11, X_R9);
+        x_alu_ri(c, 5, X_R11, 1);
+        x_store_mem(c, X_R11, X_RSP, 32);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_RSI, X_RCX, X_R11);
+        x_alu_ri(c, 7, X_RSI, 32);
+        x_jcc(c, XCC_E, end_ws);
+        x_alu_ri(c, 7, X_RSI, 9);
+        x_jcc(c, XCC_B, end_done);
+        x_alu_ri(c, 7, X_RSI, 13);
+        x_jcc(c, XCC_A, end_done);
+        x_set_label(c, end_ws);
+        x_load_mem(c, X_R11, X_RSP, 32);
+        x_store_mem(c, X_R11, X_RSP, 24);
+        x_jmp(c, end_loop);
+        x_set_label(c, end_done);
+    }
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RCX, 16);
+    x_load_mem(c, X_R9, X_RSP, 16);
+    x_alu_rr(c, 0x29, X_R8, X_R9);
+    x_load_mem(c, X_R10, X_RSP, 8);
+    x_load_mem(c, X_R11, X_RSP, 24);
+    x_alu_rr(c, 0x29, X_R10, X_R11);
+    x_alu_rr(c, 0x29, X_R8, X_R10);
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_alu_rr(c, 0x01, X_RCX, X_R9);
+    x_mov_rr(c, X_RDX, X_R11);
+    x_alu_rr(c, 0x29, X_RDX, X_R9);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* case(rcx string, rdx lower) -> new string, ASCII only */
+    x_set_label(c, heap[HEAP_STR_CASE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_RDX, X_RCX, 0);
+    x_load_mem(c, X_R8, X_RCX, 16);
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    {
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t lower = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_set_label(c, loop);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RAX, 0);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, done);
+        x_lea_mem(c, X_RCX, X_RAX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_load_mem(c, X_RSI, X_RSP, 8);
+        x_alu_rr(c, 0x85, X_RSI, X_RSI);
+        x_jcc(c, XCC_NE, lower);
+        x_alu_ri(c, 7, X_R11, 'a');
+        x_jcc(c, XCC_B, next);
+        x_alu_ri(c, 7, X_R11, 'z');
+        x_jcc(c, XCC_A, next);
+        x_alu_ri(c, 5, X_R11, 32);
+        x_store_byte(c, X_R11, X_RCX, X_R9);
+        x_jmp(c, next);
+        x_set_label(c, lower);
+        x_alu_ri(c, 7, X_R11, 'A');
+        x_jcc(c, XCC_B, next);
+        x_alu_ri(c, 7, X_R11, 'Z');
+        x_jcc(c, XCC_A, next);
+        x_alu_ri(c, 0, X_R11, 32);
+        x_store_byte(c, X_R11, X_RCX, X_R9);
+        x_set_label(c, next);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    }
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* parse_int(rcx string) -> rax value, rdx ok */
+    x_set_label(c, heap[HEAP_PARSE_INT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_store_mem(c, X_R9, X_RSP, 8);
+    x_mov_ri(c, X_R9, 0);
+    x_store_mem(c, X_R9, X_RSP, 16);         /* i */
+    x_store_mem(c, X_R9, X_RSP, 24);         /* negative */
+    x_store_mem(c, X_R9, X_RSP, 32);         /* value */
+    {
+        size_t fail = x_new_label(c);
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t epilogue = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, fail);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_mov_ri(c, X_R9, 0);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        size_t sign_done = x_new_label(c);
+        size_t is_minus = x_new_label(c);
+        x_alu_ri(c, 7, X_R11, '-');
+        x_jcc(c, XCC_E, is_minus);
+        x_alu_ri(c, 7, X_R11, '+');
+        x_jcc(c, XCC_NE, sign_done);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, sign_done);
+        x_set_label(c, is_minus);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_set_label(c, sign_done);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, fail);
+        x_mov_ri(c, X_R9, 0x7fffffffffffffffULL);
+        x_load_mem(c, X_R10, X_RSP, 24);
+        x_alu_rr(c, 0x85, X_R10, X_R10);
+        size_t limit_ready = x_new_label(c);
+        x_jcc(c, XCC_E, limit_ready);
+        x_mov_ri(c, X_R9, 0x8000000000000000ULL);
+        x_set_label(c, limit_ready);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_set_label(c, loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '0');
+        x_jcc(c, XCC_B, fail);
+        x_alu_ri(c, 7, X_R11, '9');
+        x_jcc(c, XCC_A, fail);
+        x_alu_ri(c, 5, X_R11, '0');
+        x_store_mem(c, X_R11, X_RSP, 48);     /* digit */
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_alu_rr(c, 0x29, X_RAX, X_R11);
+        x_mov_ri(c, X_R10, 10);
+        x_udiv(c, X_R10);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_alu_rr(c, 0x39, X_R9, X_RAX);
+        x_jcc(c, XCC_A, fail);
+        x_mov_ri(c, X_R10, 10);
+        x_imul_rr(c, X_R9, X_R10);
+        x_load_mem(c, X_R11, X_RSP, 48);
+        x_alu_rr(c, 0x01, X_R9, X_R11);
+        x_store_mem(c, X_R9, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        size_t ok = x_new_label(c);
+        x_jcc(c, XCC_E, ok);
+        x_mov_ri(c, X_R10, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        x_jcc(c, XCC_E, ok);
+        x_mov_ri(c, X_R10, 0);
+        x_alu_rr(c, 0x29, X_R10, X_RAX);
+        x_mov_rr(c, X_RAX, X_R10);
+        x_set_label(c, ok);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, epilogue);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* repeat(rcx string, rdx count) -> new string, R017 trap */
+    x_set_label(c, heap[HEAP_STR_REPEAT]);
+    x_alu_ri(c, 7, X_RDX, 0);
+    x_jcc(c, XCC_L, trap_stub[TRAP_STRING_SIZE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 112);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_store_mem(c, X_R9, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RCX, 16);
+    x_store_mem(c, X_R9, X_RSP, 24);
+    {
+        size_t size_ok = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, size_ok);
+        x_mov_ri(c, X_RAX, 100000000ULL);
+        x_udiv(c, X_R9);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R10, X_RAX);
+        x_jcc(c, XCC_A, trap_stub[TRAP_STRING_SIZE]);
+        x_set_label(c, size_ok);
+    }
+    x_load_mem(c, X_R9, X_RSP, 16);
+    x_load_mem(c, X_R10, X_RSP, 8);
+    x_imul_rr(c, X_R9, X_R10);
+    x_store_mem(c, X_R9, X_RSP, 32);
+    x_load_mem(c, X_R9, X_RSP, 24);
+    x_imul_rr(c, X_R9, X_R10);
+    x_store_mem(c, X_R9, X_RSP, 40);
+    x_load_mem(c, X_RCX, X_RSP, 32);
+    x_alu_ri(c, 0, X_RCX, 33);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    x_load_mem(c, X_R9, X_RSP, 32);
+    x_store_mem(c, X_R9, X_RAX, 0);
+    x_store_mem(c, X_R9, X_RAX, 8);
+    x_load_mem(c, X_R9, X_RSP, 40);
+    x_store_mem(c, X_R9, X_RAX, 16);
+    x_mov_ri(c, X_R9, T_STRING);
+    x_store_mem(c, X_R9, X_RAX, 24);
+    {
+        size_t fill_done = x_new_label(c);
+        size_t fill_loop = x_new_label(c);
+        size_t chunk_ready = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, fill_done);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        x_call(c, heap[HEAP_MEMCPY]);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_set_label(c, fill_loop);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_load_mem(c, X_R10, X_RSP, 32);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, fill_done);
+        x_mov_rr(c, X_R11, X_R10);
+        x_alu_rr(c, 0x29, X_R11, X_R9);
+        x_alu_rr(c, 0x39, X_R11, X_R9);
+        x_jcc(c, XCC_BE, chunk_ready);
+        x_mov_rr(c, X_R11, X_R9);
+        x_set_label(c, chunk_ready);
+        x_store_mem(c, X_R11, X_RSP, 64);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_alu_rr(c, 0x01, X_RCX, X_R9);
+        x_load_mem(c, X_RDX, X_RSP, 48);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_mov_rr(c, X_R8, X_R11);
+        x_call(c, heap[HEAP_MEMCPY]);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_load_mem(c, X_R11, X_RSP, 64);
+        x_alu_rr(c, 0x01, X_R9, X_R11);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_jmp(c, fill_loop);
+        x_set_label(c, fill_done);
+    }
+    x_load_mem(c, X_RAX, X_RSP, 48);
+    x_load_mem(c, X_R9, X_RSP, 32);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_mov_ri(c, X_R10, 0);
+    x_store_byte(c, X_R10, X_RCX, X_R9);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* parse_float(rcx string) -> rax bits, rdx ok. Same
+       definition as ARM64 and the interpreter. */
+    x_set_label(c, heap[HEAP_PARSE_FLOAT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 176);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_R9, X_RCX, 0);
+    x_store_mem(c, X_R9, X_RSP, 8);
+    {
+        size_t fail = x_new_label(c);
+        size_t epilogue = x_new_label(c);
+        size_t general = x_new_label(c);
+        size_t signed_zero = x_new_label(c);
+        size_t check4 = x_new_label(c);
+        size_t check_nan = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_ri(c, 7, X_R9, 3);
+        x_jcc(c, XCC_NE, check4);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_mov_ri(c, X_R9, 0);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'i');
+        x_jcc(c, XCC_NE, check_nan);
+        x_mov_ri(c, X_R9, 1);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'n');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 2);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'f');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_RAX, 0x7ff0000000000000ULL);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+        x_set_label(c, check_nan);
+        x_alu_ri(c, 7, X_R11, 'n');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 1);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'a');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 2);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'n');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+        x_set_label(c, check4);
+        x_alu_ri(c, 7, X_R9, 4);
+        x_jcc(c, XCC_NE, general);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_mov_ri(c, X_R9, 0);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '-');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 1);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'i');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 2);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'n');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_R9, 3);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'f');
+        x_jcc(c, XCC_NE, general);
+        x_mov_ri(c, X_RAX, 0xfff0000000000000ULL);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+
+        x_set_label(c, general);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_store_mem(c, X_R9, X_RSP, 32);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_store_mem(c, X_R9, X_RSP, 48);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_store_mem(c, X_R9, X_RSP, 64);
+        size_t sign_done = x_new_label(c);
+        size_t is_minus = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, sign_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_mov_ri(c, X_R9, 0);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '-');
+        x_jcc(c, XCC_E, is_minus);
+        x_alu_ri(c, 7, X_R11, '+');
+        x_jcc(c, XCC_NE, sign_done);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, sign_done);
+        x_set_label(c, is_minus);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_set_label(c, sign_done);
+
+        size_t int_loop = x_new_label(c);
+        size_t int_done = x_new_label(c);
+        size_t int_significant = x_new_label(c);
+        size_t int_next = x_new_label(c);
+        size_t int_extra = x_new_label(c);
+        x_set_label(c, int_loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, int_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '0');
+        x_jcc(c, XCC_B, int_done);
+        x_alu_ri(c, 7, X_R11, '9');
+        x_jcc(c, XCC_A, int_done);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 64);
+        x_alu_ri(c, 5, X_R11, '0');
+        x_store_mem(c, X_R11, X_RSP, 104);
+        x_alu_rr(c, 0x85, X_R11, X_R11);
+        x_jcc(c, XCC_NE, int_significant);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, int_next);
+        x_set_label(c, int_significant);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_alu_ri(c, 7, X_R9, 16);
+        x_jcc(c, XCC_AE, int_extra);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x4024000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_load_mem(c, X_RAX, X_RSP, 104);
+        x_cvtsi2sd(c, 1, X_RAX);
+        x_fop(c, 0x58, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 48);
+        x_jmp(c, int_next);
+        x_set_label(c, int_extra);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_set_label(c, int_next);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, int_loop);
+        x_set_label(c, int_done);
+
+        size_t frac_done = x_new_label(c);
+        size_t frac_loop = x_new_label(c);
+        size_t frac_significant = x_new_label(c);
+        size_t frac_next = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, frac_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '.');
+        x_jcc(c, XCC_NE, frac_done);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_set_label(c, frac_loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, frac_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '0');
+        x_jcc(c, XCC_B, frac_done);
+        x_alu_ri(c, 7, X_R11, '9');
+        x_jcc(c, XCC_A, frac_done);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 64);
+        x_alu_ri(c, 5, X_R11, '0');
+        x_store_mem(c, X_R11, X_RSP, 104);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_NE, frac_significant);
+        x_alu_rr(c, 0x85, X_R11, X_R11);
+        x_jcc(c, XCC_NE, frac_significant);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_alu_ri(c, 5, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_jmp(c, frac_next);
+        x_set_label(c, frac_significant);
+        x_mov_ri(c, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_alu_ri(c, 7, X_R9, 16);
+        x_jcc(c, XCC_AE, frac_next);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fconst(c, 1, 0x4024000000000000ULL);
+        x_fop(c, 0x59, 0, 1);
+        x_load_mem(c, X_RAX, X_RSP, 104);
+        x_cvtsi2sd(c, 1, X_RAX);
+        x_fop(c, 0x58, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 48);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 48);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_alu_ri(c, 5, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_set_label(c, frac_next);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, frac_loop);
+        x_set_label(c, frac_done);
+
+        x_load_mem(c, X_R9, X_RSP, 64);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, fail);
+
+        size_t exp_done = x_new_label(c);
+        size_t exp_start = x_new_label(c);
+        size_t exp_minus = x_new_label(c);
+        size_t exp_digits = x_new_label(c);
+        size_t exp_loop = x_new_label(c);
+        size_t exp_loop_done = x_new_label(c);
+        size_t exp_next = x_new_label(c);
+        size_t exp_positive = x_new_label(c);
+        size_t exp_applied = x_new_label(c);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, exp_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, 'e');
+        x_jcc(c, XCC_E, exp_start);
+        x_alu_ri(c, 7, X_R11, 'E');
+        x_jcc(c, XCC_NE, exp_done);
+        x_set_label(c, exp_start);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 72);
+        x_store_mem(c, X_R9, X_RSP, 80);
+        x_store_mem(c, X_R9, X_RSP, 112);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, fail);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '-');
+        x_jcc(c, XCC_E, exp_minus);
+        x_alu_ri(c, 7, X_R11, '+');
+        x_jcc(c, XCC_NE, exp_digits);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, exp_digits);
+        x_set_label(c, exp_minus);
+        x_mov_ri(c, X_R10, 1);
+        x_store_mem(c, X_R10, X_RSP, 80);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_set_label(c, exp_digits);
+        x_set_label(c, exp_loop);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_AE, exp_loop_done);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_byte(c, X_R11, X_RCX, X_R9);
+        x_alu_ri(c, 7, X_R11, '0');
+        x_jcc(c, XCC_B, exp_loop_done);
+        x_alu_ri(c, 7, X_R11, '9');
+        x_jcc(c, XCC_A, exp_loop_done);
+        x_mov_ri(c, X_R10, 1);
+        x_store_mem(c, X_R10, X_RSP, 112);
+        x_alu_ri(c, 5, X_R11, '0');
+        x_load_mem(c, X_R10, X_RSP, 72);
+        x_alu_ri(c, 7, X_R10, 100000);
+        x_jcc(c, XCC_AE, exp_next);
+        x_mov_ri(c, X_RSI, 10);
+        x_imul_rr(c, X_R10, X_RSI);
+        x_alu_rr(c, 0x01, X_R10, X_R11);
+        x_store_mem(c, X_R10, X_RSP, 72);
+        x_set_label(c, exp_next);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 16);
+        x_jmp(c, exp_loop);
+        x_set_label(c, exp_loop_done);
+        x_load_mem(c, X_R9, X_RSP, 112);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, fail);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_load_mem(c, X_R10, X_RSP, 72);
+        x_load_mem(c, X_R11, X_RSP, 80);
+        x_alu_rr(c, 0x85, X_R11, X_R11);
+        x_jcc(c, XCC_E, exp_positive);
+        x_alu_rr(c, 0x29, X_R9, X_R10);
+        x_jmp(c, exp_applied);
+        x_set_label(c, exp_positive);
+        x_alu_rr(c, 0x01, X_R9, X_R10);
+        x_set_label(c, exp_applied);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_set_label(c, exp_done);
+
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_E, signed_zero);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_alu_ri(c, 7, X_R9, 400);
+        x_jcc(c, XCC_G, fail);
+        x_alu_ri(c, 7, X_R9, -400);
+        x_jcc(c, XCC_L, signed_zero);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_store_mem(c, X_R9, X_RSP, 88);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_alu_ri(c, 7, X_R9, 0);
+        size_t magnitude_ready = x_new_label(c);
+        x_jcc(c, XCC_GE, magnitude_ready);
+        x_mov_ri(c, X_R10, 0);
+        x_alu_rr(c, 0x29, X_R10, X_R9);
+        x_mov_rr(c, X_R9, X_R10);
+        x_set_label(c, magnitude_ready);
+        x_store_mem(c, X_R9, X_RSP, 96);
+        {
+            static const uint64_t pow10_steps[9] = {
+                0x4024000000000000ULL, 0x4059000000000000ULL,
+                0x40c3880000000000ULL, 0x4197d78400000000ULL,
+                0x4341c37937e08000ULL, 0x4693b8b5b5056e17ULL,
+                0x4d384f03e93ff9f5ULL, 0x5a827748f9301d32ULL,
+                0x75154fdd7f73bf3cULL
+            };
+            for (int bit = 0; bit < 9; bit++) {
+                size_t skip = x_new_label(c);
+                size_t divide = x_new_label(c);
+                size_t scaled = x_new_label(c);
+                x_load_mem(c, X_R9, X_RSP, 96);
+                x_shr_imm(c, X_R9, bit);
+                x_alu_ri(c, 4, X_R9, 1);
+                x_alu_rr(c, 0x85, X_R9, X_R9);
+                x_jcc(c, XCC_E, skip);
+                x_load_mem(c, X_RAX, X_RSP, 88);
+                x_movq_xmm_r(c, 0, X_RAX);
+                x_fconst(c, 1, pow10_steps[bit]);
+                x_load_mem(c, X_R9, X_RSP, 40);
+                x_alu_ri(c, 7, X_R9, 0);
+                x_jcc(c, XCC_L, divide);
+                x_fop(c, 0x59, 0, 1);
+                x_jmp(c, scaled);
+                x_set_label(c, divide);
+                x_fop(c, 0x5E, 0, 1);
+                x_set_label(c, scaled);
+                x_movq_r_xmm(c, X_RAX, 0);
+                x_store_mem(c, X_RAX, X_RSP, 88);
+                x_set_label(c, skip);
+            }
+        }
+        x_load_mem(c, X_RAX, X_RSP, 88);
+        x_mov_rr(c, X_R9, X_RAX);
+        x_mov_ri(c, X_R10, 0x7fffffffffffffffULL);
+        x_alu_rr(c, 0x21, X_R9, X_R10);
+        x_mov_ri(c, X_R10, 0x7ff0000000000000ULL);
+        x_alu_rr(c, 0x39, X_R9, X_R10);
+        x_jcc(c, XCC_E, fail);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        size_t ok = x_new_label(c);
+        x_jcc(c, XCC_E, ok);
+        x_mov_ri(c, X_R9, 0x8000000000000000ULL);
+        x_alu_rr(c, 0x09, X_RAX, X_R9);
+        x_set_label(c, ok);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+        x_set_label(c, signed_zero);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_shl_imm(c, X_R9, 63);
+        x_mov_rr(c, X_RAX, X_R9);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, epilogue);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, epilogue);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* replace(rcx string, rdx old, r8 new) -> new string */
+    x_set_label(c, heap[HEAP_STR_REPLACE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 176);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    {
+        size_t done = x_new_label(c);
+        size_t nonempty = x_new_label(c);
+        size_t count_loop = x_new_label(c);
+        size_t count_done = x_new_label(c);
+        size_t bytes_ready = x_new_label(c);
+        size_t store_bytes = x_new_label(c);
+        size_t shrink = x_new_label(c);
+        size_t fill_loop = x_new_label(c);
+        size_t fill_final = x_new_label(c);
+        x_load_mem(c, X_R9, X_RDX, 0);
+        x_alu_rr(c, 0x85, X_R9, X_R9);
+        x_jcc(c, XCC_NE, nonempty);
+        x_load_mem(c, X_RDX, X_RCX, 0);
+        x_load_mem(c, X_R8, X_RCX, 16);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_call(c, heap[HEAP_STR_FROM]);
+        x_jmp(c, done);
+        x_set_label(c, nonempty);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_store_mem(c, X_R9, X_RSP, 80);
+        x_set_label(c, count_loop);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_load_mem(c, X_R8, X_RSP, 80);
+        x_call(c, str_find_from);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_L, count_done);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_load_mem(c, X_R9, X_R9, 0);
+        x_alu_rr(c, 0x01, X_RAX, X_R9);
+        x_store_mem(c, X_RAX, X_RSP, 80);
+        x_jmp(c, count_loop);
+        x_set_label(c, count_done);
+        x_load_mem(c, X_R9, X_RSP, 0);
+        x_load_mem(c, X_R9, X_R9, 0);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_load_mem(c, X_R10, X_R10, 0);
+        x_load_mem(c, X_R11, X_RSP, 16);
+        x_load_mem(c, X_R11, X_R11, 0);
+        x_load_mem(c, X_RSI, X_RSP, 24);
+        x_alu_rr(c, 0x85, X_RSI, X_RSI);
+        x_jcc(c, XCC_E, store_bytes);
+        x_alu_rr(c, 0x39, X_R11, X_R10);
+        x_jcc(c, XCC_B, shrink);
+        x_jcc(c, XCC_E, store_bytes);
+        x_mov_ri(c, X_RDI, 100000000ULL);
+        x_alu_rr(c, 0x39, X_R9, X_RDI);
+        x_jcc(c, XCC_A, trap_stub[TRAP_STRING_SIZE]);
+        x_alu_rr(c, 0x29, X_RDI, X_R9);
+        x_mov_rr(c, X_RAX, X_RDI);
+        x_mov_rr(c, X_RDI, X_R11);
+        x_alu_rr(c, 0x29, X_RDI, X_R10);
+        x_store_mem(c, X_RDI, X_RSP, 88);
+        x_udiv(c, X_RDI);
+        x_alu_rr(c, 0x39, X_RSI, X_RAX);
+        x_jcc(c, XCC_A, trap_stub[TRAP_STRING_SIZE]);
+        x_load_mem(c, X_RDI, X_RSP, 88);
+        x_imul_rr(c, X_RSI, X_RDI);
+        x_alu_rr(c, 0x01, X_R9, X_RSI);
+        x_jmp(c, bytes_ready);
+        x_set_label(c, shrink);
+        x_mov_rr(c, X_RDI, X_R10);
+        x_alu_rr(c, 0x29, X_RDI, X_R11);
+        x_imul_rr(c, X_RSI, X_RDI);
+        x_alu_rr(c, 0x29, X_R9, X_RSI);
+        x_jmp(c, bytes_ready);
+        x_set_label(c, store_bytes);
+        x_set_label(c, bytes_ready);
+        x_mov_ri(c, X_RDI, 100000000ULL);
+        x_alu_rr(c, 0x39, X_R9, X_RDI);
+        x_jcc(c, XCC_A, trap_stub[TRAP_STRING_SIZE]);
+        x_store_mem(c, X_R9, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 0);
+        x_load_mem(c, X_R9, X_R9, 16);
+        x_load_mem(c, X_R10, X_RSP, 8);
+        x_load_mem(c, X_R10, X_R10, 16);
+        x_load_mem(c, X_R11, X_RSP, 16);
+        x_load_mem(c, X_R11, X_R11, 16);
+        x_load_mem(c, X_RSI, X_RSP, 24);
+        x_alu_rr(c, 0x29, X_R11, X_R10);
+        x_imul_rr(c, X_RSI, X_R11);
+        x_alu_rr(c, 0x01, X_R9, X_RSI);
+        x_store_mem(c, X_R9, X_RSP, 40);
+        x_load_mem(c, X_RCX, X_RSP, 32);
+        x_alu_ri(c, 0, X_RCX, 33);
+        x_call(c, heap[HEAP_ALLOC]);
+        x_store_mem(c, X_RAX, X_RSP, 48);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_store_mem(c, X_R9, X_RAX, 0);
+        x_store_mem(c, X_R9, X_RAX, 8);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_store_mem(c, X_R9, X_RAX, 16);
+        x_mov_ri(c, X_R9, T_STRING);
+        x_store_mem(c, X_R9, X_RAX, 24);
+        x_mov_ri(c, X_R9, 0);
+        x_store_mem(c, X_R9, X_RSP, 56);
+        x_store_mem(c, X_R9, X_RSP, 64);
+        x_set_label(c, fill_loop);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_load_mem(c, X_R8, X_RSP, 56);
+        x_call(c, str_find_from);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_L, fill_final);
+        x_store_mem(c, X_RAX, X_RSP, 72);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_mov_rr(c, X_R11, X_RAX);
+        x_alu_rr(c, 0x29, X_R11, X_R9);
+        x_store_mem(c, X_R11, X_RSP, 88);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_mem(c, X_R10, X_RSP, 64);
+        x_alu_rr(c, 0x01, X_RCX, X_R10);
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_alu_rr(c, 0x01, X_RDX, X_R9);
+        x_mov_rr(c, X_R8, X_R11);
+        x_call(c, heap[HEAP_MEMCPY]);
+        x_load_mem(c, X_R10, X_RSP, 64);
+        x_load_mem(c, X_R11, X_RSP, 88);
+        x_alu_rr(c, 0x01, X_R10, X_R11);
+        x_store_mem(c, X_R10, X_RSP, 64);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_alu_rr(c, 0x01, X_RCX, X_R10);
+        x_load_mem(c, X_RDX, X_RSP, 16);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        x_load_mem(c, X_R8, X_R8, 0);
+        x_call(c, heap[HEAP_MEMCPY]);
+        x_load_mem(c, X_R10, X_RSP, 64);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_load_mem(c, X_R9, X_R9, 0);
+        x_alu_rr(c, 0x01, X_R10, X_R9);
+        x_store_mem(c, X_R10, X_RSP, 64);
+        x_load_mem(c, X_RAX, X_RSP, 72);
+        x_load_mem(c, X_R9, X_RSP, 8);
+        x_load_mem(c, X_R9, X_R9, 0);
+        x_alu_rr(c, 0x01, X_RAX, X_R9);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_jmp(c, fill_loop);
+        x_set_label(c, fill_final);
+        x_load_mem(c, X_R9, X_RSP, 56);
+        x_load_mem(c, X_R10, X_RSP, 0);
+        x_load_mem(c, X_R10, X_R10, 0);
+        x_mov_rr(c, X_R11, X_R10);
+        x_alu_rr(c, 0x29, X_R11, X_R9);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_mem(c, X_RSI, X_RSP, 64);
+        x_alu_rr(c, 0x01, X_RCX, X_RSI);
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_alu_rr(c, 0x01, X_RDX, X_R9);
+        x_mov_rr(c, X_R8, X_R11);
+        x_call(c, heap[HEAP_MEMCPY]);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+        x_load_mem(c, X_R9, X_RSP, 32);
+        x_lea_mem(c, X_RCX, X_RAX, 32);
+        x_mov_ri(c, X_R10, 0);
+        x_store_byte(c, X_R10, X_RCX, X_R9);
+        x_set_label(c, done);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    }
+    if (uses_sets) {
+    /* Integer set helpers (iteration 25), mirroring ARM64. */
+    x_set_label(c, heap[HEAP_SET_NEW]);
+    x_alu_ri(c, 7, X_RCX, 0);
+    x_jcc(c, XCC_L, trap_stub[TRAP_SET_CAP]);
+    x_mov_ri(c, X_RDX, 100000000ULL);
+    x_alu_rr(c, 0x39, X_RCX, X_RDX);
+    x_jcc(c, XCC_A, trap_stub[TRAP_SET_CAP]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 48);
+    x_shl_imm(c, X_RCX, 1);
+    x_mov_ri(c, X_RDX, 16);
+    {
+        size_t cap_loop = x_new_label(c);
+        size_t cap_done = x_new_label(c);
+        x_set_label(c, cap_loop);
+        x_alu_rr(c, 0x39, X_RDX, X_RCX);
+        x_jcc(c, XCC_AE, cap_done);
+        x_shl_imm(c, X_RDX, 1);
+        x_jmp(c, cap_loop);
+        x_set_label(c, cap_done);
+    }
+    x_store_mem(c, X_RDX, X_RSP, 0);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_shl_imm(c, X_RCX, 4);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_store_mem(c, X_RCX, X_RSP, 8);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 16);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_mov_ri(c, X_RDX, T_SET);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* set_hash(rcx value) -> rax keyed splitmix64 */
+    x_set_label(c, heap[HEAP_SET_HASH]);
+    x_mov_rr(c, X_RAX, X_RCX);
+    x_load_mem(c, X_RDX, X_R14, 32);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0x9e3779b97f4a7c15ULL);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 30);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0xbf58476d1ce4e5b9ULL);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 27);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0x94d049bb133111ebULL);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 31);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_ret(c);
+
+    /* set_slot(rcx set, rdx value) -> rax slot, rdx found */
+    x_set_label(c, heap[HEAP_SET_SLOT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RCX, 8);
+    x_alu_ri(c, 5, X_R8, 1);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_call(c, heap[HEAP_SET_HASH]);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_alu_rr(c, 0x21, X_RAX, X_R8);
+    x_store_mem(c, X_RAX, X_RSP, 24);
+    x_mov_ri(c, X_RAX, UINT64_MAX);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    {
+        size_t loop = x_new_label(c);
+        size_t absent = x_new_label(c);
+        size_t found = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t live = x_new_label(c);
+        size_t next = x_new_label(c);
+        size_t absent_done = x_new_label(c);
+        x_set_label(c, loop);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_RDX, X_RSP, 24);
+        x_mov_rr(c, X_R9, X_RDX);
+        x_shl_imm(c, X_R9, 4);
+        x_lea_mem(c, X_R9, X_R9, 32);
+        x_alu_rr(c, 0x01, X_R9, X_RAX);
+        x_load_mem(c, X_R10, X_R9, 8);
+        x_alu_rr(c, 0x85, X_R10, X_R10);
+        x_jcc(c, XCC_E, absent);
+        x_alu_ri(c, 7, X_R10, 2);
+        x_jcc(c, XCC_NE, live);
+        x_load_mem(c, X_R11, X_RSP, 32);
+        x_alu_ri(c, 7, X_R11, 0);
+        x_jcc(c, XCC_GE, next);
+        x_store_mem(c, X_RDX, X_RSP, 32);
+        x_jmp(c, next);
+        x_set_label(c, live);
+        x_load_mem(c, X_R11, X_R9, 0);
+        x_load_mem(c, X_RSI, X_RSP, 8);
+        x_alu_rr(c, 0x39, X_R11, X_RSI);
+        x_jcc(c, XCC_E, found);
+        x_set_label(c, next);
+        x_load_mem(c, X_RDX, X_RSP, 24);
+        x_alu_ri(c, 0, X_RDX, 1);
+        x_load_mem(c, X_R8, X_RSP, 16);
+        x_alu_rr(c, 0x21, X_RDX, X_R8);
+        x_store_mem(c, X_RDX, X_RSP, 24);
+        x_jmp(c, loop);
+        x_set_label(c, absent);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_L, absent_done);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        x_set_label(c, absent_done);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_mov_ri(c, X_RDX, 0);
+        x_jmp(c, done);
+        x_set_label(c, found);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_mov_ri(c, X_RDX, 1);
+        x_set_label(c, done);
+    }
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* set_grow(rcx set) -> rax new set */
+    x_set_label(c, heap[HEAP_SET_GROW]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RCX, 8);
+    x_shl_imm(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_shl_imm(c, X_RCX, 4);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_store_mem(c, X_RCX, X_RSP, 16);
+    x_call(c, heap[HEAP_ALLOC_SOFT]);
+    x_store_mem(c, X_RAX, X_RSP, 24);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RDX, 0);
+    x_store_mem(c, X_R8, X_RAX, 0);
+    x_store_mem(c, X_R8, X_RAX, 16);
+    x_load_mem(c, X_R8, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RAX, 8);
+    x_mov_ri(c, X_R8, T_SET);
+    x_store_mem(c, X_R8, X_RAX, 24);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    {
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_RDX, X_RSP, 32);
+        x_load_mem(c, X_R8, X_RAX, 8);
+        x_alu_rr(c, 0x39, X_RDX, X_R8);
+        x_jcc(c, XCC_AE, done);
+        x_mov_rr(c, X_R9, X_RDX);
+        x_shl_imm(c, X_R9, 4);
+        x_lea_mem(c, X_R9, X_R9, 32);
+        x_alu_rr(c, 0x01, X_R9, X_RAX);
+        x_load_mem(c, X_R10, X_R9, 8);
+        x_alu_ri(c, 7, X_R10, 1);
+        x_jcc(c, XCC_NE, next);
+        x_load_mem(c, X_R11, X_R9, 0);
+        x_store_mem(c, X_R11, X_RSP, 40);
+        x_load_mem(c, X_RCX, X_RSP, 24);
+        x_mov_rr(c, X_RDX, X_R11);
+        x_call(c, heap[HEAP_SET_SLOT]);
+        x_load_mem(c, X_RDX, X_RSP, 24);
+        x_shl_imm(c, X_RAX, 4);
+        x_lea_mem(c, X_RAX, X_RAX, 32);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_load_mem(c, X_R11, X_RSP, 40);
+        x_store_mem(c, X_R11, X_RAX, 0);
+        x_mov_ri(c, X_R11, 1);
+        x_store_mem(c, X_R11, X_RAX, 8);
+        x_set_label(c, next);
+        x_load_mem(c, X_RDX, X_RSP, 32);
+        x_alu_ri(c, 0, X_RDX, 1);
+        x_store_mem(c, X_RDX, X_RSP, 32);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    }
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* set_add(rcx set, rdx value) -> rax inserted, rdx set */
+    x_set_label(c, heap[HEAP_SET_ADD]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    {
+        size_t no_grow = x_new_label(c);
+        x_load_mem(c, X_R9, X_RCX, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_mov_ri(c, X_R10, 10);
+        x_imul_rr(c, X_R9, X_R10);
+        x_load_mem(c, X_R11, X_RCX, 8);
+        x_mov_ri(c, X_R10, 7);
+        x_imul_rr(c, X_R11, X_R10);
+        x_alu_rr(c, 0x39, X_R9, X_R11);
+        x_jcc(c, XCC_B, no_grow);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_call(c, heap[HEAP_SET_GROW]);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_set_label(c, no_grow);
+    }
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_SET_SLOT]);
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    {
+        size_t done = x_new_label(c);
+        size_t already = x_new_label(c);
+        size_t used_ready = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        x_jcc(c, XCC_NE, already);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_shl_imm(c, X_R9, 4);
+        x_lea_mem(c, X_R9, X_R9, 32);
+        x_alu_rr(c, 0x01, X_R9, X_RAX);
+        x_load_mem(c, X_R10, X_R9, 8);
+        x_load_mem(c, X_R11, X_RSP, 8);
+        x_store_mem(c, X_R11, X_R9, 0);
+        x_mov_ri(c, X_R11, 1);
+        x_store_mem(c, X_R11, X_R9, 8);
+        x_load_mem(c, X_R9, X_RAX, 0);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_R10, X_R10);
+        x_jcc(c, XCC_NE, used_ready);
+        x_load_mem(c, X_R9, X_RAX, 16);
+        x_alu_ri(c, 0, X_R9, 1);
+        x_store_mem(c, X_R9, X_RAX, 16);
+        x_set_label(c, used_ready);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, done);
+        x_set_label(c, already);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, done);
+    }
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* set_remove(rcx set, rdx value) -> rax found */
+    x_set_label(c, heap[HEAP_SET_REMOVE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 80);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_SET_SLOT]);
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    {
+        size_t done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        x_jcc(c, XCC_E, done);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_R9, X_RSP, 16);
+        x_shl_imm(c, X_R9, 4);
+        x_lea_mem(c, X_R9, X_R9, 32);
+        x_alu_rr(c, 0x01, X_R9, X_RAX);
+        x_mov_ri(c, X_R10, 2);
+        x_store_mem(c, X_R10, X_R9, 8);
+        x_load_mem(c, X_R9, X_RAX, 0);
+        x_alu_ri(c, 5, X_R9, 1);
+        x_store_mem(c, X_R9, X_RAX, 0);
+        x_set_label(c, done);
+    }
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* set_has(rcx set, rdx value) -> rax found */
+    x_set_label(c, heap[HEAP_SET_HAS]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_call(c, heap[HEAP_SET_SLOT]);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    }
 }
 
 
@@ -28358,10 +35094,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     size_t lbl_write_to = x_new_label(&c);
     size_t lbl_print_int = x_new_label(&c);
     size_t lbl_print_float = x_new_label(&c);
+    size_t lbl_float_to_string = x_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = x_new_label(&c);
     size_t heap[HEAP_COUNT];
     for (int i = 0; i < HEAP_COUNT; i++) heap[i] = x_new_label(&c);
+    size_t math[MATH_COUNT];
+    for (int i = 0; i < MATH_COUNT; i++) math[i] = x_new_label(&c);
     size_t io[IO_COUNT];
     for (int i = 0; i < IO_COUNT; i++) io[i] = x_new_label(&c);
     size_t gfx[GFX_COUNT];
@@ -28562,7 +35301,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     /* Print float helper, only when PRINT_FLOAT is used, so
        programs without it keep their exact size and shape. */
     if (prog_uses_print_float(prog)) {
-        x_emit_print_float(&c, lbl_print_float, lbl_write);
+        x_emit_print_float(&c, lbl_print_float, lbl_write,
+                           lbl_float_to_string,
+                           heap[HEAP_STR_FROM],
+                           prog_uses_op(prog, OP_FLOAT_TO_STRING,
+                                        0, 0, 0));
+    }
+    if (prog_uses_math(prog)) {
+        x_emit_math(&c, math);
     }
 
     /* Heap runtime, only when the program uses heap types. */
@@ -28574,7 +35320,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
-                    aud, uses_audio);
+                    aud, uses_audio, prog_uses_string_power(prog),
+                    prog_uses_sets(prog));
     }
     if (uses_io) {
         x_emit_io(&c, lbl_trap_stub, heap, io);
@@ -29319,6 +36066,183 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_load_mem(&c, X_RAX, X_RAX, 0);
                     x_push_val(&c, X_RAX);
                     break;
+
+                case OP_STRING_SLICE:
+                    x_load_at(&c, X_RCX, 3);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_call(&c, heap[HEAP_STR_SLICE]);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_STRING_FIND:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_STR_FIND]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STRING_STARTS_WITH:
+                case OP_STRING_ENDS_WITH:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_mov_ri(&c, X_R8,
+                             in->op == OP_STRING_ENDS_WITH ? 1 : 0);
+                    x_call(&c, heap[HEAP_STR_AFFIX]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STRING_TRIM:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, heap[HEAP_STR_TRIM]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STRING_UPPER: case OP_STRING_LOWER:
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX,
+                             in->op == OP_STRING_LOWER ? 1 : 0);
+                    x_call(&c, heap[HEAP_STR_CASE]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STRING_PARSE_INT:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, heap[HEAP_PARSE_INT]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_STRING_PARSE_FLOAT:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, heap[HEAP_PARSE_FLOAT]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_FLOAT_TO_STRING:
+                    x_top_val(&c, X_RAX);
+                    x_call(&c, lbl_float_to_string);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_STRING_REPEAT:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_STR_REPEAT]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_STRING_REPLACE:
+                    x_load_at(&c, X_RCX, 3);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_call(&c, heap[HEAP_STR_REPLACE]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_SET_NEW:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, heap[HEAP_SET_NEW]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_SET_ADD:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_SET_ADD]);
+                    x_store_at(&c, X_RDX, 2);
+                    x_store_at(&c, X_RAX, 1);
+                    break;
+                case OP_SET_REMOVE:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_SET_REMOVE]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_SET_HAS:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_SET_HAS]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_SET_LEN:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX, 0);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_SET_CLEAR:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RDX, X_RAX, 8);
+                    x_shl_imm(&c, X_RDX, 4);
+                    x_lea_mem(&c, X_RCX, X_RAX, 32);
+                    x_call(&c, heap[HEAP_MEMSET0]);
+                    x_top_val(&c, X_RAX);
+                    x_mov_ri(&c, X_RCX, 0);
+                    x_store_mem(&c, X_RCX, X_RAX, 0);
+                    x_store_mem(&c, X_RCX, X_RAX, 16);
+                    break;
+                case OP_ABS_INT: {
+                    size_t done = x_new_label(&c);
+                    x_top_val(&c, X_RAX);
+                    x_mov_ri(&c, X_RCX, 0x8000000000000000ULL);
+                    x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                    x_jcc(&c, XCC_E,
+                          lbl_trap_stub[TRAP_OVERFLOW]);
+                    x_alu_ri(&c, 7, X_RAX, 0);
+                    x_jcc(&c, XCC_GE, done);
+                    x_byte(&c, 0x48); x_byte(&c, 0xF7);
+                    x_byte(&c, 0xD8);        /* neg rax */
+                    x_set_label(&c, done);
+                    x_store_top(&c, X_RAX);
+                    break;
+                }
+                case OP_MIN_INT: case OP_MAX_INT: {
+                    size_t done = x_new_label(&c);
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_alu_rr(&c, 0x39, X_RCX, X_RDX);
+                    x_jcc(&c, in->op == OP_MIN_INT ? XCC_LE
+                                                   : XCC_GE,
+                          done);
+                    x_mov_rr(&c, X_RCX, X_RDX);
+                    x_set_label(&c, done);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    x_store_top(&c, X_RCX);
+                    break;
+                }
+                case OP_ABS_FLOAT: case OP_FLOOR: case OP_CEIL:
+                case OP_ROUND: case OP_TRUNC: case OP_SQRT:
+                case OP_SIN: case OP_COS: case OP_EXP:
+                case OP_LOG:
+                    x_top_val(&c, X_RCX);
+                    if (in->op == OP_SIN || in->op == OP_COS) {
+                        x_mov_ri(&c, X_RDX,
+                                 in->op == OP_COS ? 1 : 0);
+                    }
+                    x_call(&c, math[in->op == OP_ABS_FLOAT
+                                        ? MATH_ABS_FLOAT
+                                    : in->op == OP_FLOOR
+                                        ? MATH_FLOOR
+                                    : in->op == OP_CEIL
+                                        ? MATH_CEIL
+                                    : in->op == OP_ROUND
+                                        ? MATH_ROUND
+                                    : in->op == OP_TRUNC
+                                        ? MATH_TRUNC
+                                    : in->op == OP_SQRT
+                                        ? MATH_SQRT
+                                    : in->op == OP_EXP
+                                        ? MATH_EXP
+                                    : in->op == OP_LOG
+                                        ? MATH_LOG
+                                        : MATH_SIN_COS]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+                case OP_ATAN2: case OP_POW:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, math[in->op == OP_MIN_FLOAT
+                                        ? MATH_MIN_FLOAT
+                                    : in->op == OP_MAX_FLOAT
+                                        ? MATH_MAX_FLOAT
+                                    : in->op == OP_ATAN2
+                                        ? MATH_ATAN2
+                                        : MATH_POW]);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    x_store_top(&c, X_RAX);
+                    break;
                 case OP_CLOCK_MS:
                     x_call(&c, io[IO_CLOCK]);
                     x_push_val(&c, X_RAX);
@@ -30043,8 +36967,11 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t lbl_write = bin_new_label(&c);
     size_t lbl_print_int = bin_new_label(&c);
     size_t lbl_print_float = bin_new_label(&c);
+    size_t lbl_float_to_string = bin_new_label(&c);
     size_t heap[HEAP_COUNT];
     for (int i = 0; i < HEAP_COUNT; i++) heap[i] = bin_new_label(&c);
+    size_t math[MATH_COUNT];
+    for (int i = 0; i < MATH_COUNT; i++) math[i] = bin_new_label(&c);
     size_t io[IO_COUNT];
     for (int i = 0; i < IO_COUNT; i++) io[i] = bin_new_label(&c);
     size_t gfx[GFX_COUNT];
@@ -30166,7 +37093,14 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Print float helper, only when PRINT_FLOAT is used, so
        programs without it keep their exact size and shape. */
     if (prog_uses_print_float(prog)) {
-        bin_emit_print_float(&c, macos, lbl_print_float);
+        bin_emit_print_float(&c, macos, lbl_print_float,
+                             lbl_float_to_string,
+                             heap[HEAP_STR_FROM],
+                             prog_uses_op(prog, OP_FLOAT_TO_STRING,
+                                          0, 0, 0));
+    }
+    if (prog_uses_math(prog)) {
+        bin_emit_math(&c, math);
     }
 
     /* Heap runtime, only when the program uses heap types, so
@@ -30181,7 +37115,9 @@ static int emit_bin(Program *prog, const char *out_path,
         bin_emit_heap(&c, macos, lbl_trap_stub, heap,
                       shape_meta_label, prog_uses_maps(prog),
                       io, prog_uses_files(prog),
-                      win, uses_window, aud, uses_audio);
+                      win, uses_window, aud, uses_audio,
+                      prog_uses_string_power(prog),
+                      prog_uses_sets(prog));
     }
     /* Input, files, clock, and random helpers, only when used.
        Input and files imply the heap runtime above. The graphics
@@ -30977,6 +37913,237 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_ldr_off(&c, 10, 10, 0);
                     bin_str_stack(&c, 10, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
+                    break;
+
+                case OP_STRING_SLICE:
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_bl(&c, heap[HEAP_STR_SLICE]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_STRING_FIND:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_STR_FIND]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_STARTS_WITH:
+                case OP_STRING_ENDS_WITH:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_movz(&c, 2,
+                             in->op == OP_STRING_ENDS_WITH ? 1 : 0,
+                             0);
+                    bin_bl(&c, heap[HEAP_STR_AFFIX]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_TRIM:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_STR_TRIM]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_UPPER: case OP_STRING_LOWER:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1,
+                             in->op == OP_STRING_LOWER ? 1 : 0, 0);
+                    bin_bl(&c, heap[HEAP_STR_CASE]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_PARSE_INT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_PARSE_INT]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_PARSE_FLOAT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_PARSE_FLOAT]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_FLOAT_TO_STRING:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, lbl_float_to_string);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_STRING_REPEAT:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_STR_REPEAT]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_STRING_REPLACE:
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_bl(&c, heap[HEAP_STR_REPLACE]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_SET_NEW:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_SET_NEW]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_SET_ADD:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_SET_ADD]);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_str_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_SET_REMOVE:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_SET_REMOVE]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_SET_HAS:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_SET_HAS]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_SET_LEN:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 10, 10, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_SET_CLEAR:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_ldr_off(&c, 1, 0, 8);
+                    bin_lsl_imm(&c, 1, 1, 4);
+                    bin_add_imm(&c, 0, 0, 32);
+                    bin_bl(&c, heap[HEAP_MEMSET0]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_str_off(&c, 31, 10, 0);
+                    bin_str_off(&c, 31, 10, 16);
+                    break;
+                case OP_ABS_INT: {
+                    size_t done = bin_new_label(&c);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_imm(&c, 11, 0x8000000000000000ULL);
+                    bin_cmp_reg(&c, 10, 11);
+                    bin_bcond(&c, CC_EQ,
+                              lbl_trap_stub[TRAP_OVERFLOW]);
+                    bin_cmp_imm0(&c, 10);
+                    bin_bcond(&c, CC_GE, done);
+                    bin_neg_reg(&c, 10, 10);
+                    bin_set_label(&c, done);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                }
+                case OP_MIN_INT: case OP_MAX_INT: {
+                    size_t done = bin_new_label(&c);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_cmp_reg(&c, 10, 11);
+                    bin_bcond(&c, in->op == OP_MIN_INT ? CC_LE
+                                                       : CC_GE,
+                              done);
+                    bin_mov_reg(&c, 10, 11);
+                    bin_set_label(&c, done);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                }
+                case OP_ABS_FLOAT: case OP_FLOOR: case OP_CEIL:
+                case OP_ROUND: case OP_TRUNC: case OP_SQRT:
+                case OP_SIN: case OP_COS: case OP_EXP:
+                case OP_LOG:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    if (in->op == OP_SIN || in->op == OP_COS) {
+                        bin_movz(&c, 1,
+                                 in->op == OP_COS ? 1 : 0, 0);
+                    }
+                    bin_bl(&c, math[in->op == OP_ABS_FLOAT
+                                        ? MATH_ABS_FLOAT
+                                    : in->op == OP_FLOOR
+                                        ? MATH_FLOOR
+                                    : in->op == OP_CEIL
+                                        ? MATH_CEIL
+                                    : in->op == OP_ROUND
+                                        ? MATH_ROUND
+                                    : in->op == OP_TRUNC
+                                        ? MATH_TRUNC
+                                    : in->op == OP_SQRT
+                                        ? MATH_SQRT
+                                    : in->op == OP_EXP
+                                        ? MATH_EXP
+                                    : in->op == OP_LOG
+                                        ? MATH_LOG
+                                        : MATH_SIN_COS]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_MIN_FLOAT: case OP_MAX_FLOAT:
+                case OP_ATAN2: case OP_POW:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, math[in->op == OP_MIN_FLOAT
+                                        ? MATH_MIN_FLOAT
+                                    : in->op == OP_MAX_FLOAT
+                                        ? MATH_MAX_FLOAT
+                                    : in->op == OP_ATAN2
+                                        ? MATH_ATAN2
+                                        : MATH_POW]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
                     break;
                 case OP_CLOCK_MS:
                     bin_bl(&c, io[IO_CLOCK]);

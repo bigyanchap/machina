@@ -91,6 +91,21 @@ opcode when it can.
 | E247-E253 | Contract and range operations on wrong types, bad range operands, provably false contract, division by a literal zero, known value outside a refined range. The checker tracks known constants through arithmetic, comparisons, logic, locals, and path merges; a constant survives a merge only if both paths agree. |
 | E234-E246 | Array, map, and float array operations on wrong types. |
 | E228-E233 | Linear file discarded, cloned, or set over; input and file operations on wrong types. File and input operations also need their declared effect (E120) and a run grant (E200). |
+| E270 | Slice on wrong types. |
+| E271 | Find, starts-with, or ends-with on wrong types. |
+| E272 | Trim, upper, or lower on wrong types. |
+| E273 | Parse int or parse float on wrong types. |
+| E274 | Float-to-string on wrong types. |
+| E275 | Repeat on wrong types. |
+| E276 | Replace on wrong types. |
+| E277 | Set creation on wrong types. |
+| E278 | Set add, remove, or has on wrong types. |
+| E279 | Set length on wrong types. |
+| E280 | Set clear on wrong types. |
+| E281 | Int absolute value on wrong types. |
+| E282 | Int min or max on wrong types. |
+| E283 | Unary float math on wrong types. |
+| E284 | Binary float math on wrong types. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |
@@ -100,3 +115,5 @@ opcode when it can.
 | R009 | Float out of int range on conversion. |
 | R011 | Allocation budget exceeded. |
 | R012-R014 | Bad codepoint, builder capacity out of range, record nesting too deep. |
+| R017 | String result too large: repeat or replace over 100000000 bytes, or a negative repeat count. |
+| R018 | Set capacity hint out of range. |

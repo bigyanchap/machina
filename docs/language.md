@@ -50,6 +50,7 @@ return becomes the process exit code.
 | 10 | framebuffer | Owned picture in memory, red green blue bytes per pixel. |
 | 11 | window | Linear window handle. Close exactly once. |
 | 12 | audio | Linear audio device. Close exactly once. |
+| 13 | set | Set of ints. Open addressing, keyed hash. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -79,7 +80,7 @@ and audio need an explicit
 ## Ownership
 
 Strings, arrays, builders, records, files, maps, float arrays,
-framebuffers, windows, and audio devices are owned types.
+framebuffers, windows, audio devices, and sets are owned types.
 Files, windows, and audio devices are linear: each must be
 closed exactly once, with FILE_CLOSE, GFX_WINDOW_CLOSE, or
 AUDIO_CLOSE, never copied, cloned, or discarded, including
@@ -211,6 +212,110 @@ written on every path to the read.
 | 643 | `float array -> float array int` | Length. Borrows. |
 | 644 | `float array float -> float array` | Push, growing by doubling. |
 | 645 | `float array -> float array float bool` | Pop. Bool false when empty. |
+### String power
+
+These operations borrow their string owners: the owners stay on
+the stack below the result, and the result is a new owned string
+where one is produced. Indexes and lengths are Unicode
+codepoints, consistent with 605 and 606. Case change and trim
+are ASCII only: non-ASCII codepoints pass through unchanged, and
+trim removes only space, tab, newline, vertical tab, form feed,
+and carriage return. Slice, trim, upper, lower, float-to-string,
+repeat, and replace each count exactly one allocation. Find,
+starts-with, ends-with, and the two parses count none. No new
+effect is needed: these are pure computation.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 650 | `string int int -> string string` | Slice by codepoint range, start then end. Both ends clamp to the string; a reversed range is empty. Never traps for out-of-range indexes. Borrows. |
+| 651 | `string string -> string string int` | Find the needle: first codepoint index, or -1 when absent. An empty needle finds 0. Borrows both. |
+| 652 | `string string -> string string bool` | Starts with the needle. An empty needle is true. Borrows both. |
+| 653 | `string string -> string string bool` | Ends with the needle. An empty needle is true. Borrows both. |
+| 654 | `string -> string string` | Trim ASCII whitespace from both ends. Borrows. |
+| 655 | `string -> string string` | Uppercase ASCII letters only. Borrows. |
+| 656 | `string -> string string` | Lowercase ASCII letters only. Borrows. |
+| 657 | `string -> string int bool` | Parse a whole-string decimal int: optional sign, digits only, no spaces. Bool false and value 0 on bad syntax or overflow. Borrows. |
+| 658 | `string -> string float bool` | Parse a decimal float: optional sign, digits with an optional fraction or a leading dot fraction, optional exponent. The exact spellings `inf`, `-inf`, and `nan` also parse, so 659 output parses back. No spaces, no hex, no underscores. The first 16 significant digits form the mantissa; scaling by powers of ten is one fixed definition on every backend. Overflow is bool false and value 0; underflow is signed zero and bool true. Borrows. |
+| 659 | `float -> string` | Float to string, the same exact 15-significant-digit form as print float (702). Consumes the float. |
+| 660 | `string int -> string string` | Repeat the string count times. Borrows. A negative count, or a result over 100000000 bytes, traps R017 before allocating. Count zero, or an empty string, gives an empty string. |
+| 661 | `string string string -> string string string string` | Replace non-overlapping occurrences of old with new, left to right. Borrows all three. An empty old copies the original. A result over 100000000 bytes traps R017 before allocating. |
+
+### Sets
+
+A set holds distinct ints. It is owned, not linear: clone it,
+drop it, store it in a record, pass it, and return it like a map.
+Equality on sets is rejected by the checker, like maps. The
+table is open addressing with linear probing and a keyed
+splitmix64 hash, seeded from the operating system in native code
+and in the interpreter, so hostile values cannot force slow
+probes. Growth happens before lookup at 70 percent used, where
+used counts live entries plus tombstones, so removed entries can
+never fill the table. Creating a set counts one allocation;
+growth counts one soft allocation, like map growth; add, remove,
+has, length, and clear count none.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 670 | `int -> set` | New set with capacity hint. Hint 0 to 100000000; outside that range traps R018. |
+| 671 | `set int -> set bool` | Add a value. Bool true when newly inserted, false when already present. The set stays below the bool and may move when it grows. |
+| 672 | `set int -> set bool` | Remove a value. Bool true when it was present. |
+| 673 | `set int -> set bool` | Has a value. Borrows the set. |
+| 674 | `set -> set int` | Live entry count. Borrows. |
+| 675 | `set -> set` | Clear every entry, keeping capacity. |
+
+### Math
+
+Math is one definition shared by the interpreter and the emitted
+ARM64 and x86-64 code: the same constants and the same operation
+order, so results are bit-identical on every backend. No libm
+transcendental is used anywhere. Square root is the hardware
+IEEE square root, correctly rounded. Sine and cosine reduce by
+pi over 2 and evaluate Taylor polynomials; they are accurate to
+about one unit in the last place for absolute inputs up to
+1000000, and beyond that the result stays finite and identical
+on every backend while accuracy fades as the input grows.
+Exponential and logarithm are accurate to about one unit in the
+last place in their normal ranges. Power with an integer
+exponent of magnitude at most 10000 uses exponentiation by
+squaring in a fixed order; other positive-base powers compose
+the Machina exponential and logarithm. No correct-rounding claim
+is made for transcendentals. No new effect is needed.
+
+Edge rules: a NaN input gives the canonical positive quiet NaN,
+except power with exponent zero or base one gives 1. Square
+root of a negative is NaN, never a trap; square root of -0 is
+-0. Sine and cosine of infinity are NaN. Exponential overflow
+is infinity and underflow is zero. Logarithm of zero is -inf
+and of a negative is NaN. Round is half away from zero. Min and
+max propagate NaN, and of opposite zeros min gives -0 and max
+gives +0. Absolute value of the smallest int traps R003,
+because its negation does not fit.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 820 | `int -> int` | Absolute value. The smallest int traps R003. |
+| 821 | `float -> float` | Absolute value. |
+| 822 | `int int -> int` | Smaller int. |
+| 823 | `int int -> int` | Larger int. |
+| 824 | `float float -> float` | Smaller float. NaN propagates. |
+| 825 | `float float -> float` | Larger float. NaN propagates. |
+| 826 | `float -> float` | Floor, toward negative infinity. |
+| 827 | `float -> float` | Ceil, toward positive infinity. |
+| 828 | `float -> float` | Round, half away from zero. |
+| 829 | `float -> float` | Truncate toward zero. |
+| 830 | `float -> float` | Square root. Negative gives NaN. |
+| 831 | `float -> float` | Sine, radians. |
+| 832 | `float -> float` | Cosine, radians. |
+| 833 | `float float -> float` | Atan2 of y then x, radians, IEEE quadrant and signed-zero rules. |
+| 834 | `float -> float` | Exponential. Overflow infinity, underflow zero. |
+| 835 | `float -> float` | Natural logarithm. Zero gives -inf, negative gives NaN. |
+| 836 | `float float -> float` | Power, base then exponent. Negative base with a non-integer exponent gives NaN. |
+
+String power, sets, float-to-string, and math are native in
+emit-bin on linux-arm64, macos-arm64, windows-x64, and
+linux-x64. emit-asm is scalar scaffolding and refuses them by
+name (E300).
+
 | 810 | `bool ->` | Assert. Traps if false. Provably false is a check error. |
 | 811 | `bool ->` | Require: entry contract, traps blaming the caller. |
 | 812 | `bool ->` | Ensure: exit contract, traps blaming the function. |
@@ -357,6 +462,8 @@ same table bytes.
 - 16 parameters per function, 256 slots per function
 - 100000 instructions per function, stack depth 1024, call depth 256
 - Array length at most 10000000
+- Repeat and replace results at most 100000000 bytes (R017);
+  set capacity hint at most 100000000 (R018)
 - Framebuffer side at most 4096, at most 16777216 pixels
 - Window side 64 to 4096, at most 16777216 pixels, one window
   at a time

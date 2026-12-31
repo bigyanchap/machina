@@ -80,7 +80,7 @@ numbers that run are exactly the numbers that were checked.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
 `6` builder, `7` file, `8` map, `9` float array,
-`10` framebuffer, `11` window, `12` audio, and
+`10` framebuffer, `11` window, `12` audio, `13` set of ints, and
 `100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
@@ -207,6 +207,28 @@ that returns an int exit code.
   it with POP (105) or DROP_LOCAL (404). At RETURN or HALT no owned
   local may still be held. See the ownership section of
   [language.md](language.md).
+- String power (650-661) borrows its owners and returns new owned
+  strings. Indexes are codepoints. Slice clamps and never traps.
+  Trim and case are ASCII only. Parse int (657) and parse float
+  (658) answer value then ok; check ok before trusting the value.
+  Float-to-string (659) uses the exact print form and parses back
+  through 658, including inf and nan. Repeat (660) and replace
+  (661) trap R017 past 100000000 result bytes, before allocating.
+  Each owned result counts one allocation; find, affixes, and
+  parses count none. See `examples/power.machina`.
+- Sets (670-675, type 13) hold distinct ints and are owned like
+  maps: clone, drop, record fields, parameters, and returns all
+  work. Add answers true only when newly inserted. The set stays
+  below the bool after add, remove, and has, so store it back or
+  drop it. Capacity hint outside 0 to 100000000 traps R018.
+- Math (820-836) needs no effect. One definition runs in the
+  interpreter and in emitted ARM64 and x86-64 code, bit-identical,
+  no libm. Sin and cos are accurate to about one last-place unit
+  up to absolute 1000000; beyond that accuracy fades and the
+  result stays finite and identical everywhere. NaN in gives
+  canonical NaN out, except pow with exponent zero or base one
+  gives 1. Sqrt of a negative is NaN, log of zero is -inf, round
+  is half away from zero, abs of the smallest int traps R003.
 - Build long strings with a builder (610-614), not concat in a loop:
   one allocation with reused capacity against one allocation per
   piece. Concat (607) is for joining two finished strings.
@@ -231,7 +253,8 @@ that returns an int exit code.
   and Windows. The interpreter
   already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
   bools, string literals, calls, jumps, contracts. Heap types,
-  input, and files are refused by name (E300) in emit-asm; use
+  input, files, string power, sets, float-to-string, and math
+  are refused by name (E300) in emit-asm; use
   emit-bin for heap types. The native binary has no instruction
   budget, so emit only for trusted programs.
 - Direct binary: `machina emit-bin [--target T]
@@ -251,7 +274,7 @@ that returns an int exit code.
   VirtualAlloc, and VirtualFree; ReadFile for input;
   CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
   GetCurrentDirectoryW for files; GetTickCount64 for the
-  clock; BCryptGenRandom from bcrypt.dll for map seeds and
+  clock; BCryptGenRandom from bcrypt.dll for map and set seeds and
   random; GetModuleHandleW, Sleep, and MultiByteToWideChar
   plus sixteen user32 names and StretchDIBits from gdi32 for
   window programs only, and Sleep plus six winmm names
@@ -263,16 +286,18 @@ that returns an int exit code.
   arrays and float arrays (new, get, set, len, push, pop,
   sort for int arrays), the builder (610-614), records
   (620-623, nested records and owned fields, deep clone,
-  recursive drop), and maps (630-634, string keys to int
+  recursive drop), maps (630-634, string keys to int
   values, open addressing, tombstones, growth at 70 percent,
-  owned key copies, deep clone). Map hash seed comes from
+  owned key copies, deep clone), string power (650-661),
+  sets (670-675), and math (820-836). Map and set hash seed comes from
   the operating system: getrandom on Linux, getentropy on
   macOS, BCryptGenRandom on Windows. The allocator is
   emitted code over mmap on Linux and macOS and VirtualAlloc
   on Windows, with the same 10000000 allocation budget as the
   interpreter; failure traps R016, budget traps R011, bounds
   trap R006 and R007, record depth traps R014, map capacity
-  traps R015, random bound traps R008. Input (708-709),
+  traps R015, random bound traps R008, string result size
+  traps R017, set capacity traps R018. Input (708-709),
   files (710-713), clock (706), random (707), and graphics
   (901-911) are native too. The framebuffer touches no
   operating system except saving a PPM, which goes through
@@ -315,7 +340,12 @@ that returns an int exit code.
   one exact integer formatter, mirrored in emitted code,
   prints byte-identical %.15g text everywhere. The formatter
   is emitted only when PRINT_FLOAT is used, uses a fixed
-  stack buffer, and counts no allocation.
+  stack buffer, and counts no allocation. FLOAT_TO_STRING
+  (659) reuses that formatter and counts one allocation for
+  the string it returns. Math helpers are emitted only when
+  math opcodes are used, and string and set helpers only
+  when those opcodes are used, so programs without them do
+  not carry them.
   `machina verify` names every interpreter-only instruction
   in the program. Native run is verified on x86_64 Linux by
   the test suite. Native run is not yet verified on ARM64,
