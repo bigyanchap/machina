@@ -99,7 +99,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.12 has no unsafe instruction and no
+- **No unsafe, no FFI.** Machina has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and

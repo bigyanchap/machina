@@ -132,7 +132,7 @@ disassembly with `--raw`. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.12 is a working reference implementation: lexer, parser,
+This is a working reference implementation, still being built: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
 arrays, records with numbered fields, a string builder, functions,

@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.12
+## Done so far
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests

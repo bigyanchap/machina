@@ -34,3 +34,6 @@ Rules that never change:
   repo. One iteration or one verify PASS is
   not done. Stop only at the goal, at Bigyan's word, or at a
   named blocker that needs his decision. See GUARDRAILS.md.
+- No version numbers for the tool. This is building, not releases.
+  Track progress by iteration count only. The language format number
+  inside programs stays, it is part of the sealed format.

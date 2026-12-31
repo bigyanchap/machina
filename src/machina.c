@@ -1,5 +1,5 @@
 /*
- * Machina v0.12
+ * Machina
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -8086,7 +8086,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.12, a programming language in full numbers,\n"
+    printf("Machina, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -8118,7 +8118,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.12 (language version 3)\n");
+        printf("machina (language format 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {

@@ -5,7 +5,7 @@ authenticity by writing demo programs, look at the output, adjust
 again. At least 100 iterations. Each one is recorded here as it
 happens.
 
-## Iteration 1: 2026-12-31, version 0.1
+## Iteration 1: 2026-12-31, first build
 
 Checked the blueprint and made three design decisions, recorded so
 they can be struck and changed:
@@ -385,7 +385,7 @@ Verification:
   outputs are in docs/AGENT-GUIDE.md. Structure proof and hash
   proof are not run proof.
 - Tests grew to 115, passing under AddressSanitizer and
-  UndefinedBehaviorSanitizer. Tool is 0.10, language stays
+  UndefinedBehaviorSanitizer. Language stays
   version 3.
 
 ## Iteration 12: 2026-12-31, human-readable explain, prominent
@@ -441,14 +441,14 @@ Verification:
   popped it, producing unknown values in the ownership demo. The
   all-examples test now guards that.
 - Tests grew to 122, passing under AddressSanitizer and
-  UndefinedBehaviorSanitizer. Tool is 0.11, language stays
+  UndefinedBehaviorSanitizer. Language stays
   version 3. Not pushed; Bigyan judges readability himself first.
 
 ## Iteration 13: 2026-12-31, Windows PE numeric binary
 
 The third operating system. `machina emit-bin --target
 windows-x64` writes a complete PE32+ x86-64 executable itself.
-No assembler, no linker. Tool 0.12, language stays version 3.
+No assembler, no linker. Language stays format 3.
 
 - A second numeric encoder: x86-64 this time, same core subset
   as the ARM64 emitter, same E300 refusal by name. Checked
