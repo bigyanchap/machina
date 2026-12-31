@@ -240,5 +240,7 @@ iterations are never padded to reach a number.
 
 - `src/machina.c`: the whole reference implementation
 - `examples/`: demo programs in Machina numbers
-- `docs/`: documentation. Humans read this README; agents learn here
+- `docs/`: documentation. Humans read this README; agents learn here.
+  The complete manual, book, and dictionary is
+  [docs/DETAILED-DOCUMENTATION.md](docs/DETAILED-DOCUMENTATION.md)
 - `tests/`: the test suite, `make test`

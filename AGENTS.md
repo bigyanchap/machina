@@ -11,6 +11,11 @@ Before writing or changing any Machina program, read:
    number in the language.
 3. [docs/checker.md](docs/checker.md): what the checker verifies and
    what each error code means.
+4. [docs/DETAILED-DOCUMENTATION.md](docs/DETAILED-DOCUMENTATION.md):
+   the complete manual, book, and dictionary. Update it every
+   iteration. Its opcode dictionary must stay complete against the
+   opcode table in the source; check programmatically that every
+   opcode appears, and name every new example in it.
 
 Rules that never change:
 

@@ -3,7 +3,8 @@
 You are an AI agent. This document teaches you to write Machina
 programs. Machina source is numbers only. The meaning of every number
 is fixed in [language.md](language.md). Read that next; this guide is
-the workflow.
+the workflow. The complete manual, book, and dictionary covering
+everything is [DETAILED-DOCUMENTATION.md](DETAILED-DOCUMENTATION.md).
 
 ## The loop
 

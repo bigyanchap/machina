@@ -1,0 +1,1561 @@
+# Machina detailed documentation
+
+The manual, book, and dictionary of Machina. One file. A stranger
+agent or a human can learn all of Machina from this file alone.
+
+This manual covers everything built through iteration 25. It is
+updated every iteration. Its opcode dictionary is checked against
+the opcode table in the source, so no opcode is missing. There are
+139 opcodes.
+
+Shorter companion documents still exist: the dictionary in
+[language.md](language.md), the workflow in
+[AGENT-GUIDE.md](AGENT-GUIDE.md), the checker in
+[checker.md](checker.md), the roadmap in [roadmap.md](roadmap.md),
+and the security model in [../SECURITY.md](../SECURITY.md). When
+this manual and a companion disagree, the source and its tests are
+the truth, and the document that is wrong gets fixed.
+
+## Table of contents
+
+- [1. What Machina is](#1-what-machina-is)
+- [2. Quick start](#2-quick-start)
+- [3. Program format](#3-program-format)
+- [4. Types](#4-types)
+- [5. Effects, grants, and confinement](#5-effects-grants-and-confinement)
+- [6. Ownership and linear values](#6-ownership-and-linear-values)
+- [7. Control flow patterns](#7-control-flow-patterns)
+- [8. Complete opcode dictionary](#8-complete-opcode-dictionary)
+- [9. The checker](#9-the-checker)
+- [10. Error codes](#10-error-codes)
+- [11. Data in depth](#11-data-in-depth)
+- [12. Math in depth](#12-math-in-depth)
+- [13. Host services in depth](#13-host-services-in-depth)
+- [14. Graphics, window, and audio](#14-graphics-window-and-audio)
+- [15. Native compilation](#15-native-compilation)
+- [16. Explain and human trust](#16-explain-and-human-trust)
+- [17. Security model and honest limits](#17-security-model-and-honest-limits)
+- [18. Testing, fuzzing, and the guardrails loop](#18-testing-fuzzing-and-the-guardrails-loop)
+- [19. All examples](#19-all-examples)
+- [20. How to extend Machina](#20-how-to-extend-machina)
+- [21. Roadmap](#21-roadmap)
+- [22. Glossary](#22-glossary)
+
+## 1. What Machina is
+
+Machina is a programming language in full numbers. A Machina
+program is digits and whitespace only. No letters. No keywords. No
+names. No comments. AI agents write Machina programs. Humans read
+them back with the explain command, in plain words.
+
+Machina is a general-purpose language. It should be useful for
+everything Python and Rust are useful for: command line tools,
+automation, data and text work, servers, systems programs, games,
+and graphical apps. The beautiful car racing game on a Mac desktop
+is a proof demo, not the limit. The racing game will live in its
+own separate repository, created by the maintainer, and will be
+built using Machina.
+
+Design principles:
+
+- Numbers only. Every number has one fixed meaning in the
+  dictionary. There is no syntax to parse wrong, no name to
+  resolve, no ambiguity.
+- Checked before it runs. A checker proves types, stack shape,
+  ownership, declared effects, and call contracts on every path,
+  before any instruction executes.
+- Sealed. Every program carries a SHA-256 integrity seal. Change
+  one digit and the seal fails. The numbers that run are exactly
+  the numbers that were checked.
+- Effects are declared. A function header lists everything the
+  function can touch outside itself: console, input, clock,
+  random, files, graphics, network, audio. A caller must declare
+  every effect its callees use.
+- Ownership without a garbage collector. Every heap value has
+  exactly one owner. Moves, explicit clones, and drops are proved
+  at check time. There is no reference counting. Ownership costs
+  nothing at run time.
+- Fast, memory efficient, lightweight. The toolchain is one
+  dependency-free C file. Native binaries are written by Machina
+  itself: no assembler, no linker, no C compiler in the path.
+- Honest limits. What is not proved is said plainly, in this
+  manual and in the verify verdict. Nothing is faked.
+- Humans can read it back. Explain turns numbers into a plain
+  summary and readable pseudocode by fixed rules, never by a
+  model, so it cannot flatter.
+
+The language format inside sealed programs is format 3. The tool
+has no version numbers. Progress is counted in iterations and
+commits. Iterations are a quality signal, not a quota: iterate
+until the compiler is error-free by proof, batch related work,
+never ship known errors to hit a number, never pad iterations.
+
+## 2. Quick start
+
+Build the tool. One command, no dependencies beyond a C compiler:
+
+```text
+make
+```
+
+Run the first demo:
+
+```text
+./machina run examples/hello.machina
+Hello from Machina
+```
+
+Check a program. Check verifies the seal, types, stack shape,
+definite assignment, declared effects, ownership, and contracts:
+
+```text
+./machina check examples/fib.machina
+OK: 2 function(s), 21 instruction(s), 0 warning(s)
+```
+
+Verify a program. Verify is one gate with one verdict: seal and
+format, checker, effects, native parity readiness. Ship only on
+PASS:
+
+```text
+./machina verify examples/fib.machina
+machina verify examples/fib.machina
+  seal and format  PASS
+  checker          PASS  types, ownership, effects, contracts
+  effects          PASS  within default grant
+  native parity    PASS  emit-bin ready for linux-arm64, macos-arm64, windows-x64, and linux-x64
+verify: PASS
+```
+
+Explain a program to a human:
+
+```text
+./machina explain examples/fib.machina
+```
+
+Explain leads with a plain summary: what the program can do, what
+it cannot do, seal and checker status, visible text, contracts.
+Then readable pseudocode. The exact opcode disassembly is:
+
+```text
+./machina explain --raw examples/fib.machina
+```
+
+Write a program, seal it, check it, run it:
+
+```text
+./machina seal program.machina
+./machina check program.machina
+./machina run program.machina
+```
+
+Sealing runs the full checker first. If the checker rejects the
+program, sealing refuses and names the error. Seal again after
+every change. One changed digit breaks the seal with error E100.
+
+Pack a program for distribution, and unpack it back for audit:
+
+```text
+./machina pack program.machina program.machbin
+./machina unpack program.machbin program.machina
+```
+
+The packed form is about 2.4 times smaller than the decimal text.
+Check, run, and explain accept both forms and verify the seal
+either way. Only a sealed, checked program can be packed.
+
+Emit a native executable. Machina computes every machine
+instruction and writes the file headers itself. No assembly
+letters, no assembler, no linker:
+
+```text
+./machina emit-bin --target linux-x64 examples/fib.machina fib
+./fib
+6765
+```
+
+The four targets are linux-arm64 (the default), macos-arm64,
+windows-x64, and linux-x64. On a Mac:
+
+```text
+./machina emit-bin --target macos-arm64 examples/fib.machina fib
+chmod +x fib
+./fib
+6765
+```
+
+On Windows, emit with `--target windows-x64` to `fib.exe` and run
+`.\fib.exe`. Expected output is `6765`.
+
+Emit assembly text instead. This is scaffolding for review, scalar
+core only:
+
+```text
+./machina emit-asm --target macos-arm64 examples/fib.machina fib.s
+clang -o fib fib.s
+./fib
+6765
+```
+
+Emit-asm targets are macos-arm64 (the default) and linux-arm64.
+Heap types, input, files, string power, sets, math, window, and
+audio are refused by name with error E300. Use emit-bin for the
+full language.
+
+Run options:
+
+```text
+./machina run [--max-steps N] [--max-allocs N] [--stats]
+              [--allow-effects MASK] [--allow-dir DIR] <file>
+```
+
+The default instruction budget is 100000000 steps. The default
+allocation budget is 10000000 heap allocations. Stats reports
+steps, allocations, and bytes allocated. Stronger effects need an
+explicit grant mask. File access is confined to the allow-dir
+subtree, default the current directory.
+
+The full command list is printed by `./machina help`. The version
+command prints the language format only:
+
+```text
+./machina version
+machina (language format 3)
+```
+
+## 3. Program format
+
+A Machina source file contains digits and whitespace only. Numbers
+are unsigned decimal integers. Whitespace separates numbers and
+carries no meaning. One instruction per line is the house style,
+because it keeps programs diffable.
+
+### 3.1 Header
+
+Every program starts with a nine-number header:
+
+```text
+1001 3 <entry function id> <function count> <shape count> <seal: four numbers>
+```
+
+- `1001` is the format number. Every program starts with it.
+- `3` is the language format.
+- Entry function id: execution starts here.
+- Function count: how many functions follow.
+- Shape count: how many record shapes follow.
+- Seal: four numbers holding the SHA-256 integrity digest. Write
+  `0 0 0 0` before sealing. The seal command replaces them.
+
+The seal covers the format, entry, function count, shape count,
+and every number after the header. One changed digit anywhere
+fails the check with E100.
+
+### 3.2 Shapes
+
+Record shapes come after the header, before the functions:
+
+```text
+3001 <shape id> <field count> <field types...>
+```
+
+Shape ids are unique. At most 240 shapes, at most 64 fields per
+shape, at least one field. A field type is a base type number or
+a record type `100 + shape id`. Forward references work: a shape
+may name a shape declared later. Pack strips dead shapes and dead
+functions, then reseals the shipped numbers.
+
+### 3.3 Functions
+
+```text
+2001 <id> <parameter count> <parameter types...> <local count>
+     <return type> <effect mask> <instruction count>
+  <instruction>
+  <instruction>
+2999
+```
+
+- `2001` begins a function. `2999` ends it.
+- Parameter types come right after the parameter count, one
+  number per parameter.
+- Locals are extra slots after the parameters. Slot numbers start
+  at 0: parameters first, then locals. A slot has one type for the
+  whole function, fixed by the parameter declaration or the first
+  store.
+- Return type is a type number. Void is 0.
+- Effect mask is the sum of declared effects.
+- Instruction count must match the number of instructions
+  exactly. Nothing may follow the last function.
+
+Limits: 1024 functions, 16 parameters per function, 256 slots per
+function, 100000 instructions per function, stack depth 1024, call
+depth 256. Emit-bin and emit-asm support at most 8 parameters and
+refuse more by name with E301.
+
+### 3.4 Entry and exit
+
+The entry function takes no parameters and returns void or int.
+An int return becomes the process exit code. HALT (505) ends the
+program from the entry function with an empty stack. RETURN (504)
+returns from a called function, and from an entry function that
+returns an int exit code.
+
+Exit codes: 0 on success or the entry int return. A checker
+refusal, seal failure, or runtime trap exits nonzero and prints
+the error code and message.
+
+### 3.5 Worked example
+
+Print the 20th Fibonacci number. Entry function 1 prints. Function
+2 computes and declares no effects, because it touches nothing
+outside itself:
+
+```text
+1001 3 1 2 0 0 0 0 0
+
+2001 1 0 0 0 1 5
+  101 0 20
+  503 2 1
+  701
+  705
+  505
+2999
+
+2001 2 1 1 0 1 0 16
+  401 0
+  101 0 2
+  303
+  502 6
+  401 0
+  504
+  401 0
+  101 0 1
+  202
+  503 2 1
+  401 0
+  101 0 2
+  202
+  503 2 1
+  201
+  504
+2999
+```
+
+Reading function 2: `401 0` loads slot 0, the parameter. `101 0 2`
+pushes the integer 2, sign 0 and magnitude 2. `303` is less-than.
+`502 6` jumps to instruction 6 if the comparison is false. When
+the parameter is below 2, the function loads it and returns it
+with `504`. Otherwise it calls itself with parameter minus 1 and
+parameter minus 2, adds the results with `201`, and returns. This
+program is examples/fib.machina. It prints `6765`.
+
+### 3.6 Literals
+
+- Integer: `101 <sign> <magnitude>`. Sign 0 positive, 1 negative.
+  Negative seven is `101 1 7`.
+- Float: `102 <sign> <mantissa> <scale>` means sign times
+  mantissa times ten to the power of minus scale. Scale at most
+  18. 3.5 is `102 0 35 1`.
+- Bool: `103 0` is false, `103 1` is true.
+- String: `104 <length> <codepoint...>`. The string Hi is
+  `104 2 72 105`. Codepoints must be valid Unicode.
+
+## 4. Types
+
+| Number | Type | Owned | Notes |
+|---|---|---|---|
+| 0 | void | no | Return type only. |
+| 1 | int | copy | Signed 64-bit. Overflow traps, never wraps. |
+| 2 | float | copy | IEEE 754 double. |
+| 3 | bool | copy | 0 or 1 when pushed. |
+| 4 | string | owned | Unicode codepoints, stored as UTF-8. |
+| 5 | array | owned | Growable array of ints, zero-filled at creation. |
+| 6 | builder | owned | Growable string builder with reused capacity. |
+| 7 | file | linear | File handle. Close exactly once. |
+| 8 | map | owned | String keys to int values. Open addressing, keyed hash. |
+| 9 | float array | owned | Growable array of floats. |
+| 10 | framebuffer | owned | Picture in memory, red green blue bytes per pixel. |
+| 11 | window | linear | Window handle. Close exactly once. |
+| 12 | audio | linear | Audio device. Close exactly once. |
+| 13 | set | owned | Set of distinct ints. Open addressing, keyed hash. |
+| 100 + shape id | record | owned | Record of the declared shape. Fields numbered from 0. A record holding a linear value, directly or nested, is linear too. |
+
+Copy types are int, float, and bool. They copy freely. Owned
+types have exactly one owner at a time. Linear types must be
+consumed exactly once by their close operation, or by a drop that
+closes them.
+
+Arithmetic needs two ints or two floats. There is no silent
+mixing. Convert with 801 (int to float) and 802 (float to int).
+Equality needs the same type on both sides and rejects arrays,
+float arrays, maps, sets, builders, and records. String equality
+compares bytes and consumes both sides.
+
+## 5. Effects, grants, and confinement
+
+A function declares what it touches outside itself, as a sum of:
+
+| Number | Effect | Instructions |
+|---|---|---|
+| 1 | console | print int, float, bool, string, newline: 701 to 705 |
+| 2 | input | read line, read int: 708, 709 |
+| 4 | clock | clock milliseconds: 706 |
+| 8 | random | random int: 707 |
+| 16 | file | file open, read, write, close: 710 to 713; framebuffer save 910 also needs it |
+| 32 | graphics | framebuffer, window, present, keys, sleep: 901 to 916 |
+| 64 | network | reserved. No instructions yet. See the locked network rule in the roadmap chapter. |
+| 128 | audio | audio open, write, space, close, tone: 920 to 924 |
+
+Rules:
+
+- Using an effect the function did not declare is checker error
+  E120.
+- A caller must declare every effect its callees use, so a header
+  is an honest list of everything the function can touch, directly
+  or through calls. Missing a callee effect is E172.
+- Declaring effects you do not use is allowed. Declare the
+  smallest mask that covers the work.
+- A run grants console, clock, and random by default, mask 13.
+  Input, file, graphics, and audio need an explicit
+  `--allow-effects` grant. A program that declares effects the run
+  did not grant is refused before running with E200.
+- Example grant masks: echo needs 3 (console plus input). Files
+  needs 17 (console plus file). Window needs 33 (console plus
+  graphics). Race needs 49 (console plus file plus graphics).
+  Audio needs 129 (console plus audio).
+
+File confinement: the interpreter confines file access to the
+`--allow-dir` subtree, default the current directory. Absolute
+paths, parent components, embedded zero codepoints, empty paths,
+and symlinks resolving outside the subtree are refused. The open
+answers ok false and returns a dummy file that must still be
+closed once. Native binaries have no runner and no grant, so
+native files are confined to the current directory subtree
+always. The program cannot widen its own reach. Details are in
+the native compilation chapter.
+
+## 6. Ownership and linear values
+
+Every owned value has exactly one owner at a time: a stack
+position, a local slot, or a parameter. The checker proves this
+before the program runs, so ownership costs nothing at run time.
+There is no garbage collector and no reference counting. Dropping
+frees memory immediately.
+
+- Storing, calling, and returning move ownership.
+- Loading an owned local moves it out. The slot is empty until
+  stored again. Reading it again is error E214.
+- DUP (106) cannot copy an owned value, error E210. CLONE (108)
+  makes a deep copy. The cost is explicit in the program. CLONE
+  of a copy type is E211. The original stays below the copy.
+- POP (105) drops the top value. DROP_LOCAL (404) drops a slot.
+  Storing over a held owned local drops the old value.
+- Reads borrow. Array, string, map, set, framebuffer, and print
+  reads leave the owner on the stack below the result. Store it
+  back or drop it. Equality consumes both sides; clone first if a
+  side is needed again.
+- At RETURN or HALT, no owned local may still be held, error
+  E212. Move it out, return it, or drop it first.
+- Where paths merge, an owned slot must be held on every path or
+  empty on every path, error E213. Disagreement would leak on one
+  path or double-free on the other.
+- Deep clone and recursive drop walk nested records, maps, sets,
+  strings, arrays, builders, float arrays, and framebuffers.
+
+Linear values are files (7), windows (11), and audio devices
+(12). Each must be closed exactly once: FILE_CLOSE (713),
+GFX_WINDOW_CLOSE (915), or AUDIO_CLOSE (923). Dropping a linear
+local, or a record holding one, also closes it exactly once.
+Linear values are never cloned and never discarded with POP.
+POP or CLONE of a linear value, or of a record holding one
+directly or nested, is E228 or E229. RECORD_SET over a linear
+field is E228. A linear value still held at return or halt is
+E212. A failed open returns a dummy with ok false. The dummy is
+still linear and must be closed once. Closing a dummy succeeds.
+
+Allocation counting: heap creation and clone count against the
+allocation budget, default 10000000, error R011 when exceeded.
+Growth of arrays, maps, and sets counts soft allocations as
+documented per operation. The budget matches in the interpreter
+and in native binaries. Run with `--stats` to see steps,
+allocations, and bytes.
+
+## 7. Control flow patterns
+
+There are no if, while, or for keywords. There are two jumps:
+
+- 501 jumps to an instruction index in the same function.
+- 502 pops a bool and jumps if it is false.
+
+There is no jump-if-true. Invert the comparison.
+
+If-else: push the test, 502 to the else part, then part, 501 past
+the else part, else part.
+
+While: loop top, push the test, 502 to after the loop, body, 501
+back to the loop top.
+
+For: initialize a counter local, then a while loop whose body ends
+with the increment. Break is a 501 to after the loop. Continue is
+a 501 to the loop top or the increment. Short-circuit and and or
+are jumps around the second test.
+
+The checker proves jump targets exist, and that stack depth,
+stack types, local types, definite assignment, and ownership
+agree where paths merge. A loop that leaves one more value each
+time around is rejected before running. Native code turns 501 and
+502 into real CPU branches with fixups computed by Machina itself.
+
+Recursion works through CALL (503). Call depth is at most 256
+frames in the interpreter and in native code. Deeper recursion
+traps R004 instead of crashing the machine stack.
+
+## 8. Complete opcode dictionary
+
+All 139 opcodes. Stack effect is written as `before -> after`,
+top of stack rightmost. Operands follow the opcode number in the
+instruction. Borrow means the owner stays on the stack below the
+result. Native means emit-bin support on linux-arm64, macos-arm64,
+windows-x64, and linux-x64, plus emit-asm support where named.
+Every opcode is native in emit-bin. There are no interpreter-only
+opcodes. Network effect 64 is reserved and has no opcodes yet.
+
+#### Constants and stack
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 101 | PUSH_INT | sign, magnitude ; `-> int` | Push integer. Sign 0 positive, 1 negative. | none | emit-bin all 4; emit-asm yes |
+| 102 | PUSH_FLOAT | sign, mantissa, scale ; `-> float` | Push sign x mantissa x 10^-scale. Scale at most 18. | none | emit-bin all 4; emit-asm yes |
+| 103 | PUSH_BOOL | 0 or 1 ; `-> bool` | Push boolean. | none | emit-bin all 4; emit-asm yes |
+| 104 | PUSH_STRING | length, codepoints ; `-> string` | Push string of the given codepoints. | none | emit-bin all 4; emit-asm yes |
+| 105 | POP | `a ->` | Pop and drop. Dropping an owned value frees it. | none | emit-bin all 4; emit-asm yes |
+| 106 | DUP | `a -> a a` | Duplicate top. Copy types only; owned values use CLONE. | none | emit-bin all 4; emit-asm yes |
+| 107 | SWAP | `a b -> b a` | Swap top two. | none | emit-bin all 4; emit-asm yes |
+| 108 | CLONE | `owned -> owned owned` | Clone: deep copy of a string or array. The explicit cost of a second owner. | none | emit-bin all 4; emit-asm E300 |
+
+#### Arithmetic
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 201 | ADD | `a b -> a+b` | Add. | none | emit-bin all 4; emit-asm yes |
+| 202 | SUB | `a b -> a-b` | Subtract. | none | emit-bin all 4; emit-asm yes |
+| 203 | MUL | `a b -> a*b` | Multiply. | none | emit-bin all 4; emit-asm yes |
+| 204 | DIV | `a b -> a/b` | Divide. Int division truncates toward zero. Division by zero is a runtime error for ints. | none | emit-bin all 4; emit-asm yes |
+| 205 | MOD | `a b -> a%b` | Modulo, int only. | none | emit-bin all 4; emit-asm yes |
+| 206 | NEG | `a -> -a` | Negate. | none | emit-bin all 4; emit-asm yes |
+
+#### Comparison and logic
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 301 | EQ | `a b -> bool` | Equal. Same type both sides, not array. | none | emit-bin all 4; emit-asm yes |
+| 302 | NE | `a b -> bool` | Not equal. | none | emit-bin all 4; emit-asm yes |
+| 303 | LT | `a b -> bool` | Less than. Int or float, same type. | none | emit-bin all 4; emit-asm yes |
+| 304 | LE | `a b -> bool` | Less or equal. | none | emit-bin all 4; emit-asm yes |
+| 305 | GT | `a b -> bool` | Greater than. | none | emit-bin all 4; emit-asm yes |
+| 306 | GE | `a b -> bool` | Greater or equal. | none | emit-bin all 4; emit-asm yes |
+| 307 | AND | `a b -> bool` | Logical and. Bools only. | none | emit-bin all 4; emit-asm yes |
+| 308 | OR | `a b -> bool` | Logical or. Bools only. | none | emit-bin all 4; emit-asm yes |
+| 309 | NOT | `a -> bool` | Logical not. | none | emit-bin all 4; emit-asm yes |
+
+#### Locals
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 401 | LOAD | slot ; `-> a` | Load the slot. Copy types copy; owned values move out and the slot is empty. | none | emit-bin all 4; emit-asm yes |
+| 402 | STORE | slot ; `a ->` | Store into the slot, moving ownership in. A replaced owned value is dropped. | none | emit-bin all 4; emit-asm yes |
+| 404 | DROP_LOCAL | slot | Drop the slot's value and empty it. | none | emit-bin all 4; emit-asm yes |
+
+#### Control flow
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 501 | JMP | target | Jump to instruction index target in this function. | none | emit-bin all 4; emit-asm yes |
+| 502 | JMP_IF_FALSE | target ; `bool ->` | Jump if false. | none | emit-bin all 4; emit-asm yes |
+| 503 | CALL | function id, arg count ; `args -> result?` | Call. Args pushed in order. Pushes the return value unless void. | none | emit-bin all 4; emit-asm yes |
+| 504 | RETURN |  | Return. Stack must hold exactly the return value, or nothing for void. | none | emit-bin all 4; emit-asm yes |
+| 505 | HALT |  | Halt the program. Entry function only, empty stack. | none | emit-bin all 4; emit-asm yes |
+
+#### Arrays, strings, builder, records, maps, float arrays
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 601 | ARRAY_NEW | `int -> array` | New zero-filled int array of the given length. | none | emit-bin all 4; emit-asm E300 |
+| 602 | ARRAY_GET | `array int -> array int` | Read element at index. Borrows: the array stays below the result. | none | emit-bin all 4; emit-asm E300 |
+| 603 | ARRAY_SET | `array int int -> array` | Write value at index. Borrows: the array stays on the stack. | none | emit-bin all 4; emit-asm E300 |
+| 604 | ARRAY_LEN | `array -> array int` | Array length. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 605 | STRING_LEN | `string -> string int` | String length in codepoints. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 606 | STRING_GET | `string int -> string int` | Codepoint at index. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 607 | STRING_CONCAT | `string string -> string` | Concatenate. Consumes both. | none | emit-bin all 4; emit-asm E300 |
+| 608 | STRING_PUSH | `string int -> string` | Append one codepoint. Consumes the string. | none | emit-bin all 4; emit-asm E300 |
+| 609 | INT_TO_STRING | `int -> string` | Decimal text of an int. | none | emit-bin all 4; emit-asm E300 |
+| 610 | BUILDER_NEW | `int -> builder` | New builder with the given byte capacity. | none | emit-bin all 4; emit-asm E300 |
+| 611 | BUILDER_PUSH_STRING | `builder string -> builder string` | Append a string. Borrows the string. | none | emit-bin all 4; emit-asm E300 |
+| 612 | BUILDER_PUSH_INT | `builder int -> builder` | Append an int in decimal. | none | emit-bin all 4; emit-asm E300 |
+| 613 | BUILDER_PUSH_CP | `builder int -> builder` | Append one codepoint. | none | emit-bin all 4; emit-asm E300 |
+| 614 | BUILDER_FINISH | `builder -> string` | Finish: the builder allocation becomes the string. | none | emit-bin all 4; emit-asm E300 |
+| 615 | ARRAY_PUSH | `array int -> array` | Push, growing capacity by doubling. | none | emit-bin all 4; emit-asm E300 |
+| 616 | ARRAY_POP | `array -> array int bool` | Pop. Bool false when empty. | none | emit-bin all 4; emit-asm E300 |
+| 617 | ARRAY_SORT | `array -> array` | Sort in place, ascending. | none | emit-bin all 4; emit-asm E300 |
+| 620 | RECORD_NEW | shape id ; `fields... -> record` | New record; field values move in, in order. | none | emit-bin all 4; emit-asm E300 |
+| 621 | RECORD_GET | field ; `record -> record field` | Copy a copy field out. Borrows the record. Owned fields use RECORD_SPLIT. | none | emit-bin all 4; emit-asm E300 |
+| 622 | RECORD_SET | field ; `record value -> record` | Replace a field; the old value is dropped. | none | emit-bin all 4; emit-asm E300 |
+| 623 | RECORD_SPLIT | `record -> fields...` | Split: consume the record, move every field out in order. | none | emit-bin all 4; emit-asm E300 |
+| 630 | MAP_NEW | `int -> map` | New map with capacity hint. | none | emit-bin all 4; emit-asm E300 |
+| 631 | MAP_PUT | `map string int -> map string bool` | Put. Borrows the key. Bool true if replaced. | none | emit-bin all 4; emit-asm E300 |
+| 632 | MAP_GET | `map string -> map string int bool` | Get. Bool false if absent, value 0. | none | emit-bin all 4; emit-asm E300 |
+| 633 | MAP_REMOVE | `map string -> map string bool` | Remove. Bool true if present. | none | emit-bin all 4; emit-asm E300 |
+| 634 | MAP_LEN | `map -> map int` | Entry count. | none | emit-bin all 4; emit-asm E300 |
+| 640 | FARRAY_NEW | `int -> float array` | New float array, zero-filled. | none | emit-bin all 4; emit-asm E300 |
+| 641 | FARRAY_GET | `float array int -> float array float` | Element at index. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 642 | FARRAY_SET | `float array int float -> float array` | Set element. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 643 | FARRAY_LEN | `float array -> float array int` | Length. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 644 | FARRAY_PUSH | `float array float -> float array` | Push, growing by doubling. | none | emit-bin all 4; emit-asm E300 |
+| 645 | FARRAY_POP | `float array -> float array float bool` | Pop. Bool false when empty. | none | emit-bin all 4; emit-asm E300 |
+
+#### String power
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 650 | STRING_SLICE | `string int int -> string string` | Slice by codepoint range, start then end. Both ends clamp to the string; a reversed range is empty. Never traps for out-of-range indexes. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 651 | STRING_FIND | `string string -> string string int` | Find the needle: first codepoint index, or -1 when absent. An empty needle finds 0. Borrows both. | none | emit-bin all 4; emit-asm E300 |
+| 652 | STRING_STARTS_WITH | `string string -> string string bool` | Starts with the needle. An empty needle is true. Borrows both. | none | emit-bin all 4; emit-asm E300 |
+| 653 | STRING_ENDS_WITH | `string string -> string string bool` | Ends with the needle. An empty needle is true. Borrows both. | none | emit-bin all 4; emit-asm E300 |
+| 654 | STRING_TRIM | `string -> string string` | Trim ASCII whitespace from both ends. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 655 | STRING_UPPER | `string -> string string` | Uppercase ASCII letters only. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 656 | STRING_LOWER | `string -> string string` | Lowercase ASCII letters only. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 657 | STRING_PARSE_INT | `string -> string int bool` | Parse a whole-string decimal int: optional sign, digits only, no spaces. Bool false and value 0 on bad syntax or overflow. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 658 | STRING_PARSE_FLOAT | `string -> string float bool` | Parse a decimal float: optional sign, digits with an optional fraction or a leading dot fraction, optional exponent. The exact spellings `inf`, `-inf`, and `nan` also parse, so 659 output parses back. No spaces, no hex, no underscores. The first 16 significant digits form the mantissa; scaling by powers of ten is one fixed definition on every backend. Overflow is bool false and value 0; underflow is signed zero and bool true. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 659 | FLOAT_TO_STRING | `float -> string` | Float to string, the same exact 15-significant-digit form as print float (702). Consumes the float. | none | emit-bin all 4; emit-asm E300 |
+| 660 | STRING_REPEAT | `string int -> string string` | Repeat the string count times. Borrows. A negative count, or a result over 100000000 bytes, traps R017 before allocating. Count zero, or an empty string, gives an empty string. | none | emit-bin all 4; emit-asm E300 |
+| 661 | STRING_REPLACE | `string string string -> string string string string` | Replace non-overlapping occurrences of old with new, left to right. Borrows all three. An empty old copies the original. A result over 100000000 bytes traps R017 before allocating. | none | emit-bin all 4; emit-asm E300 |
+
+#### Sets
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 670 | SET_NEW | `int -> set` | New set with capacity hint. Hint 0 to 100000000; outside that range traps R018. | none | emit-bin all 4; emit-asm E300 |
+| 671 | SET_ADD | `set int -> set bool` | Add a value. Bool true when newly inserted, false when already present. The set stays below the bool and may move when it grows. | none | emit-bin all 4; emit-asm E300 |
+| 672 | SET_REMOVE | `set int -> set bool` | Remove a value. Bool true when it was present. | none | emit-bin all 4; emit-asm E300 |
+| 673 | SET_HAS | `set int -> set bool` | Has a value. Borrows the set. | none | emit-bin all 4; emit-asm E300 |
+| 674 | SET_LEN | `set -> set int` | Live entry count. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 675 | SET_CLEAR | `set -> set` | Clear every entry, keeping capacity. | none | emit-bin all 4; emit-asm E300 |
+
+#### Host effects: console, clock, random, input, files
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 701 | PRINT_INT | console ; `int ->` | Print integer. | console 1 | emit-bin all 4; emit-asm yes |
+| 702 | PRINT_FLOAT | console ; `float ->` | Print float in the %.15g form: 15 significant digits, rounded ties to even, trailing zeros stripped, scientific form when the decimal exponent is below -4 or at least 15, exponent written with a sign and at least two digits. Zero keeps its sign. Infinities print `inf` and `-inf`, NaNs print `nan` and `-nan`. Every backend prints byte-identical text. | console 1 | emit-bin all 4; emit-asm yes |
+| 703 | PRINT_BOOL | console ; `bool ->` | Print `true` or `false`. | console 1 | emit-bin all 4; emit-asm yes |
+| 704 | PRINT_STRING | console ; `string -> string` | Print string. Borrows: the string stays on the stack. | console 1 | emit-bin all 4; emit-asm E300 |
+| 705 | PRINT_NEWLINE | console | Print newline. | console 1 | emit-bin all 4; emit-asm yes |
+| 706 | CLOCK_MS | clock ; `-> int` | Monotonic clock, milliseconds. The epoch differs by backend and platform; only differences between readings mean anything. | clock 4 | emit-bin all 4; emit-asm E300 |
+| 707 | RANDOM_INT | random ; `int -> int` | Random integer in [0, bound). Bound at or below zero traps R008. The interpreter is deterministic, so demo programs reproduce exactly; native code is seeded by the operating system and differs run to run. | random 8 | emit-bin all 4; emit-asm E300 |
+| 708 | READ_LINE | input ; `-> string bool` | Read one line. Bool is false at end of input. | input 2 | emit-bin all 4; emit-asm E300 |
+| 709 | READ_INT | input ; `-> int bool` | Read one line as an int. Bool is false if unparsable. | input 2 | emit-bin all 4; emit-asm E300 |
+| 710 | FILE_OPEN | file ; `string int -> file bool` | Open path, mode 0 read, 1 write, 2 append. Confined: the interpreter to its allow-dir, native code to the current directory subtree always. Bool false on refusal; the file is still linear and must be closed. | file 16 | emit-bin all 4; emit-asm E300 |
+| 711 | FILE_READ_LINE | file ; `file -> file string bool` | Read one line. Bool false at end of file. | file 16 | emit-bin all 4; emit-asm E300 |
+| 712 | FILE_WRITE_STRING | file ; `file string -> file string bool` | Write a string. Borrows both. | file 16 | emit-bin all 4; emit-asm E300 |
+| 713 | FILE_CLOSE | file ; `file -> bool` | Close. Consumes the linear file. | file 16 | emit-bin all 4; emit-asm E300 |
+
+#### Conversion
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 801 | INT_TO_FLOAT | `int -> float` | Convert. | none | emit-bin all 4; emit-asm yes |
+| 802 | FLOAT_TO_INT | `float -> int` | Convert, truncating toward zero. Out of range is a runtime error. | none | emit-bin all 4; emit-asm yes |
+
+#### Contracts and refinement
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 810 | ASSERT | `bool ->` | Assert. Traps if false. Provably false is a check error. | none | emit-bin all 4; emit-asm yes |
+| 811 | REQUIRE | `bool ->` | Require: entry contract, traps blaming the caller. | none | emit-bin all 4; emit-asm yes |
+| 812 | ENSURE | `bool ->` | Ensure: exit contract, traps blaming the function. | none | emit-bin all 4; emit-asm yes |
+| 813 | REFINE_RANGE | lo sign, lo, hi sign, hi ; `int -> int` | Refine to a range. Traps outside; a known value outside is a check error. | none | emit-bin all 4; emit-asm yes |
+| 814 | CHECK_RANGE | lo sign, lo, hi sign, hi ; `int -> int bool` | Check a range without trapping. | none | emit-bin all 4; emit-asm yes |
+
+#### Math
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 820 | ABS_INT | `int -> int` | Absolute value. The smallest int traps R003. | none | emit-bin all 4; emit-asm E300 |
+| 821 | ABS_FLOAT | `float -> float` | Absolute value. | none | emit-bin all 4; emit-asm E300 |
+| 822 | MIN_INT | `int int -> int` | Smaller int. | none | emit-bin all 4; emit-asm E300 |
+| 823 | MAX_INT | `int int -> int` | Larger int. | none | emit-bin all 4; emit-asm E300 |
+| 824 | MIN_FLOAT | `float float -> float` | Smaller float. NaN propagates. | none | emit-bin all 4; emit-asm E300 |
+| 825 | MAX_FLOAT | `float float -> float` | Larger float. NaN propagates. | none | emit-bin all 4; emit-asm E300 |
+| 826 | FLOOR | `float -> float` | Floor, toward negative infinity. | none | emit-bin all 4; emit-asm E300 |
+| 827 | CEIL | `float -> float` | Ceil, toward positive infinity. | none | emit-bin all 4; emit-asm E300 |
+| 828 | ROUND | `float -> float` | Round, half away from zero. | none | emit-bin all 4; emit-asm E300 |
+| 829 | TRUNC | `float -> float` | Truncate toward zero. | none | emit-bin all 4; emit-asm E300 |
+| 830 | SQRT | `float -> float` | Square root. Negative gives NaN. | none | emit-bin all 4; emit-asm E300 |
+| 831 | SIN | `float -> float` | Sine, radians. | none | emit-bin all 4; emit-asm E300 |
+| 832 | COS | `float -> float` | Cosine, radians. | none | emit-bin all 4; emit-asm E300 |
+| 833 | ATAN2 | `float float -> float` | Atan2 of y then x, radians, IEEE quadrant and signed-zero rules. | none | emit-bin all 4; emit-asm E300 |
+| 834 | EXP | `float -> float` | Exponential. Overflow infinity, underflow zero. | none | emit-bin all 4; emit-asm E300 |
+| 835 | LOG | `float -> float` | Natural logarithm. Zero gives -inf, negative gives NaN. | none | emit-bin all 4; emit-asm E300 |
+| 836 | POW | `float float -> float` | Power, base then exponent. Negative base with a non-integer exponent gives NaN. | none | emit-bin all 4; emit-asm E300 |
+
+#### Graphics and window
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 901 | GFX_NEW | `int int -> framebuffer bool` | New framebuffer, width then height. Each side 1 to 4096, at most 16777216 pixels. A refused size returns a zero dummy and ok false; drawing on it does nothing, reading gives -1, saving fails. Pixels start black. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 902 | GFX_CLEAR | `framebuffer int -> framebuffer` | Clear to a color. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 903 | GFX_SET | `framebuffer int int int -> framebuffer` | Set pixel at x, y to a color. Clipped. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 904 | GFX_RECT | `framebuffer int int int int int -> framebuffer` | Fill rectangle x, y, width, height, color. Clipped; width or height at or below zero draws nothing. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 905 | GFX_LINE | `framebuffer int int int int int -> framebuffer` | Line x0, y0, x1, y1, color, Bresenham. Clipped. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 906 | GFX_DISC | `framebuffer int int int int -> framebuffer` | Filled disc, center x, y, radius, color. Radius below zero draws nothing; radius zero draws the center pixel. Clipped. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 907 | GFX_GET | `framebuffer int int -> framebuffer int` | Pixel color at x, y, or -1 outside. Borrows. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 908 | GFX_WIDTH | `framebuffer -> framebuffer int` | Width. Borrows. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 909 | GFX_HEIGHT | `framebuffer -> framebuffer int` | Height. Borrows. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 910 | GFX_SAVE_PPM | `framebuffer string -> framebuffer string bool` | Save as binary PPM (P6) at path. Borrows both. Needs graphics and file effects. Bool false on refusal, including a dummy framebuffer. | graphics 32 + file 16 | emit-bin all 4; emit-asm E300 |
+| 911 | GFX_BLIT | `framebuffer framebuffer int int -> framebuffer framebuffer` | Copy the source picture onto the destination at x, y. Borrows the source. Clipped. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 912 | GFX_WINDOW_OPEN | `string int int -> string window bool` | Open a window with title, width, height. Borrows the title. Each side 64 to 4096, at most 16777216 pixels, one window at a time. A refused size, a second window, no display, or a failed open returns a dummy window and ok false; the dummy must still be closed once. Interpreter and native emit-bin on macOS, Linux, and Windows; emit-asm refuses window opcodes by name (E300). | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 913 | GFX_PRESENT | `window framebuffer -> window framebuffer bool` | Present the picture in the window, scaling it to the window size, and pump operating system events. Borrows both. Bool false when the window is a dummy, already closed, or the user closed it. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 914 | GFX_POLL_KEY | `window -> window int bool` | Poll one key without blocking. Borrows the window. Key and ok true when a key was waiting; -1 and ok false when none was, or the window is a dummy or closed. Key numbers: escape 27, return 13, tab 9, backspace 8, space 32, letters and digits as lowercase ASCII, left arrow 1001, right arrow 1002, up arrow 1003, down arrow 1004, any other key 0. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 915 | GFX_WINDOW_CLOSE | `window -> bool` | Close the window, consuming it exactly once. Closing a dummy succeeds. | graphics 32 | emit-bin all 4; emit-asm E300 |
+| 916 | GFX_SLEEP_MS | `int ->` | Sleep that many milliseconds, clamped to 0 to 60000. Needs the graphics effect, so a frame loop declares one permission for window, present, keys, and pacing. | graphics 32 | emit-bin all 4; emit-asm E300 |
+
+#### Audio
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 920 | AUDIO_OPEN | `int int -> audio bool` | Open the audio device at a sample rate and channel count. Rate 8000 to 192000, channels 1 or 2, one device at a time. A refused rate or channel count, a second device, no device, or a failed open returns a dummy device and ok false; the dummy must still be closed once. | audio 128 | emit-bin all 4; emit-asm E300 |
+| 921 | AUDIO_WRITE | `audio array -> audio array int` | Queue samples from the array, borrows both. Whole frames only: array length divided by channels, a trailing sample ignored. Each sample clamps to -32768 to 32767. Never blocks; answers frames accepted. Dummy answers 0. | audio 128 | emit-bin all 4; emit-asm E300 |
+| 922 | AUDIO_SPACE | `audio -> audio int` | Free frames in the queue. Borrows. Dummy answers 0. The exact number is the backend queue room, not a promise across platforms. | audio 128 | emit-bin all 4; emit-asm E300 |
+| 923 | AUDIO_CLOSE | `audio -> bool` | Close, consuming the device exactly once. Waits for queued sound to finish first, bounded. Closing a dummy succeeds. | audio 128 | emit-bin all 4; emit-asm E300 |
+| 924 | AUDIO_TONE | `audio int int int -> audio bool` | Queue a generated sine tone: frequency hertz, milliseconds, volume permille. Borrows the device. Frequency clamps to 20 to 20000 and to half the sample rate, length to 0 to 10000 milliseconds, volume to 0 to 1000. The tone fades in and out over the first and last 5 milliseconds, or half the tone when shorter, so it does not click. Stereo duplicates the sample to both channels. True only when every frame was queued; dummy answers false. A zero-length tone on a real device answers true. | audio 128 | emit-bin all 4; emit-asm E300 |
+## 9. The checker
+
+Machina code is written by machines and read by no human, so the
+checker is the safety net. It runs before sealing and before
+running. A program that fails a check does not run and cannot be
+sealed. The verdict is complete and fast: types, ownership, what a
+function touches, and the contracts between functions, all before
+the program runs at all.
+
+What is checked:
+
+1. Form. Source is digits and whitespace only. The header, shape
+   and function markers, counts, and instruction operands parse
+   exactly, with nothing left over. Packed form parses strictly:
+   canonical varints only, no truncation, no token floods.
+2. Integrity. The SHA-256 seal covers the header fields and every
+   number after them. One changed digit fails with E100. Sealing
+   runs the rest of the check first, so a sealed program is a
+   checked program. The seal is integrity, not author
+   authenticity: anyone can reseal a changed program.
+3. Types on every path. The checker walks every reachable path
+   through every function, tracking the type of every stack slot
+   and local. Mixed arithmetic, printing the wrong type, storing
+   a bool into an int local: all rejected before run time.
+4. Stack shape. Where paths merge, stack depth and types must
+   agree. A loop that grows the stack each time around is
+   rejected, not discovered in production.
+5. Definite assignment. A local may be read only if written on
+   every path to the read.
+6. Declared effects. Each host operation needs its effect
+   declared. A caller must declare every effect its callees use.
+7. Call contracts. The callee exists, argument count matches,
+   argument types match in order.
+8. Returns. Void returns with an empty stack. A value function
+   returns with exactly one value of the declared type. Every
+   function has a reachable return or halt. Control never falls
+   off the end.
+9. Ownership and linear discipline, as in chapter 6.
+10. Ranges. Signs and bools are 0 or 1. Jump targets are inside
+    the function. Slots exist. String codepoints are valid
+    Unicode. Effect masks use only known effects. Shape and field
+    references exist.
+11. Contracts and refinement. ASSERT (810), REQUIRE (811), and
+    ENSURE (812) take a bool. REQUIRE is an entry contract and
+    blames the caller. ENSURE is an exit contract and blames the
+    function. REFINE_RANGE (813) traps outside its range.
+    CHECK_RANGE (814) answers a bool. The checker tracks known
+    constants through arithmetic, comparisons, logic, locals, and
+    path merges. A constant survives a merge only if both paths
+    agree. A literal outside its range, a provably false contract,
+    and literal division by zero are check errors. Unknown values
+    trap at run time. Contracts are not proofs.
+12. A wrong opcode number is refused with the nearest valid
+    number and name. The suggestion is never applied silently.
+
+Unreachable instructions produce a warning, not an error.
+
+What is not checked yet, honestly: full refinement types beyond
+ranges, incremental rechecking of only what changed,
+property-based tests inside the language, and model checking.
+These are roadmap items.
+
+## 10. Error codes
+
+Parse and form errors are E0xx. Checker errors are E1xx and E2xx.
+Native emission errors are E3xx. Runtime errors are R0xx. The
+message names the function, instruction index, and opcode when it
+can. Error messages report numbers and never echo raw untrusted
+bytes.
+
+### 10.1 Checker and form errors
+
+| Code | Meaning |
+|---|---|
+| E001 | Source contains a character that is not a digit or whitespace. |
+| E002 | A number is too large. |
+| E003 to E008 | File or token limits exceeded, or a packed program is truncated, non-canonical, or sealed in the wrong form. File limit 64 MiB, token limit 2000000. |
+| E010 to E027 | Header, shape, function, or instruction structure is wrong: missing numbers, unknown opcode with nearest valid number named, duplicate function, bad type or effect numbers, extra numbers after the last function, missing entry function. |
+| E100 | Seal mismatch. The program changed after sealing, or was never sealed. |
+| E101 to E103 | Paths disagree: stack depth, stack type, or a local type differs between paths. |
+| E110 to E111 | Stack too deep, or stack underflow. |
+| E120 | A host effect is used without being declared. |
+| E130 to E133 | Bad literal: sign, integer magnitude, float scale, or bool out of range. |
+| E140 to E144 | Arithmetic, equality, comparison, or logic on wrong types. Float modulo is rejected here. |
+| E150 to E152 | Local does not exist, may be read before written, or stored with the wrong type. |
+| E160 to E161 | Jump target outside the function, or conditional jump on a non-bool. |
+| E170 to E173 | Call to unknown function, wrong argument count, undeclared callee effects, or wrong argument type. |
+| E180 to E187 | Return shape wrong, HALT outside the entry function, control falls off the end, no reachable exit, bad entry function. |
+| E190 to E198 | Array, string, print, random, or conversion on wrong types. |
+| E200 | The program declares effects this run did not grant. Refused before running. |
+| E210 to E214 | Ownership: DUP of an owned value, CLONE of a copy type, owned local still held at return or halt, ownership disagreement between paths, use after move or drop. |
+| E215 to E227 | String building, builder, and record operations on wrong types, unknown shape, field type mismatch, or copying an owned field out. |
+| E228 to E233 | Linear value discarded, cloned, or set over; input and file operations on wrong types. |
+| E234 to E246 | Array, map, and float array operations on wrong types. |
+| E247 to E253 | Contract and range operations on wrong types, bad range operands, provably false contract, division by a literal zero, known value outside a refined range. |
+| E254 to E259 | Graphics operations on wrong types: framebuffer creation, drawing, pixel read, size read, save, and blit. |
+| E260 to E264 | Window operations on wrong types: open, present, poll key, close, and sleep. |
+| E265 to E269 | Audio operations on wrong types: open, write, space, close, and tone. |
+| E270 | Slice on wrong types. |
+| E271 | Find, starts-with, or ends-with on wrong types. |
+| E272 | Trim, upper, or lower on wrong types. |
+| E273 | Parse int or parse float on wrong types. |
+| E274 | Float-to-string on wrong types. |
+| E275 | Repeat on wrong types. |
+| E276 | Replace on wrong types. |
+| E277 | Set creation on wrong types. |
+| E278 | Set add, remove, or has on wrong types. |
+| E279 | Set length on wrong types. |
+| E280 | Set clear on wrong types. |
+| E281 | Int absolute value on wrong types. |
+| E282 | Int min or max on wrong types. |
+| E283 | Unary float math on wrong types. |
+| E284 | Binary float math on wrong types. |
+| E300 | Native emission does not support this opcode. The opcode is named. Emit-asm refuses heap, host, string power, set, math, window, and audio opcodes this way. |
+| E301 | Too many parameters for native emission. Emit-bin and emit-asm support at most 8 parameters. |
+| E302 | Unknown native target. The supported targets are named. |
+| E303 | Program too large for the native format, or an internal label, branch, or import fixup is out of range. |
+
+### 10.2 Runtime errors
+
+Runtime traps stop the program with a nonzero exit. Native trap
+messages name the same code. Some native messages omit the value
+the interpreter prints.
+
+| Code | Meaning |
+|---|---|
+| R001 | Instruction budget exceeded. Interpreter only; native binaries have no instruction budget. |
+| R002 | Division or modulo by zero, ints. |
+| R003 | Integer overflow, including negation and absolute value of the smallest int. Machina never wraps silently. |
+| R004 | Call depth above 256 frames. Interpreter and every native target. |
+| R005 | Array length out of range. Array length at most 10000000. |
+| R006 | Array or float array index out of bounds. |
+| R007 | String index out of bounds. |
+| R008 | Random bound not positive. |
+| R009 | Float out of int range on conversion, NaN included. The accepted range is -2^63 to below 2^63. |
+| R010 | Unhandled opcode. Internal guard; the checker rejects unknown opcodes first. |
+| R011 | Allocation budget exceeded. Default 10000000 allocations. |
+| R012 | Bad codepoint. |
+| R013 | Builder capacity out of range. |
+| R014 | Record nesting deeper than 256. |
+| R015 | Map capacity out of range. |
+| R016 | Allocation failed, out of memory. |
+| R017 | String result too large: repeat or replace over 100000000 bytes, or a negative repeat count. Traps before allocating. |
+| R018 | Set capacity hint out of range, 0 to 100000000. |
+| R020 | Assertion failed, ASSERT (810). |
+| R021 | Requirement failed, REQUIRE (811). The caller broke the contract. |
+| R022 | Promise failed, ENSURE (812). The function broke its contract. |
+| R023 | Value outside refined range, REFINE_RANGE (813). |
+
+## 11. Data in depth
+
+### 11.1 Strings and builder
+
+Strings are Unicode codepoints stored as UTF-8. Length (605) and
+index (606) count codepoints, not bytes. Concatenate (607)
+consumes both sides. Append codepoint (608) consumes the string.
+Int to string (609) makes decimal text.
+
+Build long strings with a builder (610 to 614), not concat in a
+loop. The builder reuses capacity by doubling, and finish (614)
+turns the same allocation into the string with no extra
+allocation. Measured: building 10000 characters with a builder is
+1 allocation; a concat loop is about 20001 allocations and about
+50 MB copied. Concat is for joining two finished strings.
+
+String power (650 to 661) borrows its owners and returns new
+owned strings. Indexes are codepoints. Slice (650) clamps both
+ends and never traps for out-of-range indexes; a reversed range
+is empty. Find (651) answers the first codepoint index or -1; an
+empty needle finds 0. Starts-with (652) and ends-with (653)
+answer true for an empty needle. Trim (654), upper (655), and
+lower (656) are ASCII only; non-ASCII codepoints pass through
+unchanged, and trim removes only space, tab, newline, vertical
+tab, form feed, and carriage return. Parse int (657) reads a
+whole-string decimal int with optional sign and no spaces; bad
+syntax or overflow answers value 0 and ok false. Parse float
+(658) reads decimal floats and the exact spellings inf, -inf, and
+nan, so float-to-string output parses back. It uses the first 16
+significant digits and one fixed power-of-ten scaling definition
+on every backend. Overflow is ok false; underflow is signed zero
+and ok true. Float-to-string (659) uses the exact print form.
+Repeat (660) and replace (661) trap R017 past 100000000 result
+bytes, before allocating. Replace is non-overlapping, left to
+right; an empty old string copies the original. Each owned result
+counts one allocation. Find, affixes, and parses count none.
+
+### 11.2 Arrays and float arrays
+
+Int arrays (type 5) are created zero-filled (601), read (602),
+written (603), measured (604), pushed (615), popped (616), and
+sorted ascending in place (617). Reads and writes borrow the
+array. Pop answers value and ok; empty answers ok false. Push
+grows capacity by doubling. Length at most 10000000, trap R005.
+Index out of bounds traps R006.
+
+Float arrays (type 9) mirror int arrays: new (640), get (641),
+set (642), length (643), push (644), pop (645). There is no float
+array sort yet.
+
+### 11.3 Records
+
+Shapes are declared in the program. RECORD_NEW (620) takes the
+shape id as operand and moves field values in, in order, in one
+allocation. RECORD_GET (621) copies a copy field out and borrows
+the record; owned fields cannot be copied out, error E226.
+RECORD_SET (622) replaces a field and drops the old value; setting
+over a linear field is E228. RECORD_SPLIT (623) consumes the
+record and moves every field out in order; it is the way to take
+an owned field. Nesting depth is at most 256, trap R014. Deep
+clone and recursive drop walk nested records. A record holding a
+file, window, or audio device, directly or nested, is linear.
+
+### 11.4 Maps
+
+Maps (type 8) hold string keys to int values. MAP_NEW (630) takes
+a capacity hint. MAP_PUT (631), MAP_GET (632), and MAP_REMOVE
+(633) borrow the key string and answer a bool: replaced, present,
+or removed. MAP_GET answers value 0 and ok false when absent.
+MAP_LEN (634) answers the entry count. The table is open
+addressing with linear probing, tombstones, owned key copies, and
+growth before lookup at 70 percent used, where used counts live
+entries plus tombstones, so removed entries can never fill the
+table. The hash is keyed with a per-process seed from the
+operating system, so hostile keys cannot force slow probes.
+Iteration order is not exposed. Measured: 1000 keys, map insert
+plus lookup about 2.3 ms against about 85 ms for an array scan,
+same answer.
+
+### 11.5 Sets
+
+Sets (type 13) hold distinct ints. SET_NEW (670) takes a capacity
+hint, 0 to 100000000, trap R018 outside. SET_ADD (671) answers
+true only when newly inserted. SET_REMOVE (672) answers true
+when present. SET_HAS (673) borrows. SET_LEN (674) answers the
+live count. SET_CLEAR (675) empties the set and keeps capacity.
+Sets are owned like maps: clone, drop, record fields, parameters,
+and returns all work. Equality on sets is rejected. The table is
+open addressing with a keyed splitmix64 hash seeded from the
+operating system, growth at 70 percent used including tombstones.
+
+## 12. Math in depth
+
+Math opcodes 820 to 836 need no effect. One definition is shared
+by the interpreter and the emitted ARM64 and x86-64 code: the
+same constants and the same operation order, so results are
+bit-identical on every backend. No libm transcendental is used
+anywhere. The interpreter builds with floating-point contraction
+off, so fused multiply-add cannot break parity.
+
+- Abs int (820), abs float (821), min and max int (822, 823),
+  min and max float (824, 825). Min and max propagate NaN. Of
+  opposite zeros, min gives -0 and max gives +0. Abs of the
+  smallest int traps R003.
+- Floor (826), ceil (827), round half away from zero (828),
+  trunc toward zero (829).
+- Sqrt (830) is the hardware IEEE square root, correctly
+  rounded. Negative gives NaN, never a trap. Sqrt of -0 is -0.
+- Sin (831) and cos (832) reduce by pi over 2 and evaluate Taylor
+  polynomials. Accurate to about one unit in the last place for
+  absolute inputs up to 1000000. Beyond that the result stays
+  finite and identical on every backend while accuracy fades.
+  Sin and cos of infinity are NaN.
+- Atan2 (833) takes y then x, radians, with IEEE quadrant and
+  signed-zero rules.
+- Exp (834): overflow is infinity, underflow is zero. Log (835):
+  zero gives -inf, negative gives NaN. Both accurate to about one
+  unit in the last place in normal ranges.
+- Pow (836) takes base then exponent. Integer exponents of
+  magnitude at most 10000 use exponentiation by squaring in a
+  fixed order. Other positive-base powers compose the Machina exp
+  and log. Negative base with a non-integer exponent gives NaN.
+  Exponent zero or base one gives 1, even with NaN.
+- A NaN input gives the canonical positive quiet NaN, except the
+  pow cases above. No correct-rounding claim is made for
+  transcendentals.
+
+Measured accuracy against Python math as the reference, worst
+observed in the suite run: sin about 1.14e-10, cos about
+1.15e-10, exp relative about 1.15e-13, log about 3.09e-15,
+atan2 about 5.11e-15, pow relative about 2.56e-14. Large sin and
+cos inputs in that measurement are dominated by parse
+quantization.
+
+Float printing (702) and float-to-string (659) use one exact
+integer formatter: 15 significant digits, ties to even, trailing
+zeros stripped, scientific form when the decimal exponent is
+below -4 or at least 15, exponent signed with at least two
+digits. Zero keeps its sign. Infinities print inf and -inf. NaNs
+print nan and -nan. Every backend prints byte-identical text.
+The formatter was compared against the C library form on 858282
+values with zero mismatches.
+
+Statistics and calculus are not in the language yet. Average,
+standard deviation, median, derivatives, partial derivatives, and
+gradient are roadmap work. Today an agent writes loops for them,
+or central differences with ordinary calls.
+
+## 13. Host services in depth
+
+Console: print int (701), float (702), bool (703), string (704,
+borrows), newline (705). Effect 1.
+
+Clock: CLOCK_MS (706) answers monotonic milliseconds. The epoch
+differs by backend and platform; only differences between
+readings mean anything. Effect 4. Native clock uses the operating
+system monotonic source; on macOS ARM64 it reads the counter
+registers directly.
+
+Random: RANDOM_INT (707) answers a value in [0, bound). Bound at
+or below zero traps R008. Effect 8. The interpreter is
+deterministic, so demo programs reproduce exactly. Native code is
+seeded by the operating system and differs run to run.
+
+Input: READ_LINE (708) answers a string and ok bool, false at end
+of input. The newline and one trailing carriage return are
+stripped. Lines are capped at 1 MiB. Invalid UTF-8 is sanitized
+to the replacement codepoint; raw bytes never appear in errors.
+READ_INT (709) reads one line as a strict decimal int and answers
+value and ok. Effect 2, explicit grant only.
+
+Files: FILE_OPEN (710) takes a path string and mode int: 0 read,
+1 write, 2 append. It answers a linear file and ok bool. Refusal
+answers ok false and a dummy file that must still be closed once.
+FILE_READ_LINE (711) borrows the file and answers line and ok.
+FILE_WRITE_STRING (712) borrows both and answers ok; it writes
+until all bytes are out or it fails. FILE_CLOSE (713) consumes
+the file exactly once and answers ok. Effect 16, explicit grant
+only in the interpreter. Confinement is in chapter 5 and chapter
+15. There is no directory listing, no delete, no rename, and no
+command-line argument or environment access yet. Those are CLI
+roadmap work.
+
+## 14. Graphics, window, and audio
+
+### 14.1 Framebuffer
+
+A framebuffer (type 10) is a picture in memory: red, green, blue
+bytes per pixel, row 0 at the top. GFX_NEW (901) takes width and
+height, each side 1 to 4096, at most 16777216 pixels. A refused
+size returns a zero dummy and ok false. Drawing on a dummy does
+nothing, reading gives -1, saving fails. Pixels start black.
+Colors are packed ints, 0xRRGGBB, masked to 24 bits.
+
+Drawing clips always. Coordinates clamp to a fixed window first,
+then clip to the framebuffer, so hostile coordinates, even plus
+or minus a trillion, cannot write outside the picture or loop
+without bound. GFX_CLEAR (902) fills a color. GFX_SET (903) sets
+one pixel. GFX_RECT (904) fills a rectangle; width or height at
+or below zero draws nothing. GFX_LINE (905) is a Bresenham line.
+GFX_DISC (906) is a filled disc; negative radius draws nothing,
+radius zero draws the center pixel. GFX_GET (907) borrows and
+answers the pixel color or -1 outside. GFX_WIDTH (908) and
+GFX_HEIGHT (909) borrow. GFX_BLIT (911) copies a source picture
+onto the destination at x, y, borrows the source, and clips.
+GFX_SAVE_PPM (910) borrows framebuffer and path, writes a binary
+PPM image, and needs both graphics (32) and file (16) effects,
+through the same confinement as FILE_OPEN.
+
+There is no triangle fill or gradient primitive yet. The race demo
+draws its scene from rectangles, lines, and discs.
+
+### 14.2 Window
+
+A window (type 11) is linear. GFX_WINDOW_OPEN (912) borrows a
+title string and takes width and height, each side 64 to 4096, at
+most 16777216 pixels, one window at a time. It answers a window
+and ok bool. A refused size, a second window, no display, or any
+failed open returns a dummy and ok false. Close the dummy too,
+exactly once. GFX_PRESENT (913) borrows window and framebuffer,
+shows the picture scaled to the window size, pumps operating
+system events, and answers false when the dummy, already closed,
+or the user closed it. GFX_POLL_KEY (914) borrows and answers a
+key number and ok without blocking. Key numbers: escape 27,
+return 13, tab 9, backspace 8, space 32, letters and digits as
+lowercase ASCII, left arrow 1001, right 1002, up 1003, down 1004,
+any other key 0, no key -1 and ok false. GFX_WINDOW_CLOSE (915)
+consumes the window exactly once; closing a dummy succeeds.
+GFX_SLEEP_MS (916) sleeps, clamped to 0 to 60000. All five need
+the graphics effect (32), granted explicitly in the interpreter.
+
+Platforms: macOS through AppKit, loaded with dlopen from fixed
+system paths. Linux through the X11 wire protocol over the Unix
+socket, no X library, in the interpreter and in emitted code over
+raw syscalls. The display comes from DISPLAY in the forms :n,
+:n.screen, unix/:n, and localhost:n, through /tmp/.X11-unix/X<n>.
+No authentication cookie is ever read, so a server that demands
+one returns a dummy. Wayland is not supported directly; X11 or
+XWayland only. Windows through user32 and gdi32, imported only
+for window programs. Window size is points on macOS and pixels on
+Linux and Windows. Present scales to the window bounds, including
+Retina. Resizing stretches the picture.
+
+Proof state: the interpreter Linux window is run-verified under
+Xvfb: open, present pixels read back, synthetic key polled, close
+by window delete. The native linux-x64 window prints true under
+Xvfb in the suite. Mac window verdicts, interpreter and native,
+wait on the maintainer MacBook. Windows interpreter build and
+native run are not verified yet.
+
+### 14.3 Audio
+
+An audio device (type 12) is linear, one at a time. AUDIO_OPEN
+(920) takes a sample rate, 8000 to 192000, and channels, 1 or 2.
+It answers a device and ok bool. Refusal returns a dummy that
+must still be closed once. Opening counts one allocation, dummy
+included. Samples are signed 16-bit integers, interleaved by
+channel: stereo is left then right, frame by frame. The queue
+holds eight buffers of 4096 frames on macOS and Windows.
+
+AUDIO_WRITE (921) borrows device and int array, queues whole
+frames only, clamps each sample to -32768 to 32767, never blocks,
+and answers frames accepted. Dummy answers 0. AUDIO_SPACE (922)
+borrows and answers free queue frames; dummy answers 0; the exact
+number is backend queue room, not a cross-platform promise.
+AUDIO_TONE (924) borrows the device and queues a generated sine
+tone: frequency hertz, milliseconds, volume permille. Frequency
+clamps to 20 to 20000 and to half the rate. Length clamps to 0 to
+10000 milliseconds. Volume clamps to 0 to 1000. The tone fades in
+and out over 5 milliseconds, or half the tone when shorter, so it
+does not click. It waits as the queue drains and answers true
+only when every frame was queued. A zero-length tone on a real
+device answers true. AUDIO_CLOSE (923) consumes the device
+exactly once, waits for queued sound with a bounded wait of about
+twelve seconds, then releases it. Dropping the device does the
+same. Closing a dummy succeeds. All five need the audio effect
+(128), granted explicitly in the interpreter.
+
+Tone generation is one definition on every backend: a 256-entry
+sine table with linear interpolation, a 32-bit integer phase
+accumulator, and the linear envelope. Emitted native helpers
+mirror it step for step and read the same table bytes.
+
+Platforms: macOS AudioQueue through dlopen of the fixed
+AudioToolbox path. Windows waveOut, winmm imports only for audio
+programs. Linux OSS device /dev/dsp only, over raw syscalls in
+native code, ELF staying static. ALSA is not spoken yet: a Linux
+machine with only ALSA gets a dummy and ok false, and verify
+names that limit. Proof state: no sound device on the build
+machine, so the dummy path is proved here. The Mac hearing
+verdict waits on the maintainer MacBook, volume low first.
+
+## 15. Native compilation
+
+Emit-bin writes a complete executable. Machina computes every
+machine instruction word itself and writes the file headers byte
+by byte. No assembly letters, no assembler, no linker, no C
+compiler in the path. Every opcode is native on all four targets.
+Helpers are feature-gated: math, string, set, float formatting,
+window, and audio code is emitted only when used, so programs
+without them do not carry them. At most 8 parameters, E301.
+Unknown target is E302. Oversize programs and fixups are E303.
+
+| Target | Format | Notes |
+|---|---|---|
+| linux-arm64 | ELF64, machine 183 | Static, one load segment, raw syscalls, no imports. The default target. |
+| macos-arm64 | Mach-O 64 ARM64 | Ad-hoc code signature computed by Machina: superblob, CodeDirectory, SHA-256 page hashes at 16384 byte pages. No codesign tool. Not Developer ID, not notarization. Locally built files carry no quarantine flag. |
+| windows-x64 | PE32+ x86-64 | Hand-written headers and import table. ASLR and NX characteristics. Every address is RIP-relative, so zero relocation fixups. Deterministic output. A downloaded unsigned exe can draw a SmartScreen warning about provenance. |
+| linux-x64 | ELF64, machine 62 | Static, one load segment, raw syscalls, no libc, no imports. Run-verified on x86_64 Linux. |
+
+The allocator is emitted code: a first-fit free list with
+splitting over arena chunks, mmap on Linux and macOS, VirtualAlloc
+on Windows. The allocation budget matches the interpreter,
+10000000, trap R011. Allocation failure traps R016. There is no
+free-list coalescing. Native sort is insertion sort; the
+interpreter sort may differ in speed, never in result.
+
+Windows imports grow only with features used. Base five kernel32
+names always: GetStdHandle, WriteFile, ExitProcess, VirtualAlloc,
+VirtualFree. ReadFile for input. CloseHandle, CreateFileW,
+GetFinalPathNameByHandleW, and GetCurrentDirectoryW for files.
+GetTickCount64 for the clock. BCryptGenRandom from bcrypt.dll for
+map and set hash seeds and random, only when needed. Window
+programs add GetModuleHandleW, Sleep, MultiByteToWideChar, sixteen
+user32 names, and StretchDIBits from gdi32. Audio programs add
+Sleep and six winmm names: waveOutOpen, waveOutPrepareHeader,
+waveOutWrite, waveOutUnprepareHeader, waveOutReset, waveOutClose.
+
+Mac binding: a plain Mac binary imports nothing and uses raw
+syscalls. A window or audio Mac binary binds exactly _dlopen and
+_dlsym from libSystem through a hand-written dyld bind stream,
+with a data segment for GOT slots and globals, and loads AppKit,
+CoreGraphics, libobjc, or AudioToolbox from fixed system paths.
+Non-window, non-audio Mac programs keep the exact plain layout.
+
+Native confinement: native files are confined to the current
+directory subtree always. There is no grant and the program cannot
+widen it. On Linux and macOS every path component is opened with
+openat and O_NOFOLLOW, so any symlink in the path is refused, even
+one pointing inside the tree. This is stricter than the
+interpreter and removes the check-then-open race. Absolute paths,
+parent components, embedded zero codepoints, empty paths, and
+trailing slashes are refused. Hard links inside the tree still
+reach the linked file. On Windows, absolute paths, drive and colon
+forms, device names, parent components, trailing dot and space
+components, and control units are refused lexically, and the
+parent and any existing final component must resolve inside the
+current directory by final path before opening. A check-then-open
+race remains on Windows and in the interpreter, stated plainly.
+
+Native limits, honestly: no instruction budget and no effect
+grants in native binaries, so emit only for trusted programs. The
+allocation budget does apply. Call depth traps R004 above 256
+frames on every target. Native random is operating-system seeded;
+the interpreter is deterministic. Clock epochs differ. An emitter
+bug could corrupt memory; the interpreter is the safe default for
+untrusted programs. Runtime splitting by feature and a binary
+size pass are still owed, so heap, IO, graphics, window, and audio
+runtimes are emitted whole when used.
+
+Run proof, claimed exactly: linux-x64 native binaries run on
+x86_64 Linux and are compared with the interpreter in the suite
+and the fuzzer, examples and generated programs, stdout, exit
+code, and files exact. The race picture is byte-equal. Native
+binaries have not run on a Mac, on Windows, or on ARM64 Linux.
+Structure, encoding, import, bind stream, and signature hash
+proof are not run proof. Mac and Windows verdicts wait on real
+machines.
+
+Emit-asm is scaffolding: ARM64 assembly text for macos-arm64 and
+linux-arm64, scalar core plus float printing. It refuses heap,
+host, string power, set, math, window, and audio opcodes by name
+with E300. The end state is all numbers; emit-bin is that state.
+
+## 16. Explain and human trust
+
+Explain is the human trust surface. `machina explain <file>` leads
+with a plain summary, then readable pseudocode folded from the
+instructions by fixed rules. It is deterministic and never
+model-written, so it cannot flatter. Effects and types are always
+in words, never a bare mask.
+
+The summary says: the file, seal matches, checker passed, entry
+and return, reachable functions and instructions, what the
+program can do, what it cannot do among input, clock, random,
+files, graphics, network, and audio, grant and confinement notes,
+visible text inside the program, contracts, and the ownership
+proof statement. Then pseudocode with invented names like arg0,
+local0, and temp1, real function and step numbers, and honest
+notes on division truncation, overflow, division by zero, and
+out-of-bounds stopping. Plain if and while shapes are recognized
+when they are really there. Otherwise explain shows labeled steps
+and go-to lines and claims no structure that is not there.
+Borrowed owners, ignored ok flags, clones, drops, and contracts
+are said in words.
+
+Explain refuses any program the checker refuses, broken seal
+included, with the checker error and no summary. The raw form,
+`machina explain --raw <file>`, is the exact opcode disassembly,
+with effects in words there too.
+
+Agent rule: when handing a Machina program to a human, show the
+explain output. Never replace it with your own summary. Honest
+limit: explain shows what the numbers do, not whether the program
+is wise or wanted.
+
+Verify is the shipping gate: seal and format, checker, effects,
+native parity readiness, one PASS or FAIL verdict. Stronger
+effects and platform limits, like Linux OSS-only audio, are named
+NOTEs beside the verdict. Ship only on PASS.
+
+## 17. Security model and honest limits
+
+- Seal is integrity, not authenticity. Anyone can reseal a
+  changed program. Signing for author authenticity is future
+  work. The Mac ad-hoc signature is not Developer ID or
+  notarization.
+- The checker is the safety net for agent-written code: types,
+  ownership, linear discipline, effects, contracts, and ranges
+  are proved before running.
+- Effects are capabilities. Declared in headers, enforced by the
+  checker, granted by the runner. Stronger effects need an
+  explicit grant. Files are confined. Native files are confined
+  to the current directory subtree always.
+- There is no unsafe opcode and no foreign function interface.
+  Programs cannot call arbitrary operating system functions. The
+  only host surface is the numbered host, graphics, window, and
+  audio operations.
+- Resource limits are security controls: file size, token count,
+  instruction budget, allocation budget, call depth, array and
+  string result caps, framebuffer and window caps, sleep clamp,
+  tone clamps. Checked allocators exit cleanly on out of memory.
+  Errors never echo raw untrusted bytes.
+- Hash maps and sets use keyed hashing with an operating-system
+  seed, so hostile keys cannot force slow probes. Iteration order
+  is not exposed.
+- Drawing clips always, so hostile coordinates cannot write
+  outside the picture or loop without bound.
+- The packed parser is strict: canonical varints, no truncation,
+  no token floods. Only sealed, checked programs can be packed.
+  Pack strips dead functions and shapes and reseals.
+- Native binaries have no instruction budget and no effect
+  grants. Emit only for trusted programs. The interpreter is the
+  safe default for untrusted programs.
+- Known races: interpreter and Windows native file confinement
+  check then open. Linux and macOS native confinement removes the
+  race with an openat no-follow walk.
+- The compiler itself is C today. It reads untrusted programs, so
+  memory safety of the tool matters. Fuzzing, sanitizers, and the
+  planned Rust rewrite at last address this. No self-hosting while
+  Machina is young.
+
+## 18. Testing, fuzzing, and the guardrails loop
+
+The guardrails loop for every program: read the guide and
+dictionary, write numbers, seal, verify, fix the named stage,
+verify again. Ship only on PASS.
+
+Compiler changes run three gates:
+
+```text
+make test
+make test-asan
+make fuzz
+```
+
+Make test is the suite, 444 tests at iteration 25, including a
+fast seeded differential fuzz subset, the float formatter proof
+on 858282 values, the audio tone selftest, the Linux window test
+under Xvfb, and linux-x64 native run comparisons. Make test-asan
+runs the same suite under AddressSanitizer and
+UndefinedBehaviorSanitizer.
+
+Make fuzz is the big campaign: 2000 generated valid programs
+across the whole language, each sealed, run in the interpreter,
+explained with no unknown, pack and unpack roundtripped, emitted
+for linux-x64, run natively, stdout and exit code exact. Plus
+10000 token, byte, and packed mutations through check and a
+rotating second command, exit 0, 1, or 2 only, never a crash,
+never a hang, with an AddressSanitizer subset. Resealed mutations
+that pass the checker get differential runs. Override with
+`make fuzz FUZZ_ARGS="--seed 123 --valid 100 --mutations 500"`.
+A mismatch saves the failing program and its seed. Minimize it,
+fix the root cause, add a regression test.
+
+Fuzzing has caught real compiler bugs: a verify crash on a file
+that does not lex, a truncated native framebuffer clone, a native
+float-to-int range trap missing, native recursion with no depth
+limit, and a map table that could fill with tombstones and loop
+forever. Running native code caught four more in the linux-x64
+iteration. Every bug found becomes a regression test.
+
+The stranger test: a fresh agent reads only the agent guide and
+dictionary, writes a program, seals, checks, and runs it. It
+passed on the first attempt with the sum-of-squares program, now
+examples/squares.machina, printing 385. Its confusion list fixed
+real document faults. Repeat the stranger test when the docs
+change in a big way.
+
+Release gate: tests pass in both builds, fuzz campaign clean,
+examples verify PASS, explain shows no unknown, no forbidden
+words, no em dashes, README opening exact, this manual updated
+and its opcode dictionary complete against the source table.
+
+## 19. All examples
+
+Seventeen sealed examples. Run commands assume the tool is built
+with make. Outputs below are exact, verified by running.
+
+| Example | What it shows | Run | Expected output |
+|---|---|---|---|
+| hello.machina | Print a string literal | `./machina run examples/hello.machina` | `Hello from Machina` |
+| fib.machina | Recursion, call, compare, jump if false | `./machina run examples/fib.machina` | `6765` |
+| loop.machina | Loop summing 1 to 100000 | `./machina run examples/loop.machina` | `5000050000` |
+| array.machina | Int array create, write, read | `./machina run examples/array.machina` | `150` |
+| types.machina | Int, bool, and float printing | `./machina run examples/types.machina` | `7`, `true`, `7` on three lines |
+| effects.machina | Clock and random effects, deterministic in the interpreter | `./machina run examples/effects.machina` | `12` in the interpreter; native random differs run to run, one number below 100 |
+| ownership.machina | Clone, move, borrow, drop | `./machina run examples/ownership.machina` | `ownedowned`, then `24` |
+| records.machina | Shapes, record new, get, split, builder | `./machina run examples/records.machina` | `30`, then `Bigyan 2026` |
+| echo.machina | Read a line, print it back | `./machina run --allow-effects 3 examples/echo.machina` | The line you type, printed back |
+| files.machina | Confined file write, close, reopen, read | `./machina run --allow-effects 17 examples/files.machina` | `written by numbers`, and note.txt created in the current folder with that text |
+| maps.machina | Map put, get, remove, length | `./machina run examples/maps.machina` | `3`, `2`, `10` on three lines |
+| contracts.machina | Require, refine range, ensure | `./machina run examples/contracts.machina` | `84` |
+| squares.machina | Loop with locals, stranger-agent program | `./machina run examples/squares.machina` | `385` |
+| race.machina | Framebuffer drawing, sleek supercar on a sunset highway, PPM save | `./machina run --allow-effects 49 examples/race.machina` | `true`, and race.ppm, a 960 by 540 picture, in the current folder |
+| window.machina | Animated window, steering, keys | `./machina run --allow-effects 33 examples/window.machina` | With a display: `true` and an animated sunset highway with a lime supercar; arrows or A and D steer, ESC or close quits. Headless: `false`, clean exit |
+| audio.machina | Engine rev tones and PCM write | `./machina run --allow-effects 129 examples/audio.machina` | With a device: `true` and you hear tones sweeping 70 to 420 hertz. Headless or ALSA-only Linux: `false`, clean exit. Volume low first |
+| power.machina | String power, sets, math | `./machina run examples/power.machina` | Lines: `machina numbers`, `MACHINA`, `6`, `machina`, `true`, `42`, `true`, `2.5`, `3.14159265358979`, `ababab`, `1 two 1`, `0.841470984807897`, `1.4142135623731`, `1024`, `true`, `true`, `false`, `true`, `3`, `true`, `true`, `2` |
+
+Every example verifies PASS with `./machina verify
+examples/<name>.machina`, with named NOTEs for stronger effects
+and the Linux audio limit where they apply.
+
+## 20. How to extend Machina
+
+Adding an opcode, the full workflow:
+
+1. Check the repository head first. Sync from the maintainer
+   commits before any job. Never overwrite them. The README
+   opening is the maintainer wording and stays exact.
+2. Pick a free number in the right hundred. Never change the
+   meaning of a used number. A breaking change takes a new
+   language format number, recorded in the dictionary.
+3. Define semantics first: stack effect, operands, ownership,
+   borrow or consume, allocation counting, traps with codes,
+   effect needed, edge cases, hostile inputs.
+4. Implement in one definition where possible: checker types and
+   ownership, interpreter, native ARM64, native x86-64, emit-asm
+   support or E300 refusal by name, explain wording with no
+   unknown, verify parity.
+5. Add tests: checker rejections, runtime edges, a crafted
+   differential program interpreter against linux-x64, emit checks
+   on the other targets, explain and verify wording. Extend the
+   fuzz generator to emit the new operation.
+6. Run make test, make test-asan, and make fuzz. Fix every bug
+   found. Add regressions.
+7. Update the dictionary, agent guide, checker document, security
+   document, roadmap, guardrails if a rule changed, and this
+   manual. Check this manual opcode dictionary against the source
+   opcode table so none is missing.
+8. Record the iteration in the maintainer private log, never in
+   the repository. Count iterations honestly. Quality over count.
+9. Push only at the maintainer explicit word. After a push, fetch
+   the branch back at the exact commit and verify decisive content
+   before calling it delivered. Git is the delivery; no zip per
+   iteration.
+
+Adding a type follows the same workflow, plus clone, drop, record
+nesting, equality rules, and linear discipline if it holds a host
+resource. Adding a host service follows it too, plus effect
+declaration, grant rules, confinement, dummy failure shape, and
+platform notes stated honestly.
+
+## 21. Roadmap
+
+Done through iteration 25: numeric source and dictionary, seal,
+packed form, checker, ownership, records, builder, input, confined
+files, maps, sets, float arrays, contracts and refinement, string
+power, math, native binaries for linux-arm64, macos-arm64,
+windows-x64, and linux-x64 with run proof on linux-x64, graphics
+framebuffer, window on Mac, Linux, and Windows, audio, explain,
+verify, guardrails, differential fuzzing.
+
+Next domains, toward everything Python and Rust are useful for:
+
+- Statistics: sum, average, min, max, range, variance, standard
+  deviation population and sample, median, percentile, mode,
+  correlation, linear regression. One stable definition, empty
+  array answers ok false, accuracy checked against Python.
+- Calculus: numeric derivative by function number, partial
+  derivative over a float array point, gradient, integral, root
+  finding, optimization. Numeric, not symbolic. The checker proves
+  the function shape; effects still declared.
+- CLI power: command-line arguments, environment, directory
+  listing, file metadata, delete and rename under confinement,
+  exit codes, standard error.
+- Modules and packages: many files, one sealed program, dead code
+  stripping across modules, a package format agents can audit.
+- JSON and dates: parse and print JSON with ownership-clean
+  values, calendar dates and times with one definition.
+- Concurrency: structured tasks with linear handles, no data
+  races by ownership, bounded queues.
+- Network, locked capability only: the program declares network
+  effect 64, the runner grants only an approved host, port, and
+  protocol, explain shows the permission in plain words before
+  running, with limits on time, response size, and connection
+  count. No grant means no network. Never a general unrestricted
+  socket.
+- Database access under the same capability discipline.
+- Graphics: triangle fill, gradient, text rendering, more window
+  events.
+- Linux audio through ALSA. X11 authentication cookie support.
+  Mac and Windows native run verdicts on real machines.
+- Optimizer and benchmarks: same-workload comparisons against
+  Python and Rust, interleaved, same answer. Binary size pass and
+  runtime splitting by feature.
+- Compiler in Rust at last, staged: checker beside the C checker
+  with agreement required, then interpreter, then emitters,
+  byte-identical native binaries, zero external crates. Timing is
+  the maintainer call. No Machina self-hosting while Machina is
+  young; the compiler stays in a human-readable language.
+- Trust additions: trust report, intent manifest checked against
+  effects, second independent checker, reproducible builds, plain
+  diff between program versions, program signing for author
+  authenticity.
+- End todo, at the end and not before: very easy free hosting
+  like a package registry, GitHub Releases is a candidate, and
+  very easy installation on Mac, Linux, and Windows, proved by a
+  stranger reaching a first running program fast. A language dies
+  when running it is hard.
+- The racing game: a beautiful car racing game as a Mac desktop
+  app, built using Machina, in its own separate repository that
+  the maintainer creates. Proof demo, not the limit.
+
+## 22. Glossary
+
+- Affine: an owned value that may be dropped but never copied
+  silently. Records and heap values are affine; linear values are
+  stricter.
+- Allocation budget: the cap on heap allocations per run, default
+  10000000, trap R011.
+- Borrow: a read that leaves the owner on the stack below the
+  result.
+- Checker: the program that proves types, stack shape, ownership,
+  effects, and contracts before running.
+- Clone: explicit deep copy, opcode 108. The cost is visible.
+- Confinement: file access limited to an allowed directory
+  subtree.
+- Contract: ASSERT, REQUIRE, or ENSURE. A checked promise with
+  blame. Not a proof.
+- Dictionary: the fixed meaning of every number, chapter 8 and
+  language.md.
+- Dummy: the failure value from a refused open. Still linear,
+  must be closed once, operations answer false or zero.
+- Effect: a declared host capability, a number in the function
+  header.
+- Emit-asm: assembly text emission, scalar scaffolding.
+- Emit-bin: direct numeric machine code and executable file
+  writing, no assembler, no linker.
+- Explain: plain summary and pseudocode from numbers, by fixed
+  rules.
+- Framebuffer: a picture in memory, type 10.
+- Grant: the runner permission mask for stronger effects.
+- Guardrails: the loop and rules that keep agent work verified,
+  GUARDRAILS.md.
+- Instruction budget: the cap on executed instructions per run,
+  default 100000000, trap R001. Interpreter only.
+- Iteration: one counted round of building and proof. Quality
+  signal, not a quota.
+- Linear: consumed exactly once. Files, windows, audio devices.
+- Move: ownership transfer. The old slot is empty.
+- Opcode: an instruction number.
+- Owned: exactly one owner at a time, proved by the checker.
+- Packed form: the varint distribution form, .machbin.
+- Parity: interpreter and native giving the same answer, byte
+  exact where claimed.
+- Seal: the SHA-256 integrity digest in the header. Not a
+  signature.
+- Shape: a record type declaration, 3001.
+- Slot: a parameter or local position in a function.
+- Stranger test: a fresh agent learning Machina from docs alone.
+- Trap: a runtime error that stops the program with an R code.
+- Verify: the one-gate PASS or FAIL verdict before shipping.
