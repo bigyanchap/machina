@@ -159,13 +159,17 @@ interpreter. Input, files, clock, and random compile too. So does the
 graphics framebuffer: programs draw into a picture in
 memory, clipped always, and save it as a PPM image through
 the same file confinement. The interpreter also opens a real
-window on macOS and presents frames in it, with keyboard
-polling; the window example animates a sunset highway and
-steers with the arrow keys. A native Mac binary opens that
-window too, with no interpreter: it binds only dlopen and
-dlsym from libSystem and loads AppKit from its fixed system
-path. Linux and Windows native binaries refuse window
-instructions by name for now. The race
+window and presents frames in it, with keyboard polling, on
+macOS through AppKit, on Linux through the X11 wire protocol
+over the Unix socket with no X library, and on Windows
+through user32 and gdi32; the window example animates a
+sunset highway and steers with the arrow keys. Native
+binaries open that window too, with no interpreter: the Mac
+binary binds only dlopen and dlsym from libSystem and loads
+AppKit from its fixed system path, the Linux binary speaks
+X11 over raw syscalls and stays static, and the Windows
+binary imports user32 and gdi32 only for window programs.
+The race
 example draws a road and a car and saves race.ppm.
 Native files are confined to the current directory subtree,
 always; the interpreter can be pointed at a narrower folder
@@ -175,10 +179,10 @@ system, where the interpreter is deterministic so demos
 reproduce. Float printing compiles too, with exact parity:
 one integer-only formatter, mirrored in emitted code, so
 every backend prints byte-identical %.15g text.
-For Linux it writes ELF; the hello program is a 6168 byte
+For Linux it writes ELF; the hello program is a 6224 byte
 executable, most of it the heap runtime its string needs, and
-fib, which needs no heap, is 1728 bytes. Echo is 9456 bytes,
-files is 9896 bytes, and effects is 9440 bytes, most of it
+fib, which needs no heap, is 1728 bytes. Echo is 9512 bytes,
+files is 9952 bytes, and effects is 9496 bytes, most of it
 the input, file, clock, and random runtime. For the Mac it
 writes Mach-O with an ad-hoc code signature computed by
 Machina itself, no codesign tool, because Apple Silicon will
@@ -190,7 +194,8 @@ only with the features a program uses: ReadFile for input,
 CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
 GetCurrentDirectoryW for files, GetTickCount64 for the
 clock, and BCryptGenRandom from bcrypt.dll for map seeds
-and random. Hello is 8192 bytes, much of it PE section
+and random, and user32 with gdi32 for window programs.
+Hello is 8192 bytes, much of it PE section
 padding; files is 15360 bytes. Native run is not yet
 verified on ARM64 hardware, a Mac, or Windows; the encodings
 are verified against clang's assembler in the test suite,

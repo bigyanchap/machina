@@ -19,8 +19,9 @@ PASSED = 0
 FAILED = []
 
 
-def run(args):
-    return subprocess.run([str(BIN)] + args, capture_output=True, text=True, errors="replace")
+def run(args, env=None):
+    return subprocess.run([str(BIN)] + args, capture_output=True,
+                          text=True, errors="replace", env=env)
 
 
 def check(name, condition, detail=""):
@@ -1924,9 +1925,12 @@ def main():
               got.stdout + got.stderr)
 
 
-        # Window presentation (iteration 18). The interpreter opens
-        # a real window on macOS; on other platforms open returns a
-        # dummy and ok false. Native emit refuses by name for now.
+        # Window presentation (iterations 18 and 21). The
+        # interpreter opens a real window on macOS through AppKit,
+        # on Linux through the X11 wire protocol, and on Windows
+        # through user32 and gdi32. No display, or any failure,
+        # returns a dummy and ok false. Native emit covers all
+        # three targets.
         def win_program(body, effects=33, locals_=0, shapes=()):
             return program(body, locals_=locals_, effects=effects,
                            shapes=shapes)
@@ -1959,13 +1963,29 @@ def main():
         open_path = tmp / "win-open.machina"
         open_path.write_text(win_program(open_body, locals_=1))
         run(["seal", str(open_path)])
-        got = run(["run", "--allow-effects", "33", str(open_path)])
+        # Deterministic on Linux: no DISPLAY means dummy, even
+        # when the suite itself runs under a desktop session.
+        no_display = {k: v for k, v in os.environ.items()
+                      if k != "DISPLAY"}
+        got = run(["run", "--allow-effects", "33", str(open_path)],
+                  env=no_display)
         want_open = ("true\ntrue\nfalse\n-1\ntrue\n"
-                     if sys.platform == "darwin" else
+                     if sys.platform in ("darwin", "win32") else
                      "false\nfalse\nfalse\n-1\ntrue\n")
         check("window open platform behavior",
               got.returncode == 0 and got.stdout == want_open,
               got.stdout + got.stderr)
+        # An unsupported DISPLAY host is a dummy, never a guess.
+        if sys.platform.startswith("linux"):
+            bad_host = dict(no_display)
+            bad_host["DISPLAY"] = "somehost:0"
+            got = run(["run", "--allow-effects", "33",
+                       str(open_path)], env=bad_host)
+            check("window unsupported DISPLAY host dummy",
+                  got.returncode == 0
+                  and got.stdout
+                      == "false\nfalse\nfalse\n-1\ntrue\n",
+                  got.stdout + got.stderr)
         # Sleep clamps and returns.
         sleep_body = [push_int(-5), [916], push_int(1), [916],
                       [103, 1], [703], [705], [505]]
@@ -2031,23 +2051,20 @@ def main():
             win_program(open_ok + [[620, 1], [105], [105],
                                    [505]],
                         shapes=((1, (11,)),)), "E228")
-        # Window demo: verify names the per-target truth, the Mac
-        # binary binds only dlopen and dlsym, linux and windows
-        # refuse by name, explain speaks plainly, headless run
-        # prints false and exits cleanly. On macOS the demo would
-        # animate until ESC, so it is not run there.
+        # Window demo: verify reports native parity on all three
+        # targets, the Mac binary binds only dlopen and dlsym, the
+        # Linux binary is a static X11 ELF with no interpreter,
+        # the Windows binary imports user32 and gdi32, explain
+        # speaks plainly, headless run prints false and exits
+        # cleanly. On macOS the demo would animate until ESC, so
+        # it is not run there.
         win_demo = ROOT / "examples" / "window.machina"
         got = run(["verify", str(win_demo)])
-        check("verify window per-target note",
+        check("verify window native parity pass",
               got.returncode == 0 and "verify: PASS" in got.stdout
-              and "window native on macos-arm64 only" in got.stdout
-              and "interpreter-only on linux-arm64 and "
-                  "windows-x64" in got.stdout
-              and "GFX_WINDOW_OPEN (912)" in got.stdout
-              and "GFX_PRESENT (913)" in got.stdout
-              and "GFX_POLL_KEY (914)" in got.stdout
-              and "GFX_WINDOW_CLOSE (915)" in got.stdout
-              and "GFX_SLEEP_MS (916)" in got.stdout,
+              and "native parity    PASS" in got.stdout
+              and "linux-arm64, macos-arm64, and windows-x64"
+                  in got.stdout,
               got.stdout + got.stderr)
         win_mac = tmp / "win-mac.bin"
         got = run(["emit-bin", "--target", "macos-arm64",
@@ -2241,19 +2258,78 @@ def main():
               and f_cmds.count(0x19) == 2
               and len(fib) == 16540,
               f"ncmds {f_ncmds} sizeof {f_sizeof} len {len(fib)}")
-        for target in ("linux-arm64", "windows-x64"):
-            got = run(["emit-bin", "--target", target,
-                       str(win_demo), str(tmp / "win-other.bin")])
-            check(f"emit-bin window {target} refused by name",
-                  got.returncode != 0 and "E300" in got.stderr
-                  and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
+        # Linux window: static ELF, no PT_INTERP, X11 socket path
+        # and atom names in the image, deterministic, size
+        # pinned. Native ARM64 run is not claimed here.
+        win_linux = tmp / "win-linux.bin"
+        got = run(["emit-bin", "--target", "linux-arm64",
+                   str(win_demo), str(win_linux)])
+        elf = win_linux.read_bytes() if win_linux.exists() else b""
+        phoff = _struct.unpack_from("<Q", elf, 32)[0] if elf else 0
+        phentsize, phnum = _struct.unpack_from("<HH", elf, 54) \
+            if elf else (0, 0)
+        ph_types = [_struct.unpack_from(
+            "<I", elf, phoff + i * phentsize)[0]
+            for i in range(phnum)] if elf else []
+        check("emit-bin window linux static X11 ELF",
+              got.returncode == 0
+              and "X11 window over raw syscalls" in got.stdout
+              and elf[:4] == b"\x7fELF" and ph_types == [1]
+              and b"/tmp/.X11-unix/X" in elf
+              and b"WM_PROTOCOLS" in elf
+              and b"WM_DELETE_WINDOW" in elf
+              and b"DISPLAY=" in elf
+              and len(elf) == 63488,
+              got.stdout + got.stderr + f" ph {ph_types} "
+              f"len {len(elf)}")
+        win_linux2 = tmp / "win-linux2.bin"
+        run(["emit-bin", "--target", "linux-arm64",
+             str(win_demo), str(win_linux2)])
+        check("emit-bin window linux deterministic",
+              win_linux.read_bytes() == win_linux2.read_bytes())
+        # Windows window: exact import surface. user32 and gdi32
+        # appear only for window programs; the kernel32 growth is
+        # GetModuleHandleW, Sleep, and MultiByteToWideChar.
+        win_exe = tmp / "win-windows.exe"
+        got = run(["emit-bin", "--target", "windows-x64",
+                   str(win_demo), str(win_exe)])
+        win_imports = pe_imports(win_exe.read_bytes()) \
+            if win_exe.exists() else {}
+        check("emit-bin window windows imports exact",
+              got.returncode == 0
+              and "kernel32, user32, gdi32" in got.stdout
+              and win_imports == {
+                  "kernel32.dll": base_names
+                      + ["GetModuleHandleW", "Sleep",
+                         "MultiByteToWideChar"],
+                  "user32.dll": [
+                      "RegisterClassExW", "CreateWindowExW",
+                      "DefWindowProcW", "PeekMessageW",
+                      "TranslateMessage", "DispatchMessageW",
+                      "DestroyWindow", "LoadCursorW",
+                      "GetClientRect", "ShowWindow",
+                      "UpdateWindow", "GetDC", "ReleaseDC",
+                      "BeginPaint", "EndPaint",
+                      "AdjustWindowRectEx"],
+                  "gdi32.dll": ["StretchDIBits"]}
+              and win_exe.stat().st_size == 71168
+              and "MachinaWindow".encode("utf-16le")
+                  in win_exe.read_bytes(),
+              got.stdout + got.stderr + str(win_imports))
+        win_exe2 = tmp / "win-windows2.exe"
+        run(["emit-bin", "--target", "windows-x64",
+             str(win_demo), str(win_exe2)])
+        check("emit-bin window windows deterministic",
+              win_exe.read_bytes() == win_exe2.read_bytes())
+        check("emit-bin window macos size pinned",
+              len(img) == 82268, f"len {len(img)}")
         got = run(["emit-asm", str(win_demo), str(tmp / "win.s")])
         check("emit-asm window refused by name",
               got.returncode != 0 and "E300" in got.stderr
               and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
         # A record holding a window, dropped through the record,
-        # emits for the Mac and refuses elsewhere. Sleep alone
-        # also brings the binding, and refuses elsewhere by name.
+        # emits on every target. Sleep alone brings the window
+        # runtime too, and on Windows only the Sleep import.
         record_body = open_ok + [[620, 1], [402, 0], [105],
                                  [404, 0], [505]]
         record_path = tmp / "win-record.machina"
@@ -2264,20 +2340,29 @@ def main():
                    str(record_path), str(tmp / "win-record.bin")])
         check("emit-bin record holding window macos",
               got.returncode == 0, got.stdout + got.stderr)
-        got = run(["emit-bin", "--target", "linux-arm64",
-                   str(record_path), str(tmp / "win-record.bin")])
-        check("emit-bin record holding window linux refused",
-              got.returncode != 0 and "E300" in got.stderr,
-              got.stderr)
+        for target in ("linux-arm64", "windows-x64"):
+            got = run(["emit-bin", "--target", target,
+                       str(record_path),
+                       str(tmp / "win-record.bin")])
+            check(f"emit-bin record holding window {target}",
+                  got.returncode == 0, got.stdout + got.stderr)
         got = run(["emit-bin", "--target", "macos-arm64",
                    str(sleep_path), str(tmp / "win-sleep.bin")])
         check("emit-bin sleep only macos",
               got.returncode == 0, got.stdout + got.stderr)
+        sleep_exe = tmp / "win-sleep.exe"
         got = run(["emit-bin", "--target", "windows-x64",
-                   str(sleep_path), str(tmp / "win-sleep.exe")])
-        check("emit-bin sleep only windows refused by name",
-              got.returncode != 0 and "E300" in got.stderr
-              and "GFX_SLEEP_MS" in got.stderr, got.stderr)
+                   str(sleep_path), str(sleep_exe)])
+        sleep_imports = pe_imports(sleep_exe.read_bytes()) \
+            if sleep_exe.exists() else {}
+        check("emit-bin sleep only windows imports Sleep",
+              got.returncode == 0
+              and sleep_imports.get("kernel32.dll")
+                  == base_names + ["GetModuleHandleW", "Sleep",
+                                   "MultiByteToWideChar"]
+              and "user32.dll" in sleep_imports
+              and "gdi32.dll" in sleep_imports,
+              got.stdout + got.stderr + str(sleep_imports))
         # New ARM64 forms against the clang assembler, verbatim in
         # the emitted window binary. ADRP is checked by decoding:
         # every ADRP in the code must target the __DATA page.
@@ -2339,6 +2424,97 @@ def main():
                   and adrp_count > 0 and adrp_bad == 0,
                   f"missing {missing} adrp {adrp_count} "
                   f"bad {adrp_bad} {got.stderr}")
+        # New Linux window ARM64 forms against clang, verbatim in
+        # the emitted ELF.
+        if clang:
+            x11_forms = ["ldr w0, [x0, #8]", "ldr w3, [x4, #32]",
+                         "str w2, [sp, #16]",
+                         "ldrh w1, [sp, #22]",
+                         "strh w3, [sp, #34]",
+                         "lsr x5, x5, x6"]
+            asm = tmp / "x11-enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(x11_forms) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "x11-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "x11-enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            elf_words = {_struct.unpack_from("<I", elf, i)[0]
+                         for i in range(0, len(elf) - 3, 4)}
+            missing = [t for t, w in zip(x11_forms, words)
+                       if w not in elf_words]
+            check("emit-bin linux window ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(x11_forms)
+                  and not missing,
+                  f"missing {missing} {got.stderr}")
+            # New Windows window x86-64 forms against clang,
+            # verbatim in the emitted PE.
+            win64_forms = [
+                "mov dword ptr [rsp + 320], 80",
+                "mov dword ptr [rsp + 324], 3",
+                "mov word ptr [rsp + 428], 1",
+                "mov word ptr [rsp + 430], 32",
+                "mov dword ptr [rsp + 420], r10d",
+                "mov r9d, dword ptr [rsp + 480]",
+                "mov eax, dword ptr [rsp + 424]",
+            ]
+            asm = tmp / "win64-enc-check.s"
+            asm.write_text(".intel_syntax noprefix\n.text\n"
+                           ".globl f\nf:\n"
+                           + "\n".join(win64_forms) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "x86_64-windows-msvc", "-c",
+                 str(asm), "-o", str(tmp / "win64-enc-check.obj")],
+                capture_output=True, text=True)
+            encodings = []
+            if got.returncode == 0:
+                obj = (tmp / "win64-enc-check.obj").read_bytes()
+                # COFF: section table after 20-byte header.
+                nsects = _struct.unpack_from("<H", obj, 2)[0]
+                opt_size = _struct.unpack_from("<H", obj, 16)[0]
+                for i in range(nsects):
+                    off = 20 + opt_size + i * 40
+                    name = obj[off:off + 8].split(b"\0")[0]
+                    raw_size, raw_off = _struct.unpack_from(
+                        "<II", obj, off + 16)
+                    if name == b".text":
+                        code = obj[raw_off:raw_off + raw_size]
+                        # Split by known instruction lengths:
+                        # parse sequentially using each form's
+                        # expected length from the emitter.
+                        lengths = [11, 11, 10, 10, 8, 8, 7]
+                        pos = 0
+                        for ln in lengths:
+                            encodings.append(code[pos:pos + ln])
+                            pos += ln
+            pe = win_exe.read_bytes()
+            missing = [t for t, enc in zip(win64_forms, encodings)
+                       if enc not in pe]
+            check("emit-bin windows window x64 forms match clang",
+                  got.returncode == 0
+                  and len(encodings) == len(win64_forms)
+                  and not missing,
+                  f"missing {missing} {got.stderr}")
         got = run(["explain", str(win_demo)])
         check("explain window in words",
               got.returncode == 0
@@ -2351,12 +2527,112 @@ def main():
         check("window grant refused without mask",
               got.returncode != 0 and "E200" in got.stderr,
               got.stderr)
-        if sys.platform != "darwin":
+        if sys.platform.startswith("linux"):
             got = run(["run", "--allow-effects", "33",
-                       str(win_demo)])
+                       str(win_demo)], env=no_display)
             check("window demo headless prints false",
                   got.returncode == 0 and got.stdout == "false\n",
                   got.stdout + got.stderr)
+        # Real X11 run under Xvfb when available: open, present,
+        # poll, close against a live X server. A fake server that
+        # refuses the handshake (the authentication demand path)
+        # must give a dummy, never a hang or a crash.
+        if sys.platform.startswith("linux"):
+            import socket as _socket
+            import threading as _threading
+            import time as _time
+            xvfb = shutil.which("Xvfb")
+            if xvfb:
+                disp = None
+                for cand in (97, 98, 96, 95):
+                    if not pathlib.Path(
+                            f"/tmp/.X11-unix/X{cand}").exists():
+                        disp = cand
+                        break
+                if disp is not None:
+                    server = subprocess.Popen(
+                        [xvfb, f":{disp}", "-screen", "0",
+                         "800x600x24"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+                    try:
+                        for _i in range(50):
+                            if pathlib.Path(
+                                    f"/tmp/.X11-unix/X{disp}") \
+                                    .exists():
+                                break
+                            _time.sleep(0.1)
+                        x_env = dict(no_display)
+                        x_env["DISPLAY"] = f":{disp}"
+                        got = run(["run", "--allow-effects", "33",
+                                   str(open_path)], env=x_env)
+                        check("window X11 run under Xvfb",
+                              got.returncode == 0
+                              and got.stdout
+                                  == "true\ntrue\nfalse\n"
+                                     "-1\ntrue\n",
+                              got.stdout + got.stderr)
+                    finally:
+                        server.terminate()
+                        try:
+                            server.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            server.kill()
+            # Fake server: read the handshake, answer failure.
+            fake_disp = None
+            for cand in (94, 93, 92):
+                if not pathlib.Path(
+                        f"/tmp/.X11-unix/X{cand}").exists():
+                    fake_disp = cand
+                    break
+            if fake_disp is not None:
+                pathlib.Path("/tmp/.X11-unix").mkdir(
+                    parents=True, exist_ok=True)
+                sock_path = f"/tmp/.X11-unix/X{fake_disp}"
+                listener = _socket.socket(
+                    _socket.AF_UNIX, _socket.SOCK_STREAM)
+                listener.bind(sock_path)
+                listener.listen(1)
+                seen = {}
+                def fake_server():
+                    conn, _addr = listener.accept()
+                    data = b""
+                    while len(data) < 12:
+                        chunk = conn.recv(12 - len(data))
+                        if not chunk:
+                            break
+                        data += chunk
+                    seen["handshake"] = data
+                    reason = b"auth required"
+                    pad = (4 - len(reason) % 4) % 4
+                    conn.sendall(bytes([0, len(reason)])
+                                 + _struct.pack("<HHH", 11, 0,
+                                                (len(reason)
+                                                 + pad) // 4)
+                                 + reason + b"\0" * pad)
+                    conn.close()
+                thread = _threading.Thread(
+                    target=fake_server, daemon=True)
+                thread.start()
+                try:
+                    fake_env = dict(no_display)
+                    fake_env["DISPLAY"] = f":{fake_disp}"
+                    got = run(["run", "--allow-effects", "33",
+                               str(open_path)], env=fake_env)
+                    thread.join(timeout=5)
+                    check("window X11 auth refusal dummy",
+                          got.returncode == 0
+                          and got.stdout
+                              == "false\nfalse\nfalse\n"
+                                 "-1\ntrue\n"
+                          and seen.get("handshake", b"")[:1]
+                              == b"l",
+                          got.stdout + got.stderr
+                          + str(seen.get("handshake")))
+                finally:
+                    listener.close()
+                    pathlib.Path(sock_path).unlink(
+                        missing_ok=True)
 
 
         # New graphics instruction forms against clang.

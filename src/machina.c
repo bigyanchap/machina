@@ -8,7 +8,9 @@
  * checker, stack virtual machine, and command line tool in one C file.
  * No dependencies beyond the C standard library and POSIX clock,
  * plus dlopen on macOS so the interpreter can open a window
- * through AppKit without linking it at build time.
+ * through AppKit without linking it at build time. The Linux
+ * window speaks X11 over a Unix socket, no X library; the
+ * Windows window links user32 and gdi32.
  *
  * Commands:
  *   machina check   <file>           verify seal, types, effects
@@ -37,6 +39,16 @@
 #include <time.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
+#endif
+#ifdef __linux__
+#include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -2432,6 +2444,25 @@ typedef struct {
     int key_tail;
     void *ns_window;
     void *ns_view;
+    /* Linux X11 state. x_fd is -1 when there is no connection.
+       The image buffer holds one converted frame in server
+       pixel format; the event buffer holds partial messages. */
+    int x_fd;
+    uint32_t x_window, x_gc, x_root, x_visual;
+    uint32_t x_depth, x_bpp, x_scanline_pad;
+    uint32_t x_red_mask, x_green_mask, x_blue_mask;
+    uint32_t x_rid_base, x_rid_mask, x_next_id;
+    uint32_t x_wm_protocols, x_wm_delete, x_max_request;
+    uint32_t x_min_keycode, x_max_keycode, x_keysyms_per;
+    uint32_t *x_keysyms;
+    int64_t x_cur_width, x_cur_height;
+    unsigned char *platform_image;
+    size_t platform_image_cap;
+    unsigned char *x_events;
+    size_t x_events_len, x_events_cap;
+    uint32_t x_sequence;
+    /* Windows state, opaque handles. */
+    void *win_hwnd;
 } MWindow;
 
 typedef struct {
@@ -2503,6 +2534,7 @@ static Value value_clone(Value x) {
         MWindow *win = xcalloc(1, sizeof(MWindow));
         win->dummy = true;
         win->closed = true;
+        win->x_fd = -1;
         Value y = { T_WINDOW, { .win = win } };
         return y;
     }
@@ -2958,15 +2990,16 @@ static void gfx_disc(MFramebuffer *fb, int64_t cx, int64_t cy,
 }
 
 /* ------------------------------------------------------------------ */
-/* Window presentation (iteration 18). The language API is portable;  */
-/* the interpreter opens a real window on macOS through AppKit,       */
-/* loaded with dlopen at run time so the build needs no framework     */
-/* link flags and the same source builds on Linux. On other           */
-/* platforms, and on any failure, open returns a dummy window and     */
-/* ok false, the same shape as a refused file open. One window at a   */
-/* time: a second open while one is live returns a dummy. Native      */
-/* emit-bin window binding is a later iteration; window opcodes are   */
-/* refused there by name (E300), never faked.                         */
+/* Window presentation (iterations 18 and 21). The language API is   */
+/* portable; the interpreter opens a real window on macOS through     */
+/* AppKit loaded with dlopen, on Linux by speaking the X11 wire       */
+/* protocol over the Unix socket with no X library, and on Windows    */
+/* through user32 and gdi32. On any failure open returns a dummy      */
+/* window and ok false, the same shape as a refused file open. One    */
+/* window at a time: a second open while one is live returns a dummy. */
+/* Native emit-bin mirrors all three: AppKit binding on macos-arm64,  */
+/* X11 syscalls on linux-arm64, user32 and gdi32 imports on           */
+/* windows-x64.                                                       */
 /* ------------------------------------------------------------------ */
 
 static MWindow *g_open_window = NULL;
@@ -2975,17 +3008,16 @@ static MWindow *window_dummy(void) {
     MWindow *win = xcalloc(1, sizeof(MWindow));
     win->dummy = true;
     win->closed = true;
+    win->x_fd = -1;
     return win;
 }
 
-#ifdef __APPLE__
 static void window_enqueue_key(MWindow *win, int64_t key) {
     int next = (win->key_tail + 1) % 64;
     if (next == win->key_head) return; /* queue full: drop newest */
     win->keys[win->key_tail] = key;
     win->key_tail = next;
 }
-#endif
 
 #ifdef __APPLE__
 /* AppKit through dlopen and the Objective-C runtime. Every symbol
@@ -3377,12 +3409,901 @@ static void mac_window_destroy(MWindow *win) {
 }
 #endif /* __APPLE__ */
 
+#ifdef __linux__
+/* Linux window: the X11 wire protocol spoken directly over the
+   Unix socket, no X library. DISPLAY forms supported: ":n",
+   ":n.screen", "unix/:n", and "localhost:n" (the last two also
+   use the Unix socket). Any other host, a missing DISPLAY, a
+   failed connect, or a server that demands authentication
+   gives a dummy window and ok false. No authentication data is
+   read: servers that need a cookie refuse us, and that refusal
+   is a dummy, never a crash. Only LSBFirst image byte order
+   and 24 or 32 bits per pixel are supported, which covers
+   ordinary X servers including Xvfb. */
+static void x_put16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+static void x_put32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+static uint32_t x_get16(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+}
+static uint32_t x_get32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool x_wait_fd(int fd, short events) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int r;
+    do {
+        r = poll(&pfd, 1, 2000);
+    } while (r < 0 && errno == EINTR);
+    return r > 0 && (pfd.revents & events) != 0;
+}
+
+static bool x_send_all(MWindow *win, const unsigned char *buf,
+                       size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (!x_wait_fd(win->x_fd, POLLOUT)) return false;
+        ssize_t n = send(win->x_fd, buf + sent, len - sent,
+                         MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool x_read_exact(MWindow *win, unsigned char *buf,
+                         size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        if (!x_wait_fd(win->x_fd, POLLIN)) return false;
+        ssize_t n = recv(win->x_fd, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static bool x_request(MWindow *win, const unsigned char *buf,
+                      size_t len) {
+    win->x_sequence++;
+    return x_send_all(win, buf, len);
+}
+
+static uint32_t x_new_id(MWindow *win) {
+    uint32_t id = win->x_rid_base |
+                  (win->x_next_id & win->x_rid_mask);
+    win->x_next_id++;
+    return id;
+}
+
+static int64_t x_map_keysym(uint32_t sym) {
+    if (sym == 0xff1b) return 27;          /* Escape */
+    if (sym == 0xff0d || sym == 0xff8d) return 13;
+    if (sym == 0xff09) return 9;           /* Tab */
+    if (sym == 0xff08) return 8;           /* BackSpace */
+    if (sym == 0xff51) return 1001;        /* Left */
+    if (sym == 0xff53) return 1002;        /* Right */
+    if (sym == 0xff52) return 1003;        /* Up */
+    if (sym == 0xff54) return 1004;        /* Down */
+    if (sym >= 'a' && sym <= 'z') return (int64_t)sym;
+    if (sym >= 'A' && sym <= 'Z') return (int64_t)sym + 32;
+    if (sym >= '0' && sym <= '9') return (int64_t)sym;
+    if (sym == ' ') return 32;
+    return 0;
+}
+
+/* Fixed evdev keycodes, used only when the server keyboard
+   mapping could not be read. */
+static int64_t x_map_keycode_fixed(uint32_t code) {
+    static const char rows[] =
+        "1234567890" "qwertyuiop" "asdfghjkl" "zxcvbnm";
+    static const uint8_t codes[] = {
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+        38, 39, 40, 41, 42, 43, 44, 45, 46,
+        52, 53, 54, 55, 56, 57, 58
+    };
+    if (code == 9) return 27;
+    if (code == 22) return 8;
+    if (code == 23) return 9;
+    if (code == 36) return 13;
+    if (code == 65) return 32;
+    if (code == 113) return 1001;
+    if (code == 114) return 1002;
+    if (code == 111) return 1003;
+    if (code == 116) return 1004;
+    for (size_t i = 0; i < sizeof(codes); i++) {
+        if (codes[i] == code) return rows[i];
+    }
+    return 0;
+}
+
+static int64_t x_map_keycode(MWindow *win, uint32_t code) {
+    if (win->x_keysyms && code >= win->x_min_keycode &&
+        code <= win->x_max_keycode && win->x_keysyms_per > 0) {
+        uint32_t sym = win->x_keysyms[
+            (code - win->x_min_keycode) * win->x_keysyms_per];
+        if (sym != 0) return x_map_keysym(sym);
+    }
+    return x_map_keycode_fixed(code);
+}
+
+static bool x_present_image(MWindow *win);
+
+static void x_handle_event(MWindow *win,
+                           const unsigned char *msg) {
+    uint32_t code = msg[0] & 0x7f;
+    if (code == 2) {                       /* KeyPress */
+        window_enqueue_key(win, x_map_keycode(win, msg[1]));
+    } else if (code == 12) {               /* Expose */
+        if (x_get16(msg + 16) == 0 && win->pixels &&
+            !win->closed) {
+            (void)x_present_image(win);
+        }
+    } else if (code == 17) {               /* DestroyNotify */
+        win->closed = true;
+    } else if (code == 22) {               /* ConfigureNotify */
+        int64_t w = (int64_t)x_get16(msg + 20);
+        int64_t h = (int64_t)x_get16(msg + 22);
+        if (w > 0) win->x_cur_width = w;
+        if (h > 0) win->x_cur_height = h;
+    } else if (code == 33) {               /* ClientMessage */
+        if (x_get32(msg + 8) == win->x_wm_protocols &&
+            x_get32(msg + 12) == win->x_wm_delete) {
+            win->closed = true;
+        }
+    }
+}
+
+/* Read one 32-byte message plus any reply body. Returns a
+   malloc'd buffer, or NULL on failure. */
+static unsigned char *x_read_message(MWindow *win,
+                                     size_t *out_len) {
+    unsigned char *msg = xmalloc(32);
+    if (!x_read_exact(win, msg, 32)) {
+        free(msg);
+        return NULL;
+    }
+    size_t total = 32;
+    if (msg[0] == 1) {
+        total = 32 + (size_t)x_get32(msg + 4) * 4;
+        if (total > 64u * 1024u * 1024u) {
+            free(msg);
+            return NULL;
+        }
+        msg = xrealloc(msg, total);
+        if (total > 32 &&
+            !x_read_exact(win, msg + 32, total - 32)) {
+            free(msg);
+            return NULL;
+        }
+    }
+    *out_len = total;
+    return msg;
+}
+
+/* Wait for a reply, handling events on the way. An error or a
+   dead connection gives NULL. */
+static unsigned char *x_wait_reply(MWindow *win,
+                                   size_t *out_len) {
+    for (;;) {
+        size_t len = 0;
+        unsigned char *msg = x_read_message(win, &len);
+        if (!msg) return NULL;
+        if (msg[0] == 1) {
+            *out_len = len;
+            return msg;
+        }
+        if (msg[0] == 0) {
+            free(msg);
+            return NULL;
+        }
+        x_handle_event(win, msg);
+        free(msg);
+    }
+}
+
+static uint32_t x_intern_atom(MWindow *win, const char *name) {
+    size_t name_len = strlen(name);
+    size_t padded = (name_len + 3) & ~(size_t)3;
+    unsigned char *req = xcalloc(1, 8 + padded);
+    req[0] = 16;                           /* InternAtom */
+    req[1] = 0;
+    x_put16(req + 2, (uint32_t)((8 + padded) / 4));
+    x_put16(req + 4, (uint32_t)name_len);
+    memcpy(req + 8, name, name_len);
+    bool sent = x_request(win, req, 8 + padded);
+    free(req);
+    if (!sent) return 0;
+    size_t len = 0;
+    unsigned char *reply = x_wait_reply(win, &len);
+    if (!reply) return 0;
+    uint32_t atom = x_get32(reply + 8);
+    free(reply);
+    return atom;
+}
+
+static bool x_change_property(MWindow *win, uint32_t property,
+                              uint32_t type, uint32_t format,
+                              const unsigned char *data,
+                              uint32_t items, size_t byte_len) {
+    size_t padded = (byte_len + 3) & ~(size_t)3;
+    unsigned char *req = xcalloc(1, 24 + padded);
+    req[0] = 18;                           /* ChangeProperty */
+    req[1] = 0;                            /* replace */
+    x_put16(req + 2, (uint32_t)((24 + padded) / 4));
+    x_put32(req + 4, win->x_window);
+    x_put32(req + 8, property);
+    x_put32(req + 12, type);
+    req[16] = (unsigned char)format;
+    x_put32(req + 20, items);
+    if (byte_len) memcpy(req + 24, data, byte_len);
+    bool sent = x_request(win, req, 24 + padded);
+    free(req);
+    return sent;
+}
+
+static bool x_parse_display(const char *display, int *number,
+                            int *screen) {
+    if (!display || !*display) return false;
+    const char *colon = strrchr(display, ':');
+    if (!colon) return false;
+    size_t host_len = (size_t)(colon - display);
+    bool local = host_len == 0 ||
+        (host_len == 4 && memcmp(display, "unix", 4) == 0) ||
+        (host_len == 5 && memcmp(display, "unix/", 5) == 0) ||
+        (host_len == 9 &&
+         memcmp(display, "localhost", 9) == 0);
+    if (!local) return false;
+    const char *p = colon + 1;
+    if (!*p) return false;
+    long n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (*p - '0');
+        if (n > 9999) return false;
+        p++;
+    }
+    long scr = 0;
+    if (*p == '.') {
+        p++;
+        if (!*p) return false;
+        while (*p >= '0' && *p <= '9') {
+            scr = scr * 10 + (*p - '0');
+            if (scr > 255) return false;
+            p++;
+        }
+    }
+    if (*p != '\0') return false;
+    *number = (int)n;
+    *screen = (int)scr;
+    return true;
+}
+
+static bool x_connect(MWindow *win, int number) {
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/.X11-unix/X%d", number);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t path_len = strlen(path);
+    if (path_len >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
+    memcpy(addr.sun_path, path, path_len + 1);
+    if (connect(fd, (struct sockaddr *)&addr,
+                (socklen_t)(sizeof(addr.sun_family) +
+                            path_len)) != 0) {
+        close(fd);
+        return false;
+    }
+    win->x_fd = fd;
+    return true;
+}
+
+static bool x_handshake(MWindow *win, int screen_wanted) {
+    unsigned char hello[12] = {0};
+    hello[0] = 'l';                        /* LSBFirst */
+    x_put16(hello + 2, 11);
+    x_put16(hello + 4, 0);
+    if (!x_send_all(win, hello, sizeof(hello))) return false;
+    unsigned char head[8];
+    if (!x_read_exact(win, head, sizeof(head))) return false;
+    if (head[0] != 1) {
+        /* Failure or authenticate: drain what was promised so
+           the close is clean, then refuse. No cookie is read. */
+        size_t extra = (size_t)x_get16(head + 6) * 4;
+        unsigned char sink[256];
+        while (extra > 0) {
+            size_t chunk = extra < sizeof(sink) ? extra
+                                                : sizeof(sink);
+            if (!x_read_exact(win, sink, chunk)) break;
+            extra -= chunk;
+        }
+        return false;
+    }
+    size_t body_len = (size_t)x_get16(head + 6) * 4;
+    if (body_len < 32 || body_len > 16u * 1024u * 1024u) {
+        return false;
+    }
+    unsigned char *body = xmalloc(body_len);
+    bool ok = x_read_exact(win, body, body_len);
+    if (!ok) {
+        free(body);
+        return false;
+    }
+    win->x_rid_base = x_get32(body + 4);
+    win->x_rid_mask = x_get32(body + 8);
+    uint32_t vendor_len = x_get16(body + 16);
+    win->x_max_request = x_get16(body + 18);
+    uint32_t screens = body[20];
+    uint32_t formats = body[21];
+    uint32_t image_order = body[22];
+    win->x_min_keycode = body[26];
+    win->x_max_keycode = body[27];
+    if (image_order != 0 || screens == 0 ||
+        screen_wanted >= (int)screens) {
+        free(body);
+        return false;
+    }
+    size_t at = 32 + ((vendor_len + 3) & ~(size_t)3);
+    if (at + (size_t)formats * 8 > body_len) {
+        free(body);
+        return false;
+    }
+    const unsigned char *format_list = body + at;
+    at += (size_t)formats * 8;
+    /* Walk screens to the wanted one, remembering its fields. */
+    const unsigned char *screen = NULL;
+    size_t screen_at = 0;
+    for (uint32_t s = 0; s < screens; s++) {
+        if (at + 40 > body_len) {
+            free(body);
+            return false;
+        }
+        uint32_t depth_count = body[at + 39];
+        size_t walk = at + 40;
+        for (uint32_t d = 0; d < depth_count; d++) {
+            if (walk + 8 > body_len) {
+                free(body);
+                return false;
+            }
+            uint32_t visuals = x_get16(body + walk + 2);
+            walk += 8 + (size_t)visuals * 24;
+            if (walk > body_len) {
+                free(body);
+                return false;
+            }
+        }
+        if ((int)s == screen_wanted) {
+            screen = body + at;
+            screen_at = at;
+        }
+        at = walk;
+    }
+    if (!screen) {
+        free(body);
+        return false;
+    }
+    win->x_root = x_get32(screen);
+    win->x_visual = x_get32(screen + 32);
+    win->x_depth = screen[38];
+    /* Pixmap format for the root depth. */
+    win->x_bpp = 0;
+    for (uint32_t f = 0; f < formats; f++) {
+        const unsigned char *fmt = format_list + f * 8;
+        if (fmt[0] == win->x_depth) {
+            win->x_bpp = fmt[1];
+            win->x_scanline_pad = fmt[2];
+        }
+    }
+    if (win->x_bpp != 24 && win->x_bpp != 32) {
+        free(body);
+        return false;
+    }
+    /* Visual masks for the root visual. */
+    bool found = false;
+    size_t walk = screen_at + 40;
+    uint32_t depth_count = screen[39];
+    for (uint32_t d = 0; d < depth_count && !found; d++) {
+        uint32_t depth = body[walk];
+        uint32_t visuals = x_get16(body + walk + 2);
+        for (uint32_t v = 0; v < visuals; v++) {
+            const unsigned char *vis =
+                body + walk + 8 + (size_t)v * 24;
+            if (depth == win->x_depth &&
+                x_get32(vis) == win->x_visual) {
+                win->x_red_mask = x_get32(vis + 8);
+                win->x_green_mask = x_get32(vis + 12);
+                win->x_blue_mask = x_get32(vis + 16);
+                found = true;
+                break;
+            }
+        }
+        walk += 8 + (size_t)visuals * 24;
+    }
+    free(body);
+    return found && win->x_red_mask && win->x_green_mask &&
+           win->x_blue_mask;
+}
+
+static bool x_read_keyboard(MWindow *win) {
+    if (win->x_max_keycode < win->x_min_keycode) return false;
+    uint32_t count = win->x_max_keycode - win->x_min_keycode + 1;
+    unsigned char req[8] = {0};
+    req[0] = 101;                          /* GetKeyboardMapping */
+    x_put16(req + 2, 2);
+    req[4] = (unsigned char)win->x_min_keycode;
+    req[5] = (unsigned char)count;
+    if (!x_request(win, req, sizeof(req))) return false;
+    size_t len = 0;
+    unsigned char *reply = x_wait_reply(win, &len);
+    if (!reply) return false;
+    uint32_t per = reply[1];
+    size_t need = 32 + (size_t)count * per * 4;
+    if (per == 0 || len < need) {
+        free(reply);
+        return false;
+    }
+    win->x_keysyms_per = per;
+    win->x_keysyms = xmalloc((size_t)count * per * 4);
+    for (size_t i = 0; i < (size_t)count * per; i++) {
+        win->x_keysyms[i] = x_get32(reply + 32 + i * 4);
+    }
+    free(reply);
+    return true;
+}
+
+static bool x11_open(MWindow *win, const MString *title) {
+    int number = 0, screen = 0;
+    if (!x_parse_display(getenv("DISPLAY"), &number, &screen)) {
+        return false;
+    }
+    if (!x_connect(win, number)) return false;
+    if (!x_handshake(win, screen)) return false;
+    win->x_window = x_new_id(win);
+    win->x_gc = x_new_id(win);
+    unsigned char create[40] = {0};
+    create[0] = 1;                         /* CreateWindow */
+    create[1] = (unsigned char)win->x_depth;
+    x_put16(create + 2, 10);
+    x_put32(create + 4, win->x_window);
+    x_put32(create + 8, win->x_root);
+    x_put16(create + 16, (uint32_t)win->width);
+    x_put16(create + 18, (uint32_t)win->height);
+    x_put16(create + 22, 1);               /* InputOutput */
+    x_put32(create + 24, win->x_visual);
+    x_put32(create + 28, 0x2 | 0x800);     /* back pixel, events */
+    x_put32(create + 32, 0);
+    x_put32(create + 36, 1 | 32768 | 131072);
+    if (!x_request(win, create, sizeof(create))) return false;
+    unsigned char gc[16] = {0};
+    gc[0] = 55;                            /* CreateGC */
+    x_put16(gc + 2, 4);
+    x_put32(gc + 4, win->x_gc);
+    x_put32(gc + 8, win->x_window);
+    if (!x_request(win, gc, sizeof(gc))) return false;
+    size_t title_len = strlen(title->bytes);
+    if (title_len > 1024) title_len = 1024;
+    if (!x_change_property(win, 39, 31, 8,
+                           (const unsigned char *)title->bytes,
+                           (uint32_t)title_len, title_len)) {
+        return false;                      /* WM_NAME, STRING */
+    }
+    win->x_wm_protocols = x_intern_atom(win, "WM_PROTOCOLS");
+    win->x_wm_delete = x_intern_atom(win, "WM_DELETE_WINDOW");
+    if (win->x_wm_protocols && win->x_wm_delete) {
+        unsigned char atom_bytes[4];
+        x_put32(atom_bytes, win->x_wm_delete);
+        if (!x_change_property(win, win->x_wm_protocols, 4, 32,
+                               atom_bytes, 1, 4)) {
+            return false;
+        }
+    }
+    (void)x_read_keyboard(win);            /* fixed table fallback */
+    unsigned char map[8] = {0};
+    map[0] = 8;                            /* MapWindow */
+    x_put16(map + 2, 2);
+    x_put32(map + 4, win->x_window);
+    if (!x_request(win, map, sizeof(map))) return false;
+    win->x_cur_width = win->width;
+    win->x_cur_height = win->height;
+    return true;
+}
+
+static void x_pump(MWindow *win) {
+    if (win->x_fd < 0) return;
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = win->x_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 0) <= 0 ||
+            (pfd.revents & POLLIN) == 0) {
+            break;
+        }
+        if (win->x_events_len + 8192 > win->x_events_cap) {
+            size_t cap = win->x_events_cap
+                             ? win->x_events_cap * 2
+                             : 16384;
+            while (cap < win->x_events_len + 8192) cap *= 2;
+            win->x_events = xrealloc(win->x_events, cap);
+            win->x_events_cap = cap;
+        }
+        ssize_t n = recv(win->x_fd,
+                         win->x_events + win->x_events_len, 8192,
+                         MSG_DONTWAIT);
+        if (n <= 0) break;
+        win->x_events_len += (size_t)n;
+        if (win->x_events_len > 1024u * 1024u) break;
+    }
+    size_t at = 0;
+    while (win->x_events_len - at >= 32) {
+        unsigned char *msg = win->x_events + at;
+        size_t total = 32;
+        if (msg[0] == 1) {
+            total = 32 + (size_t)x_get32(msg + 4) * 4;
+            if (total > 64u * 1024u * 1024u) {
+                at = win->x_events_len;
+                break;
+            }
+            if (win->x_events_len - at < total) break;
+        }
+        if (msg[0] != 0 && msg[0] != 1) {
+            /* Copy out: an Expose redraw sends, never reads. */
+            unsigned char copy[32];
+            memcpy(copy, msg, 32);
+            x_handle_event(win, copy);
+        }
+        at += total;
+    }
+    if (at > 0) {
+        memmove(win->x_events, win->x_events + at,
+                win->x_events_len - at);
+        win->x_events_len -= at;
+    }
+}
+
+static uint32_t x_mask_shift(uint32_t mask) {
+    uint32_t shift = 0;
+    while (mask && (mask & 1) == 0) {
+        mask >>= 1;
+        shift++;
+    }
+    return shift;
+}
+static uint32_t x_mask_bits(uint32_t mask) {
+    uint32_t bits = 0;
+    while (mask) {
+        bits += mask & 1;
+        mask >>= 1;
+    }
+    return bits;
+}
+static uint32_t x_component(uint32_t value, uint32_t mask) {
+    uint32_t bits = x_mask_bits(mask);
+    uint32_t top = bits >= 32 ? 0xffffffffu : ((1u << bits) - 1);
+    uint32_t scaled = (value * top + 127) / 255;
+    return (scaled << x_mask_shift(mask)) & mask;
+}
+
+/* Send the current pixels, scaled nearest-neighbor to the
+   window current size like the Mac present, in PutImage tiles
+   that stay under the server maximum request length. */
+static bool x_present_image(MWindow *win) {
+    if (win->x_fd < 0 || !win->pixels) return false;
+    int64_t dst_w = win->x_cur_width;
+    int64_t dst_h = win->x_cur_height;
+    if (dst_w < 1) dst_w = win->width;
+    if (dst_h < 1) dst_h = win->height;
+    if (dst_w > 4096) dst_w = 4096;
+    if (dst_h > 4096) dst_h = 4096;
+    uint32_t bytes_pp = win->x_bpp / 8;
+    size_t max_bytes = (size_t)win->x_max_request * 4;
+    if (max_bytes < 4096) max_bytes = 65536;
+    int64_t tile_w = dst_w;
+    size_t stride = ((size_t)tile_w * bytes_pp + 3) &
+                    ~(size_t)3;
+    if (24 + stride > max_bytes) {
+        tile_w = (int64_t)((max_bytes - 24) / bytes_pp);
+        if (tile_w < 1) return false;
+        stride = ((size_t)tile_w * bytes_pp + 3) & ~(size_t)3;
+    }
+    int64_t tile_h = (int64_t)((max_bytes - 24) / stride);
+    if (tile_h < 1) tile_h = 1;
+    if (tile_h > dst_h) tile_h = dst_h;
+    size_t need = stride * (size_t)tile_h;
+    if (need > win->platform_image_cap) {
+        win->platform_image =
+            xrealloc(win->platform_image, need);
+        win->platform_image_cap = need;
+    }
+    for (int64_t ty = 0; ty < dst_h; ty += tile_h) {
+        int64_t th = tile_h;
+        if (ty + th > dst_h) th = dst_h - ty;
+        for (int64_t tx = 0; tx < dst_w; tx += tile_w) {
+            int64_t tw = tile_w;
+            if (tx + tw > dst_w) tw = dst_w - tx;
+            size_t tstride = ((size_t)tw * bytes_pp + 3) &
+                             ~(size_t)3;
+            memset(win->platform_image, 0,
+                   tstride * (size_t)th);
+            for (int64_t y = 0; y < th; y++) {
+                int64_t sy = (ty + y) * win->height / dst_h;
+                for (int64_t x = 0; x < tw; x++) {
+                    int64_t sx = (tx + x) * win->width / dst_w;
+                    const unsigned char *sp = win->pixels +
+                        ((size_t)sy * (size_t)win->width +
+                         (size_t)sx) * 4;
+                    uint32_t pixel =
+                        x_component(sp[0], win->x_red_mask) |
+                        x_component(sp[1], win->x_green_mask) |
+                        x_component(sp[2], win->x_blue_mask);
+                    unsigned char *dp = win->platform_image +
+                        (size_t)y * tstride +
+                        (size_t)x * bytes_pp;
+                    for (uint32_t b = 0; b < bytes_pp; b++) {
+                        dp[b] = (unsigned char)(pixel >> (b * 8));
+                    }
+                }
+            }
+            size_t data_len = tstride * (size_t)th;
+            unsigned char header[24] = {0};
+            header[0] = 72;                /* PutImage */
+            header[1] = 2;                 /* ZPixmap */
+            x_put16(header + 2,
+                    (uint32_t)((24 + data_len) / 4));
+            x_put32(header + 4, win->x_window);
+            x_put32(header + 8, win->x_gc);
+            x_put16(header + 12, (uint32_t)tw);
+            x_put16(header + 14, (uint32_t)th);
+            x_put16(header + 16, (uint32_t)tx);
+            x_put16(header + 18, (uint32_t)ty);
+            header[21] = (unsigned char)win->x_depth;
+            win->x_sequence++;
+            if (!x_send_all(win, header, sizeof(header)) ||
+                !x_send_all(win, win->platform_image,
+                            data_len)) {
+                win->closed = true;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void x11_destroy(MWindow *win) {
+    if (win->x_fd >= 0) {
+        unsigned char req[8] = {0};
+        if (win->x_window) {
+            req[0] = 4;                    /* DestroyWindow */
+            x_put16(req + 2, 2);
+            x_put32(req + 4, win->x_window);
+            (void)x_request(win, req, sizeof(req));
+        }
+        if (win->x_gc) {
+            req[0] = 60;                   /* FreeGC */
+            x_put16(req + 2, 2);
+            x_put32(req + 4, win->x_gc);
+            (void)x_request(win, req, sizeof(req));
+        }
+        close(win->x_fd);
+        win->x_fd = -1;
+    }
+    free(win->x_keysyms);
+    win->x_keysyms = NULL;
+    free(win->x_events);
+    win->x_events = NULL;
+    win->x_events_len = win->x_events_cap = 0;
+}
+#endif /* __linux__ */
+
+#ifdef _WIN32
+/* Windows window: user32 and gdi32, the same calls the emitted
+   PE runtime makes. One window at a time, held in
+   g_open_window for the window procedure. */
+static bool g_win_class_ready = false;
+
+static LRESULT CALLBACK win32_proc(HWND hwnd, UINT msg,
+                                   WPARAM wparam,
+                                   LPARAM lparam) {
+    MWindow *win = g_open_window;
+    switch (msg) {
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (win) {
+            int64_t key = 0;
+            if (wparam == VK_ESCAPE) key = 27;
+            else if (wparam == VK_RETURN) key = 13;
+            else if (wparam == VK_TAB) key = 9;
+            else if (wparam == VK_BACK) key = 8;
+            else if (wparam == VK_SPACE) key = 32;
+            else if (wparam == VK_LEFT) key = 1001;
+            else if (wparam == VK_RIGHT) key = 1002;
+            else if (wparam == VK_UP) key = 1003;
+            else if (wparam == VK_DOWN) key = 1004;
+            else if (wparam >= 'A' && wparam <= 'Z') {
+                key = (int64_t)wparam + 32;
+            } else if (wparam >= '0' && wparam <= '9') {
+                key = (int64_t)wparam;
+            }
+            window_enqueue_key(win, key);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (win) win->closed = true;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (win) {
+            win->closed = true;
+            if (win->win_hwnd == (void *)hwnd) {
+                win->win_hwnd = NULL;
+            }
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (win && win->platform_image && dc) {
+            RECT rect;
+            GetClientRect(hwnd, &rect);
+            BITMAPINFO info;
+            memset(&info, 0, sizeof(info));
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = (LONG)win->width;
+            info.bmiHeader.biHeight = -(LONG)win->height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            StretchDIBits(dc, 0, 0, rect.right, rect.bottom,
+                          0, 0, (int)win->width,
+                          (int)win->height,
+                          win->platform_image, &info,
+                          DIB_RGB_COLORS, SRCCOPY);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+static bool win32_open(MWindow *win, const MString *title) {
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    if (!g_win_class_ready) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = win32_proc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = L"MachinaWindow";
+        if (!RegisterClassExW(&wc)) return false;
+        g_win_class_ready = true;
+    }
+    int wide_len = MultiByteToWideChar(
+        CP_UTF8, 0, title->bytes, -1, NULL, 0);
+    if (wide_len <= 0) wide_len = 1;
+    if (wide_len > 1025) wide_len = 1025;
+    WCHAR *wide = xcalloc((size_t)wide_len, sizeof(WCHAR));
+    MultiByteToWideChar(CP_UTF8, 0, title->bytes, -1, wide,
+                        wide_len);
+    RECT rect = {0, 0, (LONG)win->width, (LONG)win->height};
+    AdjustWindowRectEx(&rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+    HWND hwnd = CreateWindowExW(
+        0, L"MachinaWindow", wide, WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        rect.right - rect.left, rect.bottom - rect.top,
+        NULL, NULL, instance, NULL);
+    free(wide);
+    if (!hwnd) return false;
+    win->win_hwnd = (void *)hwnd;
+    size_t need = (size_t)win->width * (size_t)win->height * 4;
+    win->platform_image = xcalloc(1, need);
+    win->platform_image_cap = need;
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    return true;
+}
+
+static void win32_pump(MWindow *win) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            win->closed = true;
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static bool win32_present(MWindow *win) {
+    if (!win->win_hwnd) return false;
+    size_t count = (size_t)win->width * (size_t)win->height;
+    if (count * 4 > win->platform_image_cap) {
+        win->platform_image =
+            xrealloc(win->platform_image, count * 4);
+        win->platform_image_cap = count * 4;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const unsigned char *sp = win->pixels + i * 4;
+        unsigned char *dp = win->platform_image + i * 4;
+        dp[0] = sp[2];
+        dp[1] = sp[1];
+        dp[2] = sp[0];
+        dp[3] = 0;
+    }
+    HWND hwnd = (HWND)win->win_hwnd;
+    RECT rect;
+    GetClientRect(hwnd, &rect);
+    HDC dc = GetDC(hwnd);
+    if (!dc) return false;
+    BITMAPINFO info;
+    memset(&info, 0, sizeof(info));
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = (LONG)win->width;
+    info.bmiHeader.biHeight = -(LONG)win->height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    int lines = StretchDIBits(
+        dc, 0, 0, rect.right, rect.bottom, 0, 0,
+        (int)win->width, (int)win->height, win->platform_image,
+        &info, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(hwnd, dc);
+    return lines != 0;
+}
+
+static void win32_destroy(MWindow *win) {
+    if (win->win_hwnd) {
+        HWND hwnd = (HWND)win->win_hwnd;
+        win->win_hwnd = NULL;
+        DestroyWindow(hwnd);
+    }
+}
+#endif /* _WIN32 */
+
 static void window_destroy(MWindow *win) {
     if (!win) return;
 #ifdef __APPLE__
     mac_window_destroy(win);
 #endif
+#ifdef __linux__
+    x11_destroy(win);
+#endif
+#ifdef _WIN32
+    win32_destroy(win);
+#endif
     if (g_open_window == win) g_open_window = NULL;
+    free(win->platform_image);
     free(win->pixels);
     free(win);
 }
@@ -3401,17 +4322,28 @@ static MWindow *window_open(const MString *title, int64_t width,
         return window_dummy();
     }
     MWindow *win = xcalloc(1, sizeof(MWindow));
+    win->x_fd = -1;
     win->width = width;
     win->height = height;
     win->pixels = xcalloc((size_t)width * (size_t)height, 4);
+    bool opened = false;
 #ifdef __APPLE__
-    if (mac_window_open(win, title->bytes)) {
+    opened = mac_window_open(win, title->bytes);
+#endif
+#ifdef __linux__
+    opened = x11_open(win, title);
+#endif
+#ifdef _WIN32
+    opened = win32_open(win, title);
+#endif
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
+    (void)title;
+#endif
+    if (opened) {
+        g_open_window = win;
         *ok = true;
         return win;
     }
-#else
-    (void)title;
-#endif
     window_destroy(win);
     return window_dummy();
 }
@@ -3426,6 +4358,14 @@ static bool window_present(MWindow *win, MFramebuffer *fb) {
 #ifdef __APPLE__
     mac_pump_events(win);
     mac_refresh_closed(win);
+    if (win->closed) return false;
+#endif
+#ifdef __linux__
+    x_pump(win);
+    if (win->closed) return false;
+#endif
+#ifdef _WIN32
+    win32_pump(win);
     if (win->closed) return false;
 #endif
     for (int64_t y = 0; y < win->height; y++) {
@@ -3450,6 +4390,14 @@ static bool window_present(MWindow *win, MFramebuffer *fb) {
     }
     mac_pump_events(win);
 #endif
+#ifdef __linux__
+    if (!x_present_image(win)) return false;
+    x_pump(win);
+#endif
+#ifdef _WIN32
+    if (!win32_present(win)) return false;
+    win32_pump(win);
+#endif
     return !win->closed;
 }
 
@@ -3462,6 +4410,14 @@ static bool window_poll_key(MWindow *win, int64_t *key) {
 #ifdef __APPLE__
     mac_pump_events(win);
     mac_refresh_closed(win);
+    if (win->closed) return false;
+#endif
+#ifdef __linux__
+    x_pump(win);
+    if (win->closed) return false;
+#endif
+#ifdef _WIN32
+    win32_pump(win);
     if (win->closed) return false;
 #endif
     if (win->key_head == win->key_tail) return false;
@@ -4394,10 +5350,14 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 int64_t ms = a.v.i < 0 ? 0
                            : a.v.i > 60000 ? 60000 : a.v.i;
                 if (ms > 0) {
+#ifdef _WIN32
+                    Sleep((DWORD)ms);
+#else
                     struct timespec ts;
                     ts.tv_sec = (time_t)(ms / 1000);
                     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
                     nanosleep(&ts, NULL);
+#endif
                 }
                 break;
             }
@@ -6133,10 +7093,9 @@ static void explain_program(Program *prog, const char *path) {
     }
     if (effects & E_GRAPHICS) {
         printf("  Graphics draws into a framebuffer in memory "
-               "and can\n        open a window on macOS in the "
-               "interpreter. Saving a\n        picture needs the "
-               "file effect too and stays inside\n        the "
-               "allowed folder.\n");
+               "and can\n        open a window. Saving a\n"
+               "        picture needs the file effect too and "
+               "stays inside\n        the allowed folder.\n");
     }
     if (effects & E_FILE) {
         printf("  Files need an explicit grant when run, and stay "
@@ -6377,15 +7336,16 @@ static bool emit_supported(uint64_t op) {
    iteration 20: one exact integer formatter, defined in
    format_float_g15 and mirrored in emitted code, so every
    backend prints byte-identical %.15g text.
-   Window opcodes (912 to 916) are native on macos-arm64 only
-   (iteration 19): the hand-written Mach-O binds dlopen and dlsym
-   from libSystem and mirrors the interpreter window runtime.
-   On linux-arm64 and windows-x64 they refuse by name until those
-   window bindings exist; emit-asm refuses them everywhere.
-   Verify names the per-target truth. */
-static bool emit_bin_supported_target(uint64_t op, bool macos) {
+   Window opcodes (912 to 916) are native on every target
+   (iterations 19 and 21): the hand-written Mach-O binds dlopen
+   and dlsym from libSystem, the linux-arm64 ELF speaks X11 over
+   raw syscalls, and the windows-x64 PE imports user32 and
+   gdi32 only for window programs. emit-asm refuses them. */
+/* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64. */
+static bool emit_bin_supported_target(uint64_t op, int target) {
+    (void)target;   /* window opcodes are native everywhere now */
     if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
-        return macos;
+        return true;
     if (emit_supported(op)) return true;
     switch (op) {
         case OP_CLONE:
@@ -8181,6 +9141,26 @@ static void bin_ldr_w_reg(BinCode *c, int rt, int rn) {
 static void bin_str_w_reg(BinCode *c, int rt, int rn) {
     bin_word(c, 0xB9000000u | ((uint32_t)rn << 5) | (uint32_t)rt);
 }
+static void bin_ldr_w_off(BinCode *c, int rt, int rn, int off) {
+    bin_word(c, 0xB9400000u | ((uint32_t)(off / 4) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_str_w_off(BinCode *c, int rt, int rn, int off) {
+    bin_word(c, 0xB9000000u | ((uint32_t)(off / 4) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_ldrh_off(BinCode *c, int rt, int rn, int off) {
+    bin_word(c, 0x79400000u | ((uint32_t)(off / 2) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_strh_off(BinCode *c, int rt, int rn, int off) {
+    bin_word(c, 0x79000000u | ((uint32_t)(off / 2) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_lsr_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9AC02400u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
 
 /* Condition codes. */
 enum { CC_EQ = 0, CC_NE = 1, CC_HS = 2, CC_LO = 3, CC_VS = 6,
@@ -8279,13 +9259,20 @@ enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
 /* Emit the ARM64 heap runtime. Helpers take arguments in x0-x2,
    return in x0, clobber x0-x15, and preserve x19-x22, x29, and
    the value stack. trap_stub holds the trap label indexes. */
-/* Window runtime labels (iteration 19, macos-arm64 only). */
+/* Window runtime labels (iterations 19 and 21). Mac
+   helpers first, then the Linux X11 helpers. */
 enum { WIN_SEL = 0, WIN_MSG_ID, WIN_MSG_VOID, WIN_MSG_VOID_ID,
        WIN_MSG_VOID_BOOL, WIN_MSG_BOOL, WIN_STRING, WIN_POOL_NEW,
        WIN_POOL_DRAIN, WIN_LOAD_API, WIN_MAP_KEY, WIN_ENQUEUE,
        WIN_PUMP, WIN_REFRESH, WIN_DESTROY_NS, WIN_DROP, WIN_OPEN,
        WIN_PRESENT, WIN_POLL, WIN_CLOSE, WIN_SLEEP, WIN_DRAW_RECT,
-       WIN_SHOULD_CLOSE, WIN_COUNT };
+       WIN_SHOULD_CLOSE,
+       /* Linux X11 helpers, iteration 21. */
+       WIN_X_WAIT, WIN_X_SEND, WIN_X_RECV, WIN_X_REQUEST,
+       WIN_X_MAP_SYM, WIN_X_MAP_KEY, WIN_X_HANDLE,
+       WIN_X_READ_MSG, WIN_X_WAIT_REPLY, WIN_X_INTERN,
+       WIN_X_CHANGE_PROP, WIN_X_COMPONENT,
+       WIN_X_PRESENT_IMAGE, WIN_COUNT };
 
 enum { IO_STR_FROM = 0, IO_READ_READER, IO_READ_STDIN,
        IO_READ_INT, IO_FILE_OPEN, IO_FILE_READ, IO_FILE_WRITE,
@@ -12185,6 +13172,15 @@ static const char *const win_strings[WS_COUNT] = {
     "v@:{CGRect={CGPoint=dd}{CGSize=dd}}", "c@:@"
 };
 
+/* Read-only strings for the Linux window runtime, appended
+   only for window-using Linux binaries. */
+enum { LS_PATH = 0, LS_WM_PROTOCOLS, LS_WM_DELETE, LS_DISPLAY,
+       LS_COUNT };
+static const char *const linux_win_strings[LS_COUNT] = {
+    "/tmp/.X11-unix/X", "WM_PROTOCOLS", "WM_DELETE_WINDOW",
+    "DISPLAY="
+};
+
 static void bin_emit_window(BinCode *c, const size_t *heap,
                             const size_t *win, size_t win_str_base) {
 #define WSTR(rd, idx) bin_adr_data(c, rd, win_str_base + (idx))
@@ -13173,6 +14169,2371 @@ static void bin_emit_window(BinCode *c, const size_t *heap,
 }
 
 
+/* Linux window runtime, emitted ARM64 (iteration 21). The X11
+   wire protocol spoken directly over the Unix socket with raw
+   syscalls: socket, connect, sendto, recvfrom, ppoll, close,
+   nanosleep. No library, no PT_INTERP, the ELF stays static.
+   It mirrors the interpreter X11 client: same DISPLAY forms,
+   no authentication (a server that demands a cookie gives a
+   dummy), LSBFirst 24 or 32 bpp only, PutImage tiles under the
+   server maximum request length, nearest-neighbor present to
+   the window current size, WM_DELETE_WINDOW close, keyboard
+   mapping from the server with a fixed evdev fallback.
+   Window object: [0 width][8 height][16 dummy][24 kind]
+   [32 fd][40 x window][48 gc][56 closed][64 root][72 visual]
+   [80 depth][88 bpp][96 scanline pad][104 red mask]
+   [112 green mask][120 blue mask][128 rid base][136 rid mask]
+   [144 next id][152 WM_PROTOCOLS][160 WM_DELETE_WINDOW]
+   [168 max request][176 min keycode][184 max keycode]
+   [192 keysyms per][200 keysyms][208 current width]
+   [216 current height][224 image][232 image cap][240 events]
+   [248 events length][256 events cap][264 sequence], pixels
+   RGBX at 320. Globals live in the allocator state page at
+   x22+256: open window, key head, key tail, 64-key ring.
+   x23 holds the envp pointer captured at entry, for DISPLAY. */
+enum { LXW_FD = 32, LXW_WINDOW = 40, LXW_GC = 48,
+       LXW_CLOSED = 56, LXW_ROOT = 64, LXW_VISUAL = 72,
+       LXW_DEPTH = 80, LXW_BPP = 88, LXW_PAD = 96,
+       LXW_RED = 104, LXW_GREEN = 112, LXW_BLUE = 120,
+       LXW_RID_BASE = 128, LXW_RID_MASK = 136,
+       LXW_NEXT_ID = 144, LXW_WM_PROTO = 152,
+       LXW_WM_DELETE = 160, LXW_MAX_REQ = 168,
+       LXW_MIN_KEY = 176, LXW_MAX_KEY = 184,
+       LXW_PER_KEY = 192, LXW_KEYSYMS = 200,
+       LXW_CUR_W = 208, LXW_CUR_H = 216, LXW_IMAGE = 224,
+       LXW_IMAGE_CAP = 232, LXW_EVENTS = 240,
+       LXW_EVENTS_LEN = 248, LXW_EVENTS_CAP = 256,
+       LXW_SEQUENCE = 264, LXW_PIXELS = 320 };
+enum { LG_OPEN = 256, LG_HEAD = 264, LG_TAIL = 272,
+       LG_KEYS = 280 };
+
+static void bin_emit_window_linux(BinCode *c, const size_t *heap,
+                                  const size_t *win,
+                                  size_t win_str_base) {
+#define LSTR(rd, idx) bin_adr_data(c, rd, win_str_base + (idx))
+#define LFRAME(n) do { bin_stp_pre(c, 29, 30); \
+    bin_mov_reg(c, 29, 31); bin_sub_imm(c, 31, 31, n); } while (0)
+#define LRET(n) do { bin_add_imm(c, 31, 31, n); \
+    bin_ldp_post(c, 29, 30); bin_ret(c); } while (0)
+    /* Mac-only labels point at a plain return; nothing on Linux
+       calls them, but every label stays set. */
+    size_t stub = bin_new_label(c);
+    bin_set_label(c, stub);
+    bin_ret(c);
+    const int mac_only[] = {
+        WIN_SEL, WIN_MSG_ID, WIN_MSG_VOID, WIN_MSG_VOID_ID,
+        WIN_MSG_VOID_BOOL, WIN_MSG_BOOL, WIN_STRING,
+        WIN_POOL_NEW, WIN_POOL_DRAIN, WIN_LOAD_API,
+        WIN_DRAW_RECT, WIN_SHOULD_CLOSE
+    };
+    for (size_t i = 0; i < sizeof(mac_only) / sizeof(int); i++) {
+        bin_set_label(c, win[mac_only[i]]);
+        bin_b(c, stub);
+    }
+
+    /* enqueue(x0 key): 64-key ring in the state page, drops the
+       newest when full, like the interpreter. Leaf. */
+    bin_set_label(c, win[WIN_ENQUEUE]);
+    bin_ldr_off(c, 1, 22, LG_HEAD);
+    bin_ldr_off(c, 2, 22, LG_TAIL);
+    bin_add_imm(c, 3, 2, 1);
+    bin_and_mask(c, 3, 3, 6);
+    bin_cmp_reg(c, 3, 1);
+    size_t enq_done = bin_new_label(c);
+    bin_bcond(c, CC_EQ, enq_done);
+    bin_add_imm(c, 4, 22, LG_KEYS);
+    bin_lsl_imm(c, 5, 2, 3);
+    bin_add_reg(c, 4, 4, 5);
+    bin_str_off(c, 0, 4, 0);
+    bin_str_off(c, 3, 22, LG_TAIL);
+    bin_set_label(c, enq_done);
+    bin_ret(c);
+
+    /* x_wait(x0 win, x1 events) -> bool: ppoll, 2 second cap,
+       so a stuck server gives a dummy, never a hang. */
+    bin_set_label(c, win[WIN_X_WAIT]);
+    LFRAME(48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    /* pollfd at sp+16: fd, events, revents. timespec sp+32. */
+    bin_ldr_off(c, 2, 0, LXW_FD);
+    bin_str_w_off(c, 2, 31, 16);
+    bin_strh_off(c, 1, 31, 20);
+    bin_strh_off(c, 31, 31, 22);
+    bin_movz(c, 2, 2, 0);
+    bin_str_off(c, 2, 31, 32);
+    bin_str_off(c, 31, 31, 40);
+    size_t wait_retry = bin_new_label(c);
+    bin_set_label(c, wait_retry);
+    bin_add_imm(c, 0, 31, 16);
+    bin_movz(c, 1, 1, 0);
+    bin_add_imm(c, 2, 31, 32);
+    bin_movz(c, 3, 0, 0);
+    bin_movz(c, 4, 8, 0);
+    bin_syscall(c, false, 73, 0);          /* ppoll */
+    bin_cmp_imm0(c, 0);
+    size_t wait_no = bin_new_label(c);
+    bin_bcond(c, CC_LE, wait_no);
+    bin_ldrh_off(c, 1, 31, 22);            /* revents */
+    bin_ldr_off(c, 2, 31, 8);
+    bin_and_reg(c, 1, 1, 2);
+    bin_cmp_imm0(c, 1);
+    bin_cset(c, 0, CC_NE);
+    size_t wait_done = bin_new_label(c);
+    bin_b(c, wait_done);
+    bin_set_label(c, wait_no);
+    bin_word(c, 0x92800000u | 1u);         /* mov x1, #-1 */
+    bin_cmp_reg(c, 0, 1);
+    size_t wait_fail = bin_new_label(c);
+    bin_bcond(c, CC_NE, wait_fail);
+    /* errno is not visible from a raw syscall return beyond
+       -errno; -4 is EINTR, retry only that. */
+    bin_imm(c, 1, (uint64_t)-4);
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_EQ, wait_retry);
+    bin_set_label(c, wait_fail);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, wait_done);
+    LRET(48);
+
+    /* x_send(x0 win, x1 buf, x2 len) -> bool. MSG_NOSIGNAL so a
+       dead server is a false answer, never a SIGPIPE death. */
+    bin_set_label(c, win[WIN_X_SEND]);
+    LFRAME(48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_str_off(c, 31, 31, 24);            /* sent */
+    size_t send_loop = bin_new_label(c);
+    size_t send_done = bin_new_label(c);
+    bin_set_label(c, send_loop);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, send_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 1, 4, 0);                  /* POLLOUT */
+    bin_bl(c, win[WIN_X_WAIT]);
+    bin_cbz(c, 0, send_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_FD);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_add_reg(c, 1, 1, 3);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_sub_reg(c, 2, 2, 3);
+    bin_imm(c, 3, 0x4000);                 /* MSG_NOSIGNAL */
+    bin_movz(c, 4, 0, 0);
+    bin_movz(c, 5, 0, 0);
+    bin_syscall(c, false, 206, 0);         /* sendto */
+    bin_cmp_imm0(c, 0);
+    size_t send_got = bin_new_label(c);
+    bin_bcond(c, CC_GT, send_got);
+    bin_imm(c, 1, (uint64_t)-4);           /* EINTR */
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_EQ, send_loop);
+    bin_imm(c, 1, (uint64_t)-11);          /* EAGAIN */
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_EQ, send_loop);
+    bin_movz(c, 0, 0, 0);
+    bin_str_off(c, 0, 31, 32);             /* result */
+    size_t send_out = bin_new_label(c);
+    bin_b(c, send_out);
+    bin_set_label(c, send_got);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_add_reg(c, 1, 1, 0);
+    bin_str_off(c, 1, 31, 24);
+    bin_b(c, send_loop);
+    bin_set_label(c, send_done);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_reg(c, 1, 2);
+    bin_cset(c, 0, CC_HS);
+    bin_str_off(c, 0, 31, 32);
+    bin_set_label(c, send_out);
+    bin_ldr_off(c, 0, 31, 32);
+    LRET(48);
+
+    /* x_recv_exact(x0 win, x1 buf, x2 len) -> bool. */
+    bin_set_label(c, win[WIN_X_RECV]);
+    LFRAME(48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_str_off(c, 31, 31, 24);            /* got */
+    size_t recv_loop = bin_new_label(c);
+    size_t recv_done = bin_new_label(c);
+    bin_set_label(c, recv_loop);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, recv_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 1, 1, 0);                  /* POLLIN */
+    bin_bl(c, win[WIN_X_WAIT]);
+    bin_cbz(c, 0, recv_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_FD);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_add_reg(c, 1, 1, 3);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_sub_reg(c, 2, 2, 3);
+    bin_movz(c, 3, 0, 0);
+    bin_movz(c, 4, 0, 0);
+    bin_movz(c, 5, 0, 0);
+    bin_syscall(c, false, 207, 0);         /* recvfrom */
+    bin_cmp_imm0(c, 0);
+    size_t recv_got = bin_new_label(c);
+    bin_bcond(c, CC_GT, recv_got);
+    bin_imm(c, 1, (uint64_t)-4);
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_EQ, recv_loop);
+    bin_imm(c, 1, (uint64_t)-11);
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_EQ, recv_loop);
+    bin_movz(c, 0, 0, 0);
+    bin_str_off(c, 0, 31, 32);
+    size_t recv_out = bin_new_label(c);
+    bin_b(c, recv_out);
+    bin_set_label(c, recv_got);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_add_reg(c, 1, 1, 0);
+    bin_str_off(c, 1, 31, 24);
+    bin_b(c, recv_loop);
+    bin_set_label(c, recv_done);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_reg(c, 1, 2);
+    bin_cset(c, 0, CC_HS);
+    bin_str_off(c, 0, 31, 32);
+    bin_set_label(c, recv_out);
+    bin_ldr_off(c, 0, 31, 32);
+    LRET(48);
+
+    /* x_request(x0 win, x1 buf, x2 len) -> bool: count the
+       sequence, then send. */
+    bin_set_label(c, win[WIN_X_REQUEST]);
+    LFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_SEQUENCE);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 0, LXW_SEQUENCE);
+    bin_bl(c, win[WIN_X_SEND]);
+    LRET(32);
+
+    /* x_map_keysym(x0 sym) -> key number. Leaf chain. */
+    bin_set_label(c, win[WIN_X_MAP_SYM]);
+    {
+        static const struct { uint32_t sym; int key; } table[] = {
+            {0xff1b, 27}, {0xff0d, 13}, {0xff8d, 13},
+            {0xff09, 9}, {0xff08, 8}, {0xff51, 1001},
+            {0xff53, 1002}, {0xff52, 1003}, {0xff54, 1004},
+            {' ', 32}
+        };
+        size_t done = bin_new_label(c);
+        for (size_t i = 0; i < sizeof(table) / sizeof(table[0]);
+             i++) {
+            bin_imm(c, 1, table[i].sym);
+            bin_cmp_reg(c, 0, 1);
+            size_t next = bin_new_label(c);
+            bin_bcond(c, CC_NE, next);
+            bin_movz(c, 0, (uint64_t)table[i].key, 0);
+            bin_b(c, done);
+            bin_set_label(c, next);
+        }
+        /* a-z, A-Z to lowercase, 0-9 as themselves. */
+        size_t lower = bin_new_label(c);
+        bin_cmp_imm(c, 0, 'a');
+        bin_bcond(c, CC_LO, lower);
+        bin_cmp_imm(c, 0, 'z');
+        bin_bcond(c, CC_LS, done);
+        bin_set_label(c, lower);
+        size_t digits = bin_new_label(c);
+        bin_cmp_imm(c, 0, 'A');
+        bin_bcond(c, CC_LO, digits);
+        bin_cmp_imm(c, 0, 'Z');
+        size_t not_upper = bin_new_label(c);
+        bin_bcond(c, CC_HI, not_upper);
+        bin_add_imm(c, 0, 0, 32);
+        bin_b(c, done);
+        bin_set_label(c, not_upper);
+        bin_set_label(c, digits);
+        bin_cmp_imm(c, 0, '0');
+        size_t zero = bin_new_label(c);
+        bin_bcond(c, CC_LO, zero);
+        bin_cmp_imm(c, 0, '9');
+        bin_bcond(c, CC_LS, done);
+        bin_set_label(c, zero);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, done);
+        bin_ret(c);
+    }
+
+    /* x_map_key(x0 win, x1 keycode) -> key number. Server
+       keyboard mapping first, fixed evdev table as fallback. */
+    bin_set_label(c, win[WIN_X_MAP_KEY]);
+    LFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 0, LXW_KEYSYMS);
+    size_t map_fixed = bin_new_label(c);
+    bin_cbz(c, 2, map_fixed);
+    bin_ldr_off(c, 2, 0, LXW_MIN_KEY);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_LO, map_fixed);
+    bin_ldr_off(c, 2, 0, LXW_MAX_KEY);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HI, map_fixed);
+    bin_ldr_off(c, 2, 0, LXW_PER_KEY);
+    bin_cbz(c, 2, map_fixed);
+    bin_ldr_off(c, 3, 0, LXW_MIN_KEY);
+    bin_sub_reg(c, 1, 1, 3);
+    bin_mul_reg(c, 1, 1, 2);
+    bin_ldr_off(c, 2, 0, LXW_KEYSYMS);
+    bin_lsl_imm(c, 1, 1, 2);
+    bin_add_reg(c, 2, 2, 1);
+    bin_ldr_w_reg(c, 0, 2);                /* keysym */
+    bin_cbz(c, 0, map_fixed);
+    bin_bl(c, win[WIN_X_MAP_SYM]);
+    size_t map_done = bin_new_label(c);
+    bin_b(c, map_done);
+    bin_set_label(c, map_fixed);
+    {
+        static const struct { int code; int key; } table[] = {
+            {9, 27}, {22, 8}, {23, 9}, {36, 13}, {65, 32},
+            {113, 1001}, {114, 1002}, {111, 1003}, {116, 1004},
+            {10, '1'}, {11, '2'}, {12, '3'}, {13, '4'},
+            {14, '5'}, {15, '6'}, {16, '7'}, {17, '8'},
+            {18, '9'}, {19, '0'},
+            {24, 'q'}, {25, 'w'}, {26, 'e'}, {27, 'r'},
+            {28, 't'}, {29, 'y'}, {30, 'u'}, {31, 'i'},
+            {32, 'o'}, {33, 'p'},
+            {38, 'a'}, {39, 's'}, {40, 'd'}, {41, 'f'},
+            {42, 'g'}, {43, 'h'}, {44, 'j'}, {45, 'k'},
+            {46, 'l'},
+            {52, 'z'}, {53, 'x'}, {54, 'c'}, {55, 'v'},
+            {56, 'b'}, {57, 'n'}, {58, 'm'}
+        };
+        bin_ldr_off(c, 1, 31, 8);
+        for (size_t i = 0; i < sizeof(table) / sizeof(table[0]);
+             i++) {
+            bin_cmp_imm(c, 1, table[i].code);
+            size_t next = bin_new_label(c);
+            bin_bcond(c, CC_NE, next);
+            bin_movz(c, 0, (uint64_t)table[i].key, 0);
+            bin_b(c, map_done);
+            bin_set_label(c, next);
+        }
+        bin_movz(c, 0, 0, 0);
+    }
+    bin_set_label(c, map_done);
+    LRET(32);
+
+    /* x_handle_event(x0 win, x1 msg): KeyPress queues a key,
+       Expose redraws, ConfigureNotify tracks size,
+       ClientMessage WM_DELETE and DestroyNotify set closed. */
+    bin_set_label(c, win[WIN_X_HANDLE]);
+    LFRAME(48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldrb_off(c, 2, 1, 0);
+    bin_and_mask(c, 2, 2, 7);              /* code & 0x7f */
+    size_t handle_done = bin_new_label(c);
+    bin_cmp_imm(c, 2, 2);                  /* KeyPress */
+    size_t not_key = bin_new_label(c);
+    bin_bcond(c, CC_NE, not_key);
+    bin_ldrb_off(c, 1, 1, 1);              /* keycode */
+    bin_bl(c, win[WIN_X_MAP_KEY]);
+    bin_bl(c, win[WIN_ENQUEUE]);
+    bin_b(c, handle_done);
+    bin_set_label(c, not_key);
+    bin_cmp_imm(c, 2, 12);                 /* Expose */
+    size_t not_expose = bin_new_label(c);
+    bin_bcond(c, CC_NE, not_expose);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldrh_off(c, 3, 1, 16);             /* count */
+    bin_cbnz(c, 3, handle_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_CLOSED);
+    bin_cbnz(c, 3, handle_done);
+    bin_bl(c, win[WIN_X_PRESENT_IMAGE]);
+    bin_b(c, handle_done);
+    bin_set_label(c, not_expose);
+    bin_cmp_imm(c, 2, 17);                 /* DestroyNotify */
+    size_t not_destroy = bin_new_label(c);
+    bin_bcond(c, CC_NE, not_destroy);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 0, LXW_CLOSED);
+    bin_b(c, handle_done);
+    bin_set_label(c, not_destroy);
+    bin_cmp_imm(c, 2, 22);                 /* ConfigureNotify */
+    size_t not_configure = bin_new_label(c);
+    bin_bcond(c, CC_NE, not_configure);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldrh_off(c, 3, 1, 20);             /* width */
+    bin_cbz(c, 3, handle_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_str_off(c, 3, 0, LXW_CUR_W);
+    bin_ldrh_off(c, 3, 1, 22);             /* height */
+    bin_cbz(c, 3, handle_done);
+    bin_str_off(c, 3, 0, LXW_CUR_H);
+    bin_b(c, handle_done);
+    bin_set_label(c, not_configure);
+    bin_cmp_imm(c, 2, 33);                 /* ClientMessage */
+    bin_bcond(c, CC_NE, handle_done);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_w_off(c, 3, 1, 8);             /* type atom */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, LXW_WM_PROTO);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_NE, handle_done);
+    bin_ldr_w_off(c, 3, 1, 12);            /* data atom */
+    bin_ldr_off(c, 4, 0, LXW_WM_DELETE);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_NE, handle_done);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 0, LXW_CLOSED);
+    bin_set_label(c, handle_done);
+    LRET(48);
+
+    /* x_read_message(x0 win, x1 length-out) -> buffer or 0.
+       One 32 byte message plus any reply body, raw allocation,
+       caller frees. */
+    bin_set_label(c, win[WIN_X_READ_MSG]);
+    LFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 31, 31, 16);            /* buffer */
+    bin_movz(c, 0, 32, 0);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_movz(c, 2, 32, 0);
+    bin_bl(c, win[WIN_X_RECV]);
+    size_t read_fail = bin_new_label(c);
+    bin_cbz(c, 0, read_fail);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldrb_off(c, 2, 1, 0);
+    bin_cmp_imm(c, 2, 1);                  /* reply */
+    size_t read_plain = bin_new_label(c);
+    bin_bcond(c, CC_NE, read_plain);
+    bin_ldr_w_off(c, 2, 1, 4);             /* extra units */
+    bin_lsl_imm(c, 2, 2, 2);
+    bin_add_imm(c, 2, 2, 32);
+    bin_str_off(c, 2, 31, 24);             /* total */
+    bin_imm(c, 3, 64u * 1024u * 1024u);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_HI, read_fail);
+    bin_cmp_imm(c, 2, 32);
+    bin_bcond(c, CC_EQ, read_plain);
+    /* Grow: raw alloc new, copy 32, free old, read the rest. */
+    bin_mov_reg(c, 0, 2);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_str_off(c, 0, 31, 32);             /* new buffer */
+    bin_movz(c, 3, 0, 0);
+    size_t read_copy = bin_new_label(c);
+    size_t read_copy_done = bin_new_label(c);
+    bin_set_label(c, read_copy);
+    bin_cmp_imm(c, 3, 32);
+    bin_bcond(c, CC_HS, read_copy_done);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldrb_reg(c, 4, 1, 3);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_strb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, read_copy);
+    bin_set_label(c, read_copy_done);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 0, 31, 32);
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_add_imm(c, 1, 1, 32);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_sub_imm(c, 2, 2, 32);
+    bin_bl(c, win[WIN_X_RECV]);
+    bin_cbz(c, 0, read_fail);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_str_off(c, 2, 1, 0);
+    bin_ldr_off(c, 0, 31, 16);
+    size_t read_done = bin_new_label(c);
+    bin_b(c, read_done);
+    bin_set_label(c, read_plain);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_movz(c, 2, 32, 0);
+    bin_str_off(c, 2, 1, 0);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_b(c, read_done);
+    bin_set_label(c, read_fail);
+    bin_ldr_off(c, 0, 31, 16);
+    size_t read_fail_free = bin_new_label(c);
+    bin_cbz(c, 0, read_fail_free);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, read_fail_free);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, read_done);
+    LRET(64);
+
+    /* x_wait_reply(x0 win, x1 length-out) -> reply or 0.
+       Events on the way are handled; an error gives 0. */
+    bin_set_label(c, win[WIN_X_WAIT_REPLY]);
+    LFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    size_t wait_reply_loop = bin_new_label(c);
+    bin_set_label(c, wait_reply_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 16);             /* length slot */
+    bin_bl(c, win[WIN_X_READ_MSG]);
+    bin_str_off(c, 0, 31, 24);             /* message */
+    size_t wait_reply_done = bin_new_label(c);
+    bin_cbz(c, 0, wait_reply_done);
+    bin_ldrb_off(c, 2, 0, 0);
+    bin_cmp_imm(c, 2, 1);
+    size_t wait_reply_not = bin_new_label(c);
+    bin_bcond(c, CC_NE, wait_reply_not);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 2, 1, 0);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_b(c, wait_reply_done);
+    bin_set_label(c, wait_reply_not);
+    size_t wait_reply_error = bin_new_label(c);
+    bin_cbz(c, 2, wait_reply_error);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_bl(c, win[WIN_X_HANDLE]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_b(c, wait_reply_loop);
+    bin_set_label(c, wait_reply_error);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, wait_reply_done);
+    LRET(64);
+
+    /* x_intern(x0 win, x1 name, x2 name length) -> atom or 0. */
+    bin_set_label(c, win[WIN_X_INTERN]);
+    LFRAME(128);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    /* Request at sp+32, zeroed 64 bytes. */
+    bin_add_imm(c, 0, 31, 32);
+    bin_movz(c, 1, 64, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 16, 0);                 /* InternAtom */
+    bin_strb_off(c, 3, 31, 32);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_add_imm(c, 3, 2, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 24);             /* padded length */
+    bin_add_imm(c, 3, 3, 8);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_strh_off(c, 3, 31, 34);            /* request length */
+    bin_ldr_off(c, 2, 31, 16);
+    bin_strh_off(c, 2, 31, 36);            /* name length */
+    bin_movz(c, 3, 0, 0);
+    size_t intern_copy = bin_new_label(c);
+    size_t intern_copy_done = bin_new_label(c);
+    bin_set_label(c, intern_copy);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_reg(c, 3, 2);
+    bin_bcond(c, CC_HS, intern_copy_done);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldrb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 1, 31, 40);
+    bin_strb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, intern_copy);
+    bin_set_label(c, intern_copy_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_add_imm(c, 2, 2, 8);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    size_t intern_zero = bin_new_label(c);
+    bin_cbz(c, 0, intern_zero);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 24);             /* length slot */
+    bin_bl(c, win[WIN_X_WAIT_REPLY]);
+    bin_cbz(c, 0, intern_zero);
+    bin_str_off(c, 0, 31, 24);             /* reply */
+    bin_ldr_w_off(c, 0, 0, 8);             /* atom */
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 0, 31, 16);
+    size_t intern_done = bin_new_label(c);
+    bin_b(c, intern_done);
+    bin_set_label(c, intern_zero);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, intern_done);
+    LRET(128);
+
+    /* x_change_prop(x0 win, x1 property, x2 type, x3 format,
+       x4 data, x5 items, x6 byte length) -> bool. Data at most
+       1024 bytes, the title cap. */
+    bin_set_label(c, win[WIN_X_CHANGE_PROP]);
+    LFRAME(1200);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_str_off(c, 3, 31, 24);
+    bin_str_off(c, 4, 31, 32);
+    bin_str_off(c, 5, 31, 40);
+    bin_str_off(c, 6, 31, 48);
+    bin_add_imm(c, 0, 31, 64);
+    bin_imm(c, 1, 1136);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 18, 0);                 /* ChangeProperty */
+    bin_strb_off(c, 3, 31, 64);
+    bin_ldr_off(c, 2, 31, 48);
+    bin_add_imm(c, 3, 2, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 56);             /* padded */
+    bin_add_imm(c, 3, 3, 24);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_strh_off(c, 3, 31, 66);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 68);
+    bin_ldr_off(c, 3, 31, 8);
+    bin_str_w_off(c, 3, 31, 72);
+    bin_ldr_off(c, 3, 31, 16);
+    bin_str_w_off(c, 3, 31, 76);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_strb_off(c, 3, 31, 80);            /* format */
+    bin_ldr_off(c, 3, 31, 40);
+    bin_str_w_off(c, 3, 31, 84);           /* items */
+    bin_movz(c, 3, 0, 0);
+    size_t prop_copy = bin_new_label(c);
+    size_t prop_copy_done = bin_new_label(c);
+    bin_set_label(c, prop_copy);
+    bin_ldr_off(c, 2, 31, 48);
+    bin_cmp_reg(c, 3, 2);
+    bin_bcond(c, CC_HS, prop_copy_done);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldrb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 1, 31, 88);
+    bin_strb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, prop_copy);
+    bin_set_label(c, prop_copy_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 64);
+    bin_ldr_off(c, 2, 31, 56);
+    bin_add_imm(c, 2, 2, 24);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    LRET(1200);
+
+    /* x_pump(x0 win): read what is waiting without blocking,
+       handle complete messages, keep any partial tail. */
+    bin_set_label(c, win[WIN_PUMP]);
+    LFRAME(160);
+    bin_str_off(c, 0, 31, 0);
+    size_t pump_read = bin_new_label(c);
+    size_t pump_parse = bin_new_label(c);
+    bin_set_label(c, pump_read);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_FD);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LT, pump_parse);
+    /* ppoll with a zero timeout, inline. */
+    bin_str_w_off(c, 3, 31, 16);
+    bin_movz(c, 3, 1, 0);
+    bin_strh_off(c, 3, 31, 20);
+    bin_strh_off(c, 31, 31, 22);
+    bin_str_off(c, 31, 31, 32);
+    bin_str_off(c, 31, 31, 40);
+    bin_add_imm(c, 0, 31, 16);
+    bin_movz(c, 1, 1, 0);
+    bin_add_imm(c, 2, 31, 32);
+    bin_movz(c, 3, 0, 0);
+    bin_movz(c, 4, 8, 0);
+    bin_syscall(c, false, 73, 0);          /* ppoll */
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LE, pump_parse);
+    bin_ldrh_off(c, 3, 31, 22);
+    bin_and_mask(c, 3, 3, 1);              /* POLLIN */
+    bin_cbz(c, 3, pump_parse);
+    /* Grow the event buffer when less than 8192 is free. */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_add_imm(c, 1, 1, 8192);
+    bin_ldr_off(c, 2, 0, LXW_EVENTS_CAP);
+    bin_cmp_reg(c, 1, 2);
+    size_t pump_have_room = bin_new_label(c);
+    bin_bcond(c, CC_LS, pump_have_room);
+    bin_ldr_off(c, 2, 0, LXW_EVENTS_CAP);
+    size_t pump_grow_double = bin_new_label(c);
+    bin_cbnz(c, 2, pump_grow_double);
+    bin_movz(c, 2, 8192, 0);
+    bin_set_label(c, pump_grow_double);
+    size_t pump_grow_loop = bin_new_label(c);
+    bin_set_label(c, pump_grow_loop);
+    bin_cmp_reg(c, 2, 1);
+    size_t pump_grow_done = bin_new_label(c);
+    bin_bcond(c, CC_HS, pump_grow_done);
+    bin_lsl_imm(c, 2, 2, 1);
+    bin_b(c, pump_grow_loop);
+    bin_set_label(c, pump_grow_done);
+    bin_str_off(c, 2, 31, 48);             /* new cap */
+    bin_mov_reg(c, 0, 2);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_str_off(c, 0, 31, 56);             /* new buffer */
+    bin_movz(c, 3, 0, 0);
+    size_t pump_copy = bin_new_label(c);
+    size_t pump_copy_done = bin_new_label(c);
+    bin_set_label(c, pump_copy);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_cmp_reg(c, 3, 1);
+    bin_bcond(c, CC_HS, pump_copy_done);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS);
+    bin_ldrb_reg(c, 4, 1, 3);
+    bin_ldr_off(c, 1, 31, 56);
+    bin_strb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, pump_copy);
+    bin_set_label(c, pump_copy_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_EVENTS);
+    size_t pump_free_old = bin_new_label(c);
+    bin_cbz(c, 0, pump_free_old);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, pump_free_old);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 56);
+    bin_str_off(c, 1, 0, LXW_EVENTS);
+    bin_ldr_off(c, 1, 31, 48);
+    bin_str_off(c, 1, 0, LXW_EVENTS_CAP);
+    bin_set_label(c, pump_have_room);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_FD);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 2, 1, LXW_EVENTS);
+    bin_ldr_off(c, 3, 1, LXW_EVENTS_LEN);
+    bin_add_reg(c, 1, 2, 3);
+    bin_movz(c, 2, 8192, 0);
+    bin_imm(c, 3, 0x40);                   /* MSG_DONTWAIT */
+    bin_movz(c, 4, 0, 0);
+    bin_movz(c, 5, 0, 0);
+    bin_syscall(c, false, 207, 0);         /* recvfrom */
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LE, pump_parse);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 2, 1, LXW_EVENTS_LEN);
+    bin_add_reg(c, 2, 2, 0);
+    bin_str_off(c, 2, 1, LXW_EVENTS_LEN);
+    bin_imm(c, 3, 1024u * 1024u);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_HI, pump_parse);
+    bin_b(c, pump_read);
+    bin_set_label(c, pump_parse);
+    bin_str_off(c, 31, 31, 64);            /* at */
+    size_t pump_msg = bin_new_label(c);
+    size_t pump_shift = bin_new_label(c);
+    bin_set_label(c, pump_msg);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_ldr_off(c, 2, 31, 64);
+    bin_sub_reg(c, 1, 1, 2);
+    bin_cmp_imm(c, 1, 32);
+    bin_bcond(c, CC_LO, pump_shift);
+    bin_ldr_off(c, 3, 0, LXW_EVENTS);
+    bin_add_reg(c, 3, 3, 2);               /* message */
+    bin_str_off(c, 3, 31, 72);
+    bin_ldrb_off(c, 4, 3, 0);
+    bin_cmp_imm(c, 4, 1);                  /* reply */
+    size_t pump_not_reply = bin_new_label(c);
+    bin_bcond(c, CC_NE, pump_not_reply);
+    bin_ldr_w_off(c, 4, 3, 4);
+    bin_lsl_imm(c, 4, 4, 2);
+    bin_add_imm(c, 4, 4, 32);
+    bin_str_off(c, 4, 31, 80);             /* total */
+    bin_imm(c, 5, 64u * 1024u * 1024u);
+    bin_cmp_reg(c, 4, 5);
+    size_t pump_drop_all = bin_new_label(c);
+    bin_bcond(c, CC_HI, pump_drop_all);
+    bin_cmp_reg(c, 1, 4);
+    bin_bcond(c, CC_LO, pump_shift);
+    size_t pump_advance = bin_new_label(c);
+    bin_b(c, pump_advance);
+    bin_set_label(c, pump_not_reply);
+    bin_movz(c, 4, 32, 0);
+    bin_str_off(c, 4, 31, 80);
+    bin_cbz(c, 4, pump_advance);
+    bin_ldrb_off(c, 4, 3, 0);
+    bin_cbz(c, 4, pump_advance);           /* error: skip */
+    /* Copy the event out: an Expose redraw sends, never reads,
+       and the buffer may move under us only through growth in
+       a nested pump, which never happens here. Copy anyway,
+       cheap and safe. */
+    bin_movz(c, 3, 0, 0);
+    size_t pump_ev_copy = bin_new_label(c);
+    size_t pump_ev_done = bin_new_label(c);
+    bin_set_label(c, pump_ev_copy);
+    bin_cmp_imm(c, 3, 32);
+    bin_bcond(c, CC_HS, pump_ev_done);
+    bin_ldr_off(c, 1, 31, 72);
+    bin_ldrb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 1, 31, 96);
+    bin_strb_reg(c, 4, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, pump_ev_copy);
+    bin_set_label(c, pump_ev_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 96);
+    bin_bl(c, win[WIN_X_HANDLE]);
+    bin_set_label(c, pump_advance);
+    bin_ldr_off(c, 2, 31, 64);
+    bin_ldr_off(c, 4, 31, 80);
+    bin_add_reg(c, 2, 2, 4);
+    bin_str_off(c, 2, 31, 64);
+    bin_b(c, pump_msg);
+    bin_set_label(c, pump_drop_all);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 0, LXW_EVENTS_LEN);
+    bin_str_off(c, 2, 31, 64);
+    bin_set_label(c, pump_shift);
+    bin_ldr_off(c, 2, 31, 64);
+    size_t pump_done = bin_new_label(c);
+    bin_cbz(c, 2, pump_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_sub_reg(c, 1, 1, 2);
+    bin_str_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_movz(c, 3, 0, 0);
+    size_t pump_move = bin_new_label(c);
+    size_t pump_move_done = bin_new_label(c);
+    bin_set_label(c, pump_move);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS_LEN);
+    bin_cmp_reg(c, 3, 1);
+    bin_bcond(c, CC_HS, pump_move_done);
+    bin_ldr_off(c, 1, 0, LXW_EVENTS);
+    bin_ldr_off(c, 2, 31, 64);
+    bin_add_reg(c, 4, 3, 2);
+    bin_ldrb_reg(c, 5, 1, 4);
+    bin_strb_reg(c, 5, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, pump_move);
+    bin_set_label(c, pump_move_done);
+    bin_set_label(c, pump_done);
+    LRET(160);
+
+    /* x_component(x0 value, x1 mask) -> scaled, shifted part. */
+    bin_set_label(c, win[WIN_X_COMPONENT]);
+    LFRAME(48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_movz(c, 2, 0, 0);                  /* shift */
+    bin_mov_reg(c, 3, 1);
+    size_t comp_shift = bin_new_label(c);
+    size_t comp_shift_done = bin_new_label(c);
+    bin_set_label(c, comp_shift);
+    bin_cbz(c, 3, comp_shift_done);
+    bin_and_mask(c, 4, 3, 1);
+    bin_cbnz(c, 4, comp_shift_done);
+    bin_lsr_imm(c, 3, 3, 1);
+    bin_add_imm(c, 2, 2, 1);
+    bin_b(c, comp_shift);
+    bin_set_label(c, comp_shift_done);
+    bin_str_off(c, 2, 31, 16);
+    bin_movz(c, 2, 0, 0);                  /* bits */
+    bin_ldr_off(c, 3, 31, 8);
+    size_t comp_bits = bin_new_label(c);
+    size_t comp_bits_done = bin_new_label(c);
+    bin_set_label(c, comp_bits);
+    bin_cbz(c, 3, comp_bits_done);
+    bin_and_mask(c, 4, 3, 1);
+    bin_add_reg(c, 2, 2, 4);
+    bin_lsr_imm(c, 3, 3, 1);
+    bin_b(c, comp_bits);
+    bin_set_label(c, comp_bits_done);
+    bin_movz(c, 3, 1, 0);
+    bin_lsl_reg(c, 3, 3, 2);
+    bin_sub_imm(c, 3, 3, 1);               /* top */
+    bin_str_off(c, 3, 31, 24);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_mul_reg(c, 0, 0, 3);
+    bin_add_imm(c, 0, 0, 127);
+    bin_movz(c, 3, 255, 0);
+    bin_udiv_reg(c, 0, 0, 3);              /* scaled */
+    bin_ldr_off(c, 2, 31, 16);
+    bin_lsl_reg(c, 0, 0, 2);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_and_reg(c, 0, 0, 1);
+    LRET(48);
+
+    /* x_present_image(x0 win) -> bool. Send the window pixels
+       scaled nearest-neighbor to the current size, in PutImage
+       tiles under the server maximum request length. */
+    bin_set_label(c, win[WIN_X_PRESENT_IMAGE]);
+    LFRAME(256);
+    bin_str_off(c, 0, 31, 0);
+    size_t img_false = bin_new_label(c);
+    bin_ldr_off(c, 3, 0, LXW_FD);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LT, img_false);
+    /* dst size: current, clamped 1..4096, opened size fallback. */
+    bin_ldr_off(c, 3, 0, LXW_CUR_W);
+    bin_cmp_imm(c, 3, 1);
+    size_t img_w_ok = bin_new_label(c);
+    bin_bcond(c, CC_GE, img_w_ok);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_set_label(c, img_w_ok);
+    bin_imm(c, 4, 4096);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_w_clamped = bin_new_label(c);
+    bin_bcond(c, CC_LE, img_w_clamped);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, img_w_clamped);
+    bin_str_off(c, 3, 31, 8);              /* dst width */
+    bin_ldr_off(c, 3, 0, LXW_CUR_H);
+    bin_cmp_imm(c, 3, 1);
+    size_t img_h_ok = bin_new_label(c);
+    bin_bcond(c, CC_GE, img_h_ok);
+    bin_ldr_off(c, 3, 0, 8);
+    bin_set_label(c, img_h_ok);
+    bin_imm(c, 4, 4096);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_h_clamped = bin_new_label(c);
+    bin_bcond(c, CC_LE, img_h_clamped);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, img_h_clamped);
+    bin_str_off(c, 3, 31, 16);             /* dst height */
+    bin_ldr_off(c, 3, 0, LXW_BPP);
+    bin_lsr_imm(c, 3, 3, 3);
+    bin_str_off(c, 3, 31, 24);             /* bytes per pixel */
+    bin_ldr_off(c, 3, 0, LXW_MAX_REQ);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_imm(c, 4, 4096);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_max_ok = bin_new_label(c);
+    bin_bcond(c, CC_HS, img_max_ok);
+    bin_imm(c, 3, 65536);
+    bin_set_label(c, img_max_ok);
+    bin_str_off(c, 3, 31, 32);             /* max bytes */
+    /* tile width: dst width, narrowed when one row is too big. */
+    bin_ldr_off(c, 3, 31, 8);
+    bin_str_off(c, 3, 31, 40);             /* tile width */
+    bin_ldr_off(c, 4, 31, 24);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_add_imm(c, 3, 3, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);               /* stride */
+    bin_str_off(c, 3, 31, 48);
+    bin_add_imm(c, 3, 3, 24);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_tile_w_ok = bin_new_label(c);
+    bin_bcond(c, CC_LS, img_tile_w_ok);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_sub_imm(c, 3, 3, 24);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_udiv_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 40);
+    bin_cbz(c, 3, img_false);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_add_imm(c, 3, 3, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 48);
+    bin_set_label(c, img_tile_w_ok);
+    /* tile height from the request budget. */
+    bin_ldr_off(c, 3, 31, 32);
+    bin_sub_imm(c, 3, 3, 24);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_udiv_reg(c, 3, 3, 4);
+    size_t img_tile_h_ok = bin_new_label(c);
+    bin_cbnz(c, 3, img_tile_h_ok);
+    bin_movz(c, 3, 1, 0);
+    bin_set_label(c, img_tile_h_ok);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_tile_h_clamped = bin_new_label(c);
+    bin_bcond(c, CC_LE, img_tile_h_clamped);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, img_tile_h_clamped);
+    bin_str_off(c, 3, 31, 56);             /* tile height */
+    /* Image buffer: grow raw when needed. */
+    bin_ldr_off(c, 3, 31, 48);
+    bin_ldr_off(c, 4, 31, 56);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 64);             /* need */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, LXW_IMAGE_CAP);
+    bin_cmp_reg(c, 3, 4);
+    size_t img_have_buffer = bin_new_label(c);
+    bin_bcond(c, CC_LS, img_have_buffer);
+    bin_ldr_off(c, 0, 0, LXW_IMAGE);
+    size_t img_free_old = bin_new_label(c);
+    bin_cbz(c, 0, img_free_old);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, img_free_old);
+    bin_ldr_off(c, 0, 31, 64);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_str_off(c, 0, 1, LXW_IMAGE);
+    bin_ldr_off(c, 3, 31, 64);
+    bin_str_off(c, 3, 1, LXW_IMAGE_CAP);
+    bin_set_label(c, img_have_buffer);
+    bin_str_off(c, 31, 31, 72);            /* ty */
+    size_t img_ty = bin_new_label(c);
+    size_t img_done = bin_new_label(c);
+    bin_set_label(c, img_ty);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, img_done);
+    bin_ldr_off(c, 3, 31, 56);
+    bin_ldr_off(c, 4, 31, 72);
+    bin_add_reg(c, 5, 3, 4);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_cmp_reg(c, 5, 4);
+    size_t img_th_ok = bin_new_label(c);
+    bin_bcond(c, CC_LE, img_th_ok);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_ldr_off(c, 5, 31, 72);
+    bin_sub_reg(c, 3, 4, 5);
+    bin_set_label(c, img_th_ok);
+    bin_str_off(c, 3, 31, 80);             /* th */
+    bin_str_off(c, 31, 31, 88);            /* tx */
+    size_t img_tx = bin_new_label(c);
+    size_t img_tx_done = bin_new_label(c);
+    bin_set_label(c, img_tx);
+    bin_ldr_off(c, 3, 31, 88);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, img_tx_done);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_ldr_off(c, 4, 31, 88);
+    bin_add_reg(c, 5, 3, 4);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_cmp_reg(c, 5, 4);
+    size_t img_tw_ok = bin_new_label(c);
+    bin_bcond(c, CC_LE, img_tw_ok);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_ldr_off(c, 5, 31, 88);
+    bin_sub_reg(c, 3, 4, 5);
+    bin_set_label(c, img_tw_ok);
+    bin_str_off(c, 3, 31, 96);             /* tw */
+    bin_ldr_off(c, 4, 31, 24);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_add_imm(c, 3, 3, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 104);            /* tile stride */
+    bin_ldr_off(c, 4, 31, 80);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 112);            /* data length */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_IMAGE);
+    bin_ldr_off(c, 1, 31, 112);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_str_off(c, 31, 31, 120);           /* y */
+    size_t img_y = bin_new_label(c);
+    size_t img_y_done = bin_new_label(c);
+    bin_set_label(c, img_y);
+    bin_ldr_off(c, 3, 31, 120);
+    bin_ldr_off(c, 4, 31, 80);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, img_y_done);
+    /* sy = (ty + y) * win height / dst height */
+    bin_ldr_off(c, 3, 31, 72);
+    bin_ldr_off(c, 4, 31, 120);
+    bin_add_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, 8);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_sdiv_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 128);            /* sy */
+    bin_str_off(c, 31, 31, 136);           /* x */
+    size_t img_x = bin_new_label(c);
+    size_t img_x_done = bin_new_label(c);
+    bin_set_label(c, img_x);
+    bin_ldr_off(c, 3, 31, 136);
+    bin_ldr_off(c, 4, 31, 96);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, img_x_done);
+    /* sx = (tx + x) * win width / dst width */
+    bin_ldr_off(c, 3, 31, 88);
+    bin_ldr_off(c, 4, 31, 136);
+    bin_add_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, 0);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 4, 31, 8);
+    bin_sdiv_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 144);            /* sx */
+    /* src = win + pixels + (sy * win width + sx) * 4 */
+    bin_ldr_off(c, 3, 31, 128);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, 0);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 4, 31, 144);
+    bin_add_reg(c, 3, 3, 4);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_add_reg(c, 3, 0, 3);
+    bin_imm(c, 4, LXW_PIXELS);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 152);            /* src */
+    bin_str_off(c, 31, 31, 160);           /* pixel */
+    /* red, green, blue components. */
+    for (int ch = 0; ch < 3; ch++) {
+        bin_ldr_off(c, 3, 31, 152);
+        bin_ldrb_off(c, 0, 3, ch);
+        bin_ldr_off(c, 1, 31, 0);
+        bin_ldr_off(c, 1, 1, ch == 0 ? LXW_RED
+                             : ch == 1 ? LXW_GREEN : LXW_BLUE);
+        bin_bl(c, win[WIN_X_COMPONENT]);
+        bin_ldr_off(c, 3, 31, 160);
+        bin_orr_reg(c, 3, 3, 0);
+        bin_str_off(c, 3, 31, 160);
+    }
+    /* dst = image + y * tile stride + x * bytes per pixel */
+    bin_ldr_off(c, 3, 31, 120);
+    bin_ldr_off(c, 4, 31, 104);
+    bin_mul_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 4, 31, 136);
+    bin_ldr_off(c, 5, 31, 24);
+    bin_mul_reg(c, 4, 4, 5);
+    bin_add_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, LXW_IMAGE);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 168);            /* dst */
+    bin_str_off(c, 31, 31, 176);           /* byte index */
+    size_t img_byte = bin_new_label(c);
+    size_t img_byte_done = bin_new_label(c);
+    bin_set_label(c, img_byte);
+    bin_ldr_off(c, 3, 31, 176);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, img_byte_done);
+    bin_ldr_off(c, 5, 31, 160);
+    bin_lsl_imm(c, 6, 3, 3);
+    bin_lsr_reg(c, 5, 5, 6);
+    bin_ldr_off(c, 4, 31, 168);
+    bin_strb_reg(c, 5, 4, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 176);
+    bin_b(c, img_byte);
+    bin_set_label(c, img_byte_done);
+    bin_ldr_off(c, 3, 31, 136);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 136);
+    bin_b(c, img_x);
+    bin_set_label(c, img_x_done);
+    bin_ldr_off(c, 3, 31, 120);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 120);
+    bin_b(c, img_y);
+    bin_set_label(c, img_y_done);
+    /* PutImage header at sp+192, 24 bytes. */
+    bin_add_imm(c, 0, 31, 192);
+    bin_movz(c, 1, 24, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 72, 0);                 /* PutImage */
+    bin_strb_off(c, 3, 31, 192);
+    bin_movz(c, 3, 2, 0);                  /* ZPixmap */
+    bin_strb_off(c, 3, 31, 193);
+    bin_ldr_off(c, 3, 31, 112);
+    bin_add_imm(c, 3, 3, 24);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_strh_off(c, 3, 31, 194);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 196);
+    bin_ldr_off(c, 3, 0, LXW_GC);
+    bin_str_w_off(c, 3, 31, 200);
+    bin_ldr_off(c, 3, 31, 96);
+    bin_strh_off(c, 3, 31, 204);
+    bin_ldr_off(c, 3, 31, 80);
+    bin_strh_off(c, 3, 31, 206);
+    bin_ldr_off(c, 3, 31, 88);
+    bin_strh_off(c, 3, 31, 208);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_strh_off(c, 3, 31, 210);
+    bin_ldr_off(c, 3, 0, LXW_DEPTH);
+    bin_strb_off(c, 3, 31, 213);
+    bin_ldr_off(c, 3, 0, LXW_SEQUENCE);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 0, LXW_SEQUENCE);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 192);
+    bin_movz(c, 2, 24, 0);
+    bin_bl(c, win[WIN_X_SEND]);
+    size_t img_send_fail = bin_new_label(c);
+    bin_cbz(c, 0, img_send_fail);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, LXW_IMAGE);
+    bin_ldr_off(c, 2, 31, 112);
+    bin_bl(c, win[WIN_X_SEND]);
+    bin_cbz(c, 0, img_send_fail);
+    bin_ldr_off(c, 3, 31, 88);
+    bin_ldr_off(c, 4, 31, 40);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 88);
+    bin_b(c, img_tx);
+    bin_set_label(c, img_tx_done);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_ldr_off(c, 4, 31, 56);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 72);
+    bin_b(c, img_ty);
+    bin_set_label(c, img_send_fail);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 0, LXW_CLOSED);
+    bin_set_label(c, img_false);
+    bin_movz(c, 0, 0, 0);
+    size_t img_out = bin_new_label(c);
+    bin_b(c, img_out);
+    bin_set_label(c, img_done);
+    bin_movz(c, 0, 1, 0);
+    bin_set_label(c, img_out);
+    LRET(256);
+
+    /* destroy(x0 win): DestroyWindow, FreeGC, close socket,
+       free buffers. Best effort, exactly once through drop. */
+    bin_set_label(c, win[WIN_DESTROY_NS]);
+    LFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    size_t destroy_done = bin_new_label(c);
+    bin_cbz(c, 0, destroy_done);
+    bin_ldr_off(c, 3, 0, LXW_FD);
+    bin_cmp_imm0(c, 3);
+    size_t destroy_free = bin_new_label(c);
+    bin_bcond(c, CC_LT, destroy_free);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    size_t destroy_gc = bin_new_label(c);
+    bin_cbz(c, 3, destroy_gc);
+    bin_add_imm(c, 0, 31, 16);
+    bin_movz(c, 1, 8, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 4, 0);                  /* DestroyWindow */
+    bin_strb_off(c, 3, 31, 16);
+    bin_movz(c, 3, 2, 0);
+    bin_strh_off(c, 3, 31, 18);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 20);
+    bin_add_imm(c, 1, 31, 16);
+    bin_movz(c, 2, 8, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    bin_set_label(c, destroy_gc);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_GC);
+    size_t destroy_close = bin_new_label(c);
+    bin_cbz(c, 3, destroy_close);
+    bin_add_imm(c, 0, 31, 16);
+    bin_movz(c, 1, 8, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 60, 0);                 /* FreeGC */
+    bin_strb_off(c, 3, 31, 16);
+    bin_movz(c, 3, 2, 0);
+    bin_strh_off(c, 3, 31, 18);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 3, 0, LXW_GC);
+    bin_str_w_off(c, 3, 31, 20);
+    bin_add_imm(c, 1, 31, 16);
+    bin_movz(c, 2, 8, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    bin_set_label(c, destroy_close);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_FD);
+    bin_syscall(c, false, 57, 0);          /* close */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_word(c, 0x92800000u | 3u);         /* mov x3, #-1 */
+    bin_str_off(c, 3, 0, LXW_FD);
+    bin_set_label(c, destroy_free);
+    const int free_offsets[] = {LXW_KEYSYMS, LXW_IMAGE,
+                                LXW_EVENTS};
+    for (size_t i = 0; i < 3; i++) {
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 0, 0, free_offsets[i]);
+        size_t skip = bin_new_label(c);
+        bin_cbz(c, 0, skip);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, skip);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_str_off(c, 31, 0, free_offsets[i]);
+    }
+    bin_ldr_off(c, 3, 22, LG_OPEN);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_cmp_reg(c, 3, 0);
+    bin_bcond(c, CC_NE, destroy_done);
+    bin_str_off(c, 31, 22, LG_OPEN);
+    bin_set_label(c, destroy_done);
+    LRET(64);
+
+    /* drop and close, same shape as the Mac runtime. */
+    bin_set_label(c, win[WIN_DROP]);
+    LFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    size_t drop_done = bin_new_label(c);
+    bin_cbz(c, 0, drop_done);
+    bin_bl(c, win[WIN_DESTROY_NS]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, drop_done);
+    LRET(32);
+
+    bin_set_label(c, win[WIN_CLOSE]);
+    LFRAME(16);
+    bin_bl(c, win[WIN_DROP]);
+    bin_movz(c, 0, 1, 0);
+    LRET(16);
+
+    /* poll(x0 win) -> x0 key, x1 ok. */
+    bin_set_label(c, win[WIN_POLL]);
+    LFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    size_t poll_false = bin_new_label(c);
+    bin_cbz(c, 0, poll_false);
+    bin_ldr_off(c, 2, 0, 16);
+    bin_cbnz(c, 2, poll_false);
+    bin_ldr_off(c, 2, 0, LXW_CLOSED);
+    bin_cbnz(c, 2, poll_false);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 0, LXW_CLOSED);
+    bin_cbnz(c, 2, poll_false);
+    bin_ldr_off(c, 1, 22, LG_HEAD);
+    bin_ldr_off(c, 2, 22, LG_TAIL);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_EQ, poll_false);
+    bin_add_imm(c, 3, 22, LG_KEYS);
+    bin_lsl_imm(c, 4, 1, 3);
+    bin_add_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 0, 3, 0);
+    bin_str_off(c, 0, 31, 8);
+    bin_add_imm(c, 1, 1, 1);
+    bin_and_mask(c, 1, 1, 6);
+    bin_str_off(c, 1, 22, LG_HEAD);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_movz(c, 1, 1, 0);
+    size_t poll_done = bin_new_label(c);
+    bin_b(c, poll_done);
+    bin_set_label(c, poll_false);
+    bin_word(c, 0x92800000u);              /* mov x0, #-1 */
+    bin_movz(c, 1, 0, 0);
+    bin_set_label(c, poll_done);
+    LRET(64);
+
+    /* sleep(x0 milliseconds), clamped, nanosleep syscall. */
+    bin_set_label(c, win[WIN_SLEEP]);
+    LFRAME(48);
+    bin_cmp_imm0(c, 0);
+    size_t sleep_hi = bin_new_label(c);
+    bin_bcond(c, CC_GE, sleep_hi);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, sleep_hi);
+    bin_imm(c, 1, 60000);
+    bin_cmp_reg(c, 0, 1);
+    size_t sleep_store = bin_new_label(c);
+    bin_bcond(c, CC_LE, sleep_store);
+    bin_mov_reg(c, 0, 1);
+    bin_set_label(c, sleep_store);
+    bin_str_off(c, 0, 31, 0);
+    size_t sleep_done = bin_new_label(c);
+    bin_cbz(c, 0, sleep_done);
+    bin_movz(c, 1, 1000, 0);
+    bin_udiv_reg(c, 2, 0, 1);              /* seconds */
+    bin_str_off(c, 2, 31, 16);
+    bin_mul_reg(c, 2, 2, 1);
+    bin_sub_reg(c, 2, 0, 2);               /* remainder ms */
+    bin_imm(c, 1, 1000000);
+    bin_mul_reg(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 24);             /* nanoseconds */
+    bin_add_imm(c, 0, 31, 16);
+    bin_movz(c, 1, 0, 0);
+    bin_syscall(c, false, 101, 0);         /* nanosleep */
+    bin_set_label(c, sleep_done);
+    LRET(48);
+
+    /* open(x0 title string, x1 width, x2 height) -> x0 window,
+       x1 ok. DISPLAY from the envp captured in x23 at entry.
+       Any refusal returns a dummy and false; the allocation
+       counts once, like the interpreter. */
+    bin_set_label(c, win[WIN_OPEN]);
+    LFRAME(512);
+    bin_str_off(c, 0, 31, 0);              /* title */
+    bin_str_off(c, 1, 31, 8);              /* width */
+    bin_str_off(c, 2, 31, 16);             /* height */
+    bin_str_off(c, 31, 31, 32);            /* ok */
+    size_t open_dummy_alloc = bin_new_label(c);
+    size_t open_fail = bin_new_label(c);
+    size_t open_dummyize = bin_new_label(c);
+    size_t open_done = bin_new_label(c);
+    bin_ldr_off(c, 3, 22, LG_OPEN);
+    bin_cbnz(c, 3, open_dummy_alloc);
+    bin_cmp_imm(c, 1, 64);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_imm(c, 3, 4096);
+    bin_cmp_reg(c, 1, 3);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_cmp_imm(c, 2, 64);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_mul_reg(c, 3, 1, 2);
+    bin_imm(c, 4, 16777216);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_imm(c, 4, LXW_PIXELS);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 40);             /* size */
+    bin_mov_reg(c, 0, 3);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 24);             /* win */
+    bin_ldr_off(c, 1, 31, 40);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_str_off(c, 1, 0, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_str_off(c, 1, 0, 8);
+    bin_movz(c, 1, T_WINDOW, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_word(c, 0x92800000u | 1u);         /* mov x1, #-1 */
+    bin_str_off(c, 1, 0, LXW_FD);
+    /* Find DISPLAY in envp (x23). */
+    bin_str_off(c, 31, 31, 48);            /* value pointer */
+    bin_mov_reg(c, 3, 23);
+    bin_str_off(c, 3, 31, 56);             /* env cursor */
+    size_t env_loop = bin_new_label(c);
+    size_t env_done = bin_new_label(c);
+    bin_set_label(c, env_loop);
+    bin_ldr_off(c, 3, 31, 56);
+    bin_ldr_off(c, 4, 3, 0);
+    bin_cbz(c, 4, env_done);
+    bin_str_off(c, 4, 31, 64);             /* entry */
+    LSTR(5, LS_DISPLAY);                   /* "DISPLAY=" */
+    bin_movz(c, 6, 0, 0);
+    size_t env_cmp = bin_new_label(c);
+    size_t env_cmp_done = bin_new_label(c);
+    size_t env_next = bin_new_label(c);
+    bin_set_label(c, env_cmp);
+    bin_cmp_imm(c, 6, 8);
+    bin_bcond(c, CC_HS, env_cmp_done);
+    bin_ldrb_reg(c, 7, 4, 6);
+    bin_ldrb_reg(c, 8, 5, 6);
+    bin_cmp_reg(c, 7, 8);
+    bin_bcond(c, CC_NE, env_next);
+    bin_add_imm(c, 6, 6, 1);
+    bin_b(c, env_cmp);
+    bin_set_label(c, env_cmp_done);
+    bin_ldr_off(c, 4, 31, 64);
+    bin_add_imm(c, 4, 4, 8);
+    bin_str_off(c, 4, 31, 48);
+    bin_b(c, env_done);
+    bin_set_label(c, env_next);
+    bin_ldr_off(c, 3, 31, 56);
+    bin_add_imm(c, 3, 3, 8);
+    bin_str_off(c, 3, 31, 56);
+    bin_b(c, env_loop);
+    bin_set_label(c, env_done);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_cbz(c, 4, open_fail);
+    /* Parse [host]:number[.screen]. Local hosts only: empty,
+       unix, unix/, localhost. Others refuse, like the
+       interpreter. */
+    bin_movz(c, 3, 0, 0);                  /* colon offset */
+    size_t colon_loop = bin_new_label(c);
+    size_t colon_found = bin_new_label(c);
+    bin_set_label(c, colon_loop);
+    bin_ldrb_reg(c, 5, 4, 3);
+    bin_cbz(c, 5, open_fail);
+    bin_cmp_imm(c, 5, ':');
+    bin_bcond(c, CC_EQ, colon_found);
+    bin_add_imm(c, 3, 3, 1);
+    bin_cmp_imm(c, 3, 256);
+    bin_bcond(c, CC_HI, open_fail);
+    bin_b(c, colon_loop);
+    bin_set_label(c, colon_found);
+    bin_str_off(c, 3, 31, 72);             /* host length */
+    size_t host_local = bin_new_label(c);
+    bin_cbz(c, 3, host_local);
+    /* Compare host against "unix", "unix/", "localhost" using
+       the DISPLAY= string buffer trick is not available, so
+       compare bytes directly. */
+    bin_cmp_imm(c, 3, 4);
+    size_t host_not4 = bin_new_label(c);
+    bin_bcond(c, CC_NE, host_not4);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, 'u');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_ldrb_off(c, 5, 4, 1);
+    bin_cmp_imm(c, 5, 'n');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_ldrb_off(c, 5, 4, 2);
+    bin_cmp_imm(c, 5, 'i');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_ldrb_off(c, 5, 4, 3);
+    bin_cmp_imm(c, 5, 'x');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_b(c, host_local);
+    bin_set_label(c, host_not4);
+    bin_cmp_imm(c, 3, 5);
+    size_t host_not5 = bin_new_label(c);
+    bin_bcond(c, CC_NE, host_not5);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, 'u');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_ldrb_off(c, 5, 4, 4);
+    bin_cmp_imm(c, 5, '/');
+    bin_bcond(c, CC_NE, open_fail);
+    bin_b(c, host_local);
+    bin_set_label(c, host_not5);
+    bin_cmp_imm(c, 3, 9);
+    bin_bcond(c, CC_NE, open_fail);
+    const char *localhost = "localhost";
+    for (int i = 0; i < 9; i++) {
+        bin_ldrb_off(c, 5, 4, i);
+        bin_cmp_imm(c, 5, localhost[i]);
+        bin_bcond(c, CC_NE, open_fail);
+    }
+    bin_set_label(c, host_local);
+    /* Digits after the colon. */
+    bin_ldr_off(c, 4, 31, 48);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_add_reg(c, 4, 4, 3);
+    bin_add_imm(c, 4, 4, 1);               /* cursor */
+    bin_str_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, '0');
+    bin_bcond(c, CC_LO, open_fail);
+    bin_cmp_imm(c, 5, '9');
+    bin_bcond(c, CC_HI, open_fail);
+    bin_str_off(c, 31, 31, 88);            /* display number */
+    size_t num_loop = bin_new_label(c);
+    size_t num_done = bin_new_label(c);
+    bin_set_label(c, num_loop);
+    bin_ldr_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, '0');
+    bin_bcond(c, CC_LO, num_done);
+    bin_cmp_imm(c, 5, '9');
+    bin_bcond(c, CC_HI, num_done);
+    bin_ldr_off(c, 6, 31, 88);
+    bin_movz(c, 7, 10, 0);
+    bin_mul_reg(c, 6, 6, 7);
+    bin_sub_imm(c, 5, 5, '0');
+    bin_add_reg(c, 6, 6, 5);
+    bin_imm(c, 7, 9999);
+    bin_cmp_reg(c, 6, 7);
+    bin_bcond(c, CC_HI, open_fail);
+    bin_str_off(c, 6, 31, 88);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 80);
+    bin_b(c, num_loop);
+    bin_set_label(c, num_done);
+    bin_str_off(c, 31, 31, 96);            /* screen */
+    bin_ldr_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, '.');
+    size_t parse_end = bin_new_label(c);
+    bin_bcond(c, CC_NE, parse_end);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, '0');
+    bin_bcond(c, CC_LO, open_fail);
+    bin_cmp_imm(c, 5, '9');
+    bin_bcond(c, CC_HI, open_fail);
+    size_t scr_loop = bin_new_label(c);
+    size_t scr_done = bin_new_label(c);
+    bin_set_label(c, scr_loop);
+    bin_ldr_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cmp_imm(c, 5, '0');
+    bin_bcond(c, CC_LO, scr_done);
+    bin_cmp_imm(c, 5, '9');
+    bin_bcond(c, CC_HI, scr_done);
+    bin_ldr_off(c, 6, 31, 96);
+    bin_movz(c, 7, 10, 0);
+    bin_mul_reg(c, 6, 6, 7);
+    bin_sub_imm(c, 5, 5, '0');
+    bin_add_reg(c, 6, 6, 5);
+    bin_cmp_imm(c, 6, 255);
+    bin_bcond(c, CC_HI, open_fail);
+    bin_str_off(c, 6, 31, 96);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 80);
+    bin_b(c, scr_loop);
+    bin_set_label(c, scr_done);
+    bin_set_label(c, parse_end);
+    bin_ldr_off(c, 4, 31, 80);
+    bin_ldrb_off(c, 5, 4, 0);
+    bin_cbnz(c, 5, open_fail);
+    /* Socket and connect. sockaddr_un at sp+128. */
+    bin_add_imm(c, 0, 31, 128);
+    bin_movz(c, 1, 128, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 1, 0);                  /* AF_UNIX */
+    bin_strh_off(c, 3, 31, 128);
+    LSTR(4, LS_PATH);                      /* /tmp/.X11-unix/X */
+    bin_movz(c, 3, 0, 0);
+    size_t path_copy = bin_new_label(c);
+    size_t path_copy_done = bin_new_label(c);
+    bin_set_label(c, path_copy);
+    bin_ldrb_reg(c, 5, 4, 3);
+    bin_cbz(c, 5, path_copy_done);
+    bin_add_imm(c, 6, 31, 130);
+    bin_strb_reg(c, 5, 6, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, path_copy);
+    bin_set_label(c, path_copy_done);
+    bin_str_off(c, 3, 31, 104);            /* path length */
+    /* Append the display number in decimal. Digits built
+       backwards at sp+280, then copied forward. */
+    bin_ldr_off(c, 6, 31, 88);
+    bin_movz(c, 7, 0, 0);                  /* digit count */
+    size_t digits_loop = bin_new_label(c);
+    size_t digits_done = bin_new_label(c);
+    bin_set_label(c, digits_loop);
+    bin_movz(c, 8, 10, 0);
+    bin_udiv_reg(c, 9, 6, 8);
+    bin_mul_reg(c, 10, 9, 8);
+    bin_sub_reg(c, 10, 6, 10);
+    bin_add_imm(c, 10, 10, '0');
+    bin_add_imm(c, 11, 31, 280);
+    bin_strb_reg(c, 10, 11, 7);
+    bin_add_imm(c, 7, 7, 1);
+    bin_mov_reg(c, 6, 9);
+    bin_cbnz(c, 6, digits_loop);
+    bin_set_label(c, digits_done);
+    bin_str_off(c, 7, 31, 112);
+    bin_movz(c, 3, 0, 0);
+    size_t digits_copy = bin_new_label(c);
+    size_t digits_copy_done = bin_new_label(c);
+    bin_set_label(c, digits_copy);
+    bin_ldr_off(c, 7, 31, 112);
+    bin_cmp_reg(c, 3, 7);
+    bin_bcond(c, CC_HS, digits_copy_done);
+    bin_sub_reg(c, 8, 7, 3);
+    bin_sub_imm(c, 8, 8, 1);
+    bin_add_imm(c, 11, 31, 280);
+    bin_ldrb_reg(c, 10, 11, 8);
+    bin_ldr_off(c, 9, 31, 104);
+    bin_add_reg(c, 9, 9, 3);
+    bin_add_imm(c, 11, 31, 130);
+    bin_strb_reg(c, 10, 11, 9);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, digits_copy);
+    bin_set_label(c, digits_copy_done);
+    bin_ldr_off(c, 9, 31, 104);
+    bin_ldr_off(c, 7, 31, 112);
+    bin_add_reg(c, 9, 9, 7);
+    bin_str_off(c, 9, 31, 104);
+    bin_movz(c, 0, 1, 0);                  /* AF_UNIX */
+    bin_movz(c, 1, 1, 0);                  /* SOCK_STREAM */
+    bin_movz(c, 2, 0, 0);
+    bin_syscall(c, false, 198, 0);         /* socket */
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LT, open_fail);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, LXW_FD);
+    bin_add_imm(c, 1, 31, 128);
+    bin_ldr_off(c, 2, 31, 104);
+    bin_add_imm(c, 2, 2, 2);
+    bin_syscall(c, false, 203, 0);         /* connect */
+    bin_cbnz(c, 0, open_fail);
+    /* Handshake: no authentication. A server that demands a
+       cookie answers failure or authenticate; both refuse. */
+    bin_add_imm(c, 0, 31, 320);
+    bin_movz(c, 1, 64, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 'l', 0);
+    bin_strb_off(c, 3, 31, 320);
+    bin_movz(c, 3, 11, 0);
+    bin_strh_off(c, 3, 31, 322);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 1, 31, 320);
+    bin_movz(c, 2, 12, 0);
+    bin_bl(c, win[WIN_X_SEND]);
+    bin_cbz(c, 0, open_fail);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 1, 31, 320);
+    bin_movz(c, 2, 8, 0);
+    bin_bl(c, win[WIN_X_RECV]);
+    bin_cbz(c, 0, open_fail);
+    bin_ldrb_off(c, 3, 31, 320);
+    bin_cmp_imm(c, 3, 1);
+    size_t hs_success = bin_new_label(c);
+    bin_bcond(c, CC_EQ, hs_success);
+    /* Drain the promised extra, then refuse. */
+    bin_ldrh_off(c, 3, 31, 326);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 120);
+    size_t hs_drain = bin_new_label(c);
+    bin_set_label(c, hs_drain);
+    bin_ldr_off(c, 3, 31, 120);
+    size_t hs_drained = bin_new_label(c);
+    bin_cbz(c, 3, hs_drained);
+    bin_imm(c, 4, 64);
+    bin_cmp_reg(c, 3, 4);
+    size_t hs_drain_chunk = bin_new_label(c);
+    bin_bcond(c, CC_LS, hs_drain_chunk);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, hs_drain_chunk);
+    bin_str_off(c, 3, 31, 104);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 1, 31, 320);
+    bin_mov_reg(c, 2, 3);
+    bin_bl(c, win[WIN_X_RECV]);
+    bin_cbz(c, 0, open_fail);
+    bin_ldr_off(c, 3, 31, 120);
+    bin_ldr_off(c, 4, 31, 104);
+    bin_sub_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 120);
+    bin_b(c, hs_drain);
+    bin_set_label(c, hs_drained);
+    bin_b(c, open_fail);
+    bin_set_label(c, hs_success);
+    bin_ldrh_off(c, 3, 31, 326);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_str_off(c, 3, 31, 120);            /* body length */
+    bin_cmp_imm(c, 3, 32);
+    bin_bcond(c, CC_LO, open_fail);
+    bin_imm(c, 4, 16u * 1024u * 1024u);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HI, open_fail);
+    bin_mov_reg(c, 0, 3);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_str_off(c, 0, 31, 128 + 128);      /* body at 256 */
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 256);
+    bin_ldr_off(c, 2, 31, 120);
+    bin_bl(c, win[WIN_X_RECV]);
+    size_t open_fail_body = bin_new_label(c);
+    bin_cbz(c, 0, open_fail_body);
+    /* Parse setup. Locals: 264 formats ptr, 272 screen ptr,
+       280 at, 288 screens, 296 formats count. */
+    bin_ldr_off(c, 4, 31, 256);
+    bin_ldr_w_off(c, 3, 4, 4);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_str_off(c, 3, 0, LXW_RID_BASE);
+    bin_ldr_w_off(c, 3, 4, 8);
+    bin_str_off(c, 3, 0, LXW_RID_MASK);
+    bin_ldrh_off(c, 3, 4, 18);
+    bin_str_off(c, 3, 0, LXW_MAX_REQ);
+    bin_ldrb_off(c, 3, 4, 26);
+    bin_str_off(c, 3, 0, LXW_MIN_KEY);
+    bin_ldrb_off(c, 3, 4, 27);
+    bin_str_off(c, 3, 0, LXW_MAX_KEY);
+    bin_ldrb_off(c, 3, 4, 22);             /* image byte order */
+    bin_cbnz(c, 3, open_fail_body);
+    bin_ldrb_off(c, 3, 4, 20);
+    bin_str_off(c, 3, 31, 288);            /* screens */
+    bin_cbz(c, 3, open_fail_body);
+    bin_ldr_off(c, 5, 31, 96);
+    bin_cmp_reg(c, 5, 3);
+    bin_bcond(c, CC_HS, open_fail_body);
+    bin_ldrb_off(c, 3, 4, 21);
+    bin_str_off(c, 3, 31, 296);            /* formats */
+    bin_ldrh_off(c, 3, 4, 16);             /* vendor length */
+    bin_add_imm(c, 3, 3, 3);
+    bin_lsr_imm(c, 3, 3, 2);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_add_imm(c, 3, 3, 32);
+    bin_str_off(c, 3, 31, 280);            /* at */
+    bin_add_reg(c, 3, 4, 3);
+    bin_str_off(c, 3, 31, 264);            /* format list */
+    bin_ldr_off(c, 3, 31, 296);
+    bin_lsl_imm(c, 3, 3, 3);
+    bin_ldr_off(c, 5, 31, 280);
+    bin_add_reg(c, 3, 3, 5);
+    bin_ldr_off(c, 5, 31, 120);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HI, open_fail_body);
+    bin_str_off(c, 3, 31, 280);
+    bin_str_off(c, 31, 31, 272);           /* screen ptr */
+    bin_str_off(c, 31, 31, 304);           /* screen index */
+    size_t screen_loop = bin_new_label(c);
+    size_t screen_done = bin_new_label(c);
+    bin_set_label(c, screen_loop);
+    bin_ldr_off(c, 3, 31, 304);
+    bin_ldr_off(c, 5, 31, 288);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, screen_done);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_add_imm(c, 3, 3, 40);
+    bin_ldr_off(c, 5, 31, 120);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HI, open_fail_body);
+    bin_ldr_off(c, 4, 31, 256);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_add_reg(c, 4, 4, 3);
+    bin_ldrb_off(c, 5, 4, 39);             /* depth count */
+    bin_str_off(c, 5, 31, 312);
+    bin_ldr_off(c, 3, 31, 304);
+    bin_ldr_off(c, 5, 31, 96);
+    bin_cmp_reg(c, 3, 5);
+    size_t screen_not_wanted = bin_new_label(c);
+    bin_bcond(c, CC_NE, screen_not_wanted);
+    bin_str_off(c, 4, 31, 272);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_set_label(c, screen_not_wanted);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_add_imm(c, 3, 3, 40);
+    bin_str_off(c, 3, 31, 280);            /* walk */
+    bin_str_off(c, 31, 31, 328);           /* depth index */
+    size_t depth_walk = bin_new_label(c);
+    size_t depth_walk_done = bin_new_label(c);
+    bin_set_label(c, depth_walk);
+    bin_ldr_off(c, 3, 31, 328);
+    bin_ldr_off(c, 5, 31, 312);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, depth_walk_done);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_add_imm(c, 3, 3, 8);
+    bin_ldr_off(c, 5, 31, 120);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HI, open_fail_body);
+    bin_ldr_off(c, 4, 31, 256);
+    bin_ldr_off(c, 3, 31, 280);
+    bin_add_reg(c, 4, 4, 3);
+    bin_ldrh_off(c, 5, 4, 2);              /* visuals */
+    bin_movz(c, 6, 24, 0);
+    bin_mul_reg(c, 5, 5, 6);
+    bin_add_imm(c, 5, 5, 8);
+    bin_add_reg(c, 3, 3, 5);
+    bin_ldr_off(c, 5, 31, 120);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HI, open_fail_body);
+    bin_str_off(c, 3, 31, 280);
+    bin_ldr_off(c, 3, 31, 328);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 328);
+    bin_b(c, depth_walk);
+    bin_set_label(c, depth_walk_done);
+    bin_ldr_off(c, 3, 31, 304);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 304);
+    bin_b(c, screen_loop);
+    bin_set_label(c, screen_done);
+    bin_ldr_off(c, 4, 31, 272);
+    bin_cbz(c, 4, open_fail_body);
+    bin_ldr_w_off(c, 3, 4, 0);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_str_off(c, 3, 0, LXW_ROOT);
+    bin_ldr_w_off(c, 3, 4, 32);
+    bin_str_off(c, 3, 0, LXW_VISUAL);
+    bin_ldrb_off(c, 3, 4, 38);
+    bin_str_off(c, 3, 0, LXW_DEPTH);
+    bin_ldrb_off(c, 5, 4, 39);
+    bin_str_off(c, 5, 31, 312);            /* depth count */
+    /* Pixmap format for the root depth. */
+    bin_str_off(c, 31, 31, 336);           /* format index */
+    size_t format_loop = bin_new_label(c);
+    size_t format_done = bin_new_label(c);
+    bin_set_label(c, format_loop);
+    bin_ldr_off(c, 3, 31, 336);
+    bin_ldr_off(c, 5, 31, 296);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, format_done);
+    bin_ldr_off(c, 4, 31, 264);
+    bin_lsl_imm(c, 3, 3, 3);
+    bin_add_reg(c, 4, 4, 3);
+    bin_ldrb_off(c, 3, 4, 0);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 5, 0, LXW_DEPTH);
+    bin_cmp_reg(c, 3, 5);
+    size_t format_next = bin_new_label(c);
+    bin_bcond(c, CC_NE, format_next);
+    bin_ldrb_off(c, 3, 4, 1);
+    bin_str_off(c, 3, 0, LXW_BPP);
+    bin_ldrb_off(c, 3, 4, 2);
+    bin_str_off(c, 3, 0, LXW_PAD);
+    bin_set_label(c, format_next);
+    bin_ldr_off(c, 3, 31, 336);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 336);
+    bin_b(c, format_loop);
+    bin_set_label(c, format_done);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_BPP);
+    bin_cmp_imm(c, 3, 24);
+    size_t bpp_ok = bin_new_label(c);
+    bin_bcond(c, CC_EQ, bpp_ok);
+    bin_cmp_imm(c, 3, 32);
+    bin_bcond(c, CC_NE, open_fail_body);
+    bin_set_label(c, bpp_ok);
+    /* Visual masks: walk depths of the wanted screen again.
+       Screen offset was saved at local 256... it was not; the
+       screen pointer plus 40 is the first depth. */
+    bin_ldr_off(c, 4, 31, 272);
+    bin_add_imm(c, 4, 4, 40);
+    bin_str_off(c, 4, 31, 280);            /* walk pointer */
+    bin_str_off(c, 31, 31, 328);
+    bin_str_off(c, 31, 31, 344);           /* found */
+    size_t visual_depth = bin_new_label(c);
+    size_t visual_done = bin_new_label(c);
+    bin_set_label(c, visual_depth);
+    bin_ldr_off(c, 3, 31, 328);
+    bin_ldr_off(c, 5, 31, 312);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, visual_done);
+    bin_ldr_off(c, 3, 31, 344);
+    bin_cbnz(c, 3, visual_done);
+    bin_ldr_off(c, 4, 31, 280);
+    bin_ldrb_off(c, 5, 4, 0);              /* depth */
+    bin_str_off(c, 5, 31, 352);
+    bin_ldrh_off(c, 5, 4, 2);              /* visuals */
+    bin_str_off(c, 5, 31, 360);
+    bin_str_off(c, 31, 31, 368);           /* visual index */
+    size_t visual_loop = bin_new_label(c);
+    size_t visual_loop_done = bin_new_label(c);
+    bin_set_label(c, visual_loop);
+    bin_ldr_off(c, 3, 31, 368);
+    bin_ldr_off(c, 5, 31, 360);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, visual_loop_done);
+    bin_ldr_off(c, 4, 31, 280);
+    bin_add_imm(c, 4, 4, 8);
+    bin_movz(c, 6, 24, 0);
+    bin_mul_reg(c, 3, 3, 6);
+    bin_add_reg(c, 4, 4, 3);              /* visual entry */
+    bin_ldr_off(c, 5, 31, 352);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 6, 0, LXW_DEPTH);
+    bin_cmp_reg(c, 5, 6);
+    size_t visual_next = bin_new_label(c);
+    bin_bcond(c, CC_NE, visual_next);
+    bin_ldr_w_off(c, 5, 4, 0);
+    bin_ldr_off(c, 6, 0, LXW_VISUAL);
+    bin_cmp_reg(c, 5, 6);
+    bin_bcond(c, CC_NE, visual_next);
+    bin_ldr_w_off(c, 5, 4, 8);
+    bin_str_off(c, 5, 0, LXW_RED);
+    bin_ldr_w_off(c, 5, 4, 12);
+    bin_str_off(c, 5, 0, LXW_GREEN);
+    bin_ldr_w_off(c, 5, 4, 16);
+    bin_str_off(c, 5, 0, LXW_BLUE);
+    bin_movz(c, 5, 1, 0);
+    bin_str_off(c, 5, 31, 344);
+    bin_set_label(c, visual_next);
+    bin_ldr_off(c, 3, 31, 368);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 368);
+    bin_b(c, visual_loop);
+    bin_set_label(c, visual_loop_done);
+    bin_ldr_off(c, 5, 31, 360);
+    bin_movz(c, 6, 24, 0);
+    bin_mul_reg(c, 5, 5, 6);
+    bin_add_imm(c, 5, 5, 8);
+    bin_ldr_off(c, 4, 31, 280);
+    bin_add_reg(c, 4, 4, 5);
+    bin_str_off(c, 4, 31, 280);
+    bin_ldr_off(c, 3, 31, 328);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 328);
+    bin_b(c, visual_depth);
+    bin_set_label(c, visual_done);
+    bin_ldr_off(c, 3, 31, 344);
+    bin_cbz(c, 3, open_fail_body);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_RED);
+    bin_cbz(c, 3, open_fail_body);
+    bin_ldr_off(c, 3, 0, LXW_GREEN);
+    bin_cbz(c, 3, open_fail_body);
+    bin_ldr_off(c, 3, 0, LXW_BLUE);
+    bin_cbz(c, 3, open_fail_body);
+    bin_ldr_off(c, 0, 31, 256);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_str_off(c, 31, 31, 256);
+    /* Resource ids. */
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_RID_BASE);
+    bin_ldr_off(c, 4, 0, LXW_NEXT_ID);
+    bin_ldr_off(c, 5, 0, LXW_RID_MASK);
+    bin_and_reg(c, 4, 4, 5);
+    bin_orr_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 0, LXW_WINDOW);
+    bin_ldr_off(c, 4, 0, LXW_NEXT_ID);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 0, LXW_NEXT_ID);
+    bin_ldr_off(c, 3, 0, LXW_RID_BASE);
+    bin_ldr_off(c, 4, 0, LXW_NEXT_ID);
+    bin_ldr_off(c, 5, 0, LXW_RID_MASK);
+    bin_and_reg(c, 4, 4, 5);
+    bin_orr_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 0, LXW_GC);
+    bin_ldr_off(c, 4, 0, LXW_NEXT_ID);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 0, LXW_NEXT_ID);
+    /* CreateWindow at sp+384. */
+    bin_add_imm(c, 0, 31, 384);
+    bin_movz(c, 1, 40, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 1, 0);
+    bin_strb_off(c, 3, 31, 384);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_DEPTH);
+    bin_strb_off(c, 3, 31, 385);
+    bin_movz(c, 3, 10, 0);
+    bin_strh_off(c, 3, 31, 386);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 388);
+    bin_ldr_off(c, 3, 0, LXW_ROOT);
+    bin_str_w_off(c, 3, 31, 392);
+    bin_ldr_off(c, 3, 31, 8);
+    bin_strh_off(c, 3, 31, 400);
+    bin_ldr_off(c, 3, 31, 16);
+    bin_strh_off(c, 3, 31, 402);
+    bin_movz(c, 3, 1, 0);                  /* InputOutput */
+    bin_strh_off(c, 3, 31, 406);
+    bin_ldr_off(c, 3, 0, LXW_VISUAL);
+    bin_str_w_off(c, 3, 31, 408);
+    bin_imm(c, 3, 0x802);
+    bin_str_w_off(c, 3, 31, 412);
+    bin_imm(c, 3, 163841);
+    bin_str_w_off(c, 3, 31, 420);
+    bin_add_imm(c, 1, 31, 384);
+    bin_movz(c, 2, 40, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    bin_cbz(c, 0, open_fail);
+    /* CreateGC. */
+    bin_add_imm(c, 0, 31, 384);
+    bin_movz(c, 1, 16, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 55, 0);
+    bin_strb_off(c, 3, 31, 384);
+    bin_movz(c, 3, 4, 0);
+    bin_strh_off(c, 3, 31, 386);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_GC);
+    bin_str_w_off(c, 3, 31, 388);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 392);
+    bin_add_imm(c, 1, 31, 384);
+    bin_movz(c, 2, 16, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    bin_cbz(c, 0, open_fail);
+    /* Title: WM_NAME. Title bytes at title object + 32. */
+    bin_ldr_off(c, 4, 31, 0);
+    bin_add_imm(c, 4, 4, 32);
+    bin_str_off(c, 4, 31, 376);
+    bin_movz(c, 3, 0, 0);
+    size_t title_len_loop = bin_new_label(c);
+    size_t title_len_done = bin_new_label(c);
+    bin_set_label(c, title_len_loop);
+    bin_imm(c, 5, 1024);
+    bin_cmp_reg(c, 3, 5);
+    bin_bcond(c, CC_HS, title_len_done);
+    bin_ldrb_reg(c, 5, 4, 3);
+    bin_cbz(c, 5, title_len_done);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, title_len_loop);
+    bin_set_label(c, title_len_done);
+    bin_str_off(c, 3, 31, 384 - 16);       /* title length 368 */
+    bin_ldr_off(c, 0, 31, 24);
+    bin_movz(c, 1, 39, 0);                 /* WM_NAME */
+    bin_movz(c, 2, 31, 0);                 /* STRING */
+    bin_movz(c, 3, 8, 0);
+    bin_ldr_off(c, 4, 31, 376);
+    bin_ldr_off(c, 5, 31, 368);
+    bin_mov_reg(c, 6, 5);
+    bin_bl(c, win[WIN_X_CHANGE_PROP]);
+    bin_cbz(c, 0, open_fail);
+    /* Atoms and WM_PROTOCOLS. */
+    bin_ldr_off(c, 0, 31, 24);
+    LSTR(1, LS_WM_PROTOCOLS);
+    bin_movz(c, 2, 12, 0);
+    bin_bl(c, win[WIN_X_INTERN]);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, LXW_WM_PROTO);
+    bin_ldr_off(c, 0, 31, 24);
+    LSTR(1, LS_WM_DELETE);
+    bin_movz(c, 2, 16, 0);
+    bin_bl(c, win[WIN_X_INTERN]);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, LXW_WM_DELETE);
+    bin_ldr_off(c, 3, 1, LXW_WM_PROTO);
+    size_t atoms_done = bin_new_label(c);
+    bin_cbz(c, 3, atoms_done);
+    bin_ldr_off(c, 3, 1, LXW_WM_DELETE);
+    bin_cbz(c, 3, atoms_done);
+    bin_str_w_off(c, 3, 31, 376);          /* atom value */
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 0, LXW_WM_PROTO);
+    bin_movz(c, 2, 4, 0);                  /* ATOM */
+    bin_movz(c, 3, 32, 0);
+    bin_add_imm(c, 4, 31, 376);
+    bin_movz(c, 5, 1, 0);
+    bin_movz(c, 6, 4, 0);
+    bin_bl(c, win[WIN_X_CHANGE_PROP]);
+    bin_cbz(c, 0, open_fail);
+    bin_set_label(c, atoms_done);
+    /* Keyboard mapping, best effort. */
+    bin_add_imm(c, 0, 31, 384);
+    bin_movz(c, 1, 8, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 101, 0);
+    bin_strb_off(c, 3, 31, 384);
+    bin_movz(c, 3, 2, 0);
+    bin_strh_off(c, 3, 31, 386);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_MIN_KEY);
+    bin_strb_off(c, 3, 31, 388);
+    bin_ldr_off(c, 4, 0, LXW_MAX_KEY);
+    bin_sub_reg(c, 4, 4, 3);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 368);            /* keycode count */
+    bin_strb_off(c, 4, 31, 389);
+    bin_add_imm(c, 1, 31, 384);
+    bin_movz(c, 2, 8, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    size_t keyboard_done = bin_new_label(c);
+    bin_cbz(c, 0, keyboard_done);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_add_imm(c, 1, 31, 376);            /* length slot */
+    bin_bl(c, win[WIN_X_WAIT_REPLY]);
+    bin_cbz(c, 0, keyboard_done);
+    bin_str_off(c, 0, 31, 408);            /* reply */
+    bin_ldrb_off(c, 3, 0, 1);              /* per keycode */
+    bin_str_off(c, 3, 31, 392);
+    size_t keyboard_free = bin_new_label(c);
+    bin_cbz(c, 3, keyboard_free);
+    bin_ldr_off(c, 4, 31, 368);
+    bin_mul_reg(c, 4, 4, 3);
+    bin_lsl_imm(c, 4, 4, 2);
+    bin_add_imm(c, 4, 4, 32);
+    bin_ldr_off(c, 5, 31, 376);
+    bin_cmp_reg(c, 5, 4);
+    bin_bcond(c, CC_LO, keyboard_free);
+    bin_ldr_off(c, 4, 31, 368);
+    bin_ldr_off(c, 3, 31, 392);
+    bin_mul_reg(c, 4, 4, 3);
+    bin_lsl_imm(c, 4, 4, 2);
+    bin_str_off(c, 4, 31, 400);            /* keysyms bytes */
+    bin_mov_reg(c, 0, 4);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, LXW_KEYSYMS);
+    bin_ldr_off(c, 3, 31, 392);
+    bin_str_off(c, 3, 1, LXW_PER_KEY);
+    bin_movz(c, 3, 0, 0);
+    size_t keysyms_copy = bin_new_label(c);
+    size_t keysyms_done = bin_new_label(c);
+    bin_set_label(c, keysyms_copy);
+    bin_ldr_off(c, 4, 31, 400);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, keysyms_done);
+    bin_ldr_off(c, 1, 31, 408);
+    bin_add_imm(c, 1, 1, 32);
+    bin_ldrb_reg(c, 5, 1, 3);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 1, 1, LXW_KEYSYMS);
+    bin_strb_reg(c, 5, 1, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, keysyms_copy);
+    bin_set_label(c, keysyms_done);
+    bin_set_label(c, keyboard_free);
+    bin_ldr_off(c, 0, 31, 408);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, keyboard_done);
+    /* MapWindow. */
+    bin_add_imm(c, 0, 31, 384);
+    bin_movz(c, 1, 8, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_movz(c, 3, 8, 0);
+    bin_strb_off(c, 3, 31, 384);
+    bin_movz(c, 3, 2, 0);
+    bin_strh_off(c, 3, 31, 386);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 0, LXW_WINDOW);
+    bin_str_w_off(c, 3, 31, 388);
+    bin_add_imm(c, 1, 31, 384);
+    bin_movz(c, 2, 8, 0);
+    bin_bl(c, win[WIN_X_REQUEST]);
+    bin_cbz(c, 0, open_fail);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 3, 31, 8);
+    bin_str_off(c, 3, 0, LXW_CUR_W);
+    bin_ldr_off(c, 3, 31, 16);
+    bin_str_off(c, 3, 0, LXW_CUR_H);
+    bin_str_off(c, 0, 22, LG_OPEN);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 31, 32);             /* ok */
+    bin_b(c, open_done);
+    bin_set_label(c, open_fail_body);
+    bin_ldr_off(c, 0, 31, 256);
+    size_t open_fail_body_free = bin_new_label(c);
+    bin_cbz(c, 0, open_fail_body_free);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, open_fail_body_free);
+    bin_set_label(c, open_fail);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, win[WIN_DESTROY_NS]);
+    bin_set_label(c, open_dummyize);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_str_off(c, 31, 0, 0);
+    bin_str_off(c, 31, 0, 8);
+    bin_movz(c, 1, 1, 0);
+    bin_str_off(c, 1, 0, 16);              /* dummy */
+    bin_str_off(c, 1, 0, LXW_CLOSED);
+    bin_movz(c, 1, T_WINDOW, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_word(c, 0x92800000u | 1u);
+    bin_str_off(c, 1, 0, LXW_FD);
+    bin_str_off(c, 31, 0, LXW_WINDOW);
+    bin_str_off(c, 31, 0, LXW_GC);
+    bin_str_off(c, 31, 31, 32);            /* ok false */
+    bin_b(c, open_done);
+    bin_set_label(c, open_dummy_alloc);
+    bin_imm(c, 0, LXW_PIXELS);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 24);
+    bin_imm(c, 1, LXW_PIXELS);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_b(c, open_dummyize);
+    bin_set_label(c, open_done);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 32);
+    LRET(512);
+
+    /* present(x0 win, x1 framebuffer) -> ok. Pump, copy scaled
+       into the window pixels, PutImage, pump again. */
+    bin_set_label(c, win[WIN_PRESENT]);
+    LFRAME(128);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    size_t present_false = bin_new_label(c);
+    bin_cbz(c, 0, present_false);
+    bin_ldr_off(c, 2, 0, 16);
+    bin_cbnz(c, 2, present_false);
+    bin_ldr_off(c, 2, 0, LXW_CLOSED);
+    bin_cbnz(c, 2, present_false);
+    bin_cbz(c, 1, present_false);
+    bin_ldr_off(c, 2, 1, 8);
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, present_false);
+    bin_ldr_off(c, 2, 1, 16);
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, present_false);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 0, LXW_CLOSED);
+    bin_cbnz(c, 2, present_false);
+    bin_str_off(c, 31, 31, 16);            /* y */
+    size_t present_y = bin_new_label(c);
+    size_t present_copy_done = bin_new_label(c);
+    bin_set_label(c, present_y);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 8);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, present_copy_done);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 16);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_sdiv_reg(c, 0, 0, 1);
+    bin_str_off(c, 0, 31, 40);             /* sy */
+    bin_str_off(c, 31, 31, 24);            /* x */
+    size_t present_x = bin_new_label(c);
+    size_t present_x_done = bin_new_label(c);
+    bin_set_label(c, present_x);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 0);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, present_x_done);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 1, 1, 0);
+    bin_sdiv_reg(c, 0, 0, 1);
+    bin_str_off(c, 0, 31, 48);             /* sx */
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 48);
+    bin_add_reg(c, 0, 0, 1);
+    bin_movz(c, 2, 3, 0);
+    bin_mul_reg(c, 0, 0, 2);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_reg(c, 0, 0, 1);
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 0);
+    bin_mul_reg(c, 1, 1, 2);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_add_reg(c, 1, 1, 2);
+    bin_lsl_imm(c, 1, 1, 2);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_add_reg(c, 1, 1, 2);
+    bin_imm(c, 2, LXW_PIXELS);
+    bin_add_reg(c, 1, 1, 2);
+    bin_ldrb_off(c, 2, 0, 0);
+    bin_strb_off(c, 2, 1, 0);
+    bin_ldrb_off(c, 2, 0, 1);
+    bin_strb_off(c, 2, 1, 1);
+    bin_ldrb_off(c, 2, 0, 2);
+    bin_strb_off(c, 2, 1, 2);
+    bin_movz(c, 2, 255, 0);
+    bin_strb_off(c, 2, 1, 3);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 24);
+    bin_b(c, present_x);
+    bin_set_label(c, present_x_done);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 16);
+    bin_b(c, present_y);
+    bin_set_label(c, present_copy_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, win[WIN_X_PRESENT_IMAGE]);
+    bin_cbz(c, 0, present_false);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, LXW_CLOSED);
+    bin_cmp_imm0(c, 0);
+    bin_cset(c, 0, CC_EQ);
+    size_t present_done = bin_new_label(c);
+    bin_b(c, present_done);
+    bin_set_label(c, present_false);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, present_done);
+    LRET(128);
+
+    /* Refresh is a Mac notion; on Linux closed is tracked by
+       events, so this is a plain return. Map key labels used
+       by the Mac runtime point at the Linux mapping. */
+    bin_set_label(c, win[WIN_REFRESH]);
+    bin_ret(c);
+    bin_set_label(c, win[WIN_MAP_KEY]);
+    bin_b(c, win[WIN_X_MAP_SYM]);
+
+#undef LSTR
+#undef LFRAME
+#undef LRET
+}
+
 /* ------------------------------------------------------------------ */
 /* Windows x86-64: a second numeric encoder plus a PE32+ writer.      */
 /* Windows has no stable raw syscall surface for console output, so   */
@@ -13213,9 +16574,33 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_EXIT_PROCESS, XIMP_VIRTUAL_ALLOC, XIMP_VIRTUAL_FREE,
        XIMP_READ_FILE, XIMP_CLOSE_HANDLE, XIMP_CREATE_FILE_W,
        XIMP_GET_FINAL_PATH, XIMP_GET_CURRENT_DIR,
-       XIMP_GET_TICK_COUNT64, XIMP_BCRYPT_GEN_RANDOM,
+       XIMP_GET_TICK_COUNT64,
+       /* Window imports, iteration 21: kernel32 additions,
+          then user32, then gdi32. They exist only in window
+          programs, so plain programs keep their exact import
+          surface and slot order. */
+       XIMP_GET_MODULE_HANDLE, XIMP_SLEEP,
+       XIMP_MULTI_BYTE_TO_WIDE,
+       XIMP_REGISTER_CLASS, XIMP_CREATE_WINDOW,
+       XIMP_DEF_WINDOW_PROC, XIMP_PEEK_MESSAGE,
+       XIMP_TRANSLATE_MESSAGE, XIMP_DISPATCH_MESSAGE,
+       XIMP_DESTROY_WINDOW, XIMP_LOAD_CURSOR,
+       XIMP_GET_CLIENT_RECT, XIMP_SHOW_WINDOW,
+       XIMP_UPDATE_WINDOW, XIMP_GET_DC, XIMP_RELEASE_DC,
+       XIMP_BEGIN_PAINT, XIMP_END_PAINT,
+       XIMP_ADJUST_WINDOW_RECT,
+       XIMP_STRETCH_DIBITS,
+       XIMP_BCRYPT_GEN_RANDOM,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
+/* Import groups in descriptor order. */
+enum { XIMP_KERNEL_FIRST = 0,
+       XIMP_USER32_FIRST = XIMP_REGISTER_CLASS,
+       XIMP_GDI32_FIRST = XIMP_STRETCH_DIBITS };
+/* Windows window runtime labels. */
+enum { XWIN_ENQUEUE = 0, XWIN_WNDPROC, XWIN_PUMP,
+       XWIN_DESTROY, XWIN_DROP, XWIN_OPEN, XWIN_PRESENT,
+       XWIN_POLL, XWIN_CLOSE, XWIN_SLEEP, XWIN_COUNT };
 
 static void x_byte(X64Code *c, uint8_t b) {
     if (c->count == c->cap) {
@@ -13502,6 +16887,81 @@ static void x_store_byte_imm(X64Code *c, int base, int32_t disp,
     }
     if (mod == 1) x_byte(c, (uint8_t)disp);
     else x_u32(c, (uint32_t)disp);
+}
+/* lea reg, [rip + disp32] to a code label (window procedure). */
+static void x_lea_code(X64Code *c, int reg, size_t label) {
+    x_rex(c, 1, reg >= 8, 0, 0);
+    x_byte(c, 0x8D);
+    x_byte(c, x_modrm(0, reg, 5));
+    x_fixup(c, 0, label);
+}
+/* mov reg32, [base + disp32], zero-extended */
+static void x_load_dword_disp(X64Code *c, int reg, int base,
+                              int32_t disp) {
+    if (reg >= 8 || base >= 8) {
+        x_rex(c, 0, reg >= 8, 0, base >= 8);
+    }
+    x_byte(c, 0x8B);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+/* mov [base + disp32], reg32 */
+static void x_store_dword_reg(X64Code *c, int reg, int base,
+                              int32_t disp) {
+    if (reg >= 8 || base >= 8) {
+        x_rex(c, 0, reg >= 8, 0, base >= 8);
+    }
+    x_byte(c, 0x89);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+/* mov dword [base + disp32], imm32 */
+static void x_store_dword_imm(X64Code *c, int base, int32_t disp,
+                              uint32_t imm) {
+    if (base >= 8) x_rex(c, 0, 0, 0, 1);
+    x_byte(c, 0xC7);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, 0, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, 0, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+    x_u32(c, imm);
+}
+/* mov word [base + disp32], imm16 */
+static void x_store_word_imm(X64Code *c, int base, int32_t disp,
+                             uint16_t imm) {
+    x_byte(c, 0x66);
+    if (base >= 8) x_rex(c, 0, 0, 0, 1);
+    x_byte(c, 0xC7);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, 0, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, 0, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+    x_byte(c, (uint8_t)imm);
+    x_byte(c, (uint8_t)(imm >> 8));
 }
 /* mov reg32, [base + index*4] zero-extended / mov [base +
    index*4], reg32: base 1000000000 limbs for float printing. */
@@ -14160,7 +17620,8 @@ static void x_emit_print_float(X64Code *c, size_t label,
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
-                        bool uses_files) {
+                        bool uses_files, const size_t *win,
+                        bool uses_window) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -15347,6 +18808,22 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_R8, X_RSP, 0);
         x_load_mem(c, X_R8, X_R8, 24);
     }
+    if (uses_window) {
+        /* A window closes exactly once on drop, like a file,
+           including nested inside a record. */
+        x_alu_ri(c, 7, X_R8, T_WINDOW);
+        size_t drop_window = x_new_label(c);
+        x_jcc(c, XCC_E, drop_window);
+        size_t drop_not_window = x_new_label(c);
+        x_jmp(c, drop_not_window);
+        x_set_label(c, drop_window);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_call(c, win[XWIN_DROP]);
+        x_jmp(c, drop_done);
+        x_set_label(c, drop_not_window);
+        x_load_mem(c, X_R8, X_RSP, 0);
+        x_load_mem(c, X_R8, X_R8, 24);
+    }
     x_alu_ri(c, 7, X_R8, T_MAP);
     size_t drop_map = x_new_label(c);
     x_jcc(c, XCC_E, drop_map);
@@ -15417,6 +18894,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_jcc(c, XCC_E, drop_field_owned);
     x_alu_ri(c, 7, X_R10, T_FRAMEBUFFER);
     x_jcc(c, XCC_E, drop_field_owned);
+    if (uses_window) {
+        x_alu_ri(c, 7, X_R10, T_WINDOW);
+        x_jcc(c, XCC_E, drop_field_owned);
+    }
     x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
     x_jcc(c, XCC_B, drop_field_next);
     x_set_label(c, drop_field_owned);
@@ -17963,12 +21444,832 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
 }
 
 
+/* Windows window runtime, emitted x86-64 (iteration 21).
+   user32 and gdi32 imports exist only in window programs.
+   The window procedure reads the open window from the
+   allocator state page through r14, which every Machina
+   helper preserves and Windows preserves for callee-saved
+   registers; messages only arrive while our own code pumps
+   or creates the window, so r14 is always the state page.
+   Globals at r14+256: open window, key head, key tail,
+   64-key ring, class-ready flag at 792.
+   Window object: [0 width][8 height][16 dummy][24 kind]
+   [32 hwnd][40 closed][48 image][56 image cap], pixels
+   RGBX at 64. The image buffer holds the BGRA frame for
+   StretchDIBits and WM_PAINT redraws. */
+enum { XW_HWND = 32, XW_CLOSED = 40, XW_IMAGE = 48,
+       XW_IMAGE_CAP = 56, XW_PIXELS = 64 };
+enum { XG_OPEN = 256, XG_HEAD = 264, XG_TAIL = 272,
+       XG_KEYS = 280, XG_CLASS_READY = 792 };
+
+static void xw_loc_load(X64Code *c, int reg, int idx) {
+    x_load_mem(c, reg, X_RSP, 160 + idx * 8);
+}
+static void xw_loc_store(X64Code *c, int reg, int idx) {
+    x_store_mem(c, reg, X_RSP, 160 + idx * 8);
+}
+static void xw_loc_zero(X64Code *c, int idx) {
+    x_mov_ri(c, X_RAX, 0);
+    xw_loc_store(c, X_RAX, idx);
+}
+
+static void x_emit_window_windows(X64Code *c, const size_t *heap,
+                                  size_t *win,
+                                  size_t win_str_base) {
+    /* enqueue(rcx key): 64-key ring, drops newest when full.
+       Clobbers rax, r10, r11 only, for the window procedure. */
+    x_set_label(c, win[XWIN_ENQUEUE]);
+    x_load_mem(c, X_RAX, X_R14, XG_HEAD);
+    x_load_mem(c, X_R10, X_R14, XG_TAIL);
+    x_mov_rr(c, X_R11, X_R10);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_alu_ri(c, 4, X_R11, 63);            /* and 63 */
+    x_alu_rr(c, 0x39, X_R11, X_RAX);
+    size_t enq_done = x_new_label(c);
+    x_jcc(c, XCC_E, enq_done);
+    x_lea_mem(c, X_RAX, X_R14, XG_KEYS);
+    x_shl_imm(c, X_R10, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_R10);
+    x_store_mem(c, X_RCX, X_RAX, 0);
+    x_store_mem(c, X_R11, X_R14, XG_TAIL);
+    x_set_label(c, enq_done);
+    x_ret(c);
+
+    /* Window procedure: rcx hwnd, rdx message, r8 wparam,
+       r9 lparam, Windows ABI. Only caller-saved registers
+       and the stack are touched. */
+    x_set_label(c, win[XWIN_WNDPROC]);
+    x_io_prologue(c, 640);
+    xw_loc_store(c, X_RCX, 0);            /* hwnd */
+    xw_loc_store(c, X_RDX, 1);            /* message */
+    xw_loc_store(c, X_R8, 2);             /* wparam */
+    xw_loc_store(c, X_R9, 3);             /* lparam */
+    size_t proc_default = x_new_label(c);
+    size_t proc_zero = x_new_label(c);
+    /* WM_KEYDOWN 0x0100, WM_SYSKEYDOWN 0x0104 */
+    x_alu_ri(c, 7, X_RDX, 0x0100);
+    size_t proc_key = x_new_label(c);
+    x_jcc(c, XCC_E, proc_key);
+    x_alu_ri(c, 7, X_RDX, 0x0104);
+    x_jcc(c, XCC_E, proc_key);
+    x_alu_ri(c, 7, X_RDX, 0x0010);        /* WM_CLOSE */
+    size_t proc_close = x_new_label(c);
+    x_jcc(c, XCC_E, proc_close);
+    x_alu_ri(c, 7, X_RDX, 0x0002);        /* WM_DESTROY */
+    size_t proc_destroy = x_new_label(c);
+    x_jcc(c, XCC_E, proc_destroy);
+    x_alu_ri(c, 7, X_RDX, 0x0014);        /* WM_ERASEBKGND */
+    size_t proc_erase = x_new_label(c);
+    x_jcc(c, XCC_E, proc_erase);
+    x_alu_ri(c, 7, X_RDX, 0x000F);        /* WM_PAINT */
+    size_t proc_paint = x_new_label(c);
+    x_jcc(c, XCC_E, proc_paint);
+    x_jmp(c, proc_default);
+    x_set_label(c, proc_key);
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, proc_zero);
+    xw_loc_load(c, X_R8, 2);              /* virtual key */
+    {
+        static const struct { int vk; int key; } table[] = {
+            {0x1B, 27}, {0x0D, 13}, {0x09, 9}, {0x08, 8},
+            {0x20, 32}, {0x25, 1001}, {0x27, 1002},
+            {0x26, 1003}, {0x28, 1004}
+        };
+        size_t key_done = x_new_label(c);
+        for (size_t i = 0; i < sizeof(table) / sizeof(table[0]);
+             i++) {
+            x_alu_ri(c, 7, X_R8, table[i].vk);
+            size_t next = x_new_label(c);
+            x_jcc(c, XCC_NE, next);
+            x_mov_ri(c, X_RCX, (uint64_t)table[i].key);
+            x_jmp(c, key_done);
+            x_set_label(c, next);
+        }
+        x_alu_ri(c, 7, X_R8, 'A');
+        size_t not_letter = x_new_label(c);
+        x_jcc(c, XCC_B, not_letter);
+        x_alu_ri(c, 7, X_R8, 'Z');
+        x_jcc(c, XCC_A, not_letter);
+        x_mov_rr(c, X_RCX, X_R8);
+        x_alu_ri(c, 0, X_RCX, 32);
+        x_jmp(c, key_done);
+        x_set_label(c, not_letter);
+        x_alu_ri(c, 7, X_R8, '0');
+        size_t not_digit = x_new_label(c);
+        x_jcc(c, XCC_B, not_digit);
+        x_alu_ri(c, 7, X_R8, '9');
+        x_jcc(c, XCC_A, not_digit);
+        x_mov_rr(c, X_RCX, X_R8);
+        x_jmp(c, key_done);
+        x_set_label(c, not_digit);
+        x_mov_ri(c, X_RCX, 0);
+        x_set_label(c, key_done);
+    }
+    x_call(c, win[XWIN_ENQUEUE]);
+    x_jmp(c, proc_zero);
+    x_set_label(c, proc_close);
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t close_destroy = x_new_label(c);
+    x_jcc(c, XCC_E, close_destroy);
+    x_mov_ri(c, X_R10, 1);
+    x_store_mem(c, X_R10, X_RAX, XW_CLOSED);
+    x_set_label(c, close_destroy);
+    xw_loc_load(c, X_RCX, 0);
+    x_call_iat(c, XIMP_DESTROY_WINDOW);
+    x_jmp(c, proc_zero);
+    x_set_label(c, proc_destroy);
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, proc_zero);
+    x_mov_ri(c, X_R10, 1);
+    x_store_mem(c, X_R10, X_RAX, XW_CLOSED);
+    x_load_mem(c, X_R10, X_RAX, XW_HWND);
+    xw_loc_load(c, X_RCX, 0);
+    x_alu_rr(c, 0x39, X_R10, X_RCX);
+    x_jcc(c, XCC_NE, proc_zero);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_RAX, XW_HWND);
+    x_jmp(c, proc_zero);
+    x_set_label(c, proc_erase);
+    x_mov_ri(c, X_RAX, 1);
+    size_t proc_out = x_new_label(c);
+    x_jmp(c, proc_out);
+    x_set_label(c, proc_paint);
+    /* PAINTSTRUCT at rsp+320, BITMAPINFO rsp+416, RECT rsp+472. */
+    xw_loc_load(c, X_RCX, 0);
+    x_lea_rsp(c, X_RDX, 320);
+    x_call_iat(c, XIMP_BEGIN_PAINT);
+    xw_loc_store(c, X_RAX, 4);            /* dc */
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t paint_end = x_new_label(c);
+    x_jcc(c, XCC_E, paint_end);
+    xw_loc_store(c, X_RAX, 5);            /* win */
+    x_load_mem(c, X_R10, X_RAX, XW_IMAGE);
+    x_alu_rr(c, 0x85, X_R10, X_R10);
+    x_jcc(c, XCC_E, paint_end);
+    xw_loc_load(c, X_R10, 4);
+    x_alu_rr(c, 0x85, X_R10, X_R10);
+    x_jcc(c, XCC_E, paint_end);
+    xw_loc_load(c, X_RCX, 0);
+    x_lea_rsp(c, X_RDX, 472);
+    x_call_iat(c, XIMP_GET_CLIENT_RECT);
+    /* BITMAPINFOHEADER, zeroed then filled. */
+    x_lea_rsp(c, X_RCX, 416);
+    x_mov_ri(c, X_RDX, 40);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_store_dword_imm(c, X_RSP, 416, 40);
+    xw_loc_load(c, X_RAX, 5);
+    x_load_mem(c, X_R10, X_RAX, 0);
+    x_store_dword_reg(c, X_R10, X_RSP, 420);
+    x_load_mem(c, X_R10, X_RAX, 8);
+    x_rex(c, 1, 0, 0, 0); x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 3, X_R10));      /* neg r10 */
+    x_store_dword_reg(c, X_R10, X_RSP, 424);
+    x_store_word_imm(c, X_RSP, 428, 1);   /* planes */
+    x_store_word_imm(c, X_RSP, 430, 32);  /* bit count */
+    /* StretchDIBits(dc, 0, 0, rect.right, rect.bottom,
+       0, 0, width, height, image, info, 0, SRCCOPY) */
+    xw_loc_load(c, X_RCX, 4);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_load_dword_disp(c, X_R9, X_RSP, 480);
+    x_load_dword_disp(c, X_RAX, X_RSP, 484);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    xw_loc_load(c, X_RAX, 5);
+    x_load_mem(c, X_R10, X_RAX, 0);
+    x_store_mem(c, X_R10, X_RSP, 56);
+    x_load_mem(c, X_R10, X_RAX, 8);
+    x_store_mem(c, X_R10, X_RSP, 64);
+    x_load_mem(c, X_R10, X_RAX, XW_IMAGE);
+    x_store_mem(c, X_R10, X_RSP, 72);
+    x_lea_rsp(c, X_RAX, 416);
+    x_store_mem(c, X_RAX, X_RSP, 80);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 88);
+    x_mov_ri(c, X_RAX, 0x00CC0020);
+    x_store_mem(c, X_RAX, X_RSP, 96);
+    x_call_iat(c, XIMP_STRETCH_DIBITS);
+    x_set_label(c, paint_end);
+    xw_loc_load(c, X_RCX, 0);
+    x_lea_rsp(c, X_RDX, 320);
+    x_call_iat(c, XIMP_END_PAINT);
+    x_jmp(c, proc_zero);
+    x_set_label(c, proc_default);
+    xw_loc_load(c, X_RCX, 0);
+    xw_loc_load(c, X_RDX, 1);
+    xw_loc_load(c, X_R8, 2);
+    xw_loc_load(c, X_R9, 3);
+    x_call_iat(c, XIMP_DEF_WINDOW_PROC);
+    x_jmp(c, proc_out);
+    x_set_label(c, proc_zero);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, proc_out);
+    x_io_epilogue(c);
+
+    /* pump(rcx win): drain messages without blocking. */
+    x_set_label(c, win[XWIN_PUMP]);
+    x_io_prologue(c, 512);
+    xw_loc_store(c, X_RCX, 0);
+    size_t pump_loop = x_new_label(c);
+    size_t pump_done = x_new_label(c);
+    x_set_label(c, pump_loop);
+    x_lea_rsp(c, X_RCX, 320);             /* MSG */
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_mov_ri(c, X_R9, 0);
+    x_mov_ri(c, X_RAX, 1);                /* PM_REMOVE */
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_call_iat(c, XIMP_PEEK_MESSAGE);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, pump_done);
+    x_load_dword_disp(c, X_RAX, X_RSP, 328);
+    x_alu_ri(c, 7, X_RAX, 0x0012);        /* WM_QUIT */
+    size_t pump_dispatch = x_new_label(c);
+    x_jcc(c, XCC_NE, pump_dispatch);
+    xw_loc_load(c, X_RAX, 0);
+    x_mov_ri(c, X_R10, 1);
+    x_store_mem(c, X_R10, X_RAX, XW_CLOSED);
+    x_jmp(c, pump_loop);
+    x_set_label(c, pump_dispatch);
+    x_lea_rsp(c, X_RCX, 320);
+    x_call_iat(c, XIMP_TRANSLATE_MESSAGE);
+    x_lea_rsp(c, X_RCX, 320);
+    x_call_iat(c, XIMP_DISPATCH_MESSAGE);
+    x_jmp(c, pump_loop);
+    x_set_label(c, pump_done);
+    x_io_epilogue(c);
+
+    /* destroy(rcx win): DestroyWindow once, free the image,
+       clear the open global when it points here. */
+    x_set_label(c, win[XWIN_DESTROY]);
+    x_io_prologue(c, 512);
+    xw_loc_store(c, X_RCX, 0);
+    size_t destroy_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, destroy_done);
+    x_load_mem(c, X_RAX, X_RCX, XW_HWND);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t destroy_image = x_new_label(c);
+    x_jcc(c, XCC_E, destroy_image);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_RCX, XW_HWND);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call_iat(c, XIMP_DESTROY_WINDOW);
+    x_set_label(c, destroy_image);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, XW_IMAGE);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    size_t destroy_global = x_new_label(c);
+    x_jcc(c, XCC_E, destroy_global);
+    x_call(c, heap[HEAP_FREE]);
+    xw_loc_load(c, X_RAX, 0);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_RAX, XW_IMAGE);
+    x_set_label(c, destroy_global);
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    xw_loc_load(c, X_R10, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_R10);
+    x_jcc(c, XCC_NE, destroy_done);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_set_label(c, destroy_done);
+    x_io_epilogue(c);
+
+    /* drop and close. */
+    x_set_label(c, win[XWIN_DROP]);
+    x_io_prologue(c, 512);
+    xw_loc_store(c, X_RCX, 0);
+    size_t drop_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, drop_done);
+    x_call(c, win[XWIN_DESTROY]);
+    xw_loc_load(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, drop_done);
+    x_io_epilogue(c);
+
+    x_set_label(c, win[XWIN_CLOSE]);
+    x_io_prologue(c, 512);
+    x_call(c, win[XWIN_DROP]);
+    x_mov_ri(c, X_RAX, 1);
+    x_io_epilogue(c);
+
+    /* poll(rcx win) -> rax key, rdx ok. */
+    x_set_label(c, win[XWIN_POLL]);
+    x_io_prologue(c, 512);
+    xw_loc_store(c, X_RCX, 0);
+    size_t poll_false = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, poll_false);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, poll_false);
+    x_load_mem(c, X_RAX, X_RCX, XW_CLOSED);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, poll_false);
+    x_call(c, win[XWIN_PUMP]);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, XW_CLOSED);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, poll_false);
+    x_load_mem(c, X_RAX, X_R14, XG_HEAD);
+    x_load_mem(c, X_R10, X_R14, XG_TAIL);
+    x_alu_rr(c, 0x39, X_RAX, X_R10);
+    x_jcc(c, XCC_E, poll_false);
+    x_lea_mem(c, X_R10, X_R14, XG_KEYS);
+    x_mov_rr(c, X_R11, X_RAX);
+    x_shl_imm(c, X_R11, 3);
+    x_alu_rr(c, 0x01, X_R10, X_R11);
+    x_load_mem(c, X_RAX, X_R10, 0);
+    xw_loc_store(c, X_RAX, 1);            /* key */
+    x_load_mem(c, X_RAX, X_R14, XG_HEAD);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_alu_ri(c, 4, X_RAX, 63);
+    x_store_mem(c, X_RAX, X_R14, XG_HEAD);
+    xw_loc_load(c, X_RAX, 1);
+    x_mov_ri(c, X_RDX, 1);
+    size_t poll_done = x_new_label(c);
+    x_jmp(c, poll_done);
+    x_set_label(c, poll_false);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_mov_ri(c, X_RDX, 0);
+    x_set_label(c, poll_done);
+    x_io_epilogue(c);
+
+    /* sleep(rcx milliseconds), clamped, Sleep import. */
+    x_set_label(c, win[XWIN_SLEEP]);
+    x_io_prologue(c, 512);
+    x_alu_ri(c, 7, X_RCX, 0);
+    size_t sleep_hi = x_new_label(c);
+    x_jcc(c, XCC_GE, sleep_hi);
+    x_mov_ri(c, X_RCX, 0);
+    x_set_label(c, sleep_hi);
+    x_alu_ri(c, 7, X_RCX, 60000);
+    size_t sleep_go = x_new_label(c);
+    x_jcc(c, XCC_LE, sleep_go);
+    x_mov_ri(c, X_RCX, 60000);
+    x_set_label(c, sleep_go);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    size_t sleep_done = x_new_label(c);
+    x_jcc(c, XCC_E, sleep_done);
+    x_call_iat(c, XIMP_SLEEP);
+    x_set_label(c, sleep_done);
+    x_io_epilogue(c);
+
+    /* open(rcx title, rdx width, r8 height) -> rax window,
+       rdx ok. One window at a time; any failure is a dummy. */
+    x_set_label(c, win[XWIN_OPEN]);
+    x_io_prologue(c, 768);
+    xw_loc_store(c, X_RCX, 0);            /* title */
+    xw_loc_store(c, X_RDX, 1);            /* width */
+    xw_loc_store(c, X_R8, 2);             /* height */
+    xw_loc_zero(c, 4);                    /* ok */
+    xw_loc_zero(c, 6);                    /* wide title */
+    size_t open_dummy_alloc = x_new_label(c);
+    size_t open_fail = x_new_label(c);
+    size_t open_dummyize = x_new_label(c);
+    size_t open_done = x_new_label(c);
+    x_load_mem(c, X_RAX, X_R14, XG_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, open_dummy_alloc);
+    x_alu_ri(c, 7, X_RDX, 64);
+    x_jcc(c, XCC_L, open_dummy_alloc);
+    x_alu_ri(c, 7, X_RDX, 4096);
+    x_jcc(c, XCC_G, open_dummy_alloc);
+    x_alu_ri(c, 7, X_R8, 64);
+    x_jcc(c, XCC_L, open_dummy_alloc);
+    x_alu_ri(c, 7, X_R8, 4096);
+    x_jcc(c, XCC_G, open_dummy_alloc);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_imul_rr(c, X_RAX, X_R8);
+    x_alu_ri(c, 7, X_RAX, 16777216);
+    x_jcc(c, XCC_G, open_dummy_alloc);
+    x_shl_imm(c, X_RAX, 2);
+    x_alu_ri(c, 0, X_RAX, XW_PIXELS);
+    xw_loc_store(c, X_RAX, 5);            /* size */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, heap[HEAP_ALLOC]);
+    xw_loc_store(c, X_RAX, 3);            /* win */
+    x_mov_rr(c, X_RCX, X_RAX);
+    xw_loc_load(c, X_RDX, 5);
+    x_call(c, heap[HEAP_MEMSET0]);
+    xw_loc_load(c, X_RAX, 3);
+    xw_loc_load(c, X_R10, 1);
+    x_store_mem(c, X_R10, X_RAX, 0);
+    xw_loc_load(c, X_R10, 2);
+    x_store_mem(c, X_R10, X_RAX, 8);
+    x_mov_ri(c, X_R10, T_WINDOW);
+    x_store_mem(c, X_R10, X_RAX, 24);
+    /* BGRA image buffer, raw allocation, zeroed. */
+    xw_loc_load(c, X_RCX, 1);
+    xw_loc_load(c, X_RAX, 2);
+    x_imul_rr(c, X_RCX, X_RAX);
+    x_shl_imm(c, X_RCX, 2);
+    xw_loc_store(c, X_RCX, 7);            /* image bytes */
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    xw_loc_load(c, X_R10, 3);
+    x_store_mem(c, X_RAX, X_R10, XW_IMAGE);
+    xw_loc_load(c, X_RCX, 7);
+    x_store_mem(c, X_RCX, X_R10, XW_IMAGE_CAP);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_rr(c, X_RDX, X_RCX);
+    xw_loc_load(c, X_RDX, 7);
+    x_call(c, heap[HEAP_MEMSET0]);
+    /* Instance handle. */
+    x_mov_ri(c, X_RCX, 0);
+    x_call_iat(c, XIMP_GET_MODULE_HANDLE);
+    xw_loc_store(c, X_RAX, 8);            /* instance */
+    /* Register the class once. WNDCLASSEX at rsp+320. */
+    x_load_mem(c, X_RAX, X_R14, XG_CLASS_READY);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t open_class_done = x_new_label(c);
+    x_jcc(c, XCC_NE, open_class_done);
+    x_lea_rsp(c, X_RCX, 320);
+    x_mov_ri(c, X_RDX, 80);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_store_dword_imm(c, X_RSP, 320, 80); /* cbSize */
+    x_store_dword_imm(c, X_RSP, 324, 3);  /* style */
+    x_lea_code(c, X_RAX, win[XWIN_WNDPROC]);
+    x_store_mem(c, X_RAX, X_RSP, 328);    /* lpfnWndProc */
+    xw_loc_load(c, X_RAX, 8);
+    x_store_mem(c, X_RAX, X_RSP, 344);    /* hInstance */
+    x_mov_ri(c, X_RCX, 0);
+    x_mov_ri(c, X_RDX, 32512);            /* IDC_ARROW */
+    x_call_iat(c, XIMP_LOAD_CURSOR);
+    x_store_mem(c, X_RAX, X_RSP, 360);    /* hCursor */
+    x_lea_data(c, X_RAX, win_str_base);
+    x_store_mem(c, X_RAX, X_RSP, 384);    /* lpszClassName */
+    x_lea_rsp(c, X_RCX, 320);
+    x_call_iat(c, XIMP_REGISTER_CLASS);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail);
+    x_mov_ri(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_R14, XG_CLASS_READY);
+    x_set_label(c, open_class_done);
+    /* Title to wide characters. */
+    x_mov_ri(c, X_RCX, 65001);            /* CP_UTF8 */
+    x_mov_ri(c, X_RDX, 0);
+    xw_loc_load(c, X_R8, 0);
+    x_lea_mem(c, X_R8, X_R8, 32);
+    x_mov_ri(c, X_R9, (uint64_t)-1);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_call_iat(c, XIMP_MULTI_BYTE_TO_WIDE);
+    x_alu_ri(c, 7, X_RAX, 1);
+    size_t title_len_ok = x_new_label(c);
+    x_jcc(c, XCC_GE, title_len_ok);
+    x_mov_ri(c, X_RAX, 1);
+    x_set_label(c, title_len_ok);
+    x_alu_ri(c, 7, X_RAX, 1025);
+    size_t title_len_clamped = x_new_label(c);
+    x_jcc(c, XCC_LE, title_len_clamped);
+    x_mov_ri(c, X_RAX, 1025);
+    x_set_label(c, title_len_clamped);
+    xw_loc_store(c, X_RAX, 9);            /* wide length */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_shl_imm(c, X_RCX, 1);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    xw_loc_store(c, X_RAX, 6);            /* wide title */
+    x_mov_ri(c, X_RCX, 65001);
+    x_mov_ri(c, X_RDX, 0);
+    xw_loc_load(c, X_R8, 0);
+    x_lea_mem(c, X_R8, X_R8, 32);
+    x_mov_ri(c, X_R9, (uint64_t)-1);
+    xw_loc_load(c, X_RAX, 6);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    xw_loc_load(c, X_RAX, 9);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_call_iat(c, XIMP_MULTI_BYTE_TO_WIDE);
+    /* Client size rect, adjusted for the frame. RECT rsp+416. */
+    x_lea_rsp(c, X_RCX, 416);
+    x_mov_ri(c, X_RDX, 16);
+    x_call(c, heap[HEAP_MEMSET0]);
+    xw_loc_load(c, X_RAX, 1);
+    x_store_dword_reg(c, X_RAX, X_RSP, 424);
+    xw_loc_load(c, X_RAX, 2);
+    x_store_dword_reg(c, X_RAX, X_RSP, 428);
+    x_lea_rsp(c, X_RCX, 416);
+    x_mov_ri(c, X_RDX, 0x00CF0000);       /* WS_OVERLAPPEDWINDOW */
+    x_mov_ri(c, X_R8, 0);
+    x_mov_ri(c, X_R9, 0);
+    x_call_iat(c, XIMP_ADJUST_WINDOW_RECT);
+    /* The open global is set before creation so the window
+       procedure finds the window during WM_CREATE and paint. */
+    xw_loc_load(c, X_RAX, 3);
+    x_store_mem(c, X_RAX, X_R14, XG_OPEN);
+    /* CreateWindowExW(0, class, title, style, CW_USEDEFAULT,
+       CW_USEDEFAULT, width, height, 0, 0, instance, 0) */
+    x_mov_ri(c, X_RCX, 0);
+    x_lea_data(c, X_RDX, win_str_base);
+    xw_loc_load(c, X_R8, 6);
+    x_mov_ri(c, X_R9, 0x00CF0000);
+    x_mov_ri(c, X_RAX, (uint64_t)(int64_t)(int32_t)0x80000000);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_load_dword_disp(c, X_RAX, X_RSP, 424);
+    x_load_dword_disp(c, X_R10, X_RSP, 416);
+    x_alu_rr(c, 0x29, X_RAX, X_R10);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    x_load_dword_disp(c, X_RAX, X_RSP, 428);
+    x_load_dword_disp(c, X_R10, X_RSP, 420);
+    x_alu_rr(c, 0x29, X_RAX, X_R10);
+    x_store_mem(c, X_RAX, X_RSP, 56);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 64);
+    x_store_mem(c, X_RAX, X_RSP, 72);
+    xw_loc_load(c, X_RAX, 8);
+    x_store_mem(c, X_RAX, X_RSP, 80);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 88);
+    x_call_iat(c, XIMP_CREATE_WINDOW);
+    xw_loc_store(c, X_RAX, 10);           /* hwnd */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail);
+    xw_loc_load(c, X_R10, 3);
+    x_store_mem(c, X_RAX, X_R10, XW_HWND);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 5);                /* SW_SHOW */
+    x_call_iat(c, XIMP_SHOW_WINDOW);
+    xw_loc_load(c, X_RCX, 10);
+    x_call_iat(c, XIMP_UPDATE_WINDOW);
+    xw_loc_load(c, X_RCX, 6);
+    x_call(c, heap[HEAP_FREE]);
+    xw_loc_zero(c, 6);
+    x_mov_ri(c, X_RAX, 1);
+    xw_loc_store(c, X_RAX, 4);            /* ok */
+    x_jmp(c, open_done);
+    x_set_label(c, open_fail);
+    xw_loc_load(c, X_RCX, 6);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    size_t open_fail_destroy = x_new_label(c);
+    x_jcc(c, XCC_E, open_fail_destroy);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, open_fail_destroy);
+    xw_loc_load(c, X_RCX, 3);
+    x_call(c, win[XWIN_DESTROY]);
+    x_set_label(c, open_dummyize);
+    xw_loc_load(c, X_RAX, 3);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_RAX, 0);
+    x_store_mem(c, X_R10, X_RAX, 8);
+    x_mov_ri(c, X_R10, 1);
+    x_store_mem(c, X_R10, X_RAX, 16);     /* dummy */
+    x_store_mem(c, X_R10, X_RAX, XW_CLOSED);
+    x_mov_ri(c, X_R10, T_WINDOW);
+    x_store_mem(c, X_R10, X_RAX, 24);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_RAX, XW_HWND);
+    xw_loc_zero(c, 4);
+    x_jmp(c, open_done);
+    x_set_label(c, open_dummy_alloc);
+    x_mov_ri(c, X_RCX, XW_PIXELS);
+    x_call(c, heap[HEAP_ALLOC]);
+    xw_loc_store(c, X_RAX, 3);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, XW_PIXELS);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_jmp(c, open_dummyize);
+    x_set_label(c, open_done);
+    xw_loc_load(c, X_RAX, 3);
+    xw_loc_load(c, X_RDX, 4);
+    x_io_epilogue(c);
+
+    /* present(rcx win, rdx framebuffer) -> rax ok. Pump, copy
+       scaled into the window pixels, convert to BGRA, stretch
+       to the client rectangle, pump again. */
+    x_set_label(c, win[XWIN_PRESENT]);
+    x_io_prologue(c, 768);
+    xw_loc_store(c, X_RCX, 0);
+    xw_loc_store(c, X_RDX, 1);
+    size_t present_false = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, present_false);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, present_false);
+    x_load_mem(c, X_RAX, X_RCX, XW_CLOSED);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, present_false);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, present_false);
+    x_load_mem(c, X_RAX, X_RDX, 8);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_LE, present_false);
+    x_load_mem(c, X_RAX, X_RDX, 16);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_LE, present_false);
+    x_call(c, win[XWIN_PUMP]);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, XW_CLOSED);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, present_false);
+    /* Copy scaled, nearest-neighbor. Locals: 2 y, 3 x, 4 sy,
+       5 sx. */
+    xw_loc_zero(c, 2);
+    size_t present_y = x_new_label(c);
+    size_t present_copy_done = x_new_label(c);
+    x_set_label(c, present_y);
+    xw_loc_load(c, X_RAX, 2);
+    xw_loc_load(c, X_R10, 0);
+    x_load_mem(c, X_R10, X_R10, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_R10);
+    x_jcc(c, XCC_AE, present_copy_done);
+    xw_loc_load(c, X_R10, 1);
+    x_load_mem(c, X_R10, X_R10, 16);
+    x_imul_rr(c, X_RAX, X_R10);
+    xw_loc_load(c, X_R10, 0);
+    x_load_mem(c, X_R10, X_R10, 8);
+    x_byte(c, 0x48); x_byte(c, 0x99);     /* cqo */
+    x_rex(c, 1, 0, 0, 1); x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 7, X_R10));      /* idiv r10 */
+    xw_loc_store(c, X_RAX, 4);            /* sy */
+    xw_loc_zero(c, 3);
+    size_t present_x = x_new_label(c);
+    size_t present_x_done = x_new_label(c);
+    x_set_label(c, present_x);
+    xw_loc_load(c, X_RAX, 3);
+    xw_loc_load(c, X_R10, 0);
+    x_load_mem(c, X_R10, X_R10, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_R10);
+    x_jcc(c, XCC_AE, present_x_done);
+    xw_loc_load(c, X_R10, 1);
+    x_load_mem(c, X_R10, X_R10, 8);
+    x_imul_rr(c, X_RAX, X_R10);
+    xw_loc_load(c, X_R10, 0);
+    x_load_mem(c, X_R10, X_R10, 0);
+    x_byte(c, 0x48); x_byte(c, 0x99);
+    x_rex(c, 1, 0, 0, 1); x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 7, X_R10));
+    xw_loc_store(c, X_RAX, 5);            /* sx */
+    /* src = fb + 32 + (sy * fb width + sx) * 3 */
+    xw_loc_load(c, X_RAX, 4);
+    xw_loc_load(c, X_R10, 1);
+    x_load_mem(c, X_R11, X_R10, 8);
+    x_imul_rr(c, X_RAX, X_R11);
+    xw_loc_load(c, X_R11, 5);
+    x_alu_rr(c, 0x01, X_RAX, X_R11);
+    x_mov_ri(c, X_R11, 3);
+    x_imul_rr(c, X_RAX, X_R11);
+    x_alu_rr(c, 0x01, X_RAX, X_R10);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    xw_loc_store(c, X_RAX, 6);            /* src */
+    /* dst = win + pixels + (y * win width + x) * 4 */
+    xw_loc_load(c, X_RAX, 2);
+    xw_loc_load(c, X_R10, 0);
+    x_load_mem(c, X_R11, X_R10, 0);
+    x_imul_rr(c, X_RAX, X_R11);
+    xw_loc_load(c, X_R11, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_R11);
+    x_shl_imm(c, X_RAX, 2);
+    x_alu_rr(c, 0x01, X_RAX, X_R10);
+    x_lea_mem(c, X_RAX, X_RAX, XW_PIXELS);
+    xw_loc_store(c, X_RAX, 7);            /* dst */
+    for (int ch = 0; ch < 3; ch++) {
+        xw_loc_load(c, X_R10, 6);
+        x_load_byte_disp(c, X_RAX, X_R10, ch);
+        xw_loc_load(c, X_R10, 7);
+        x_store_byte_imm(c, X_R10, ch, X_RAX);
+    }
+    xw_loc_load(c, X_R10, 7);
+    x_mov_ri(c, X_RAX, 255);
+    x_store_byte_imm(c, X_R10, 3, X_RAX);
+    xw_loc_load(c, X_RAX, 3);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xw_loc_store(c, X_RAX, 3);
+    x_jmp(c, present_x);
+    x_set_label(c, present_x_done);
+    xw_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xw_loc_store(c, X_RAX, 2);
+    x_jmp(c, present_y);
+    x_set_label(c, present_copy_done);
+    /* Convert RGBX to BGRA in the image buffer. */
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_R10, X_RAX, 0);
+    x_load_mem(c, X_R11, X_RAX, 8);
+    x_imul_rr(c, X_R10, X_R11);
+    xw_loc_store(c, X_R10, 2);            /* pixel count */
+    xw_loc_zero(c, 3);                    /* index */
+    size_t convert_loop = x_new_label(c);
+    size_t convert_done = x_new_label(c);
+    x_set_label(c, convert_loop);
+    xw_loc_load(c, X_RAX, 3);
+    xw_loc_load(c, X_R10, 2);
+    x_alu_rr(c, 0x39, X_RAX, X_R10);
+    x_jcc(c, XCC_AE, convert_done);
+    x_shl_imm(c, X_RAX, 2);
+    xw_loc_store(c, X_RAX, 4);            /* byte offset */
+    xw_loc_load(c, X_R10, 0);
+    x_lea_mem(c, X_R11, X_R10, XW_PIXELS);
+    x_alu_rr(c, 0x01, X_R11, X_RAX);      /* src pixel */
+    x_load_mem(c, X_R10, X_R10, XW_IMAGE);
+    x_alu_rr(c, 0x01, X_R10, X_RAX);      /* dst pixel */
+    xw_loc_store(c, X_R11, 5);
+    xw_loc_store(c, X_R10, 6);
+    x_load_byte_disp(c, X_RAX, X_R11, 2);
+    x_store_byte_imm(c, X_R10, 0, X_RAX);
+    xw_loc_load(c, X_R11, 5);
+    xw_loc_load(c, X_R10, 6);
+    x_load_byte_disp(c, X_RAX, X_R11, 1);
+    x_store_byte_imm(c, X_R10, 1, X_RAX);
+    xw_loc_load(c, X_R11, 5);
+    xw_loc_load(c, X_R10, 6);
+    x_load_byte_disp(c, X_RAX, X_R11, 0);
+    x_store_byte_imm(c, X_R10, 2, X_RAX);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_byte_imm(c, X_R10, 3, X_RAX);
+    xw_loc_load(c, X_RAX, 3);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xw_loc_store(c, X_RAX, 3);
+    x_jmp(c, convert_loop);
+    x_set_label(c, convert_done);
+    /* Client rect and device context. RECT rsp+416,
+       BITMAPINFO rsp+320. */
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, XW_HWND);
+    xw_loc_store(c, X_RCX, 7);            /* hwnd */
+    x_lea_rsp(c, X_RDX, 416);
+    x_call_iat(c, XIMP_GET_CLIENT_RECT);
+    xw_loc_load(c, X_RCX, 7);
+    x_call_iat(c, XIMP_GET_DC);
+    xw_loc_store(c, X_RAX, 8);            /* dc */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, present_false);
+    x_lea_rsp(c, X_RCX, 320);
+    x_mov_ri(c, X_RDX, 40);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_store_dword_imm(c, X_RSP, 320, 40);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_R10, X_RAX, 0);
+    x_store_dword_reg(c, X_R10, X_RSP, 324);
+    x_load_mem(c, X_R10, X_RAX, 8);
+    x_rex(c, 1, 0, 0, 0); x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 3, X_R10));
+    x_store_dword_reg(c, X_R10, X_RSP, 328);
+    x_store_word_imm(c, X_RSP, 332, 1);
+    x_store_word_imm(c, X_RSP, 334, 32);
+    xw_loc_load(c, X_RCX, 8);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_load_dword_disp(c, X_R9, X_RSP, 424);
+    x_load_dword_disp(c, X_RAX, X_RSP, 428);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_R10, X_RAX, 0);
+    x_store_mem(c, X_R10, X_RSP, 56);
+    x_load_mem(c, X_R10, X_RAX, 8);
+    x_store_mem(c, X_R10, X_RSP, 64);
+    x_load_mem(c, X_R10, X_RAX, XW_IMAGE);
+    x_store_mem(c, X_R10, X_RSP, 72);
+    x_lea_rsp(c, X_RAX, 320);
+    x_store_mem(c, X_RAX, X_RSP, 80);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 88);
+    x_mov_ri(c, X_RAX, 0x00CC0020);
+    x_store_mem(c, X_RAX, X_RSP, 96);
+    x_call_iat(c, XIMP_STRETCH_DIBITS);
+    xw_loc_store(c, X_RAX, 9);            /* lines */
+    xw_loc_load(c, X_RCX, 7);
+    xw_loc_load(c, X_RDX, 8);
+    x_call_iat(c, XIMP_RELEASE_DC);
+    xw_loc_load(c, X_RAX, 9);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, present_false);
+    xw_loc_load(c, X_RCX, 0);
+    x_call(c, win[XWIN_PUMP]);
+    xw_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, XW_CLOSED);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t present_true = x_new_label(c);
+    x_jcc(c, XCC_E, present_true);
+    x_jmp(c, present_false);
+    x_set_label(c, present_true);
+    x_mov_ri(c, X_RAX, 1);
+    size_t present_done = x_new_label(c);
+    x_jmp(c, present_done);
+    x_set_label(c, present_false);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, present_done);
+    x_io_epilogue(c);
+}
+
 static int emit_bin_windows(Program *prog, const char *out_path) {
     bool uses_maps = prog_uses_maps(prog);
     bool uses_input = prog_uses_input(prog);
     bool uses_files = prog_uses_files(prog);
     bool uses_clock = prog_uses_clock(prog);
     bool uses_random = prog_uses_random(prog);
+    bool uses_window = prog_uses_window(prog);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
@@ -17989,16 +22290,39 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         imp_enabled[XIMP_GET_CURRENT_DIR] = true;
     }
     if (uses_clock) imp_enabled[XIMP_GET_TICK_COUNT64] = true;
+    if (uses_window) {
+        for (int i = XIMP_GET_MODULE_HANDLE;
+             i < XIMP_BCRYPT_GEN_RANDOM; i++) {
+            imp_enabled[i] = true;
+        }
+    }
     if (uses_maps || uses_random) {
         imp_enabled[XIMP_BCRYPT_GEN_RANDOM] = true;
     }
-    int imp_kernel_count = 0;
-    for (int i = 0; i < XIMP_BCRYPT_GEN_RANDOM; i++) {
-        if (imp_enabled[i]) x_imp_slot[i] = imp_kernel_count++;
-    }
-    bool uses_bcrypt = imp_enabled[XIMP_BCRYPT_GEN_RANDOM];
-    if (uses_bcrypt) {
-        x_imp_slot[XIMP_BCRYPT_GEN_RANDOM] = imp_kernel_count + 1;
+    /* Slots per DLL group in descriptor order: kernel32, then
+       user32 and gdi32 for window programs, then bcrypt. Each
+       group ends with a null terminator. A plain program keeps
+       the exact old layout: kernel names, null, bcrypt, null. */
+    static const int imp_groups[4][2] = {
+        {XIMP_KERNEL_FIRST, XIMP_USER32_FIRST},
+        {XIMP_USER32_FIRST, XIMP_GDI32_FIRST},
+        {XIMP_GDI32_FIRST, XIMP_BCRYPT_GEN_RANDOM},
+        {XIMP_BCRYPT_GEN_RANDOM, XIMP_COUNT}
+    };
+    int imp_group_first[4] = {-1, -1, -1, -1};
+    int imp_entries_total = 0;
+    for (int g = 0; g < 4; g++) {
+        int first = -1;
+        for (int i = imp_groups[g][0]; i < imp_groups[g][1];
+             i++) {
+            if (!imp_enabled[i]) continue;
+            if (first < 0) first = imp_entries_total;
+            x_imp_slot[i] = imp_entries_total++;
+        }
+        if (first >= 0) {
+            imp_group_first[g] = first;
+            imp_entries_total++;           /* null terminator */
+        }
     }
     X64Code c;
     memset(&c, 0, sizeof c);
@@ -18015,6 +22339,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     for (int i = 0; i < IO_COUNT; i++) io[i] = x_new_label(&c);
     size_t gfx[GFX_COUNT];
     for (int i = 0; i < GFX_COUNT; i++) gfx[i] = x_new_label(&c);
+    size_t win[XWIN_COUNT];
+    for (int i = 0; i < XWIN_COUNT; i++) win[i] = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -18150,15 +22476,29 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
 
     /* Heap runtime, only when the program uses heap types. */
     size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
+    size_t win_str_base = shape_meta_label + 1;
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
-                    uses_maps, io, uses_files);
+                    uses_maps, io, uses_files, win, uses_window);
     }
     if (uses_io) {
         x_emit_io(&c, lbl_trap_stub, heap, io);
+    } else if (prog_uses_gfx(prog)) {
+        /* The graphics save helper references the file helpers.
+           A program that saves declares the file effect, which
+           brings the IO runtime above; without it those calls
+           are dead code, pointed at a trap so every label is
+           set and no import surface grows. */
+        for (int i = 0; i < IO_COUNT; i++) {
+            x_set_label(&c, io[i]);
+            x_jmp(&c, lbl_trap_stub[TRAP_ASSERT]);
+        }
     }
     if (prog_uses_gfx(prog)) {
         x_emit_gfx(&c, heap, io, gfx);
+    }
+    if (uses_window) {
+        x_emit_window_windows(&c, heap, win, win_str_base);
     }
 
     /* One numeric function per Machina function. Internal calling
@@ -18951,6 +23291,38 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                                in->op == OP_GFX_WIDTH ? 8 : 16);
                     x_push_val(&c, X_RAX);
                     break;
+                case OP_GFX_WINDOW_OPEN:
+                    /* Title stays; width and height slots become
+                       window and ok. */
+                    x_load_at(&c, X_RCX, 3);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_call(&c, win[XWIN_OPEN]);
+                    x_store_at(&c, X_RAX, 2);
+                    x_store_at(&c, X_RDX, 1);
+                    break;
+                case OP_GFX_PRESENT:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, win[XWIN_PRESENT]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_GFX_POLL_KEY:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, win[XWIN_POLL]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_GFX_WINDOW_CLOSE:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, win[XWIN_CLOSE]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_GFX_SLEEP_MS:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, win[XWIN_SLEEP]);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    break;
                 default:
                     break;
             }
@@ -18979,7 +23351,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     /* Data bytes: fixed strings, then program string literals. */
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
-    size_t data_total = DATA_FIXED_COUNT + string_count + 1;
+    size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
+                        (uses_window ? 1 : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define XDATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -19023,6 +23396,17 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         }
         for (int f = 0; f < 7; f++) XDATA_PUSH(0);
     }
+    /* Window class name, wide, only in window programs. */
+    if (uses_window) {
+        data_offset[win_str_base] = data_len;
+        const char *cls = "MachinaWindow";
+        for (const char *p = cls; *p; p++) {
+            XDATA_PUSH(*p);
+            XDATA_PUSH(0);
+        }
+        XDATA_PUSH(0);
+        XDATA_PUSH(0);
+    }
     #undef XDATA_PUSH
 
     /* PE32+ layout. Headers in the first 512 bytes, then .text,
@@ -19045,9 +23429,12 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
        needs operating system randomness, for map seeds or the
        random instruction. */
     const uint32_t imp_desc_off = 0;
-    const uint32_t imp_desc_size = uses_bcrypt ? 60 : 40;
-    const uint32_t imp_entries =
-        (uint32_t)imp_kernel_count + 1 + (uses_bcrypt ? 2 : 0);
+    int imp_desc_count = 1;                /* null descriptor */
+    for (int g = 0; g < 4; g++) {
+        if (imp_group_first[g] >= 0) imp_desc_count++;
+    }
+    const uint32_t imp_desc_size = (uint32_t)imp_desc_count * 20;
+    const uint32_t imp_entries = (uint32_t)imp_entries_total;
     const uint32_t imp_ilt_off = imp_desc_size;
     const uint32_t imp_iat_off = imp_ilt_off + imp_entries * 8;
     static const char *const imp_names[XIMP_COUNT] = {
@@ -19055,7 +23442,19 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         "VirtualAlloc", "VirtualFree", "ReadFile",
         "CloseHandle", "CreateFileW",
         "GetFinalPathNameByHandleW", "GetCurrentDirectoryW",
-        "GetTickCount64", "BCryptGenRandom"
+        "GetTickCount64",
+        "GetModuleHandleW", "Sleep", "MultiByteToWideChar",
+        "RegisterClassExW", "CreateWindowExW",
+        "DefWindowProcW", "PeekMessageW", "TranslateMessage",
+        "DispatchMessageW", "DestroyWindow", "LoadCursorW",
+        "GetClientRect", "ShowWindow", "UpdateWindow",
+        "GetDC", "ReleaseDC", "BeginPaint", "EndPaint",
+        "AdjustWindowRectEx",
+        "StretchDIBits",
+        "BCryptGenRandom"
+    };
+    static const char *const imp_dll_names[4] = {
+        "kernel32.dll", "user32.dll", "gdi32.dll", "bcrypt.dll"
     };
     uint32_t imp_name_off[XIMP_COUNT] = { 0 };
     uint32_t cursor = imp_iat_off + imp_entries * 8;
@@ -19065,10 +23464,12 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
-    uint32_t imp_dll_off = cursor;
-    cursor += 13;                             /* kernel32.dll + nul */
-    uint32_t imp_bcrypt_dll_off = cursor;
-    if (uses_bcrypt) cursor += 11;            /* bcrypt.dll + nul */
+    uint32_t imp_dll_off[4] = {0, 0, 0, 0};
+    for (int g = 0; g < 4; g++) {
+        if (imp_group_first[g] < 0) continue;
+        imp_dll_off[g] = cursor;
+        cursor += (uint32_t)strlen(imp_dll_names[g]) + 1;
+    }
     uint32_t imports_size = (cursor + 7) & ~7u;
     uint32_t rdata_size = imports_size + (uint32_t)data_len;
     uint32_t rdata_raw_size =
@@ -19217,23 +23618,22 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         memcpy(image + text_file_off, c.bytes, c.count);
         memcpy(image + rdata_file_off + imports_size, data,
                data_len);
-        /* Import directory: kernel32 descriptor, bcrypt descriptor
-           only when randomness is used, then the null descriptor.
-           ILT and IAT start identical; the loader overwrites the
-           IAT with real addresses. */
+        /* Import directory: one descriptor per DLL group used,
+           kernel32 always, user32 and gdi32 for window programs,
+           bcrypt for randomness, then the null descriptor. ILT
+           and IAT start identical; the loader overwrites the IAT
+           with real addresses. */
         size_t rd = rdata_file_off;
-        XPUT32(rd + imp_desc_off, rdata_rva + imp_ilt_off);
-        XPUT32(rd + imp_desc_off + 12, rdata_rva + imp_dll_off);
-        XPUT32(rd + imp_desc_off + 16, rdata_rva + imp_iat_off);
-        if (uses_bcrypt) {
-            uint32_t bcrypt_slot =
-                (uint32_t)x_imp_slot[XIMP_BCRYPT_GEN_RANDOM];
-            XPUT32(rd + imp_desc_off + 20,
-                   rdata_rva + imp_ilt_off + bcrypt_slot * 8);
-            XPUT32(rd + imp_desc_off + 32,
-                   rdata_rva + imp_bcrypt_dll_off);
-            XPUT32(rd + imp_desc_off + 36,
-                   rdata_rva + imp_iat_off + bcrypt_slot * 8);
+        int desc_index = 0;
+        for (int g = 0; g < 4; g++) {
+            if (imp_group_first[g] < 0) continue;
+            uint32_t first = (uint32_t)imp_group_first[g];
+            size_t desc = rd + imp_desc_off +
+                          (size_t)desc_index * 20;
+            XPUT32(desc, rdata_rva + imp_ilt_off + first * 8);
+            XPUT32(desc + 12, rdata_rva + imp_dll_off[g]);
+            XPUT32(desc + 16, rdata_rva + imp_iat_off + first * 8);
+            desc_index++;
         }
         for (int i = 0; i < XIMP_COUNT; i++) {
             if (!imp_enabled[i]) continue;
@@ -19246,10 +23646,10 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
-        memcpy(image + rd + imp_dll_off, "kernel32.dll", 13);
-        if (uses_bcrypt) {
-            memcpy(image + rd + imp_bcrypt_dll_off,
-                   "bcrypt.dll", 11);
+        for (int g = 0; g < 4; g++) {
+            if (imp_group_first[g] < 0) continue;
+            memcpy(image + rd + imp_dll_off[g], imp_dll_names[g],
+                   strlen(imp_dll_names[g]) + 1);
         }
         /* Relocation block: one ABSOLUTE entry, zero fixups. */
         XPUT32(reloc_file_off, text_rva);
@@ -19298,7 +23698,8 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
-            if (!emit_bin_supported_target(op, macos)) {
+            if (!emit_bin_supported_target(op,
+                    macos ? 1 : windows ? 2 : 0)) {
                 return fail("E300: emit-bin does not support %s (%"
                             PRIu64 ") yet; the interpreter runs it",
                             opcode_name(op), op);
@@ -19311,10 +23712,11 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
     bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog);
-    /* Window binding exists only in the macos-arm64 Mach-O. The
-       support check above already refused window opcodes for the
-       other targets by name. */
-    bool uses_window = macos && prog_uses_window(prog);
+    /* Window runtime on both ARM targets: AppKit binding in the
+       macos-arm64 Mach-O, X11 wire protocol in the linux-arm64
+       ELF. mac_window gates the Mach-O layout changes only. */
+    bool uses_window = prog_uses_window(prog);
+    bool mac_window = macos && uses_window;
     BinCode c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = bin_new_label(&c);
@@ -19364,6 +23766,14 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t entry_index = 0;
     for (size_t i = 0; i < prog->func_count; i++) {
         if (prog->funcs[i].id == prog->entry_id) entry_index = i;
+    }
+    if (!macos && uses_window) {
+        /* Capture envp into x23 for DISPLAY: the initial stack
+           is argc, argv pointers, null, envp pointers, null. */
+        bin_ldr_off(&c, 9, 31, 0);         /* argc */
+        bin_add_imm(&c, 9, 9, 2);
+        bin_lsl_imm(&c, 9, 9, 3);
+        bin_add_reg(&c, 23, 31, 9);
     }
     if (uses_heap) bin_bl(&c, heap[HEAP_INIT]);
     bin_bl(&c, lbl_fn[entry_index]);
@@ -19456,8 +23866,11 @@ static int emit_bin(Program *prog, const char *out_path,
     if (prog_uses_gfx(prog)) {
         bin_emit_gfx(&c, macos, heap, io, gfx);
     }
-    if (uses_window) {
+    if (uses_window && macos) {
         bin_emit_window(&c, heap, win, win_str_base);
+    }
+    if (uses_window && !macos) {
+        bin_emit_window_linux(&c, heap, win, win_str_base);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -20338,8 +24751,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     break;
                 case OP_GFX_WINDOW_OPEN:
                     /* Title stays; width and height slots become
-                       window and ok. macos-arm64 only; the support
-                       check refused the other targets. */
+                       window and ok. */
                     bin_sub_imm(&c, 9, 20, 3);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 2);
@@ -20410,7 +24822,8 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
     size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
-                        (uses_window ? WS_COUNT : 0);
+                        (mac_window ? WS_COUNT
+                                    : uses_window ? LS_COUNT : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -20451,13 +24864,15 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         for (int f = 0; f < 7; f++) DATA_PUSH(0);
     }
-    /* Window runtime strings, only in window-using Mac binaries,
+    /* Window runtime strings, only in window-using binaries,
        so every other program keeps its exact data layout. */
     if (uses_window) {
-        for (int i = 0; i < WS_COUNT; i++) {
+        int count = macos ? WS_COUNT : LS_COUNT;
+        for (int i = 0; i < count; i++) {
             data_offset[win_str_base + (size_t)i] = data_len;
-            for (const char *p = win_strings[i]; *p; p++)
-                DATA_PUSH(*p);
+            const char *s = macos ? win_strings[i]
+                                  : linux_win_strings[i];
+            for (const char *p = s; *p; p++) DATA_PUSH(*p);
             DATA_PUSH(0);
         }
     }
@@ -20477,7 +24892,7 @@ static int emit_bin(Program *prog, const char *out_path,
        including the bind stream, so codeLimit is the signature
        offset; execSegLimit stays the __TEXT size. */
     const uint64_t base = 0x400000;
-    const size_t header_size = macos ? (uses_window ? 712 : 376)
+    const size_t header_size = macos ? (mac_window ? 712 : 376)
                                      : 64 + 56;
     size_t code_offset = header_size;
     size_t code_bytes = c.count * 4;
@@ -20491,9 +24906,9 @@ static int emit_bin(Program *prog, const char *out_path,
     const size_t macho_page = 16384;
     size_t text_size = (content_end + macho_page - 1) &
                        ~(macho_page - 1);
-    size_t data_seg_size = uses_window ? macho_page : 0;
+    size_t data_seg_size = mac_window ? macho_page : 0;
     size_t linkedit_off = text_size + data_seg_size;
-    size_t bind_len = uses_window ? 24 : 0;
+    size_t bind_len = mac_window ? 24 : 0;
     size_t sig_offset = (linkedit_off + bind_len + 15) & ~(size_t)15;
     size_t code_slots = (sig_offset + macho_page - 1) / macho_page;
     const char *sign_ident = "machina";
@@ -20623,10 +25038,10 @@ static int emit_bin(Program *prog, const char *out_path,
             PUT32(4, 0x0100000Cu);       /* CPU_TYPE_ARM64 */
             PUT32(8, 0);                 /* CPU_SUBTYPE_ARM64_ALL */
             PUT32(12, 2);                /* MH_EXECUTE */
-            PUT32(16, uses_window ? 10 : 7);   /* load commands */
-            PUT32(20, uses_window ? 680 : 344);
+            PUT32(16, mac_window ? 10 : 7);   /* load commands */
+            PUT32(20, mac_window ? 680 : 344);
             /* NOUNDEFS only when nothing is bound. */
-            PUT32(24, uses_window ? 0x200084u : 0x200085u);
+            PUT32(24, mac_window ? 0x200084u : 0x200085u);
             PUT32(28, 0);                /* reserved */
             size_t lc = 32;              /* load command cursor */
             /* LC_SEGMENT_64 __TEXT with one __text section. */
@@ -20648,7 +25063,7 @@ static int emit_bin(Program *prog, const char *out_path,
             PUT32(lc + 128, 0); PUT32(lc + 132, 0);
             PUT32(lc + 136, 0x80000400u);
             lc += 152;
-            if (uses_window) {
+            if (mac_window) {
                 /* LC_SEGMENT_64 __DATA: GOT slots then window
                    globals. Read-write, never executable. One
                    page in file and memory, starting zero except
@@ -20691,7 +25106,7 @@ static int emit_bin(Program *prog, const char *out_path,
             PUT32(lc + 56, 1); PUT32(lc + 60, 1);  /* read only */
             PUT32(lc + 64, 0); PUT32(lc + 68, 0);
             lc += 72;
-            if (uses_window) {
+            if (mac_window) {
                 /* LC_DYLD_INFO_ONLY: bind opcodes only, no
                    rebase, weak, lazy, or export data. The
                    stream, byte by byte:
@@ -21326,56 +25741,36 @@ int main(int argc, char **argv) {
         } else {
             printf("  effects          PASS  within default grant\n");
         }
-        /* Native parity is about emit-bin, which now covers the
-           heap types too. Name every distinct instruction that
-           still runs in the interpreter only. Window opcodes are
-           native on macos-arm64 and interpreter-only on the
-           other targets, so they are named separately. */
+        /* Native parity is about emit-bin, which covers the heap
+           types and window opcodes on all three targets. Name
+           every distinct instruction that still runs in the
+           interpreter only. */
         uint64_t blocked_ops[64];
         size_t blocked_count = 0;
-        uint64_t window_ops[8];
-        size_t window_count = 0;
         for (size_t i = 0; i < prog.func_count; i++) {
             for (size_t pc = 0; pc < prog.funcs[i].instr_count; pc++) {
                 uint64_t op = prog.funcs[i].instrs[pc].op;
-                if (emit_bin_supported_target(op, false)) continue;
-                bool is_window = op >= OP_GFX_WINDOW_OPEN &&
-                                 op <= OP_GFX_SLEEP_MS;
-                uint64_t *list = is_window ? window_ops : blocked_ops;
-                size_t *count = is_window ? &window_count
-                                          : &blocked_count;
-                size_t cap = is_window ? 8 : 64;
+                if (emit_bin_supported_target(op, 0)) continue;
                 bool seen = false;
-                for (size_t k = 0; k < *count; k++) {
-                    if (list[k] == op) seen = true;
+                for (size_t k = 0; k < blocked_count; k++) {
+                    if (blocked_ops[k] == op) seen = true;
                 }
-                if (!seen && *count < cap) list[(*count)++] = op;
+                if (!seen && blocked_count < 64) {
+                    blocked_ops[blocked_count++] = op;
+                }
             }
         }
-        if (blocked_count == 0 && window_count == 0) {
+        if (blocked_count == 0) {
             printf("  native parity    PASS  emit-bin ready for "
                    "linux-arm64, macos-arm64, and windows-x64\n");
         } else {
-            printf("  native parity    NOTE ");
-            if (blocked_count > 0) {
-                printf(" interpreter only, for now:");
-                for (size_t k = 0; k < blocked_count; k++) {
-                    printf(" %s (%" PRIu64 ")%s",
-                           opcode_name(blocked_ops[k]),
-                           blocked_ops[k],
-                           k + 1 < blocked_count ? "," : "");
-                }
-            }
-            if (window_count > 0) {
-                printf("%s window native on macos-arm64 only, "
-                       "interpreter-only on linux-arm64 and "
-                       "windows-x64:",
-                       blocked_count > 0 ? ";" : "");
-                for (size_t k = 0; k < window_count; k++) {
-                    printf(" %s (%" PRIu64 ")%s",
-                           opcode_name(window_ops[k]), window_ops[k],
-                           k + 1 < window_count ? "," : "");
-                }
+            printf("  native parity    NOTE  interpreter only, "
+                   "for now:");
+            for (size_t k = 0; k < blocked_count; k++) {
+                printf(" %s (%" PRIu64 ")%s",
+                       opcode_name(blocked_ops[k]),
+                       blocked_ops[k],
+                       k + 1 < blocked_count ? "," : "");
             }
             printf("\n");
         }
@@ -21409,19 +25804,26 @@ int main(int argc, char **argv) {
         if (strcmp(target, "windows-x64") == 0) {
             printf("numeric x86-64 PE32+, no assembler, no linker, "
                    "imports written by Machina%s\n",
-                   uses_maps
+                   uses_window
+                       ? (uses_maps
+                              ? " (kernel32, user32, gdi32, plus "
+                                "bcrypt for the map seed)"
+                              : " (kernel32, user32, gdi32)")
+                       : uses_maps
                        ? " (kernel32 plus bcrypt for the map seed)"
                        : " (kernel32)");
+        } else if (strcmp(target, "macos-arm64") == 0) {
+            printf("numeric ARM64 Mach-O, no assembler, no "
+                   "linker%s\n",
+                   uses_window
+                       ? ", ad-hoc signed by Machina, "
+                         "window binding for dlopen and dlsym only"
+                       : ", ad-hoc signed by Machina");
         } else {
-            printf("numeric ARM64 %s, no assembler, no linker%s\n",
-                   strcmp(target, "macos-arm64") == 0 ? "Mach-O"
-                                                      : "ELF",
-                   strcmp(target, "macos-arm64") == 0
-                       ? (uses_window
-                              ? ", ad-hoc signed by Machina, "
-                                "window binding for dlopen and "
-                                "dlsym only"
-                              : ", ad-hoc signed by Machina")
+            printf("numeric ARM64 ELF, no assembler, no linker%s\n",
+                   uses_window
+                       ? ", X11 window over raw syscalls, "
+                         "no library"
                        : "");
         }
         return 0;

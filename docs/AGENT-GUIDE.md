@@ -227,7 +227,9 @@ that returns an int exit code.
   CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
   GetCurrentDirectoryW for files; GetTickCount64 for the
   clock; BCryptGenRandom from bcrypt.dll for map seeds and
-  random. emit-bin supports the core subset plus the heap
+  random; GetModuleHandleW, Sleep, and MultiByteToWideChar
+  plus sixteen user32 names and StretchDIBits from gdi32 for
+  window programs only. emit-bin supports the core subset plus the heap
   types: owned strings (push, len, get, concat, push
   codepoint, int to string, equality, clone, print), int
   arrays and float arrays (new, get, set, len, push, pop,
@@ -248,14 +250,21 @@ that returns an int exit code.
   operating system except saving a PPM, which goes through
   the same confined file open, so native saves stay inside
   the current directory subtree. Window opcodes (912-916) are
-  native on macos-arm64 only: a window-using Mac binary binds
+  native on all three targets. A window-using Mac binary binds
   exactly _dlopen and _dlsym from libSystem through a hand-written
   dyld bind stream, and the emitted runtime dlopens AppKit,
   CoreGraphics, and libobjc from fixed system paths, mirroring
-  the interpreter window. On linux-arm64 and windows-x64 they
-  are refused by name (E300), as in emit-asm; verify names the
-  per-target truth. A Mac program without window opcodes keeps
-  the exact old layout: no dylib, no __DATA segment. Native files are confined to the current directory
+  the interpreter window. A window-using linux-arm64 binary
+  speaks the X11 wire protocol over raw socket syscalls and
+  stays a static ELF with no interpreter segment; it reads
+  DISPLAY from the environment, accepts :n, :n.screen, unix/:n,
+  and localhost:n through /tmp/.X11-unix/X<n>, reads no
+  authentication cookie, and gets a dummy when the server
+  demands one. A window-using windows-x64 binary imports
+  user32 and gdi32 as named above. emit-asm refuses window
+  opcodes by name (E300). A program without window opcodes
+  keeps the exact old layout and import surface on every
+  target. Native files are confined to the current directory
   subtree always; there is no grant and the program cannot
   widen it. On Linux and macOS every path component is
   opened with openat and O_NOFOLLOW, so any symlink in the
@@ -375,9 +384,13 @@ that returns an int exit code.
 - Window: GFX_WINDOW_OPEN (912) borrows a title string and takes
   width and height, each side 64 to 4096, at most 16777216
   pixels, one window at a time. It returns a linear window and
-  an ok bool. The interpreter opens a real window on macOS. On
-  other platforms, and on any failure, it returns a dummy
-  window and ok false. Close the dummy too, exactly once.
+  an ok bool. The interpreter opens a real window on macOS
+  through AppKit, on Linux through the X11 wire protocol over
+  the Unix socket named by DISPLAY, and on Windows through
+  user32 and gdi32. No display, an unsupported DISPLAY host, a
+  server that demands authentication, and any other failure
+  return a dummy window and ok false. Close the dummy too,
+  exactly once.
   GFX_PRESENT (913) borrows window and framebuffer, shows the
   picture scaled to the window, pumps events, and answers
   false when the user closed the window. GFX_POLL_KEY (914)
@@ -389,9 +402,8 @@ that returns an int exit code.
   never POP or CLONE it, including inside a record.
   GFX_SLEEP_MS (916) sleeps, clamped to 0 to 60000. All five
   need the graphics effect (32) declared, and granted in the
-  interpreter. Native emit-bin supports them on macos-arm64
-  only; linux-arm64, windows-x64, and emit-asm refuse them by
-  name (E300) for now. See
+  interpreter. Native emit-bin supports them on all three
+  targets; emit-asm refuses them by name (E300). See
   `examples/window.machina`. Exact steps on Bigyan's MacBook.
   If a step is done, you can skip it. One idea per step:
   1. Open Terminal.
@@ -409,8 +421,28 @@ that returns an int exit code.
   The grant mask 33 is console (1) plus graphics (32). If it
   prints `false`, no window opened; copy the exact output and
   any error message. That message is the verdict this
-  iteration is waiting for. On Linux the same command prints
-  `false` and exits, because no Linux window exists yet.
+  iteration is waiting for. On Linux the same command opens
+  the window when DISPLAY names a reachable X server, for
+  example DISPLAY=:0 in a desktop session. With no DISPLAY,
+  or a server that demands an authentication cookie, it
+  prints `false` and exits cleanly. Under Xvfb it prints
+  `true` and animates; that run is verified in the test
+  suite. Native window on Linux, no interpreter: emit with
+  `./machina emit-bin --target linux-arm64 examples/window.machina window`,
+  make it executable with `chmod +x window`, run `./window`
+  on an ARM64 Linux machine with DISPLAY set. Expected:
+  `true` and the animated window; arrows or A and D steer,
+  ESC or the close button exits. Native ARM64 run is not
+  verified yet. On Windows, build the interpreter with a
+  Windows C compiler and link user32 and gdi32, then run
+  `machina run --allow-effects 33 examples/window.machina`.
+  Expected: `true` and the animated window. Or emit the
+  native binary with
+  `./machina emit-bin --target windows-x64 examples/window.machina window.exe`
+  and run `window.exe` on Windows. Expected: `true` and the
+  animated window, arrows or A and D steer, ESC or the close
+  button exits. Windows interpreter build and native run are
+  not verified yet; copy any exact error message.
   Native window on the Mac, no interpreter. Exact steps. If a
   step is done, you can skip it. One idea per step:
   1. Open Terminal.

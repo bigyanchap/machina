@@ -2,6 +2,11 @@ CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra
 # dlopen: the macOS interpreter window loads AppKit at run time.
 # Harmless on Linux, where dlopen is in the C library or libdl.
+# The Linux interpreter window speaks X11 over a Unix socket and
+# needs no X library. On Windows, build with a Windows C compiler
+# and link user32 and gdi32 instead, for example with mingw:
+#   make DL_LIBS="-luser32 -lgdi32"
+# The Windows interpreter build is not verified yet.
 DL_LIBS ?= -ldl
 
 machina: src/machina.c

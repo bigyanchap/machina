@@ -183,8 +183,8 @@ source is a security bug, not a cosmetic bug.
   ASCII case-insensitive and exact otherwise. A failed open
   still returns a linear dummy file that must be closed
   exactly once, on every backend.
-- **Graphics is a framebuffer, and now a macOS window.**
-  Drawing writes
+- **Graphics is a framebuffer, and a window on all three
+  platforms.** Drawing writes
   only inside one owned allocation. Coordinates clamp to a
   fixed window, then clip to the framebuffer, on every
   backend, so hostile coordinates cannot write outside the
@@ -200,8 +200,9 @@ source is a security bug, not a cosmetic bug.
   A native binary has no runner grant, so the declared
   effects are the whole gate there, and the framebuffer
   itself touches no operating system except when saving.
-  No new Windows imports arrive with graphics: saving
-  reuses the file imports.
+  No new Windows imports arrive with framebuffer graphics:
+  saving reuses the file imports. Window programs are the one
+  exception, stated below.
 - **The window is a capability, not a general door.** A window
   opens only when the program declares the graphics effect
   (32) and the runner grants it; explain says so in plain
@@ -220,7 +221,21 @@ source is a security bug, not a cosmetic bug.
   trust in the operating system libraries, stated plainly:
   AppKit code runs in the interpreter process. The build
   links no framework; plain make works on Mac and Linux.
-  On other platforms open returns a dummy today. A native
+  On Linux the interpreter speaks the X11 wire protocol
+  directly over the Unix socket named by DISPLAY, with no X
+  library: the display forms :n, :n.screen, unix/:n, and
+  localhost:n are accepted, any other host is a dummy, and
+  no authentication cookie is ever read, so a server that
+  demands authentication refuses the open and the program
+  gets a dummy. Setup, event, and reply parsing is bounds
+  checked against the bytes received, image rows are sent
+  in tiles under the server request limit, and a stuck
+  server times out into a dummy instead of hanging. The X
+  server is trusted with the pixels and keys of that one
+  window, the same trust every X11 client places in it.
+  On Windows the interpreter calls user32 and gdi32
+  directly; the build needs those two system libraries and
+  nothing else. A native
   macos-arm64 binary can open a window since iteration 19,
   and its trust surface is stated plainly: dyld binds exactly
   two symbols, _dlopen and _dlsym, from libSystem, through a
@@ -235,9 +250,24 @@ source is a security bug, not a cosmetic bug.
   the signature page hashes cover it as written and cover
   the bind stream, and execSegLimit stays the __TEXT size.
   A Mac program without window opcodes binds nothing and
-  keeps the exact old layout. On linux-arm64 and
-  windows-x64, window opcodes are refused by name (E300),
-  as in emit-asm, and verify names the per-target truth.
+  keeps the exact old layout. Since iteration 21 a native
+  linux-arm64 binary opens a window too, speaking X11 over
+  raw socket syscalls: the ELF stays static with no
+  interpreter segment, the DISPLAY value is read from the
+  process environment, the same no-cookie rule and bounds
+  checks apply, and a program without window opcodes gains
+  no socket code and no strings. A native windows-x64
+  binary opens a window through user32 and gdi32 imports
+  written by Machina, sixteen user32 names and one gdi32
+  name, plus GetModuleHandleW, Sleep, and
+  MultiByteToWideChar from kernel32; those imports arrive
+  only for window programs, and a program without window
+  opcodes keeps the exact old import surface. The emitted
+  window procedure reads the one open window from the
+  allocator state page and answers close, key, erase, and
+  paint messages only. emit-asm still refuses window
+  opcodes by name (E300), and verify reports native parity
+  on all three targets.
   A native binary has no runner grant, so the declared
   graphics effect and the explain output are the gate a
   human reads before running it.

@@ -53,13 +53,17 @@ stranger test.
   emit-bin targets since iteration 14, records and maps
   since iteration 15, input, files, clock, and random
   since iteration 16, and the graphics framebuffer since
-  iteration 17. The interpreter opens a real macOS window
-  since iteration 18, and a native macos-arm64 binary opens
-  it too since iteration 19, binding only dlopen and dlsym
-  from libSystem. Verify names window opcodes native on
-  macos-arm64 only and interpreter-only on linux-arm64 and
-  windows-x64, where emit refuses them by name, never
-  faked. Float printing reached parity in iteration 20:
+  iteration 17. The interpreter opens a real window on
+  macOS since iteration 18, a native macos-arm64 binary
+  opens it too since iteration 19 binding only dlopen and
+  dlsym from libSystem, and Linux and Windows windows land
+  in iteration 21: X11 over the Unix socket with no library
+  on Linux, user32 and gdi32 imports only for window
+  programs on Windows. Verify reports native parity PASS
+  for the window program on all three targets. A program
+  without window opcodes keeps the exact old layout and
+  import surface everywhere, proved byte-identical in
+  tests. Float printing reached parity in iteration 20:
   one exact integer formatter, mirrored in emitted code,
   byte-identical %.15g text on every backend, and verify
   passes the types example on native parity. Two

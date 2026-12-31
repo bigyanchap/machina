@@ -73,8 +73,7 @@ blueprint is in [blueprint.md](blueprint.md).
   libSystem through a hand-written dyld bind stream, with a
   __DATA segment for GOT slots and window globals, and the
   emitted runtime mirrors the interpreter window. Non-window
-  Mac programs keep the exact old layout. Linux and Windows
-  window opcodes still refuse by name. Structure, bind
+  Mac programs keep the exact old layout. Structure, bind
   stream, and signature hashes verified in tests; run
   verdict pending Bigyan's MacBook.
 - Float printing parity (iteration 20): PRINT_FLOAT compiles
@@ -84,6 +83,20 @@ blueprint is in [blueprint.md](blueprint.md).
   for every double. The types example verifies native
   parity PASS. The formatter is emitted only when
   PRINT_FLOAT is used.
+- Linux and Windows window (iteration 21): window opcodes
+  open a real window in the interpreter and in native
+  binaries on all three platforms. Linux speaks the X11
+  wire protocol over the Unix socket with no X library, in
+  the interpreter and in emitted ARM64 code over raw
+  syscalls; the ELF stays static. Windows calls user32 and
+  gdi32, imported only for window programs. No DISPLAY, an
+  unsupported host, or a server demanding an authentication
+  cookie returns a dummy, because no cookie is ever read.
+  The interpreter Linux window is run-verified under Xvfb:
+  open, present pixels, keyboard poll, and close by
+  WM_DELETE_WINDOW. Native ARM64 and Windows runs, and the
+  Windows interpreter build, are not verified yet. Verify
+  reports native parity PASS for the window program.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -105,11 +118,10 @@ blueprint is in [blueprint.md](blueprint.md).
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.
 3. **Window presentation, keyboard, and audio.** The
-   framebuffer core landed in iteration 17, the interpreter
-   opens a real macOS window with keyboard polling since
-   iteration 18, and a native macos-arm64 binary opens it
-   too since iteration 19. Next: Linux and Windows windows
-   in the interpreter and native code, then audio.
+   framebuffer core landed in iteration 17, windows open on
+   macOS, Linux, and Windows in the interpreter and in
+   native binaries since iterations 18, 19, and 21. Next:
+   audio.
    Network comes later, after graphics and the racing game,
    and never as a general unrestricted socket like Node or
    Go. Network is a locked capability: the program declares
@@ -125,13 +137,12 @@ blueprint is in [blueprint.md](blueprint.md).
    and maps compile on all three (iteration 15), and input,
    files, clock, and random compile on all three
    (iteration 16), the graphics framebuffer compiles on
-   all three (iteration 17), and window opcodes compile
-   native on macos-arm64 only (iteration 19), refused by
-   name on linux-arm64 and windows-x64, and float printing
+   all three (iteration 17), window opcodes compile native
+   on all three (iterations 19 and 21), and float printing
    compiles on all three with exact %.15g parity
-   (iteration 20). Next: Linux and Windows window binding,
-   and run all three on real hardware to prove parity with
-   the interpreter. Split the heap
+   (iteration 20). Next: run all three on real hardware to
+   prove parity with the interpreter, and add linux-x64.
+   Split the heap
    runtime by feature so a string program does not carry map
    and record helpers. This is where fast,
    memory efficient, lightweight becomes a measurement: binary size,
@@ -139,9 +150,9 @@ blueprint is in [blueprint.md](blueprint.md).
    languages on the same demo programs.
 5. **Window, audio, and the racing game.** Graphics draws
    into a framebuffer, saves PPM frames, and presents in a
-   real macOS window with keyboard polling today, in the
-   interpreter and in a native Mac binary. Linux and
-   Windows windows and audio instructions come next. Final proof: a beautiful car
+   real window with keyboard polling on macOS, Linux, and
+   Windows, in the interpreter and in native binaries. Audio
+   instructions come next. Final proof: a beautiful car
    racing game as a Mac desktop app, written in Machina numbers,
    in its own separate GitHub repository, never in this repo,
    sealed, checked, and shipped.

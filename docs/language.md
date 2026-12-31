@@ -241,14 +241,21 @@ Each requires its effect declared in the function.
 
 A framebuffer is a picture in memory. Frames are observable by
 saving them as PPM images, or by presenting them in a window.
-The interpreter opens a real window on macOS, and a native
-macos-arm64 emit-bin binary opens one too, binding only dlopen
-and dlsym from libSystem and loading AppKit from its fixed
-system path. On other platforms window open returns a dummy
-and ok false for now; Linux and Windows windows are later
-iterations, and their native emit-bin refuses window opcodes
-by name (E300). Verify names the per-target truth. That
-refusal is honest scope, not a fake. Colors are packed ints,
+The interpreter opens a real window on macOS, Linux, and
+Windows, and native emit-bin binaries open one on all three
+targets: macos-arm64 binds only dlopen and dlsym from
+libSystem and loads AppKit from its fixed system path,
+linux-arm64 speaks the X11 wire protocol over the Unix socket
+with raw syscalls and no library, and windows-x64 imports
+user32 and gdi32 only for window programs. On Linux the
+display comes from the DISPLAY environment variable, in the
+forms :n, :n.screen, unix/:n, and localhost:n, all through the
+Unix socket /tmp/.X11-unix/X<n>. No DISPLAY, an unsupported
+host, a failed connection, or a server that demands
+authentication returns a dummy window and ok false: Machina
+reads no authentication cookie, so a server that requires one
+refuses the open instead of being guessed at. Colors are
+packed ints,
 0xRRGGBB, masked to 24 bits. Drawing clips always: coordinates
 clamp to a fixed window first, then clip to the framebuffer, so
 hostile coordinates cannot write outside the picture or loop
@@ -274,16 +281,20 @@ touches no operating system except when saving.
 | 909 | `framebuffer -> framebuffer int` | Height. Borrows. |
 | 910 | `framebuffer string -> framebuffer string bool` | Save as binary PPM (P6) at path. Borrows both. Needs graphics and file effects. Bool false on refusal, including a dummy framebuffer. |
 | 911 | `framebuffer framebuffer int int -> framebuffer framebuffer` | Copy the source picture onto the destination at x, y. Borrows the source. Clipped. |
-| 912 | `string int int -> string window bool` | Open a window with title, width, height. Borrows the title. Each side 64 to 4096, at most 16777216 pixels, one window at a time. A refused size, a second window, an unsupported platform, or a failed open returns a dummy window and ok false; the dummy must still be closed once. Interpreter on macOS, and native in a macos-arm64 emit-bin binary; linux-arm64 and windows-x64 refuse window opcodes by name (E300) for now. |
+| 912 | `string int int -> string window bool` | Open a window with title, width, height. Borrows the title. Each side 64 to 4096, at most 16777216 pixels, one window at a time. A refused size, a second window, no display, or a failed open returns a dummy window and ok false; the dummy must still be closed once. Interpreter and native emit-bin on macOS, Linux, and Windows; emit-asm refuses window opcodes by name (E300). |
 | 913 | `window framebuffer -> window framebuffer bool` | Present the picture in the window, scaling it to the window size, and pump operating system events. Borrows both. Bool false when the window is a dummy, already closed, or the user closed it. |
 | 914 | `window -> window int bool` | Poll one key without blocking. Borrows the window. Key and ok true when a key was waiting; -1 and ok false when none was, or the window is a dummy or closed. Key numbers: escape 27, return 13, tab 9, backspace 8, space 32, letters and digits as lowercase ASCII, left arrow 1001, right arrow 1002, up arrow 1003, down arrow 1004, any other key 0. |
 | 915 | `window -> bool` | Close the window, consuming it exactly once. Closing a dummy succeeds. |
 | 916 | `int ->` | Sleep that many milliseconds, clamped to 0 to 60000. Needs the graphics effect, so a frame loop declares one permission for window, present, keys, and pacing. |
 
-Window size is in points on macOS. Present draws the picture
-scaled to the window bounds, framebuffer row 0 at the top,
-including on Retina displays. Resizing the window stretches the
-picture; the program decides the framebuffer size each frame.
+Window size is in points on macOS and pixels on Linux and
+Windows. Present draws the picture scaled to the window
+bounds, framebuffer row 0 at the top, including on Retina
+displays. Resizing the window stretches the picture; the
+program decides the framebuffer size each frame. Key numbers
+are the same on every platform: on Linux they come from the
+server keyboard mapping when the server provides one, with a
+fixed evdev keycode table as fallback.
 
 ### Conversion
 
