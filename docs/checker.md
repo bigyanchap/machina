@@ -106,6 +106,14 @@ opcode when it can.
 | E282 | Int min or max on wrong types. |
 | E283 | Unary float math on wrong types. |
 | E284 | Binary float math on wrong types. |
+| E285 | Float array statistic on a non-float-array. |
+| E286 | Percentile needs a float array and a float percent. |
+| E287 | Correlation or regression needs two float arrays. |
+| E288 | Int array statistic on a non-int-array. |
+| E289 | Calculus names a function that does not exist. |
+| E290 | Calculus target signature is wrong: derivative, integral, root, and minimize need one float parameter and a float return; partial and gradient need one float array parameter and a float return. |
+| E291 | Calculus callee effects are not declared by the caller. |
+| E292 | Calculus stack arguments have the wrong types. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |

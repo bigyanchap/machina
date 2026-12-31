@@ -170,6 +170,24 @@ dates, GUI, and systems programs.
   emit-asm refuses the new power by name. Graphics triangle
   and gradient primitives were skipped in this batch rather
   than rushed.
+- Statistics and calculus (iteration 26): float array sum,
+  mean, min, max, range, population and sample variance and
+  standard deviation, median, percentile with exact linear
+  interpolation, mode, correlation, and least squares
+  regression (840 to 853), int array sum with checked overflow
+  answering ok false, mean as float, min, max, and range (854
+  to 858), and calculus by function number: derivative and
+  partial derivative by central difference with a magnitude
+  scaled step, gradient, Simpson integral, bisection root,
+  and golden section minimize (860 to 865). The checker proves
+  callee signature and effects like CALL. Two-pass variance
+  and correlation, sorted copies that count one allocation and
+  never move the caller array, NaN and infinity rules defined
+  per statistic, accuracy measured against Python statistics
+  and known calculus values in the suite. Native in emit-bin
+  on all four targets, helper emitted only for statistics
+  users; emit-asm refuses by name. Examples stats and
+  calculus, 19 examples.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from

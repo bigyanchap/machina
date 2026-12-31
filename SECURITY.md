@@ -385,6 +385,15 @@ source is a security bug, not a cosmetic bug.
   so untrusted input cannot inject terminal escapes into logs.
 - **Checked allocation.** Memory exhaustion is a clean refusal,
   never a null dereference.
+- **Bounded calculus.** Integral steps are capped at 1000000
+  intervals, root and minimize run at most 200 iterations, and
+  invalid requests answer ok false with zero evaluations of the
+  named function. Calculus calls share the interpreter
+  instruction budget and the 256 frame depth limit on every
+  backend, so a function that differentiates itself traps R004
+  instead of recursing forever. Statistics sorted copies and
+  calculus point clones count against the allocation budget
+  like every other allocation.
 
 ## What Machina does not protect yet
 

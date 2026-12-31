@@ -6,7 +6,8 @@ Two campaigns, both seeded and deterministic:
 1. Valid programs. A structured generator writes sealed numeric
    programs covering expressions, locals, branches, bounded loops,
    functions, recursion, arrays, float arrays, builders, records,
-   maps, sets, string power, math, ownership clone/drop,
+   maps, sets, string power, math, statistics, calculus,
+   ownership clone/drop,
    contracts, and framebuffer drawing.
    Each program runs in the interpreter and as an emitted linux-x64
    binary on an x86_64 host; stdout and exit code must match exactly.
@@ -343,7 +344,7 @@ class Gen:
         rng = self.rng
         choices = ["acc", "facc", "bool", "string", "array", "farray",
                    "map", "builder", "record", "gfx", "contract",
-                   "recurse", "set", "power"]
+                   "recurse", "set", "power", "stats", "calculus"]
         if depth < 2:
             choices += ["branch", "loop"]
         kind = rng.choice(choices)
@@ -841,6 +842,123 @@ class Gen:
         b.emit(702)
         newline(b)
 
+
+    def stmt_stats(self, depth):
+        rng, b = self.rng, self.b
+        # Float statistics on a bounded literal array, with an
+        # occasional NaN or infinity element. The owner stays
+        # on the stack below each result and ok flag.
+        n = rng.randrange(0, 7)
+        push_int(b, 0)
+        b.emit(640)
+        for _ in range(n):
+            kind = rng.random()
+            if kind < 0.08:
+                push_float(b, 0, 0)
+                push_float(b, 0, 0)
+                b.emit(204)  # NaN
+            elif kind < 0.14:
+                push_float(b, 1, 0)
+                push_float(b, 0, 0)
+                b.emit(204)  # infinity
+            else:
+                push_float(b, rng.randrange(0, 1000), 2,
+                           rng.choice([0, 1]))
+            b.emit(644)
+        for _ in range(rng.randrange(1, 4)):
+            op = rng.choice(list(range(840, 852)))
+            if op == 850:
+                push_float(b, rng.choice([0, 25, 50, 75, 100,
+                                          101]), 0,
+                           rng.choice([0, 0, 1]))
+            b.emit(op)
+            b.emit(703); newline(b)
+            b.emit(702); newline(b)
+        if rng.random() < 0.5:
+            m = rng.choice([n, rng.randrange(0, 7)])
+            push_int(b, 0)
+            b.emit(640)
+            for _ in range(m):
+                push_float(b, rng.randrange(0, 1000), 2,
+                           rng.choice([0, 1]))
+                b.emit(644)
+            op = rng.choice([852, 853])
+            b.emit(op)
+            b.emit(703); newline(b)
+            b.emit(702); newline(b)
+            if op == 853:
+                b.emit(702); newline(b)
+            b.emit(105)
+        b.emit(105)
+        # Int statistics.
+        push_int(b, 0)
+        b.emit(601)
+        for _ in range(rng.randrange(0, 7)):
+            push_int(b, rng.choice([0, 1, -1, 7, -17, 100,
+                                    9223372036854775807]))
+            b.emit(615)
+        for _ in range(rng.randrange(1, 3)):
+            op = rng.choice(list(range(854, 859)))
+            b.emit(op)
+            b.emit(703); newline(b)
+            if op == 855:
+                b.emit(702); newline(b)
+            else:
+                print_int(b)
+        b.emit(105)
+
+    def stmt_calculus(self, depth):
+        rng, b = self.rng, self.b
+        # Safe callees: function 7 is sin, function 8 is
+        # x squared plus y squared. Bounded inputs and steps.
+        kind = rng.choice(["derivative", "integral", "root",
+                           "minimize", "partial", "gradient"])
+        if kind == "derivative":
+            push_float(b, rng.randrange(0, 400), 2,
+                       rng.choice([0, 1]))
+            b.emit(860, 7)
+            b.emit(702); newline(b)
+        elif kind == "integral":
+            push_float(b, rng.randrange(0, 200), 2,
+                       rng.choice([0, 1]))
+            push_float(b, rng.randrange(0, 400), 2,
+                       rng.choice([0, 1]))
+            push_int(b, rng.choice([0, 2, 3, 10, 100]))
+            b.emit(863, 7)
+            b.emit(703); newline(b)
+            b.emit(702); newline(b)
+        elif kind in ("root", "minimize"):
+            push_float(b, rng.randrange(0, 200), 2,
+                       rng.choice([0, 1]))
+            push_float(b, rng.randrange(0, 400), 2,
+                       rng.choice([0, 1]))
+            b.emit(864 if kind == "root" else 865, 7)
+            b.emit(703); newline(b)
+            b.emit(702); newline(b)
+        else:
+            push_int(b, 0)
+            b.emit(640)
+            for _ in range(2):
+                push_float(b, rng.randrange(0, 400), 2,
+                           rng.choice([0, 1]))
+                b.emit(644)
+            if kind == "partial":
+                push_int(b, rng.choice([-1, 0, 1, 2]))
+                b.emit(861, 8)
+                b.emit(703); newline(b)
+                b.emit(702); newline(b)
+            else:
+                b.emit(862, 8)
+                b.emit(703); newline(b)
+                push_int(b, 0)
+                b.emit(641)
+                b.emit(702); newline(b)
+                push_int(b, 1)
+                b.emit(641)
+                b.emit(702); newline(b)
+                b.emit(105)
+            b.emit(105)
+
     def stmt_branch(self, depth):
         b = self.b
         self.bool_expr()
@@ -948,6 +1066,32 @@ def helper_functions():
     b.emit(105)
     b.emit(504)
     funcs.append((6, [5], 0, 0, 1, b.finish()))
+    # 7: float fn(float), sine, the calculus callee
+    b = Builder()
+    load(b, 0)
+    b.emit(831)
+    b.emit(504)
+    funcs.append((7, [2], 1, 2, 0, b.finish()))
+    # 8: float fn(farray), x squared plus y squared. Callers
+    # always pass a point of length 2, clones included.
+    b = Builder()
+    load(b, 0)
+    push_int(b, 0)
+    b.emit(641)
+    store(b, 1)
+    push_int(b, 1)
+    b.emit(641)
+    store(b, 2)
+    b.emit(105)
+    load(b, 1)
+    load(b, 1)
+    b.emit(203)
+    load(b, 2)
+    load(b, 2)
+    b.emit(203)
+    b.emit(201)
+    b.emit(504)
+    funcs.append((8, [9], 3, 2, 0, b.finish()))
     return funcs
 
 

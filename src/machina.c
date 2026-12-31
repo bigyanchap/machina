@@ -129,6 +129,19 @@ enum {
     OP_FLOOR = 826, OP_CEIL = 827, OP_ROUND = 828,
     OP_TRUNC = 829, OP_SQRT = 830, OP_SIN = 831, OP_COS = 832,
     OP_ATAN2 = 833, OP_EXP = 834, OP_LOG = 835, OP_POW = 836,
+    OP_FARRAY_SUM = 840, OP_FARRAY_MEAN = 841,
+    OP_FARRAY_MIN = 842, OP_FARRAY_MAX = 843,
+    OP_FARRAY_RANGE = 844, OP_FARRAY_VAR_POP = 845,
+    OP_FARRAY_VAR_SAMPLE = 846, OP_FARRAY_STD_POP = 847,
+    OP_FARRAY_STD_SAMPLE = 848, OP_FARRAY_MEDIAN = 849,
+    OP_FARRAY_PERCENTILE = 850, OP_FARRAY_MODE = 851,
+    OP_FARRAY_CORRELATION = 852, OP_FARRAY_REGRESSION = 853,
+    OP_ARRAY_SUM = 854, OP_ARRAY_MEAN = 855,
+    OP_ARRAY_MIN = 856, OP_ARRAY_MAX = 857,
+    OP_ARRAY_RANGE = 858,
+    OP_DERIVATIVE = 860, OP_PARTIAL = 861,
+    OP_GRADIENT = 862, OP_INTEGRAL = 863,
+    OP_ROOT = 864, OP_MINIMIZE = 865,
     OP_GFX_NEW = 901, OP_GFX_CLEAR = 902, OP_GFX_SET = 903,
     OP_GFX_RECT = 904, OP_GFX_LINE = 905, OP_GFX_DISC = 906,
     OP_GFX_GET = 907, OP_GFX_WIDTH = 908, OP_GFX_HEIGHT = 909,
@@ -874,6 +887,31 @@ static const char *opcode_name(uint64_t op) {
         case OP_EXP: return "EXP";
         case OP_LOG: return "LOG";
         case OP_POW: return "POW";
+        case OP_FARRAY_SUM: return "FARRAY_SUM";
+        case OP_FARRAY_MEAN: return "FARRAY_MEAN";
+        case OP_FARRAY_MIN: return "FARRAY_MIN";
+        case OP_FARRAY_MAX: return "FARRAY_MAX";
+        case OP_FARRAY_RANGE: return "FARRAY_RANGE";
+        case OP_FARRAY_VAR_POP: return "FARRAY_VAR_POP";
+        case OP_FARRAY_VAR_SAMPLE: return "FARRAY_VAR_SAMPLE";
+        case OP_FARRAY_STD_POP: return "FARRAY_STD_POP";
+        case OP_FARRAY_STD_SAMPLE: return "FARRAY_STD_SAMPLE";
+        case OP_FARRAY_MEDIAN: return "FARRAY_MEDIAN";
+        case OP_FARRAY_PERCENTILE: return "FARRAY_PERCENTILE";
+        case OP_FARRAY_MODE: return "FARRAY_MODE";
+        case OP_FARRAY_CORRELATION: return "FARRAY_CORRELATION";
+        case OP_FARRAY_REGRESSION: return "FARRAY_REGRESSION";
+        case OP_ARRAY_SUM: return "ARRAY_SUM";
+        case OP_ARRAY_MEAN: return "ARRAY_MEAN";
+        case OP_ARRAY_MIN: return "ARRAY_MIN";
+        case OP_ARRAY_MAX: return "ARRAY_MAX";
+        case OP_ARRAY_RANGE: return "ARRAY_RANGE";
+        case OP_DERIVATIVE: return "DERIVATIVE";
+        case OP_PARTIAL: return "PARTIAL";
+        case OP_GRADIENT: return "GRADIENT";
+        case OP_INTEGRAL: return "INTEGRAL";
+        case OP_ROOT: return "ROOT";
+        case OP_MINIMIZE: return "MINIMIZE";
         default: return "UNKNOWN";
     }
 }
@@ -889,6 +927,8 @@ static int operand_count(uint64_t op) {
         case OP_LOAD: case OP_STORE: case OP_DROP_LOCAL:
         case OP_JMP: case OP_JMP_IF_FALSE:
         case OP_RECORD_NEW: case OP_RECORD_GET: case OP_RECORD_SET:
+        case OP_DERIVATIVE: case OP_PARTIAL: case OP_GRADIENT:
+        case OP_INTEGRAL: case OP_ROOT: case OP_MINIMIZE:
             return 1;
         case OP_CALL: return 2;
         case OP_POP: case OP_DUP: case OP_SWAP: case OP_CLONE:
@@ -940,6 +980,16 @@ static int operand_count(uint64_t op) {
         case OP_FLOOR: case OP_CEIL: case OP_ROUND: case OP_TRUNC:
         case OP_SQRT: case OP_SIN: case OP_COS: case OP_ATAN2:
         case OP_EXP: case OP_LOG: case OP_POW:
+        case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+        case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+        case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+        case OP_FARRAY_VAR_SAMPLE: case OP_FARRAY_STD_POP:
+        case OP_FARRAY_STD_SAMPLE: case OP_FARRAY_MEDIAN:
+        case OP_FARRAY_PERCENTILE: case OP_FARRAY_MODE:
+        case OP_FARRAY_CORRELATION: case OP_FARRAY_REGRESSION:
+        case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+        case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+        case OP_ARRAY_RANGE:
             return 0;
         default: return -2;
     }
@@ -2524,6 +2574,123 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                                opcode_name(in->op)); goto done;
                 }
                 CPUSH(T_FLOAT); break;
+            case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+            case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+            case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+            case OP_FARRAY_VAR_SAMPLE: case OP_FARRAY_STD_POP:
+            case OP_FARRAY_STD_SAMPLE: case OP_FARRAY_MEDIAN:
+            case OP_FARRAY_MODE:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FARRAY) {
+                    check_fail(fn, pc, "E285: %s needs a float array",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_FLOAT); CPUSH(T_BOOL); break;
+            case OP_FARRAY_PERCENTILE:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_FARRAY ||
+                    work.stack[work.depth - 1] != T_FLOAT) {
+                    check_fail(fn, pc, "E286: FARRAY_PERCENTILE "
+                        "needs float array, percent float"); goto done;
+                }
+                work.depth -= 1;
+                CPUSH(T_FLOAT); CPUSH(T_BOOL); break;
+            case OP_FARRAY_CORRELATION: case OP_FARRAY_REGRESSION:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_FARRAY ||
+                    work.stack[work.depth - 1] != T_FARRAY) {
+                    check_fail(fn, pc, "E287: %s needs two float "
+                        "arrays", opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_FLOAT);
+                if (in->op == OP_FARRAY_REGRESSION) CPUSH(T_FLOAT);
+                CPUSH(T_BOOL); break;
+            case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+            case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+            case OP_ARRAY_RANGE:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_ARRAY) {
+                    check_fail(fn, pc, "E288: %s needs an int array",
+                               opcode_name(in->op)); goto done;
+                }
+                CPUSH(in->op == OP_ARRAY_MEAN ? T_FLOAT : T_INT);
+                CPUSH(T_BOOL); break;
+            case OP_DERIVATIVE: case OP_PARTIAL:
+            case OP_GRADIENT: case OP_INTEGRAL:
+            case OP_ROOT: case OP_MINIMIZE: {
+                Function *callee = find_function(prog, in->ops[0]);
+                if (!callee) {
+                    check_fail(fn, pc, "E289: %s names unknown "
+                        "function %" PRIu64, opcode_name(in->op),
+                        in->ops[0]); goto done;
+                }
+                bool point_fn = in->op == OP_PARTIAL ||
+                                in->op == OP_GRADIENT;
+                int want_param = point_fn ? T_FARRAY : T_FLOAT;
+                if (callee->param_count != 1 ||
+                    callee->param_types[0] != want_param ||
+                    callee->return_type != T_FLOAT) {
+                    check_fail(fn, pc, "E290: %s needs function %"
+                        PRIu64 " to take one %s and return float",
+                        opcode_name(in->op), callee->id,
+                        point_fn ? "float array" : "float");
+                    goto done;
+                }
+                if ((callee->effects & ~fn->effects) != 0) {
+                    check_fail(fn, pc, "E291: function %" PRIu64
+                        " uses effects %" PRIu64 " which the "
+                        "caller does not declare", callee->id,
+                        callee->effects & ~fn->effects);
+                    goto done;
+                }
+                if (in->op == OP_DERIVATIVE) {
+                    CPOP(a);
+                    if (a != T_FLOAT) {
+                        check_fail(fn, pc, "E292: DERIVATIVE "
+                            "needs a float x"); goto done;
+                    }
+                    CPUSH(T_FLOAT);
+                } else if (in->op == OP_PARTIAL) {
+                    if (work.depth < 2 ||
+                        work.stack[work.depth - 2] != T_FARRAY ||
+                        work.stack[work.depth - 1] != T_INT) {
+                        check_fail(fn, pc, "E292: PARTIAL needs "
+                            "float array point, int index");
+                        goto done;
+                    }
+                    work.depth -= 1;
+                    CPUSH(T_FLOAT); CPUSH(T_BOOL);
+                } else if (in->op == OP_GRADIENT) {
+                    if (work.depth < 1 ||
+                        work.stack[work.depth - 1] != T_FARRAY) {
+                        check_fail(fn, pc, "E292: GRADIENT needs "
+                            "a float array point"); goto done;
+                    }
+                    CPUSH(T_FARRAY); CPUSH(T_BOOL);
+                } else if (in->op == OP_INTEGRAL) {
+                    if (work.depth < 3 ||
+                        work.stack[work.depth - 3] != T_FLOAT ||
+                        work.stack[work.depth - 2] != T_FLOAT ||
+                        work.stack[work.depth - 1] != T_INT) {
+                        check_fail(fn, pc, "E292: INTEGRAL needs "
+                            "float a, float b, int steps");
+                        goto done;
+                    }
+                    work.depth -= 3;
+                    CPUSH(T_FLOAT); CPUSH(T_BOOL);
+                } else {
+                    if (work.depth < 2 ||
+                        work.stack[work.depth - 2] != T_FLOAT ||
+                        work.stack[work.depth - 1] != T_FLOAT) {
+                        check_fail(fn, pc, "E292: %s needs float "
+                            "a, float b", opcode_name(in->op));
+                        goto done;
+                    }
+                    work.depth -= 2;
+                    CPUSH(T_FLOAT); CPUSH(T_BOOL);
+                }
+                break;
+            }
 
             case OP_GFX_NEW:
                 if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
@@ -5942,14 +6109,144 @@ static bool audio_tone(MAudio *audio, int64_t freq_hz, int64_t ms,
     return true;
 }
 
-static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
+
+/* Statistics and calculus, iteration 26. One definition here,
+   mirrored in emitted ARM64 and x86-64 code: same operation
+   order, so results are bit-identical on every backend.
+   Float statistics borrow the array. Empty input answers ok
+   false and value 0, never a crash. Any NaN element answers
+   ok false for every float statistic. Infinity is allowed in
+   sum, min, max, range, median, percentile, and mode, where
+   order and IEEE arithmetic define the answer; mean, variance,
+   standard deviation, correlation, and regression answer ok
+   false when any element is infinite, because the two-pass
+   sums would be undefined. Variance and correlation are
+   two-pass: mean first, then squared deviations in index
+   order, which is numerically stable and exact to define.
+   Median, percentile, and mode sort a copy, never the caller
+   array, and count one allocation for that copy. Percentile
+   interpolates linearly: rank = percent / 100 * (n - 1).
+   Mode ties answer the smallest most frequent value. */
+static bool farray_any_nan(MFArray *a) {
+    for (int64_t i = 0; i < a->len; i++)
+        if (isnan(a->data[i])) return true;
+    return false;
+}
+static bool farray_any_inf(MFArray *a) {
+    for (int64_t i = 0; i < a->len; i++)
+        if (isinf(a->data[i])) return true;
+    return false;
+}
+static double farray_sum_raw(MFArray *a) {
+    double sum = 0.0;
+    for (int64_t i = 0; i < a->len; i++) sum += a->data[i];
+    return sum;
+}
+static int compare_double(const void *pa, const void *pb) {
+    double x = *(const double *)pa, y = *(const double *)pb;
+    return (x > y) - (x < y);
+}
+/* Sorted copy, or NULL when the allocation budget refuses.
+   The caller frees it. Counts one allocation. */
+static double *farray_sorted_copy(MFArray *a) {
+    if (!count_alloc((uint64_t)a->len * sizeof(double)))
+        return NULL;
+    double *copy = xmalloc((size_t)(a->len ? a->len : 1) *
+                           sizeof(double));
+    memcpy(copy, a->data, (size_t)a->len * sizeof(double));
+    qsort(copy, (size_t)a->len, sizeof(double), compare_double);
+    return copy;
+}
+static double percentile_of_sorted(const double *x, int64_t n,
+                                   double percent) {
+    double rank = percent / 100.0 * (double)(n - 1);
+    int64_t lo = (int64_t)machina_floor(rank);
+    double frac = rank - (double)lo;
+    if (lo + 1 >= n || frac == 0.0) return x[lo];
+    if (x[lo] == x[lo + 1]) return x[lo];
+    return x[lo] + frac * (x[lo + 1] - x[lo]);
+}
+
+/* Calculus calls real Machina functions. The step budget and
+   the call depth limit are shared with the caller: every
+   instruction the callee runs counts, and each calculus call
+   nesting counts toward the 256 frame limit, so derivative of
+   derivative works until the same limit a deep CALL chain hits.
+   Native code has no instruction budget, as documented, but
+   keeps the depth trap. */
+static uint64_t g_run_max_steps = DEFAULT_MAX_STEPS;
+static int g_depth_offset = 0;
+static int vm_call(Program *prog, Function *fn, Value *args,
+                   Value *result);
+/* Call fn(float) -> float. Returns 0, or -1 with g_error set. */
+static int calculus_call_float(Program *prog, Function *fn,
+                               double x, int frame_count,
+                               double *out) {
+    Value arg = value_float(x);
+    Value result = value_void();
+    g_depth_offset += frame_count;
+    int rc = vm_call(prog, fn, &arg, &result);
+    g_depth_offset -= frame_count;
+    if (rc != 0) return -1;
+    *out = result.v.f;
+    return 0;
+}
+/* Call fn(float array) -> float on a fresh clone of point with
+   one coordinate replaced, so the caller point never mutates
+   and the callee owns its argument like any CALL. The clone
+   counts one allocation. */
+static int calculus_call_point(Program *prog, Function *fn,
+                               MFArray *point, int64_t index,
+                               double coord, int frame_count,
+                               double *out) {
+    if (!count_alloc(sizeof(MFArray) +
+                     (size_t)point->len * sizeof(double))) {
+        return fail("R011: allocation budget of %" PRIu64
+                    " exceeded", g_max_allocs);
+    }
+    MFArray *copy = xmalloc(sizeof(MFArray) +
+                            (size_t)point->len * sizeof(double));
+    copy->len = point->len;
+    copy->cap = point->len;
+    memcpy(copy->data, point->data,
+           (size_t)point->len * sizeof(double));
+    if (index >= 0) copy->data[index] = coord;
+    Value arg = { T_FARRAY, { .fa = copy } };
+    Value result = value_void();
+    g_depth_offset += frame_count;
+    int rc = vm_call(prog, fn, &arg, &result);
+    g_depth_offset -= frame_count;
+    if (rc != 0) return -1;
+    *out = result.v.f;
+    return 0;
+}
+/* Central difference step: cube root of machine epsilon,
+   scaled by magnitude, the standard balance of truncation
+   against rounding. */
+static double calculus_step(double x) {
+    double scale = machina_abs_float(x);
+    if (!(scale > 1.0)) scale = 1.0;
+    return 6.055454452393343e-06 * scale;
+}
+
+/* Run one function to completion on its own frame stack.
+   Calculus uses this to call back into Machina; the entry run
+   is the same call with no arguments. Args move into the
+   callee locals. The result moves out through result. */
+static int vm_call(Program *prog, Function *entry, Value *args,
+                   Value *result_out) {
+    if (g_depth_offset + 1 > MAX_CALL_DEPTH) {
+        if (args) {
+            for (int i = 0; i < entry->param_count; i++)
+                value_drop(args[i]);
+        }
+        return fail("R004: call depth above %d", MAX_CALL_DEPTH);
+    }
     Frame *frames = xcalloc(MAX_CALL_DEPTH, sizeof(Frame));
     if (!frames) return fail("out of memory");
     int frame_count = 0;
-    uint64_t steps = 0;
-    *exit_code = 0;
+    *result_out = value_void();
 
-    Function *entry = find_function(prog, prog->entry_id);
     Frame *frame = &frames[frame_count++];
     frame->fn = entry;
     frame->pc = 0;
@@ -5957,14 +6254,17 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
     frame->locals = xcalloc((size_t)(entry->total_slots ? entry->total_slots : 1),
                            sizeof(Value));
     frame->stack = xmalloc((size_t)(entry->max_depth ? entry->max_depth : 1) * sizeof(Value));
+    if (args) {
+        for (int i = 0; i < entry->param_count; i++)
+            frame->locals[i] = args[i];
+    }
 
     int rc = -1;
     while (frame_count > 0) {
         frame = &frames[frame_count - 1];
-        if (++steps > max_steps) {
-            g_steps = steps;
+        if (++g_steps > g_run_max_steps) {
             fail("R001: instruction budget of %" PRIu64 " exceeded",
-                 max_steps);
+                 g_run_max_steps);
             goto done;
         }
         Instr *in = &frame->fn->instrs[frame->pc++];
@@ -6123,7 +6423,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 break;
             case OP_CALL: {
                 Function *callee = find_function(prog, in->ops[0]);
-                if (frame_count >= MAX_CALL_DEPTH) {
+                if (frame_count + g_depth_offset >= MAX_CALL_DEPTH) {
                     fail("R004: call depth above %d", MAX_CALL_DEPTH);
                     goto done;
                 }
@@ -6158,10 +6458,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 free(frame->stack);
                 frame_count--;
                 if (frame_count == 0) {
-                    if (has_result && result.type == T_INT) {
-                        *exit_code = (int)(result.v.i & 0xff);
-                    }
-                    value_drop(result);
+                    *result_out = result;
                     rc = 0;
                     goto done;
                 }
@@ -7342,6 +7639,359 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 VPUSH(value_float(r));
                 break;
             }
+
+            case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+            case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+            case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+            case OP_FARRAY_VAR_SAMPLE: case OP_FARRAY_STD_POP:
+            case OP_FARRAY_STD_SAMPLE: case OP_FARRAY_MEDIAN:
+            case OP_FARRAY_MODE: {
+                a = frame->stack[frame->depth - 1];
+                MFArray *arr = a.v.fa;
+                double value = 0.0;
+                bool ok = arr->len > 0 && !farray_any_nan(arr);
+                if (ok && (in->op == OP_FARRAY_MEAN ||
+                           in->op == OP_FARRAY_VAR_POP ||
+                           in->op == OP_FARRAY_VAR_SAMPLE ||
+                           in->op == OP_FARRAY_STD_POP ||
+                           in->op == OP_FARRAY_STD_SAMPLE) &&
+                    farray_any_inf(arr)) ok = false;
+                if (ok && (in->op == OP_FARRAY_VAR_SAMPLE ||
+                           in->op == OP_FARRAY_STD_SAMPLE) &&
+                    arr->len < 2) ok = false;
+                if (ok) {
+                    if (in->op == OP_FARRAY_SUM) {
+                        value = farray_sum_raw(arr);
+                    } else if (in->op == OP_FARRAY_MEAN) {
+                        value = farray_sum_raw(arr) /
+                                (double)arr->len;
+                    } else if (in->op == OP_FARRAY_MIN ||
+                               in->op == OP_FARRAY_MAX ||
+                               in->op == OP_FARRAY_RANGE) {
+                        double lo = arr->data[0], hi = arr->data[0];
+                        for (int64_t i = 1; i < arr->len; i++) {
+                            if (arr->data[i] < lo) lo = arr->data[i];
+                            if (arr->data[i] > hi) hi = arr->data[i];
+                        }
+                        value = in->op == OP_FARRAY_MIN ? lo
+                              : in->op == OP_FARRAY_MAX ? hi
+                              : hi - lo;
+                    } else if (in->op == OP_FARRAY_MEDIAN ||
+                               in->op == OP_FARRAY_MODE) {
+                        double *sorted = farray_sorted_copy(arr);
+                        if (!sorted) {
+                            fail("R011: allocation budget of %"
+                                 PRIu64 " exceeded", g_max_allocs);
+                            goto done;
+                        }
+                        if (in->op == OP_FARRAY_MEDIAN) {
+                            value = percentile_of_sorted(
+                                sorted, arr->len, 50.0);
+                        } else {
+                            int64_t best_run = 1, run = 1;
+                            value = sorted[0];
+                            for (int64_t i = 1; i < arr->len; i++) {
+                                if (sorted[i] == sorted[i - 1]) {
+                                    run++;
+                                } else {
+                                    run = 1;
+                                }
+                                if (run > best_run) {
+                                    best_run = run;
+                                    value = sorted[i];
+                                }
+                            }
+                        }
+                        free(sorted);
+                    } else {
+                        double mean = farray_sum_raw(arr) /
+                                      (double)arr->len;
+                        double ss = 0.0;
+                        for (int64_t i = 0; i < arr->len; i++) {
+                            double d = arr->data[i] - mean;
+                            ss += d * d;
+                        }
+                        bool sample =
+                            in->op == OP_FARRAY_VAR_SAMPLE ||
+                            in->op == OP_FARRAY_STD_SAMPLE;
+                        double var = ss / (double)(sample
+                            ? arr->len - 1 : arr->len);
+                        value = (in->op == OP_FARRAY_STD_POP ||
+                                 in->op == OP_FARRAY_STD_SAMPLE)
+                            ? machina_sqrt(var) : var;
+                    }
+                }
+                VPUSH(value_float(ok ? value : 0.0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FARRAY_PERCENTILE: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                MFArray *arr = a.v.fa;
+                bool ok = arr->len > 0 && !farray_any_nan(arr) &&
+                          b.v.f >= 0.0 && b.v.f <= 100.0;
+                double value = 0.0;
+                if (ok) {
+                    double *sorted = farray_sorted_copy(arr);
+                    if (!sorted) {
+                        fail("R011: allocation budget of %" PRIu64
+                             " exceeded", g_max_allocs);
+                        goto done;
+                    }
+                    value = percentile_of_sorted(sorted, arr->len,
+                                                 b.v.f);
+                    free(sorted);
+                }
+                VPUSH(value_float(value));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FARRAY_CORRELATION:
+            case OP_FARRAY_REGRESSION: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                MFArray *xs = a.v.fa, *ys = b.v.fa;
+                bool ok = xs->len > 0 && xs->len == ys->len &&
+                          !farray_any_nan(xs) &&
+                          !farray_any_nan(ys) &&
+                          !farray_any_inf(xs) &&
+                          !farray_any_inf(ys);
+                double first = 0.0, second = 0.0;
+                if (ok) {
+                    double mx = farray_sum_raw(xs) /
+                                (double)xs->len;
+                    double my = farray_sum_raw(ys) /
+                                (double)ys->len;
+                    double sxx = 0.0, syy = 0.0, sxy = 0.0;
+                    for (int64_t i = 0; i < xs->len; i++) {
+                        double dx = xs->data[i] - mx;
+                        double dy = ys->data[i] - my;
+                        sxx += dx * dx;
+                        syy += dy * dy;
+                        sxy += dx * dy;
+                    }
+                    if (in->op == OP_FARRAY_CORRELATION) {
+                        if (sxx == 0.0 || syy == 0.0) ok = false;
+                        else first = sxy /
+                            machina_sqrt(sxx * syy);
+                    } else {
+                        if (sxx == 0.0) ok = false;
+                        else {
+                            first = sxy / sxx;
+                            second = my - first * mx;
+                        }
+                    }
+                }
+                VPUSH(value_float(ok ? first : 0.0));
+                if (in->op == OP_FARRAY_REGRESSION)
+                    VPUSH(value_float(ok ? second : 0.0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+            case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+            case OP_ARRAY_RANGE: {
+                a = frame->stack[frame->depth - 1];
+                MArray *arr = a.v.a;
+                bool ok = arr->len > 0;
+                int64_t ivalue = 0;
+                double fvalue = 0.0;
+                if (ok && in->op == OP_ARRAY_SUM) {
+                    for (int64_t i = 0; i < arr->len && ok; i++)
+                        ok = !__builtin_add_overflow(
+                            ivalue, arr->data[i], &ivalue);
+                } else if (ok && in->op == OP_ARRAY_MEAN) {
+                    double sum = 0.0;
+                    for (int64_t i = 0; i < arr->len; i++)
+                        sum += (double)arr->data[i];
+                    fvalue = sum / (double)arr->len;
+                } else if (ok) {
+                    int64_t lo = arr->data[0], hi = arr->data[0];
+                    for (int64_t i = 1; i < arr->len; i++) {
+                        if (arr->data[i] < lo) lo = arr->data[i];
+                        if (arr->data[i] > hi) hi = arr->data[i];
+                    }
+                    if (in->op == OP_ARRAY_MIN) ivalue = lo;
+                    else if (in->op == OP_ARRAY_MAX) ivalue = hi;
+                    else ok = !__builtin_sub_overflow(hi, lo,
+                                                      &ivalue);
+                }
+                if (in->op == OP_ARRAY_MEAN)
+                    VPUSH(value_float(ok ? fvalue : 0.0));
+                else
+                    VPUSH(value_int(ok ? ivalue : 0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_DERIVATIVE: {
+                a = VPOP();
+                Function *fn = find_function(prog, in->ops[0]);
+                double h = calculus_step(a.v.f);
+                double plus, minus;
+                if (calculus_call_float(prog, fn, a.v.f + h,
+                                        frame_count, &plus) != 0)
+                    goto done;
+                if (calculus_call_float(prog, fn, a.v.f - h,
+                                        frame_count, &minus) != 0)
+                    goto done;
+                VPUSH(value_float((plus - minus) / (2.0 * h)));
+                break;
+            }
+            case OP_PARTIAL: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                Function *fn = find_function(prog, in->ops[0]);
+                MFArray *point = a.v.fa;
+                bool ok = b.v.i >= 0 && b.v.i < point->len;
+                double value = 0.0;
+                if (ok) {
+                    double x = point->data[b.v.i];
+                    double h = calculus_step(x);
+                    double plus, minus;
+                    if (calculus_call_point(prog, fn, point,
+                            b.v.i, x + h, frame_count,
+                            &plus) != 0) goto done;
+                    if (calculus_call_point(prog, fn, point,
+                            b.v.i, x - h, frame_count,
+                            &minus) != 0) goto done;
+                    value = (plus - minus) / (2.0 * h);
+                }
+                VPUSH(value_float(value));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_GRADIENT: {
+                a = frame->stack[frame->depth - 1];
+                Function *fn = find_function(prog, in->ops[0]);
+                MFArray *point = a.v.fa;
+                if (!count_alloc(sizeof(MFArray) +
+                        (size_t)point->len * sizeof(double))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MFArray *grad = xcalloc(1, sizeof(MFArray) +
+                    (size_t)point->len * sizeof(double));
+                grad->len = point->len;
+                grad->cap = point->len;
+                bool failed = false;
+                for (int64_t i = 0; i < point->len; i++) {
+                    double x = point->data[i];
+                    double h = calculus_step(x);
+                    double plus, minus;
+                    if (calculus_call_point(prog, fn, point, i,
+                            x + h, frame_count, &plus) != 0 ||
+                        calculus_call_point(prog, fn, point, i,
+                            x - h, frame_count, &minus) != 0) {
+                        failed = true;
+                        break;
+                    }
+                    grad->data[i] = (plus - minus) / (2.0 * h);
+                }
+                if (failed) {
+                    free(grad);
+                    goto done;
+                }
+                Value y = { T_FARRAY, { .fa = grad } };
+                VPUSH(y);
+                VPUSH(value_bool(true));
+                break;
+            }
+            case OP_INTEGRAL: {
+                c = VPOP(); b = VPOP(); a = VPOP();
+                Function *fn = find_function(prog, in->ops[0]);
+                bool ok = c.v.i >= 2 && c.v.i <= 1000000 &&
+                          c.v.i % 2 == 0 &&
+                          isfinite(a.v.f) && isfinite(b.v.f);
+                double value = 0.0;
+                if (ok) {
+                    double h = (b.v.f - a.v.f) / (double)c.v.i;
+                    double sum = 0.0;
+                    for (int64_t i = 0; i <= c.v.i; i++) {
+                        double fx;
+                        if (calculus_call_float(prog, fn,
+                                a.v.f + (double)i * h,
+                                frame_count, &fx) != 0)
+                            goto done;
+                        double weight = (i == 0 || i == c.v.i)
+                            ? 1.0 : (i % 2 ? 4.0 : 2.0);
+                        sum += weight * fx;
+                    }
+                    value = sum * h / 3.0;
+                }
+                VPUSH(value_float(value));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_ROOT: case OP_MINIMIZE: {
+                b = VPOP(); a = VPOP();
+                Function *fn = find_function(prog, in->ops[0]);
+                bool ok = isfinite(a.v.f) && isfinite(b.v.f) &&
+                          a.v.f < b.v.f;
+                double value = 0.0;
+                if (ok && in->op == OP_ROOT) {
+                    double lo = a.v.f, hi = b.v.f, flo, fhi;
+                    if (calculus_call_float(prog, fn, lo,
+                            frame_count, &flo) != 0) goto done;
+                    if (calculus_call_float(prog, fn, hi,
+                            frame_count, &fhi) != 0) goto done;
+                    if (isnan(flo) || isnan(fhi)) ok = false;
+                    else if (flo == 0.0) value = lo;
+                    else if (fhi == 0.0) value = hi;
+                    else if ((flo < 0.0) == (fhi < 0.0)) ok = false;
+                    else {
+                        for (int i = 0; i < 200; i++) {
+                            double mid = lo + (hi - lo) / 2.0;
+                            double fmid;
+                            if (calculus_call_float(prog, fn, mid,
+                                    frame_count, &fmid) != 0)
+                                goto done;
+                            if (isnan(fmid)) { ok = false; break; }
+                            if (fmid == 0.0) { lo = hi = mid; break; }
+                            if ((fmid < 0.0) == (flo < 0.0)) {
+                                lo = mid; flo = fmid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        value = lo + (hi - lo) / 2.0;
+                    }
+                } else if (ok) {
+                    /* Golden section search, 200 iterations. */
+                    const double invphi = 0.6180339887498949;
+                    double lo = a.v.f, hi = b.v.f;
+                    double x1 = hi - invphi * (hi - lo);
+                    double x2 = lo + invphi * (hi - lo);
+                    double f1, f2;
+                    if (calculus_call_float(prog, fn, x1,
+                            frame_count, &f1) != 0) goto done;
+                    if (calculus_call_float(prog, fn, x2,
+                            frame_count, &f2) != 0) goto done;
+                    if (isnan(f1) || isnan(f2)) ok = false;
+                    for (int i = 0; ok && i < 200; i++) {
+                        if (f1 < f2) {
+                            hi = x2; x2 = x1; f2 = f1;
+                            x1 = hi - invphi * (hi - lo);
+                            if (calculus_call_float(prog, fn, x1,
+                                    frame_count, &f1) != 0)
+                                goto done;
+                            if (isnan(f1)) ok = false;
+                        } else {
+                            lo = x1; x1 = x2; f1 = f2;
+                            x2 = lo + invphi * (hi - lo);
+                            if (calculus_call_float(prog, fn, x2,
+                                    frame_count, &f2) != 0)
+                                goto done;
+                            if (isnan(f2)) ok = false;
+                        }
+                    }
+                    value = lo + (hi - lo) / 2.0;
+                }
+                VPUSH(value_float(ok ? value : 0.0));
+                VPUSH(value_bool(ok));
+                break;
+            }
             default:
                 fail("R010: unhandled opcode %" PRIu64, in->op);
                 goto done;
@@ -7365,8 +8015,24 @@ done:
         }
     }
     free(frames);
-    g_steps = steps;
     fflush(stdout);
+    return rc;
+}
+
+static int run_program(Program *prog, uint64_t max_steps,
+                       int *exit_code) {
+    *exit_code = 0;
+    g_steps = 0;
+    g_run_max_steps = max_steps;
+    g_depth_offset = 0;
+    Function *entry = find_function(prog, prog->entry_id);
+    Value result = value_void();
+    int rc = vm_call(prog, entry, NULL, &result);
+    if (rc == 0) {
+        if (result.type == T_INT)
+            *exit_code = (int)(result.v.i & 0xff);
+        value_drop(result);
+    }
     return rc;
 }
 
@@ -8707,6 +9373,187 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_stack_push(stack, e);
             return 0;
         }
+        case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+        case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+        case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+        case OP_FARRAY_VAR_SAMPLE: case OP_FARRAY_STD_POP:
+        case OP_FARRAY_STD_SAMPLE: case OP_FARRAY_MEDIAN:
+        case OP_FARRAY_MODE:
+        case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+        case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+        case OP_ARRAY_RANGE: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what =
+                op == OP_FARRAY_SUM || op == OP_ARRAY_SUM
+                    ? "sum of %s"
+                : op == OP_FARRAY_MEAN || op == OP_ARRAY_MEAN
+                    ? "average of %s"
+                : op == OP_FARRAY_MIN || op == OP_ARRAY_MIN
+                    ? "smallest value in %s"
+                : op == OP_FARRAY_MAX || op == OP_ARRAY_MAX
+                    ? "largest value in %s"
+                : op == OP_FARRAY_RANGE || op == OP_ARRAY_RANGE
+                    ? "range of %s, largest minus smallest"
+                : op == OP_FARRAY_VAR_POP
+                    ? "population variance of %s"
+                : op == OP_FARRAY_VAR_SAMPLE
+                    ? "sample variance of %s"
+                : op == OP_FARRAY_STD_POP
+                    ? "population standard deviation of %s"
+                : op == OP_FARRAY_STD_SAMPLE
+                    ? "sample standard deviation of %s"
+                : op == OP_FARRAY_MEDIAN ? "median of %s"
+                : "most frequent value in %s";
+            bool is_float = op <= OP_FARRAY_MODE ||
+                            op == OP_ARRAY_MEAN;
+            XExpr *e = x_expr(x_fmt(what, owner->text), 5,
+                              is_float ? T_FLOAT : T_INT);
+            e->side_effect = true;
+            char *flag_text = x_fmt(
+                "that statistic of %s is defined", owner->text);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "defined flag ignored; value is 0 when "
+                        "undefined", true);
+            return 0;
+        }
+        case OP_FARRAY_PERCENTILE: {
+            XExpr *percent = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "percentile %s of %s, linearly interpolated",
+                percent->text, owner->text), 5, T_FLOAT);
+            e->side_effect = true;
+            char *flag_text = x_fmt(
+                "that percentile of %s is defined", owner->text);
+            x_expr_free(percent);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "defined flag ignored; value is 0 when "
+                        "undefined", true);
+            return 0;
+        }
+        case OP_FARRAY_CORRELATION:
+        case OP_FARRAY_REGRESSION: {
+            XExpr *ys = x_stack_pop(stack);
+            XExpr *xs = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, xs);
+            x_borrow_owner(ctx, indent, ys);
+            bool regression = op == OP_FARRAY_REGRESSION;
+            XExpr *e = x_expr(x_fmt(regression
+                ? "least squares slope of %s against %s"
+                : "correlation of %s and %s",
+                ys->text, xs->text), 5, T_FLOAT);
+            e->side_effect = true;
+            x_stack_push(stack, xs);
+            x_stack_push(stack, ys);
+            x_stack_push(stack, e);
+            if (regression) {
+                XExpr *intercept = x_expr(x_fmt(
+                    "least squares intercept of %s against %s",
+                    ys->text, xs->text), 5, T_FLOAT);
+                intercept->side_effect = true;
+                x_stack_push(stack, intercept);
+            }
+            char *flag_text = x_fmt(regression
+                ? "that regression of %s against %s is defined"
+                : "that correlation of %s and %s is defined",
+                ys->text, xs->text);
+            x_push_flag(stack, flag_text, NULL,
+                        "defined flag ignored; values are 0 when "
+                        "undefined", true);
+            return 0;
+        }
+        case OP_DERIVATIVE: {
+            XExpr *x = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "derivative of function%" PRIu64 " at %s, by "
+                "central difference", in->ops[0], x->text),
+                5, T_FLOAT);
+            e->side_effect = true;
+            x_expr_free(x);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_PARTIAL: {
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "partial derivative of function%" PRIu64
+                " at point %s along coordinate %s",
+                in->ops[0], owner->text, index->text), 5, T_FLOAT);
+            e->side_effect = true;
+            char *flag_text = x_fmt(
+                "coordinate %s exists in %s",
+                index->text, owner->text);
+            x_expr_free(index);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "defined flag ignored; value is 0 when "
+                        "undefined", true);
+            return 0;
+        }
+        case OP_GRADIENT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "gradient of function%" PRIu64 " at point %s",
+                in->ops[0], owner->text), 5, T_FARRAY);
+            e->side_effect = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("that gradient is defined"),
+                        NULL, "defined flag ignored", true);
+            return 0;
+        }
+        case OP_INTEGRAL: {
+            XExpr *steps = x_stack_pop(stack);
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "integral of function%" PRIu64 " from %s to %s "
+                "by Simpson rule with %s steps",
+                in->ops[0], a->text, b->text, steps->text),
+                5, T_FLOAT);
+            e->side_effect = true;
+            x_expr_free(steps);
+            x_expr_free(b);
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("that integral request is valid"),
+                        NULL,
+                        "valid flag ignored; value is 0 when "
+                        "invalid", true);
+            return 0;
+        }
+        case OP_ROOT: case OP_MINIMIZE: {
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(op == OP_ROOT
+                ? "root of function%" PRIu64 " between %s and %s, "
+                  "by bisection"
+                : "minimum point of function%" PRIu64
+                  " between %s and %s, by golden section search",
+                in->ops[0], a->text, b->text), 5, T_FLOAT);
+            e->side_effect = true;
+            x_expr_free(b);
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup(op == OP_ROOT
+                ? "that root bracket is valid"
+                : "that minimum search is valid"), NULL,
+                "valid flag ignored; value is 0 when invalid",
+                true);
+            return 0;
+        }
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL: {
             XExpr *a = x_stack_pop(stack);
             x_line(ctx, indent, newline_extra ? "print line %s"
@@ -9171,7 +10018,9 @@ static bool *x_reachable_functions(Program *prog) {
     while (head < tail) {
         Function *fn = &prog->funcs[queue[head++]];
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
-            if (fn->instrs[pc].op != OP_CALL) continue;
+            if (fn->instrs[pc].op != OP_CALL &&
+                (fn->instrs[pc].op < OP_DERIVATIVE ||
+                 fn->instrs[pc].op > OP_MINIMIZE)) continue;
             Function *callee = find_function(prog, fn->instrs[pc].ops[0]);
             if (callee && !reach[callee - prog->funcs]) {
                 reach[callee - prog->funcs] = true;
@@ -9577,6 +10426,19 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         case OP_FLOOR: case OP_CEIL: case OP_ROUND: case OP_TRUNC:
         case OP_SQRT: case OP_SIN: case OP_COS: case OP_ATAN2:
         case OP_EXP: case OP_LOG: case OP_POW:
+        case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+        case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+        case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+        case OP_FARRAY_VAR_SAMPLE: case OP_FARRAY_STD_POP:
+        case OP_FARRAY_STD_SAMPLE: case OP_FARRAY_MEDIAN:
+        case OP_FARRAY_PERCENTILE: case OP_FARRAY_MODE:
+        case OP_FARRAY_CORRELATION: case OP_FARRAY_REGRESSION:
+        case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+        case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+        case OP_ARRAY_RANGE:
+        case OP_DERIVATIVE: case OP_PARTIAL:
+        case OP_GRADIENT: case OP_INTEGRAL:
+        case OP_ROOT: case OP_MINIMIZE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
         case OP_READ_LINE: case OP_READ_INT:
         case OP_FILE_OPEN: case OP_FILE_READ_LINE:
@@ -9634,6 +10496,17 @@ static bool prog_uses_math(Program *prog) {
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
             if (op >= OP_ABS_INT && op <= OP_POW) return true;
+        }
+    }
+    return false;
+}
+static bool prog_uses_stats(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_FARRAY_SUM && op <= OP_ARRAY_RANGE)
+                return true;
         }
     }
     return false;
@@ -9857,6 +10730,20 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_AUDIO_OPEN: case OP_AUDIO_WRITE:
                 case OP_AUDIO_SPACE: case OP_AUDIO_CLOSE:
                 case OP_AUDIO_TONE:
+                case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+                case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+                case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+                case OP_FARRAY_VAR_SAMPLE:
+                case OP_FARRAY_STD_POP:
+                case OP_FARRAY_STD_SAMPLE:
+                case OP_FARRAY_MEDIAN:
+                case OP_FARRAY_PERCENTILE: case OP_FARRAY_MODE:
+                case OP_FARRAY_CORRELATION:
+                case OP_FARRAY_REGRESSION:
+                case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+                case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+                case OP_ARRAY_RANGE:
+                case OP_PARTIAL: case OP_GRADIENT:
                 case OP_PRINT_STRING:
                     return true;
                 default:
@@ -9979,6 +10866,37 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_MIN_FLOAT: case OP_MAX_FLOAT:
                 case OP_ATAN2: case OP_POW:
                     d--; break;
+                case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+                case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+                case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+                case OP_FARRAY_VAR_SAMPLE:
+                case OP_FARRAY_STD_POP:
+                case OP_FARRAY_STD_SAMPLE:
+                case OP_FARRAY_MEDIAN: case OP_FARRAY_MODE:
+                    cur[d++] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_FARRAY_PERCENTILE:
+                    cur[d - 1] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_FARRAY_CORRELATION:
+                    cur[d++] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_FARRAY_REGRESSION:
+                    cur[d++] = T_FLOAT; cur[d++] = T_FLOAT;
+                    cur[d++] = T_BOOL; break;
+                case OP_ARRAY_SUM: case OP_ARRAY_MIN:
+                case OP_ARRAY_MAX: case OP_ARRAY_RANGE:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_ARRAY_MEAN:
+                    cur[d++] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_DERIVATIVE: break;
+                case OP_PARTIAL:
+                    cur[d - 1] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_GRADIENT:
+                    cur[d++] = T_FARRAY; cur[d++] = T_BOOL; break;
+                case OP_INTEGRAL:
+                    d -= 2; cur[d - 1] = T_FLOAT;
+                    cur[d++] = T_BOOL; break;
+                case OP_ROOT: case OP_MINIMIZE:
+                    cur[d - 2] = T_FLOAT; cur[d - 1] = T_BOOL;
+                    break;
                 case OP_STRING_CONCAT: case OP_STRING_PUSH:
                 case OP_ARRAY_PUSH: case OP_FARRAY_PUSH:
                     d--; break;
@@ -10906,8 +11824,7 @@ static int emit_asm(Program *prog, const char *out_path,
                         fprintf(out, "    mov x0, #0\n");
                     }
                     fprintf(out,
-                        "    sub x24, x24, #1\n"
-                        "    add sp, sp, #%d\n"
+                                    "    add sp, sp, #%d\n"
                         "    ldp x21, x22, [sp], #16\n"
                         "    ldp x19, x20, [sp], #16\n"
                         "    ldp x29, x30, [sp], #16\n"
@@ -13176,6 +14093,1239 @@ static void bin_emit_math(BinCode *c, size_t *math) {
     }
 }
 
+
+/* Statistics helper (iteration 26), emitted only for programs
+   that use opcodes 840 to 858, so other binaries keep their
+   exact old bytes. Convention: x0 array pointer, x1 mode
+   (opcode minus 840), x2 extra (percent bits, or second array
+   pointer for correlation and regression). Returns x0 result
+   bits, x1 ok, x2 second result (regression intercept).
+   Clobbers x0 to x18 and d0 to d7, preserves x19 to x24 and
+   x29. Operation order matches the interpreter exactly: sums
+   in index order, two-pass variance and correlation, sorted
+   copy for median, percentile, and mode (one counted clone
+   allocation, freed after), hardware square root. Frame slots:
+   0 ptr, 8 mode, 16 extra, 24 len, 32 data, 40 len2, 48 data2,
+   56 result, 64 ok, 72 second, 80 acc, 88 acc2, 96 copy. */
+static void bin_stats_done(BinCode *c, size_t done) {
+    bin_b(c, done);
+}
+static void bin_stats_store_result(BinCode *c) {
+    /* d0 holds the float result. */
+    bin_fmov_x_d(c, 9, 0);
+    bin_str_off(c, 9, 31, 56);
+    bin_movz(c, 9, 1, 0);
+    bin_str_off(c, 9, 31, 64);
+}
+static void bin_emit_stats(BinCode *c, size_t lbl_stats,
+                           const size_t *heap) {
+    size_t done = bin_new_label(c);
+    size_t mode_label[19];
+    for (int i = 0; i < 19; i++) mode_label[i] = bin_new_label(c);
+    bin_set_label(c, lbl_stats);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 128);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_movz(c, 9, 0, 0);
+    bin_str_off(c, 9, 31, 56);
+    bin_str_off(c, 9, 31, 64);
+    bin_str_off(c, 9, 31, 72);
+    bin_str_off(c, 9, 31, 96);
+    bin_ldr_off(c, 9, 0, 0);              /* len */
+    bin_str_off(c, 9, 31, 24);
+    bin_add_imm(c, 9, 0, 32);             /* data */
+    bin_str_off(c, 9, 31, 32);
+    bin_movz(c, 9, 0, 0);
+    bin_str_off(c, 9, 31, 40);
+    bin_str_off(c, 9, 31, 48);
+    /* Correlation and regression carry a second array. */
+    bin_ldr_off(c, 9, 31, 8);
+    bin_cmp_imm(c, 9, 12);
+    size_t not_pair = bin_new_label(c);
+    bin_bcond(c, CC_LO, not_pair);
+    bin_cmp_imm(c, 9, 13);
+    bin_bcond(c, CC_HI, not_pair);
+    bin_ldr_off(c, 9, 31, 16);
+    bin_ldr_off(c, 10, 9, 0);
+    bin_str_off(c, 10, 31, 40);
+    bin_add_imm(c, 9, 9, 32);
+    bin_str_off(c, 9, 31, 48);
+    bin_set_label(c, not_pair);
+    /* Empty array: every statistic is undefined. */
+    bin_ldr_off(c, 9, 31, 24);
+    bin_cbz(c, 9, done);
+    /* Pair lengths must match. */
+    bin_ldr_off(c, 9, 31, 8);
+    bin_cmp_imm(c, 9, 12);
+    size_t pair_ok = bin_new_label(c);
+    bin_bcond(c, CC_LO, pair_ok);
+    bin_cmp_imm(c, 9, 13);
+    bin_bcond(c, CC_HI, pair_ok);
+    bin_ldr_off(c, 9, 31, 24);
+    bin_ldr_off(c, 10, 31, 40);
+    bin_cmp_reg(c, 9, 10);
+    bin_bcond(c, CC_NE, done);
+    bin_set_label(c, pair_ok);
+    /* Sample variance and sample standard deviation need 2. */
+    bin_ldr_off(c, 9, 31, 8);
+    bin_cmp_imm(c, 9, 6);
+    size_t sample_check = bin_new_label(c);
+    bin_bcond(c, CC_EQ, sample_check);
+    bin_cmp_imm(c, 9, 8);
+    size_t sample_ok = bin_new_label(c);
+    bin_bcond(c, CC_NE, sample_ok);
+    bin_set_label(c, sample_check);
+    bin_ldr_off(c, 9, 31, 24);
+    bin_cmp_imm(c, 9, 2);
+    bin_bcond(c, CC_LO, done);
+    bin_set_label(c, sample_ok);
+    /* Percentile percent must be a number from 0 to 100. */
+    bin_ldr_off(c, 9, 31, 8);
+    bin_cmp_imm(c, 9, 10);
+    size_t percent_ok = bin_new_label(c);
+    bin_bcond(c, CC_NE, percent_ok);
+    bin_ldr_off(c, 9, 31, 16);
+    bin_math_nan_check(c, 9, done);
+    bin_fmov_d_x(c, 0, 9);
+    bin_fcmp_d_zero(c, 0);
+    bin_bcond(c, CC_LT, done);
+    bin_fconst(c, 1, 0x4059000000000000ULL);   /* 100.0 */
+    bin_fcmp_d(c, 0, 1);
+    bin_bcond(c, CC_GT, done);
+    bin_set_label(c, percent_ok);
+    /* Float modes: any NaN element makes the statistic
+       undefined. Scan the first array, then the second for
+       pair modes. x9 data, x11 index, x12 len. */
+    bin_ldr_off(c, 9, 31, 8);
+    bin_cmp_imm(c, 9, 14);
+    size_t nan_done = bin_new_label(c);
+    bin_bcond(c, CC_HS, nan_done);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            bin_ldr_off(c, 9, 31, 8);
+            bin_cmp_imm(c, 9, 12);
+            bin_bcond(c, CC_LO, nan_done);
+            bin_cmp_imm(c, 9, 13);
+            bin_bcond(c, CC_HI, nan_done);
+        }
+        bin_ldr_off(c, 9, 31, pass ? 48 : 32);
+        bin_ldr_off(c, 12, 31, pass ? 40 : 24);
+        bin_movz(c, 11, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_math_nan_check(c, 10, done);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+    }
+    bin_set_label(c, nan_done);
+    /* Mean, variance, standard deviation, correlation, and
+       regression also refuse infinite elements. */
+    bin_ldr_off(c, 9, 31, 8);
+    size_t inf_needed = bin_new_label(c);
+    size_t inf_done = bin_new_label(c);
+    bin_cmp_imm(c, 9, 1);
+    bin_bcond(c, CC_EQ, inf_needed);
+    bin_cmp_imm(c, 9, 5);
+    bin_bcond(c, CC_LO, inf_done);
+    bin_cmp_imm(c, 9, 8);
+    bin_bcond(c, CC_LS, inf_needed);
+    bin_cmp_imm(c, 9, 12);
+    bin_bcond(c, CC_LO, inf_done);
+    bin_cmp_imm(c, 9, 13);
+    bin_bcond(c, CC_HI, inf_done);
+    bin_set_label(c, inf_needed);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            bin_ldr_off(c, 9, 31, 8);
+            bin_cmp_imm(c, 9, 12);
+            bin_bcond(c, CC_LO, inf_done);
+            bin_cmp_imm(c, 9, 13);
+            bin_bcond(c, CC_HI, inf_done);
+        }
+        bin_ldr_off(c, 9, 31, pass ? 48 : 32);
+        bin_ldr_off(c, 12, 31, pass ? 40 : 24);
+        bin_movz(c, 11, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_math_inf_check(c, 10, done);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+    }
+    bin_set_label(c, inf_done);
+    /* Dispatch by mode. */
+    bin_ldr_off(c, 9, 31, 8);
+    for (int i = 0; i < 19; i++) {
+        bin_cmp_imm(c, 9, i);
+        bin_bcond(c, CC_EQ, mode_label[i]);
+    }
+    bin_b(c, done);
+
+    /* Modes 0 sum and 1 mean: sequential sum in index order. */
+    bin_set_label(c, mode_label[0]);
+    bin_set_label(c, mode_label[1]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fadd(c, 0, 0, 1);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 1);
+        size_t store = bin_new_label(c);
+        bin_bcond(c, CC_NE, store);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_scvtf(c, 1, 12);
+        bin_fdiv(c, 0, 0, 1);
+        bin_set_label(c, store);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+    }
+    /* Modes 2 min, 3 max, 4 range: one pass, d0 min, d2 max. */
+    bin_set_label(c, mode_label[2]);
+    bin_set_label(c, mode_label[3]);
+    bin_set_label(c, mode_label[4]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_ldr_stack(c, 10, 9, 31);      /* index 0 via xzr */
+        bin_fmov_d_x(c, 0, 10);
+        bin_fmov_d_d(c, 2, 0);
+        bin_movz(c, 11, 1, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        size_t keep_min = bin_new_label(c);
+        size_t keep_max = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fcmp_d(c, 1, 0);
+        bin_bcond(c, CC_GE, keep_min);
+        bin_fmov_d_d(c, 0, 1);
+        bin_set_label(c, keep_min);
+        bin_fcmp_d(c, 1, 2);
+        bin_bcond(c, CC_LE, keep_max);
+        bin_fmov_d_d(c, 2, 1);
+        bin_set_label(c, keep_max);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 3);
+        size_t not_max = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_max);
+        bin_fmov_d_d(c, 0, 2);
+        bin_b(c, not_max);
+        bin_set_label(c, not_max);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 4);
+        size_t store = bin_new_label(c);
+        bin_bcond(c, CC_NE, store);
+        bin_fsub(c, 0, 2, 0);
+        bin_set_label(c, store);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+    }
+    /* Modes 5 to 8 variance and standard deviation, two-pass:
+       mean first in d3, then squared deviations in index
+       order, then divide by len or len minus 1. */
+    bin_set_label(c, mode_label[5]);
+    bin_set_label(c, mode_label[6]);
+    bin_set_label(c, mode_label[7]);
+    bin_set_label(c, mode_label[8]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fadd(c, 0, 0, 1);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_scvtf(c, 1, 12);
+        bin_fdiv(c, 3, 0, 1);            /* mean */
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 0, 0);
+        size_t loop2 = bin_new_label(c);
+        size_t next2 = bin_new_label(c);
+        bin_set_label(c, loop2);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next2);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fsub(c, 1, 1, 3);
+        bin_fmul(c, 1, 1, 1);
+        bin_fadd(c, 0, 0, 1);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop2);
+        bin_set_label(c, next2);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 6);
+        size_t denom = bin_new_label(c);
+        bin_bcond(c, CC_EQ, denom);
+        bin_cmp_imm(c, 9, 8);
+        size_t divide = bin_new_label(c);
+        bin_bcond(c, CC_NE, divide);
+        bin_set_label(c, denom);
+        bin_sub_imm(c, 12, 12, 1);
+        bin_set_label(c, divide);
+        bin_scvtf(c, 1, 12);
+        bin_fdiv(c, 0, 0, 1);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 7);
+        size_t store = bin_new_label(c);
+        bin_bcond(c, CC_LO, store);
+        bin_fsqrt(c, 0, 0);
+        bin_set_label(c, store);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+    }
+    /* Modes 9 median, 10 percentile, 11 mode: clone the array
+       (one counted allocation), insertion-sort the copy, read
+       the answer, free the copy. The caller array never moves. */
+    bin_set_label(c, mode_label[9]);
+    bin_set_label(c, mode_label[10]);
+    bin_set_label(c, mode_label[11]);
+    {
+        bin_ldr_off(c, 0, 31, 0);
+        bin_movz(c, 1, T_FARRAY, 0);
+        bin_bl(c, heap[HEAP_CLONE]);
+        bin_str_off(c, 0, 31, 96);
+        bin_add_imm(c, 9, 0, 32);         /* copy data */
+        bin_ldr_off(c, 12, 31, 24);
+        /* Insertion sort ascending. x11 i, x13 j, x10 key bits,
+           d1 key. NaN was refused above, so comparisons are
+           total except negative and positive zero, which compare
+           equal and keep their order. */
+        bin_movz(c, 11, 1, 0);
+        size_t outer = bin_new_label(c);
+        size_t sorted = bin_new_label(c);
+        size_t inner = bin_new_label(c);
+        size_t place = bin_new_label(c);
+        bin_set_label(c, outer);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, sorted);
+        bin_ldr_stack(c, 10, 9, 11);      /* key bits */
+        bin_fmov_d_x(c, 1, 10);
+        bin_sub_imm(c, 13, 11, 1);        /* j = i - 1 */
+        bin_set_label(c, inner);
+        bin_cmp_imm0(c, 13);
+        bin_bcond(c, CC_LT, place);
+        bin_ldr_stack(c, 14, 9, 13);
+        bin_fmov_d_x(c, 2, 14);
+        bin_fcmp_d(c, 2, 1);
+        bin_bcond(c, CC_LE, place);
+        bin_add_imm(c, 15, 13, 1);
+        bin_str_stack(c, 14, 9, 15);
+        bin_sub_imm(c, 13, 13, 1);
+        bin_b(c, inner);
+        bin_set_label(c, place);
+        bin_add_imm(c, 15, 13, 1);
+        bin_str_stack(c, 10, 9, 15);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, outer);
+        bin_set_label(c, sorted);
+        bin_ldr_off(c, 10, 31, 8);
+        bin_cmp_imm(c, 10, 11);
+        size_t percentile = bin_new_label(c);
+        bin_bcond(c, CC_NE, percentile);
+        /* Mode: longest run in the sorted copy, smallest value
+           wins a tie. d0 best value, x13 best count, d2 run
+           value, x14 run count, x11 index. */
+        bin_ldr_stack(c, 10, 9, 31);
+        bin_fmov_d_x(c, 0, 10);
+        bin_fmov_d_d(c, 2, 0);
+        bin_movz(c, 13, 1, 0);
+        bin_movz(c, 14, 1, 0);
+        bin_movz(c, 11, 1, 0);
+        size_t mloop = bin_new_label(c);
+        size_t mdone = bin_new_label(c);
+        size_t same = bin_new_label(c);
+        size_t keep = bin_new_label(c);
+        bin_set_label(c, mloop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, mdone);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fcmp_d(c, 1, 2);
+        bin_bcond(c, CC_EQ, same);
+        bin_cmp_reg(c, 14, 13);
+        bin_bcond(c, CC_LS, keep);
+        bin_fmov_d_d(c, 0, 2);
+        bin_mov_reg(c, 13, 14);
+        bin_set_label(c, keep);
+        bin_fmov_d_d(c, 2, 1);
+        bin_movz(c, 14, 1, 0);
+        size_t mnext = bin_new_label(c);
+        bin_b(c, mnext);
+        bin_set_label(c, same);
+        bin_add_imm(c, 14, 14, 1);
+        bin_set_label(c, mnext);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, mloop);
+        bin_set_label(c, mdone);
+        bin_cmp_reg(c, 14, 13);
+        size_t mstore = bin_new_label(c);
+        bin_bcond(c, CC_LS, mstore);
+        bin_fmov_d_d(c, 0, 2);
+        bin_set_label(c, mstore);
+        bin_stats_store_result(c);
+        size_t free_copy = bin_new_label(c);
+        bin_b(c, free_copy);
+        /* Median is percentile 50. rank = percent / 100 *
+           (len - 1), linear interpolation between neighbours. */
+        bin_set_label(c, percentile);
+        bin_ldr_off(c, 10, 31, 8);
+        bin_cmp_imm(c, 10, 9);
+        size_t have_percent = bin_new_label(c);
+        bin_bcond(c, CC_NE, have_percent);
+        bin_fconst(c, 0, 0x4049000000000000ULL);   /* 50.0 */
+        size_t rank = bin_new_label(c);
+        bin_b(c, rank);
+        bin_set_label(c, have_percent);
+        bin_ldr_off(c, 10, 31, 16);
+        bin_fmov_d_x(c, 0, 10);
+        bin_set_label(c, rank);
+        bin_fconst(c, 1, 0x4059000000000000ULL);   /* 100.0 */
+        bin_fdiv(c, 0, 0, 1);
+        bin_sub_imm(c, 11, 12, 1);
+        bin_scvtf(c, 1, 11);
+        bin_fmul(c, 0, 0, 1);             /* rank */
+        bin_fcvtzs(c, 11, 0);             /* lo, rank is >= 0 */
+        bin_scvtf(c, 1, 11);
+        bin_fsub(c, 2, 0, 1);             /* frac */
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 3, 10);           /* xlo */
+        bin_add_imm(c, 15, 11, 1);
+        bin_cmp_reg(c, 15, 12);
+        size_t plain = bin_new_label(c);
+        bin_bcond(c, CC_HS, plain);
+        bin_fcmp_d_zero(c, 2);
+        bin_bcond(c, CC_EQ, plain);
+        bin_ldr_stack(c, 10, 9, 15);
+        bin_fmov_d_x(c, 4, 10);           /* xhi */
+        bin_fcmp_d(c, 3, 4);
+        bin_bcond(c, CC_EQ, plain);
+        bin_fsub(c, 4, 4, 3);
+        bin_fmul(c, 4, 2, 4);
+        bin_fadd(c, 0, 3, 4);
+        size_t pstore = bin_new_label(c);
+        bin_b(c, pstore);
+        bin_set_label(c, plain);
+        bin_fmov_d_d(c, 0, 3);
+        bin_set_label(c, pstore);
+        bin_stats_store_result(c);
+        bin_set_label(c, free_copy);
+        bin_ldr_off(c, 0, 31, 96);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_stats_done(c, done);
+    }
+    /* Modes 12 correlation and 13 regression, two-pass.
+       d5 mean x, d6 mean y, d0 sxx, d2 syy, d3 sxy.
+       x9 data x, x16 data y, x11 index, x12 len. */
+    bin_set_label(c, mode_label[12]);
+    bin_set_label(c, mode_label[13]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 16, 31, 48);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 5, 0);
+        bin_fconst(c, 6, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fadd(c, 5, 5, 1);
+        bin_ldr_stack(c, 10, 16, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fadd(c, 6, 6, 1);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_scvtf(c, 1, 12);
+        bin_fdiv(c, 5, 5, 1);
+        bin_fdiv(c, 6, 6, 1);
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 0, 0);
+        bin_fconst(c, 2, 0);
+        bin_fconst(c, 3, 0);
+        size_t loop2 = bin_new_label(c);
+        size_t next2 = bin_new_label(c);
+        bin_set_label(c, loop2);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next2);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_fmov_d_x(c, 1, 10);
+        bin_fsub(c, 1, 1, 5);             /* dx */
+        bin_ldr_stack(c, 10, 16, 11);
+        bin_fmov_d_x(c, 4, 10);
+        bin_fsub(c, 4, 4, 6);             /* dy */
+        bin_fmul(c, 7, 1, 1);
+        bin_fadd(c, 0, 0, 7);
+        bin_fmul(c, 7, 4, 4);
+        bin_fadd(c, 2, 2, 7);
+        bin_fmul(c, 7, 1, 4);
+        bin_fadd(c, 3, 3, 7);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop2);
+        bin_set_label(c, next2);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 13);
+        size_t correlation = bin_new_label(c);
+        bin_bcond(c, CC_NE, correlation);
+        bin_fcmp_d_zero(c, 0);
+        bin_bcond(c, CC_EQ, done);
+        bin_fdiv(c, 0, 3, 0);             /* slope */
+        bin_fmul(c, 4, 0, 5);
+        bin_fsub(c, 4, 6, 4);             /* intercept */
+        bin_fmov_x_d(c, 9, 4);
+        bin_str_off(c, 9, 31, 72);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+        bin_set_label(c, correlation);
+        bin_fcmp_d_zero(c, 0);
+        bin_bcond(c, CC_EQ, done);
+        bin_fcmp_d_zero(c, 2);
+        bin_bcond(c, CC_EQ, done);
+        bin_fmul(c, 4, 0, 2);
+        bin_fsqrt(c, 4, 4);
+        bin_fdiv(c, 0, 3, 4);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+    }
+    /* Mode 14 int sum with checked overflow: overflow answers
+       ok false and value 0, never a trap. */
+    bin_set_label(c, mode_label[14]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_movz(c, 11, 0, 0);
+        bin_movz(c, 10, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 14, 9, 11);
+        /* adds x10, x10, x14 */
+        bin_word(c, 0xAB000000u | (14u << 16) | (10u << 5) | 10u);
+        bin_bcond(c, CC_VS, done);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_str_off(c, 10, 31, 56);
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 64);
+        bin_stats_done(c, done);
+    }
+    /* Mode 15 int mean as float: each element converted and
+       added in index order, then divided by the length. */
+    bin_set_label(c, mode_label[15]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_movz(c, 11, 0, 0);
+        bin_fconst(c, 0, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_scvtf(c, 1, 10);
+        bin_fadd(c, 0, 0, 1);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_scvtf(c, 1, 12);
+        bin_fdiv(c, 0, 0, 1);
+        bin_stats_store_result(c);
+        bin_stats_done(c, done);
+    }
+    /* Modes 16 int min, 17 int max, 18 int range. Range
+       subtraction overflow answers ok false and value 0. */
+    bin_set_label(c, mode_label[16]);
+    bin_set_label(c, mode_label[17]);
+    bin_set_label(c, mode_label[18]);
+    {
+        bin_ldr_off(c, 9, 31, 32);
+        bin_ldr_off(c, 12, 31, 24);
+        bin_ldr_stack(c, 10, 9, 31);      /* min */
+        bin_mov_reg(c, 14, 10);           /* max */
+        bin_movz(c, 11, 1, 0);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        size_t keep_min = bin_new_label(c);
+        size_t keep_max = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_cmp_reg(c, 11, 12);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_stack(c, 15, 9, 11);
+        bin_cmp_reg(c, 15, 10);
+        bin_bcond(c, CC_GE, keep_min);
+        bin_mov_reg(c, 10, 15);
+        bin_set_label(c, keep_min);
+        bin_cmp_reg(c, 15, 14);
+        bin_bcond(c, CC_LE, keep_max);
+        bin_mov_reg(c, 14, 15);
+        bin_set_label(c, keep_max);
+        bin_add_imm(c, 11, 11, 1);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 17);
+        size_t not_max = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_max);
+        bin_mov_reg(c, 10, 14);
+        bin_set_label(c, not_max);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_cmp_imm(c, 9, 18);
+        size_t store = bin_new_label(c);
+        bin_bcond(c, CC_NE, store);
+        /* subs x10, x14, x10 */
+        bin_word(c, 0xEB000000u | (10u << 16) | (14u << 5) | 10u);
+        bin_bcond(c, CC_VS, done);
+        bin_set_label(c, store);
+        bin_str_off(c, 10, 31, 56);
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 64);
+        bin_stats_done(c, done);
+    }
+    bin_set_label(c, done);
+    bin_ldr_off(c, 0, 31, 56);
+    bin_ldr_off(c, 1, 31, 64);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_add_imm(c, 31, 31, 128);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+}
+
+/* Calculus opcodes 860 to 865, emitted inline at the dispatch
+   site because each one calls a named user function. State
+   lives in a 160 byte machine-stack frame, reloaded after
+   every call, because a Machina call clobbers x0 to x18 and
+   d0 to d7 and preserves x19 to x22, x29, and the value
+   stack. Call depth is the shared x24 counter, so nested
+   calculus and recursion trap R004 past 256 frames exactly
+   like plain calls. There is no native instruction budget,
+   the same documented limit as every native program.
+   Frame slots: 0 a or x or point, 8 b or index, 16 steps or
+   counter, 24 h, 32 sum, 40 plus or f1, 48 minus or f2,
+   56 result, 64 ok, 72 lo or x1, 80 hi or x2, 88 arg or mid,
+   96 flo or fmid, 104 tmp, 112 gradient, 120 len, 128 coord,
+   136 coord value, 144 spare. */
+static void bin_calc_step(BinCode *c, int x_slot, int h_slot) {
+    /* h = 6.055454452393343e-06 * max(1, abs(x)), the cube
+       root of machine epsilon scaled by magnitude. A NaN x
+       gives scale 1, matching the interpreter. */
+    bin_ldr_off(c, 9, 31, x_slot);
+    bin_and_mask(c, 9, 9, 63);            /* abs bits */
+    bin_fmov_d_x(c, 0, 9);
+    bin_fconst(c, 1, 0x3ff0000000000000ULL);   /* 1.0 */
+    bin_fcmp_d(c, 0, 1);
+    size_t keep = bin_new_label(c);
+    bin_bcond(c, CC_GT, keep);
+    bin_fmov_d_d(c, 0, 1);
+    bin_set_label(c, keep);
+    bin_fconst(c, 1, 0x3ed965fea53d6e41ULL);
+    bin_fmul(c, 0, 1, 0);
+    bin_fmov_x_d(c, 9, 0);
+    bin_str_off(c, 9, 31, h_slot);
+}
+static void bin_calc_call_float(BinCode *c, size_t callee,
+                                int arg_slot, int out_slot) {
+    bin_ldr_off(c, 0, 31, arg_slot);
+    bin_bl(c, callee);
+    bin_str_off(c, 0, 31, out_slot);
+}
+static void bin_calc_eval_point(BinCode *c, size_t callee,
+                                const size_t *heap, int point_slot,
+                                int index_slot, int value_slot,
+                                int out_slot) {
+    /* Clone the borrowed point (one counted allocation),
+       replace one coordinate in the clone, and move the clone
+       into the callee like a plain call argument. The caller
+       point never changes. */
+    bin_ldr_off(c, 0, 31, point_slot);
+    bin_movz(c, 1, T_FARRAY, 0);
+    bin_bl(c, heap[HEAP_CLONE]);
+    bin_add_imm(c, 9, 0, 32);             /* clone data */
+    bin_ldr_off(c, 10, 31, index_slot);
+    bin_ldr_off(c, 11, 31, value_slot);
+    bin_str_stack(c, 11, 9, 10);
+    bin_bl(c, callee);
+    bin_str_off(c, 0, 31, out_slot);
+}
+static void bin_calc_central(BinCode *c, int plus_slot,
+                             int minus_slot, int h_slot,
+                             int result_slot) {
+    bin_ldr_off(c, 9, 31, plus_slot);
+    bin_fmov_d_x(c, 0, 9);
+    bin_ldr_off(c, 9, 31, minus_slot);
+    bin_fmov_d_x(c, 1, 9);
+    bin_fsub(c, 0, 0, 1);
+    bin_fconst(c, 2, 0x4000000000000000ULL);   /* 2.0 */
+    bin_ldr_off(c, 9, 31, h_slot);
+    bin_fmov_d_x(c, 3, 9);
+    bin_fmul(c, 2, 2, 3);
+    bin_fdiv(c, 0, 0, 2);
+    bin_fmov_x_d(c, 9, 0);
+    bin_str_off(c, 9, 31, result_slot);
+}
+static void bin_emit_calculus(BinCode *c, uint64_t op,
+                              size_t callee, const size_t *heap) {
+    bin_sub_imm(c, 31, 31, 160);
+    if (op == OP_DERIVATIVE) {
+        bin_sub_imm(c, 9, 20, 1);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 0);        /* x */
+        bin_calc_step(c, 0, 24);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fadd(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_call_float(c, callee, 88, 40);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fsub(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_call_float(c, callee, 88, 48);
+        bin_calc_central(c, 40, 48, 24, 56);
+        bin_ldr_off(c, 10, 31, 56);
+        bin_add_imm(c, 31, 31, 160);
+        bin_sub_imm(c, 9, 20, 1);
+        bin_str_stack(c, 10, 19, 9);
+        return;
+    }
+    if (op == OP_PARTIAL) {
+        size_t done = bin_new_label(c);
+        bin_sub_imm(c, 9, 20, 2);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 0);        /* point */
+        bin_sub_imm(c, 9, 20, 1);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 8);        /* index */
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 56);
+        bin_str_off(c, 9, 31, 64);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_ldr_off(c, 10, 9, 0);         /* len */
+        bin_ldr_off(c, 11, 31, 8);
+        bin_cmp_imm0(c, 11);
+        bin_bcond(c, CC_LT, done);
+        bin_cmp_reg(c, 11, 10);
+        bin_bcond(c, CC_GE, done);
+        bin_add_imm(c, 9, 9, 32);
+        bin_ldr_stack(c, 10, 9, 11);
+        bin_str_off(c, 10, 31, 136);      /* coordinate value */
+        bin_calc_step(c, 136, 24);
+        bin_ldr_off(c, 9, 31, 136);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fadd(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_eval_point(c, callee, heap, 0, 8, 88, 40);
+        bin_ldr_off(c, 9, 31, 136);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fsub(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_eval_point(c, callee, heap, 0, 8, 88, 48);
+        bin_calc_central(c, 40, 48, 24, 56);
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 64);
+        bin_set_label(c, done);
+        bin_ldr_off(c, 10, 31, 56);
+        bin_ldr_off(c, 11, 31, 64);
+        bin_add_imm(c, 31, 31, 160);
+        bin_sub_imm(c, 9, 20, 1);
+        bin_str_stack(c, 10, 19, 9);
+        bin_str_stack(c, 11, 19, 20);
+        bin_add_imm(c, 20, 20, 1);
+        return;
+    }
+    if (op == OP_GRADIENT) {
+        bin_sub_imm(c, 9, 20, 1);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 0);        /* point */
+        bin_ldr_off(c, 10, 10, 0);
+        bin_str_off(c, 10, 31, 120);      /* len */
+        bin_mov_reg(c, 0, 10);
+        bin_movz(c, 1, T_FARRAY, 0);
+        bin_bl(c, heap[HEAP_ARRAY_NEW]);
+        bin_str_off(c, 0, 31, 112);       /* gradient */
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 128);       /* coord */
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_ldr_off(c, 9, 31, 128);
+        bin_ldr_off(c, 10, 31, 120);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, next);
+        bin_ldr_off(c, 10, 31, 0);
+        bin_add_imm(c, 10, 10, 32);
+        bin_ldr_stack(c, 11, 10, 9);
+        bin_str_off(c, 11, 31, 136);
+        bin_calc_step(c, 136, 24);
+        bin_ldr_off(c, 9, 31, 136);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fadd(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_eval_point(c, callee, heap, 0, 128, 88, 40);
+        bin_ldr_off(c, 9, 31, 136);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fsub(c, 2, 0, 1);
+        bin_fmov_x_d(c, 9, 2);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_eval_point(c, callee, heap, 0, 128, 88, 48);
+        bin_calc_central(c, 40, 48, 24, 56);
+        bin_ldr_off(c, 9, 31, 112);
+        bin_add_imm(c, 9, 9, 32);
+        bin_ldr_off(c, 10, 31, 128);
+        bin_ldr_off(c, 11, 31, 56);
+        bin_str_stack(c, 11, 9, 10);
+        bin_add_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 31, 128);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        bin_ldr_off(c, 10, 31, 112);
+        bin_add_imm(c, 31, 31, 160);
+        bin_str_stack(c, 10, 19, 20);
+        bin_add_imm(c, 20, 20, 1);
+        bin_movz(c, 10, 1, 0);
+        bin_str_stack(c, 10, 19, 20);
+        bin_add_imm(c, 20, 20, 1);
+        return;
+    }
+    if (op == OP_INTEGRAL) {
+        size_t done = bin_new_label(c);
+        bin_sub_imm(c, 9, 20, 3);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 0);        /* a */
+        bin_sub_imm(c, 9, 20, 2);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 8);        /* b */
+        bin_sub_imm(c, 9, 20, 1);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 16);       /* steps */
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 56);
+        bin_str_off(c, 9, 31, 64);
+        bin_str_off(c, 9, 31, 32);
+        /* Valid: steps even, 2 to 1000000, bounds finite. */
+        bin_ldr_off(c, 9, 31, 16);
+        bin_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_LT, done);
+        bin_imm(c, 10, 1000000);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_GT, done);
+        bin_and_mask(c, 10, 9, 1);
+        bin_cbnz(c, 10, done);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_math_nan_check(c, 9, done);
+        bin_math_inf_check(c, 9, done);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_math_nan_check(c, 9, done);
+        bin_math_inf_check(c, 9, done);
+        /* h = (b - a) / steps */
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fsub(c, 0, 0, 1);
+        bin_ldr_off(c, 9, 31, 16);
+        bin_scvtf(c, 1, 9);
+        bin_fdiv(c, 0, 0, 1);
+        bin_fmov_x_d(c, 9, 0);
+        bin_str_off(c, 9, 31, 24);
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 128);       /* i */
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_ldr_off(c, 9, 31, 128);
+        bin_ldr_off(c, 10, 31, 16);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_GT, next);
+        /* x = a + i * h */
+        bin_scvtf(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fmul(c, 0, 0, 1);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fadd(c, 0, 1, 0);
+        bin_fmov_x_d(c, 9, 0);
+        bin_str_off(c, 9, 31, 88);
+        bin_calc_call_float(c, callee, 88, 40);
+        /* weight 1 at ends, 4 odd, 2 even; sum += weight * fx */
+        bin_ldr_off(c, 9, 31, 128);
+        bin_fconst(c, 2, 0x3ff0000000000000ULL);   /* 1.0 */
+        size_t have_weight = bin_new_label(c);
+        bin_cbz(c, 9, have_weight);
+        bin_ldr_off(c, 10, 31, 16);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_EQ, have_weight);
+        bin_and_mask(c, 10, 9, 1);
+        size_t even = bin_new_label(c);
+        bin_cbz(c, 10, even);
+        bin_fconst(c, 2, 0x4010000000000000ULL);   /* 4.0 */
+        bin_b(c, have_weight);
+        bin_set_label(c, even);
+        bin_fconst(c, 2, 0x4000000000000000ULL);   /* 2.0 */
+        bin_set_label(c, have_weight);
+        bin_ldr_off(c, 9, 31, 40);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fmul(c, 1, 2, 1);
+        bin_ldr_off(c, 9, 31, 32);
+        bin_fmov_d_x(c, 0, 9);
+        bin_fadd(c, 0, 0, 1);
+        bin_fmov_x_d(c, 9, 0);
+        bin_str_off(c, 9, 31, 32);
+        bin_ldr_off(c, 9, 31, 128);
+        bin_add_imm(c, 9, 9, 1);
+        bin_str_off(c, 9, 31, 128);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        /* value = sum * h / 3 */
+        bin_ldr_off(c, 9, 31, 32);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 24);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fmul(c, 0, 0, 1);
+        bin_fconst(c, 1, 0x4008000000000000ULL);   /* 3.0 */
+        bin_fdiv(c, 0, 0, 1);
+        bin_fmov_x_d(c, 9, 0);
+        bin_str_off(c, 9, 31, 56);
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 64);
+        bin_set_label(c, done);
+        bin_ldr_off(c, 10, 31, 56);
+        bin_ldr_off(c, 11, 31, 64);
+        bin_add_imm(c, 31, 31, 160);
+        bin_sub_imm(c, 20, 20, 2);
+        bin_sub_imm(c, 9, 20, 1);
+        bin_str_stack(c, 10, 19, 9);
+        bin_str_stack(c, 11, 19, 20);
+        bin_add_imm(c, 20, 20, 1);
+        return;
+    }
+    /* Root and minimize share the bracket validation. */
+    {
+        size_t done = bin_new_label(c);
+        bin_sub_imm(c, 9, 20, 2);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 0);        /* a */
+        bin_sub_imm(c, 9, 20, 1);
+        bin_ldr_stack(c, 10, 19, 9);
+        bin_str_off(c, 10, 31, 8);        /* b */
+        bin_movz(c, 9, 0, 0);
+        bin_str_off(c, 9, 31, 56);
+        bin_str_off(c, 9, 31, 64);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_math_nan_check(c, 9, done);
+        bin_math_inf_check(c, 9, done);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_math_nan_check(c, 9, done);
+        bin_math_inf_check(c, 9, done);
+        bin_ldr_off(c, 9, 31, 0);
+        bin_fmov_d_x(c, 0, 9);
+        bin_ldr_off(c, 9, 31, 8);
+        bin_fmov_d_x(c, 1, 9);
+        bin_fcmp_d(c, 0, 1);
+        size_t valid = bin_new_label(c);
+        bin_bcond(c, CC_LT, valid);
+        bin_b(c, done);
+        bin_set_label(c, valid);
+        if (op == OP_ROOT) {
+            /* lo slot 72, hi slot 80, flo slot 96. */
+            bin_ldr_off(c, 9, 31, 0);
+            bin_str_off(c, 9, 31, 72);
+            bin_ldr_off(c, 9, 31, 8);
+            bin_str_off(c, 9, 31, 80);
+            bin_calc_call_float(c, callee, 72, 96);
+            bin_calc_call_float(c, callee, 80, 104);
+            bin_ldr_off(c, 9, 31, 96);
+            bin_math_nan_check(c, 9, done);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_math_nan_check(c, 9, done);
+            bin_ldr_off(c, 9, 31, 96);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            size_t not_lo = bin_new_label(c);
+            bin_bcond(c, CC_NE, not_lo);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_str_off(c, 9, 31, 56);
+            bin_movz(c, 9, 1, 0);
+            bin_str_off(c, 9, 31, 64);
+            bin_b(c, done);
+            bin_set_label(c, not_lo);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            size_t bracket = bin_new_label(c);
+            bin_bcond(c, CC_NE, bracket);
+            bin_ldr_off(c, 9, 31, 80);
+            bin_str_off(c, 9, 31, 56);
+            bin_movz(c, 9, 1, 0);
+            bin_str_off(c, 9, 31, 64);
+            bin_b(c, done);
+            bin_set_label(c, bracket);
+            /* Same sign at both ends: no bracket. */
+            bin_ldr_off(c, 9, 31, 96);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            bin_cset(c, 10, CC_LT);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            bin_cset(c, 11, CC_LT);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_EQ, done);
+            bin_movz(c, 9, 0, 0);
+            bin_str_off(c, 9, 31, 16);
+            size_t loop = bin_new_label(c);
+            size_t finish = bin_new_label(c);
+            bin_set_label(c, loop);
+            bin_ldr_off(c, 9, 31, 16);
+            bin_cmp_imm(c, 9, 200);
+            bin_bcond(c, CC_HS, finish);
+            /* mid = lo + (hi - lo) / 2 */
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 0, 0, 1);
+            bin_fconst(c, 2, 0x4000000000000000ULL);
+            bin_fdiv(c, 0, 0, 2);
+            bin_fadd(c, 0, 1, 0);
+            bin_fmov_x_d(c, 9, 0);
+            bin_str_off(c, 9, 31, 88);
+            bin_calc_call_float(c, callee, 88, 104);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_math_nan_check(c, 9, done);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            size_t narrow = bin_new_label(c);
+            bin_bcond(c, CC_NE, narrow);
+            bin_ldr_off(c, 9, 31, 88);
+            bin_str_off(c, 9, 31, 72);
+            bin_str_off(c, 9, 31, 80);
+            bin_b(c, finish);
+            bin_set_label(c, narrow);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            bin_cset(c, 10, CC_LT);
+            bin_ldr_off(c, 9, 31, 96);
+            bin_fmov_d_x(c, 0, 9);
+            bin_fcmp_d_zero(c, 0);
+            bin_cset(c, 11, CC_LT);
+            bin_cmp_reg(c, 10, 11);
+            size_t move_hi = bin_new_label(c);
+            bin_bcond(c, CC_NE, move_hi);
+            bin_ldr_off(c, 9, 31, 88);
+            bin_str_off(c, 9, 31, 72);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_str_off(c, 9, 31, 96);
+            size_t count = bin_new_label(c);
+            bin_b(c, count);
+            bin_set_label(c, move_hi);
+            bin_ldr_off(c, 9, 31, 88);
+            bin_str_off(c, 9, 31, 80);
+            bin_set_label(c, count);
+            bin_ldr_off(c, 9, 31, 16);
+            bin_add_imm(c, 9, 9, 1);
+            bin_str_off(c, 9, 31, 16);
+            bin_b(c, loop);
+            bin_set_label(c, finish);
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 0, 0, 1);
+            bin_fconst(c, 2, 0x4000000000000000ULL);
+            bin_fdiv(c, 0, 0, 2);
+            bin_fadd(c, 0, 1, 0);
+            bin_fmov_x_d(c, 9, 0);
+            bin_str_off(c, 9, 31, 56);
+            bin_movz(c, 9, 1, 0);
+            bin_str_off(c, 9, 31, 64);
+        } else {
+            /* Golden section. lo 72, hi 80, x1 88, x2 104,
+               f1 40, f2 48, counter 16. */
+            bin_ldr_off(c, 9, 31, 0);
+            bin_str_off(c, 9, 31, 72);
+            bin_ldr_off(c, 9, 31, 8);
+            bin_str_off(c, 9, 31, 80);
+            /* x1 = hi - invphi * (hi - lo) */
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 2, 0, 1);
+            bin_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            bin_fmul(c, 2, 3, 2);
+            bin_fsub(c, 2, 0, 2);
+            bin_fmov_x_d(c, 9, 2);
+            bin_str_off(c, 9, 31, 88);
+            /* x2 = lo + invphi * (hi - lo) */
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 2, 0, 1);
+            bin_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            bin_fmul(c, 2, 3, 2);
+            bin_fadd(c, 2, 1, 2);
+            bin_fmov_x_d(c, 9, 2);
+            bin_str_off(c, 9, 31, 104);
+            bin_calc_call_float(c, callee, 88, 40);
+            bin_calc_call_float(c, callee, 104, 48);
+            bin_ldr_off(c, 9, 31, 40);
+            bin_math_nan_check(c, 9, done);
+            bin_ldr_off(c, 9, 31, 48);
+            bin_math_nan_check(c, 9, done);
+            bin_movz(c, 9, 0, 0);
+            bin_str_off(c, 9, 31, 16);
+            size_t loop = bin_new_label(c);
+            size_t finish = bin_new_label(c);
+            bin_set_label(c, loop);
+            bin_ldr_off(c, 9, 31, 16);
+            bin_cmp_imm(c, 9, 200);
+            bin_bcond(c, CC_HS, finish);
+            bin_ldr_off(c, 9, 31, 40);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 48);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fcmp_d(c, 0, 1);
+            size_t right = bin_new_label(c);
+            bin_bcond(c, CC_GE, right);
+            /* f1 < f2: hi = x2, x2 = x1, f2 = f1, new x1. */
+            bin_ldr_off(c, 9, 31, 104);
+            bin_str_off(c, 9, 31, 80);
+            bin_ldr_off(c, 9, 31, 88);
+            bin_str_off(c, 9, 31, 104);
+            bin_ldr_off(c, 9, 31, 40);
+            bin_str_off(c, 9, 31, 48);
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 2, 0, 1);
+            bin_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            bin_fmul(c, 2, 3, 2);
+            bin_fsub(c, 2, 0, 2);
+            bin_fmov_x_d(c, 9, 2);
+            bin_str_off(c, 9, 31, 88);
+            bin_calc_call_float(c, callee, 88, 40);
+            bin_ldr_off(c, 9, 31, 40);
+            bin_math_nan_check(c, 9, done);
+            size_t count = bin_new_label(c);
+            bin_b(c, count);
+            bin_set_label(c, right);
+            /* lo = x1, x1 = x2, f1 = f2, new x2. */
+            bin_ldr_off(c, 9, 31, 88);
+            bin_str_off(c, 9, 31, 72);
+            bin_ldr_off(c, 9, 31, 104);
+            bin_str_off(c, 9, 31, 88);
+            bin_ldr_off(c, 9, 31, 48);
+            bin_str_off(c, 9, 31, 40);
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 2, 0, 1);
+            bin_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            bin_fmul(c, 2, 3, 2);
+            bin_fadd(c, 2, 1, 2);
+            bin_fmov_x_d(c, 9, 2);
+            bin_str_off(c, 9, 31, 104);
+            bin_calc_call_float(c, callee, 104, 48);
+            bin_ldr_off(c, 9, 31, 48);
+            bin_math_nan_check(c, 9, done);
+            bin_set_label(c, count);
+            bin_ldr_off(c, 9, 31, 16);
+            bin_add_imm(c, 9, 9, 1);
+            bin_str_off(c, 9, 31, 16);
+            bin_b(c, loop);
+            bin_set_label(c, finish);
+            bin_ldr_off(c, 9, 31, 80);
+            bin_fmov_d_x(c, 0, 9);
+            bin_ldr_off(c, 9, 31, 72);
+            bin_fmov_d_x(c, 1, 9);
+            bin_fsub(c, 0, 0, 1);
+            bin_fconst(c, 2, 0x4000000000000000ULL);
+            bin_fdiv(c, 0, 0, 2);
+            bin_fadd(c, 0, 1, 0);
+            bin_fmov_x_d(c, 9, 0);
+            bin_str_off(c, 9, 31, 56);
+            bin_movz(c, 9, 1, 0);
+            bin_str_off(c, 9, 31, 64);
+        }
+        bin_set_label(c, done);
+        bin_ldr_off(c, 10, 31, 56);
+        bin_ldr_off(c, 11, 31, 64);
+        bin_add_imm(c, 31, 31, 160);
+        bin_sub_imm(c, 9, 20, 2);
+        bin_str_stack(c, 10, 19, 9);
+        bin_sub_imm(c, 9, 20, 1);
+        bin_str_stack(c, 11, 19, 9);
+        return;
+    }
+}
 
 static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
@@ -24834,6 +26984,1206 @@ static void x_emit_math(X64Code *c, size_t *math) {
 }
 
 
+/* Statistics helper (iteration 26), x86-64 twin of the ARM64
+   helper: same modes, same operation order, same ok rules.
+   Convention: rcx array pointer, rdx mode (opcode minus 840),
+   r8 extra (percent bits, or second array pointer). Returns
+   rax result bits, rdx ok, r8 second result. Preserves rbx,
+   r12 to r15, and rbp. Frame slots match the ARM64 helper. */
+static void x_stats_load_at(X64Code *c, int reg, int base,
+                            int index) {
+    /* mov reg, [base + index*8] */
+    x_rex(c, 1, reg >= 8, index >= 8, base >= 8);
+    x_byte(c, 0x8B);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)((3 << 6) | ((index & 7) << 3) |
+                        (base & 7)));
+}
+static void x_stats_store_at(X64Code *c, int reg, int base,
+                             int index) {
+    x_rex(c, 1, reg >= 8, index >= 8, base >= 8);
+    x_byte(c, 0x89);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)((3 << 6) | ((index & 7) << 3) |
+                        (base & 7)));
+}
+static void x_stats_store_result(X64Code *c) {
+    /* xmm0 holds the float result. */
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 56);
+    x_mov_ri(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RSP, 64);
+}
+static void x_emit_stats(X64Code *c, size_t lbl_stats,
+                         const size_t *heap) {
+    size_t done = x_new_label(c);
+    size_t mode_label[19];
+    for (int i = 0; i < 19; i++) mode_label[i] = x_new_label(c);
+    x_set_label(c, lbl_stats);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 128);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 56);
+    x_store_mem(c, X_RAX, X_RSP, 64);
+    x_store_mem(c, X_RAX, X_RSP, 72);
+    x_store_mem(c, X_RAX, X_RSP, 96);
+    x_load_mem(c, X_RAX, X_RCX, 0);       /* len */
+    x_store_mem(c, X_RAX, X_RSP, 24);
+    x_lea_mem(c, X_RAX, X_RCX, 32);       /* data */
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_alu_ri(c, 7, X_RAX, 12);
+    size_t not_pair = x_new_label(c);
+    x_jcc(c, XCC_B, not_pair);
+    x_alu_ri(c, 7, X_RAX, 13);
+    x_jcc(c, XCC_A, not_pair);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RCX, X_RAX, 0);
+    x_store_mem(c, X_RCX, X_RSP, 40);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_store_mem(c, X_RAX, X_RSP, 48);
+    x_set_label(c, not_pair);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, done);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_alu_ri(c, 7, X_RAX, 12);
+    size_t pair_ok = x_new_label(c);
+    x_jcc(c, XCC_B, pair_ok);
+    x_alu_ri(c, 7, X_RAX, 13);
+    x_jcc(c, XCC_A, pair_ok);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_load_mem(c, X_RCX, X_RSP, 40);
+    x_alu_rr(c, 0x39, X_RAX, X_RCX);
+    x_jcc(c, XCC_NE, done);
+    x_set_label(c, pair_ok);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_alu_ri(c, 7, X_RAX, 6);
+    size_t sample_check = x_new_label(c);
+    x_jcc(c, XCC_E, sample_check);
+    x_alu_ri(c, 7, X_RAX, 8);
+    size_t sample_ok = x_new_label(c);
+    x_jcc(c, XCC_NE, sample_ok);
+    x_set_label(c, sample_check);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_alu_ri(c, 7, X_RAX, 2);
+    x_jcc(c, XCC_B, done);
+    x_set_label(c, sample_ok);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_alu_ri(c, 7, X_RAX, 10);
+    size_t percent_ok = x_new_label(c);
+    x_jcc(c, XCC_NE, percent_ok);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_math_nan_check(c, X_RAX, done);
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_fconst(c, 1, 0);
+    x_comisd(c, 0, 1);
+    x_jcc(c, XCC_B, done);
+    x_fconst(c, 1, 0x4059000000000000ULL);
+    x_comisd(c, 0, 1);
+    x_jcc(c, XCC_A, done);
+    x_set_label(c, percent_ok);
+    /* NaN scan for float modes. rsi data, rdi index, r9 len. */
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_alu_ri(c, 7, X_RAX, 14);
+    size_t nan_done = x_new_label(c);
+    x_jcc(c, XCC_AE, nan_done);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            x_load_mem(c, X_RAX, X_RSP, 8);
+            x_alu_ri(c, 7, X_RAX, 12);
+            x_jcc(c, XCC_B, nan_done);
+            x_alu_ri(c, 7, X_RAX, 13);
+            x_jcc(c, XCC_A, nan_done);
+        }
+        x_load_mem(c, X_RSI, X_RSP, pass ? 48 : 32);
+        x_load_mem(c, X_R9, X_RSP, pass ? 40 : 24);
+        x_mov_ri(c, X_RDI, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_math_nan_check(c, X_RAX, done);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+    }
+    x_set_label(c, nan_done);
+    /* Infinity scan where the definition refuses it. */
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    size_t inf_needed = x_new_label(c);
+    size_t inf_done = x_new_label(c);
+    x_alu_ri(c, 7, X_RAX, 1);
+    x_jcc(c, XCC_E, inf_needed);
+    x_alu_ri(c, 7, X_RAX, 5);
+    x_jcc(c, XCC_B, inf_done);
+    x_alu_ri(c, 7, X_RAX, 8);
+    x_jcc(c, XCC_BE, inf_needed);
+    x_alu_ri(c, 7, X_RAX, 12);
+    x_jcc(c, XCC_B, inf_done);
+    x_alu_ri(c, 7, X_RAX, 13);
+    x_jcc(c, XCC_A, inf_done);
+    x_set_label(c, inf_needed);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            x_load_mem(c, X_RAX, X_RSP, 8);
+            x_alu_ri(c, 7, X_RAX, 12);
+            x_jcc(c, XCC_B, inf_done);
+            x_alu_ri(c, 7, X_RAX, 13);
+            x_jcc(c, XCC_A, inf_done);
+        }
+        x_load_mem(c, X_RSI, X_RSP, pass ? 48 : 32);
+        x_load_mem(c, X_R9, X_RSP, pass ? 40 : 24);
+        x_mov_ri(c, X_RDI, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_math_inf_check(c, X_RAX, done);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+    }
+    x_set_label(c, inf_done);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    for (int i = 0; i < 19; i++) {
+        x_alu_ri(c, 7, X_RAX, i);
+        x_jcc(c, XCC_E, mode_label[i]);
+    }
+    x_jmp(c, done);
+
+    /* Modes 0 sum and 1 mean. */
+    x_set_label(c, mode_label[0]);
+    x_set_label(c, mode_label[1]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 0, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x58, 0, 1);             /* addsd */
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 1);
+        size_t store = x_new_label(c);
+        x_jcc(c, XCC_NE, store);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_cvtsi2sd(c, 1, X_R9);
+        x_fop(c, 0x5E, 0, 1);             /* divsd */
+        x_set_label(c, store);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+    }
+    /* Modes 2 min, 3 max, 4 range. xmm0 min, xmm2 max. */
+    x_set_label(c, mode_label[2]);
+    x_set_label(c, mode_label[3]);
+    x_set_label(c, mode_label[4]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_RAX, X_RSI, 0);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_mov_ri(c, X_RDI, 1);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        size_t keep_min = x_new_label(c);
+        size_t keep_max = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_comisd(c, 1, 0);
+        x_jcc(c, XCC_AE, keep_min);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, keep_min);
+        x_comisd(c, 1, 2);
+        x_jcc(c, XCC_BE, keep_max);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_set_label(c, keep_max);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 3);
+        size_t not_max = x_new_label(c);
+        x_jcc(c, XCC_NE, not_max);
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, not_max);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 4);
+        size_t store = x_new_label(c);
+        x_jcc(c, XCC_NE, store);
+        x_fop(c, 0x5C, 2, 0);             /* max - min in xmm2 */
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, store);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+    }
+    /* Modes 5 to 8 variance and standard deviation, two-pass.
+       xmm3 mean. */
+    x_set_label(c, mode_label[5]);
+    x_set_label(c, mode_label[6]);
+    x_set_label(c, mode_label[7]);
+    x_set_label(c, mode_label[8]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 0, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x58, 0, 1);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_cvtsi2sd(c, 1, X_R9);
+        x_fop(c, 0x5E, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 3, X_RAX);        /* mean */
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 0, 0);
+        size_t loop2 = x_new_label(c);
+        size_t next2 = x_new_label(c);
+        x_set_label(c, loop2);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next2);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5C, 1, 3);
+        x_fop(c, 0x59, 1, 1);
+        x_fop(c, 0x58, 0, 1);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop2);
+        x_set_label(c, next2);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 6);
+        size_t denom = x_new_label(c);
+        x_jcc(c, XCC_E, denom);
+        x_alu_ri(c, 7, X_RAX, 8);
+        size_t divide = x_new_label(c);
+        x_jcc(c, XCC_NE, divide);
+        x_set_label(c, denom);
+        x_alu_ri(c, 5, X_R9, 1);
+        x_set_label(c, divide);
+        x_cvtsi2sd(c, 1, X_R9);
+        x_fop(c, 0x5E, 0, 1);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 7);
+        size_t store = x_new_label(c);
+        x_jcc(c, XCC_B, store);
+        x_fop(c, 0x51, 0, 0);             /* sqrtsd */
+        x_set_label(c, store);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+    }
+    /* Modes 9 median, 10 percentile, 11 mode: sorted clone. */
+    x_set_label(c, mode_label[9]);
+    x_set_label(c, mode_label[10]);
+    x_set_label(c, mode_label[11]);
+    {
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_mov_ri(c, X_RDX, T_FARRAY);
+        x_call(c, heap[HEAP_CLONE]);
+        x_store_mem(c, X_RAX, X_RSP, 96);
+        x_lea_mem(c, X_RSI, X_RAX, 32);   /* copy data */
+        x_load_mem(c, X_R9, X_RSP, 24);
+        /* Insertion sort. rdi i, rcx j, rax key bits, xmm1 key,
+           rdx shifted bits. */
+        x_mov_ri(c, X_RDI, 1);
+        size_t outer = x_new_label(c);
+        size_t sorted = x_new_label(c);
+        size_t inner = x_new_label(c);
+        size_t place = x_new_label(c);
+        x_set_label(c, outer);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, sorted);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_mov_rr(c, X_RCX, X_RDI);
+        x_alu_ri(c, 5, X_RCX, 1);
+        x_set_label(c, inner);
+        x_alu_ri(c, 7, X_RCX, 0);
+        x_jcc(c, XCC_L, place);
+        x_stats_load_at(c, X_RDX, X_RSI, X_RCX);
+        x_movq_xmm_r(c, 2, X_RDX);
+        x_comisd(c, 2, 1);
+        x_jcc(c, XCC_BE, place);
+        x_mov_rr(c, X_R8, X_RCX);
+        x_alu_ri(c, 0, X_R8, 1);
+        x_stats_store_at(c, X_RDX, X_RSI, X_R8);
+        x_alu_ri(c, 5, X_RCX, 1);
+        x_jmp(c, inner);
+        x_set_label(c, place);
+        x_mov_rr(c, X_R8, X_RCX);
+        x_alu_ri(c, 0, X_R8, 1);
+        x_stats_store_at(c, X_RAX, X_RSI, X_R8);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, outer);
+        x_set_label(c, sorted);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 11);
+        size_t percentile = x_new_label(c);
+        x_jcc(c, XCC_NE, percentile);
+        /* Mode scan. xmm0 best, xmm2 run value, rcx best count,
+           rdx run count, rdi index. */
+        x_load_mem(c, X_RAX, X_RSI, 0);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_mov_ri(c, X_RCX, 1);
+        x_mov_ri(c, X_RDX, 1);
+        x_mov_ri(c, X_RDI, 1);
+        size_t mloop = x_new_label(c);
+        size_t mdone = x_new_label(c);
+        size_t same = x_new_label(c);
+        size_t keep = x_new_label(c);
+        size_t mnext = x_new_label(c);
+        x_set_label(c, mloop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, mdone);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_comisd(c, 1, 2);
+        x_jcc(c, XCC_E, same);
+        x_alu_rr(c, 0x39, X_RDX, X_RCX);
+        x_jcc(c, XCC_BE, keep);
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_mov_rr(c, X_RCX, X_RDX);
+        x_set_label(c, keep);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_mov_ri(c, X_RDX, 1);
+        x_jmp(c, mnext);
+        x_set_label(c, same);
+        x_alu_ri(c, 0, X_RDX, 1);
+        x_set_label(c, mnext);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, mloop);
+        x_set_label(c, mdone);
+        x_alu_rr(c, 0x39, X_RDX, X_RCX);
+        size_t mstore = x_new_label(c);
+        x_jcc(c, XCC_BE, mstore);
+        x_movq_r_xmm(c, X_RAX, 2);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, mstore);
+        x_stats_store_result(c);
+        size_t free_copy = x_new_label(c);
+        x_jmp(c, free_copy);
+        x_set_label(c, percentile);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 9);
+        size_t have_percent = x_new_label(c);
+        x_jcc(c, XCC_NE, have_percent);
+        x_fconst(c, 0, 0x4049000000000000ULL);
+        size_t rank = x_new_label(c);
+        x_jmp(c, rank);
+        x_set_label(c, have_percent);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, rank);
+        x_fconst(c, 1, 0x4059000000000000ULL);
+        x_fop(c, 0x5E, 0, 1);
+        x_mov_rr(c, X_RDI, X_R9);
+        x_alu_ri(c, 5, X_RDI, 1);
+        x_cvtsi2sd(c, 1, X_RDI);
+        x_fop(c, 0x59, 0, 1);             /* rank */
+        x_cvttsd2si(c, X_RDI, 0);         /* lo */
+        x_cvtsi2sd(c, 1, X_RDI);
+        x_fop(c, 0x5C, 0, 1);             /* frac in xmm0 */
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_movq_xmm_r(c, 2, X_RAX);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 3, X_RAX);        /* xlo */
+        x_mov_rr(c, X_R8, X_RDI);
+        x_alu_ri(c, 0, X_R8, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        size_t plain = x_new_label(c);
+        x_jcc(c, XCC_AE, plain);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 2, 1);
+        x_jcc(c, XCC_E, plain);
+        x_stats_load_at(c, X_RAX, X_RSI, X_R8);
+        x_movq_xmm_r(c, 4, X_RAX);        /* xhi */
+        x_comisd(c, 3, 4);
+        x_jcc(c, XCC_E, plain);
+        x_fop(c, 0x5C, 4, 3);
+        x_fop(c, 0x59, 4, 2);
+        x_movq_r_xmm(c, X_RAX, 3);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fop(c, 0x58, 0, 4);
+        size_t pstore = x_new_label(c);
+        x_jmp(c, pstore);
+        x_set_label(c, plain);
+        x_movq_r_xmm(c, X_RAX, 3);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_set_label(c, pstore);
+        x_stats_store_result(c);
+        x_set_label(c, free_copy);
+        x_load_mem(c, X_RCX, X_RSP, 96);
+        x_call(c, heap[HEAP_FREE]);
+        x_jmp(c, done);
+    }
+    /* Modes 12 correlation and 13 regression, two-pass.
+       xmm5 mean x, xmm6 mean y, xmm0 sxx, xmm2 syy, xmm3 sxy.
+       rsi data x, r8 data y, rdi index, r9 len. */
+    x_set_label(c, mode_label[12]);
+    x_set_label(c, mode_label[13]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R8, X_RSP, 48);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 5, 0);
+        x_fconst(c, 6, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x58, 5, 1);
+        x_stats_load_at(c, X_RAX, X_R8, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x58, 6, 1);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_cvtsi2sd(c, 1, X_R9);
+        x_fop(c, 0x5E, 5, 1);
+        x_fop(c, 0x5E, 6, 1);
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 0, 0);
+        x_fconst(c, 2, 0);
+        x_fconst(c, 3, 0);
+        size_t loop2 = x_new_label(c);
+        size_t next2 = x_new_label(c);
+        x_set_label(c, loop2);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next2);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5C, 1, 5);             /* dx */
+        x_stats_load_at(c, X_RAX, X_R8, X_RDI);
+        x_movq_xmm_r(c, 4, X_RAX);
+        x_fop(c, 0x5C, 4, 6);             /* dy */
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_movq_xmm_r(c, 7, X_RAX);
+        x_fop(c, 0x59, 7, 1);
+        x_fop(c, 0x58, 0, 7);
+        x_movq_r_xmm(c, X_RAX, 4);
+        x_movq_xmm_r(c, 7, X_RAX);
+        x_fop(c, 0x59, 7, 4);
+        x_fop(c, 0x58, 2, 7);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_movq_xmm_r(c, 7, X_RAX);
+        x_fop(c, 0x59, 7, 4);
+        x_fop(c, 0x58, 3, 7);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop2);
+        x_set_label(c, next2);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RAX, 13);
+        size_t correlation = x_new_label(c);
+        x_jcc(c, XCC_NE, correlation);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_E, done);
+        x_fop(c, 0x5E, 3, 0);             /* slope = sxy / sxx */
+        x_movq_r_xmm(c, X_RAX, 3);
+        x_movq_xmm_r(c, 4, X_RAX);
+        x_fop(c, 0x59, 4, 5);
+        x_fop(c, 0x5C, 6, 4);             /* intercept */
+        x_movq_r_xmm(c, X_RAX, 6);
+        x_store_mem(c, X_RAX, X_RSP, 72);
+        x_movq_r_xmm(c, X_RAX, 3);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+        x_set_label(c, correlation);
+        x_fconst(c, 1, 0);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_E, done);
+        x_comisd(c, 2, 1);
+        x_jcc(c, XCC_E, done);
+        x_fop(c, 0x59, 0, 2);
+        x_fop(c, 0x51, 0, 0);             /* sqrt(sxx * syy) */
+        x_fop(c, 0x5E, 3, 0);
+        x_movq_r_xmm(c, X_RAX, 3);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+    }
+    /* Mode 14 int sum, checked overflow answers ok false. */
+    x_set_label(c, mode_label[14]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_mov_ri(c, X_RDI, 0);
+        x_mov_ri(c, X_RAX, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RCX, X_RSI, X_RDI);
+        x_alu_rr(c, 0x01, X_RAX, X_RCX);
+        x_jcc(c, XCC_O, done);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_jmp(c, done);
+    }
+    /* Mode 15 int mean as float. */
+    x_set_label(c, mode_label[15]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_mov_ri(c, X_RDI, 0);
+        x_fconst(c, 0, 0);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RAX, X_RSI, X_RDI);
+        x_cvtsi2sd(c, 1, X_RAX);
+        x_fop(c, 0x58, 0, 1);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_cvtsi2sd(c, 1, X_R9);
+        x_fop(c, 0x5E, 0, 1);
+        x_stats_store_result(c);
+        x_jmp(c, done);
+    }
+    /* Modes 16 int min, 17 int max, 18 int range. */
+    x_set_label(c, mode_label[16]);
+    x_set_label(c, mode_label[17]);
+    x_set_label(c, mode_label[18]);
+    {
+        x_load_mem(c, X_RSI, X_RSP, 32);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_RAX, X_RSI, 0);   /* min */
+        x_mov_rr(c, X_RCX, X_RAX);        /* max */
+        x_mov_ri(c, X_RDI, 1);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        size_t keep_min = x_new_label(c);
+        size_t keep_max = x_new_label(c);
+        x_set_label(c, loop);
+        x_alu_rr(c, 0x39, X_RDI, X_R9);
+        x_jcc(c, XCC_AE, next);
+        x_stats_load_at(c, X_RDX, X_RSI, X_RDI);
+        x_alu_rr(c, 0x39, X_RDX, X_RAX);
+        x_jcc(c, XCC_GE, keep_min);
+        x_mov_rr(c, X_RAX, X_RDX);
+        x_set_label(c, keep_min);
+        x_alu_rr(c, 0x39, X_RDX, X_RCX);
+        x_jcc(c, XCC_LE, keep_max);
+        x_mov_rr(c, X_RCX, X_RDX);
+        x_set_label(c, keep_max);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RDX, 17);
+        size_t not_max = x_new_label(c);
+        x_jcc(c, XCC_NE, not_max);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_set_label(c, not_max);
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RDX, 18);
+        size_t store = x_new_label(c);
+        x_jcc(c, XCC_NE, store);
+        x_alu_rr(c, 0x29, X_RCX, X_RAX);
+        x_jcc(c, XCC_O, done);
+        x_mov_rr(c, X_RAX, X_RCX);
+        x_set_label(c, store);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_jmp(c, done);
+    }
+    x_set_label(c, done);
+    x_load_mem(c, X_RAX, X_RSP, 56);
+    x_load_mem(c, X_RDX, X_RSP, 64);
+    x_load_mem(c, X_R8, X_RSP, 72);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+}
+
+/* Calculus opcodes 860 to 865 inline, x86-64 twin of the
+   ARM64 emitter: same frame slots, same order, same rules.
+   A Machina call takes its argument in rcx, returns rax, and
+   preserves rbx, r12 to r15, and rbp. Depth is r15. */
+static void x_calc_step(X64Code *c, int x_slot, int h_slot) {
+    x_load_mem(c, X_RAX, X_RSP, x_slot);
+    x_mov_ri(c, X_RCX, 0x7fffffffffffffffULL);
+    x_alu_rr(c, 0x21, X_RAX, X_RCX);      /* abs bits */
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_fconst(c, 1, 0x3ff0000000000000ULL);
+    x_comisd(c, 0, 1);
+    size_t keep = x_new_label(c);
+    x_jcc(c, XCC_A, keep);
+    x_movq_r_xmm(c, X_RAX, 1);
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_set_label(c, keep);
+    x_fconst(c, 1, 0x3ed965fea53d6e41ULL);
+    x_fop(c, 0x59, 1, 0);
+    x_movq_r_xmm(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RSP, h_slot);
+}
+static void x_calc_call_float(X64Code *c, size_t callee,
+                              int arg_slot, int out_slot) {
+    x_load_mem(c, X_RCX, X_RSP, arg_slot);
+    x_call(c, callee);
+    x_store_mem(c, X_RAX, X_RSP, out_slot);
+}
+static void x_calc_eval_point(X64Code *c, size_t callee,
+                              const size_t *heap, int point_slot,
+                              int index_slot, int value_slot,
+                              int out_slot) {
+    x_load_mem(c, X_RCX, X_RSP, point_slot);
+    x_mov_ri(c, X_RDX, T_FARRAY);
+    x_call(c, heap[HEAP_CLONE]);
+    x_lea_mem(c, X_RSI, X_RAX, 32);       /* clone data */
+    x_load_mem(c, X_RDI, X_RSP, index_slot);
+    x_load_mem(c, X_RDX, X_RSP, value_slot);
+    x_stats_store_at(c, X_RDX, X_RSI, X_RDI);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, callee);
+    x_store_mem(c, X_RAX, X_RSP, out_slot);
+}
+static void x_calc_central(X64Code *c, int plus_slot,
+                           int minus_slot, int h_slot,
+                           int result_slot) {
+    x_load_mem(c, X_RAX, X_RSP, plus_slot);
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_load_mem(c, X_RAX, X_RSP, minus_slot);
+    x_movq_xmm_r(c, 1, X_RAX);
+    x_fop(c, 0x5C, 0, 1);
+    x_fconst(c, 2, 0x4000000000000000ULL);
+    x_load_mem(c, X_RAX, X_RSP, h_slot);
+    x_movq_xmm_r(c, 3, X_RAX);
+    x_fop(c, 0x59, 2, 3);
+    x_fop(c, 0x5E, 0, 2);
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, result_slot);
+}
+static void x_calc_shifted(X64Code *c, int x_slot, int h_slot,
+                           bool plus, int arg_slot) {
+    x_load_mem(c, X_RAX, X_RSP, x_slot);
+    x_movq_xmm_r(c, 0, X_RAX);
+    x_load_mem(c, X_RAX, X_RSP, h_slot);
+    x_movq_xmm_r(c, 1, X_RAX);
+    x_fop(c, plus ? 0x58 : 0x5C, 0, 1);
+    x_movq_r_xmm(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, arg_slot);
+}
+static void x_emit_calculus(X64Code *c, uint64_t op,
+                            size_t callee, const size_t *heap) {
+    x_alu_ri(c, 5, X_RSP, 160);
+    if (op == OP_DERIVATIVE) {
+        x_top_val(c, X_RAX);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_calc_step(c, 0, 24);
+        x_calc_shifted(c, 0, 24, true, 88);
+        x_calc_call_float(c, callee, 88, 40);
+        x_calc_shifted(c, 0, 24, false, 88);
+        x_calc_call_float(c, callee, 88, 48);
+        x_calc_central(c, 40, 48, 24, 56);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_alu_ri(c, 0, X_RSP, 160);
+        x_store_top(c, X_RAX);
+        return;
+    }
+    if (op == OP_PARTIAL) {
+        size_t done = x_new_label(c);
+        x_load_at(c, X_RAX, 2);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_load_at(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_RCX, X_RAX, 0);   /* len */
+        x_load_mem(c, X_RDX, X_RSP, 8);
+        x_alu_ri(c, 7, X_RDX, 0);
+        x_jcc(c, XCC_L, done);
+        x_alu_rr(c, 0x39, X_RDX, X_RCX);
+        x_jcc(c, XCC_GE, done);
+        x_lea_mem(c, X_RAX, X_RAX, 32);
+        x_stats_load_at(c, X_RAX, X_RAX, X_RDX);
+        x_store_mem(c, X_RAX, X_RSP, 136);
+        x_calc_step(c, 136, 24);
+        x_calc_shifted(c, 136, 24, true, 88);
+        x_calc_eval_point(c, callee, heap, 0, 8, 88, 40);
+        x_calc_shifted(c, 136, 24, false, 88);
+        x_calc_eval_point(c, callee, heap, 0, 8, 88, 48);
+        x_calc_central(c, 40, 48, 24, 56);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_set_label(c, done);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_load_mem(c, X_RDX, X_RSP, 64);
+        x_alu_ri(c, 0, X_RSP, 160);
+        x_store_at(c, X_RAX, 1);
+        x_push_val(c, X_RDX);
+        return;
+    }
+    if (op == OP_GRADIENT) {
+        x_top_val(c, X_RAX);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_RAX, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 120);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_mov_ri(c, X_RDX, T_FARRAY);
+        x_call(c, heap[HEAP_ARRAY_NEW]);
+        x_store_mem(c, X_RAX, X_RSP, 112);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 128);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_load_mem(c, X_RAX, X_RSP, 128);
+        x_load_mem(c, X_RCX, X_RSP, 120);
+        x_alu_rr(c, 0x39, X_RAX, X_RCX);
+        x_jcc(c, XCC_AE, next);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_stats_load_at(c, X_RDX, X_RCX, X_RAX);
+        x_store_mem(c, X_RDX, X_RSP, 136);
+        x_calc_step(c, 136, 24);
+        x_calc_shifted(c, 136, 24, true, 88);
+        x_calc_eval_point(c, callee, heap, 0, 128, 88, 40);
+        x_calc_shifted(c, 136, 24, false, 88);
+        x_calc_eval_point(c, callee, heap, 0, 128, 88, 48);
+        x_calc_central(c, 40, 48, 24, 56);
+        x_load_mem(c, X_RCX, X_RSP, 112);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_load_mem(c, X_RDI, X_RSP, 128);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_stats_store_at(c, X_RAX, X_RCX, X_RDI);
+        x_alu_ri(c, 0, X_RDI, 1);
+        x_store_mem(c, X_RDI, X_RSP, 128);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_load_mem(c, X_RAX, X_RSP, 112);
+        x_alu_ri(c, 0, X_RSP, 160);
+        x_push_val(c, X_RAX);
+        x_mov_ri(c, X_RAX, 1);
+        x_push_val(c, X_RAX);
+        return;
+    }
+    if (op == OP_INTEGRAL) {
+        size_t done = x_new_label(c);
+        x_load_at(c, X_RAX, 3);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_load_at(c, X_RAX, 2);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_load_at(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_alu_ri(c, 7, X_RAX, 2);
+        x_jcc(c, XCC_L, done);
+        x_alu_ri(c, 7, X_RAX, 1000000);
+        x_jcc(c, XCC_G, done);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_alu_ri(c, 4, X_RCX, 1);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        x_jcc(c, XCC_NE, done);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_math_nan_check(c, X_RAX, done);
+        x_math_inf_check(c, X_RAX, done);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_math_nan_check(c, X_RAX, done);
+        x_math_inf_check(c, X_RAX, done);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x5C, 0, 1);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_cvtsi2sd(c, 1, X_RAX);
+        x_fop(c, 0x5E, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 24);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 128);
+        size_t loop = x_new_label(c);
+        size_t next = x_new_label(c);
+        x_set_label(c, loop);
+        x_load_mem(c, X_RAX, X_RSP, 128);
+        x_load_mem(c, X_RCX, X_RSP, 16);
+        x_alu_rr(c, 0x39, X_RAX, X_RCX);
+        x_jcc(c, XCC_G, next);
+        x_cvtsi2sd(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x59, 0, 1);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x58, 1, 0);
+        x_movq_r_xmm(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 88);
+        x_calc_call_float(c, callee, 88, 40);
+        x_load_mem(c, X_RAX, X_RSP, 128);
+        x_fconst(c, 2, 0x3ff0000000000000ULL);
+        size_t have_weight = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, have_weight);
+        x_load_mem(c, X_RCX, X_RSP, 16);
+        x_alu_rr(c, 0x39, X_RAX, X_RCX);
+        x_jcc(c, XCC_E, have_weight);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_alu_ri(c, 4, X_RCX, 1);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t even = x_new_label(c);
+        x_jcc(c, XCC_E, even);
+        x_fconst(c, 2, 0x4010000000000000ULL);
+        x_jmp(c, have_weight);
+        x_set_label(c, even);
+        x_fconst(c, 2, 0x4000000000000000ULL);
+        x_set_label(c, have_weight);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x59, 2, 1);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_fop(c, 0x58, 0, 2);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_load_mem(c, X_RAX, X_RSP, 128);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 128);
+        x_jmp(c, loop);
+        x_set_label(c, next);
+        x_load_mem(c, X_RAX, X_RSP, 32);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 24);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_fop(c, 0x59, 0, 1);
+        x_fconst(c, 1, 0x4008000000000000ULL);
+        x_fop(c, 0x5E, 0, 1);
+        x_movq_r_xmm(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_set_label(c, done);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_load_mem(c, X_RDX, X_RSP, 64);
+        x_alu_ri(c, 0, X_RSP, 160);
+        x_alu_ri(c, 5, X_R12, 2);
+        x_store_top(c, X_RAX);
+        x_push_val(c, X_RDX);
+        return;
+    }
+    /* Root and minimize. */
+    {
+        size_t done = x_new_label(c);
+        x_load_at(c, X_RAX, 2);
+        x_store_mem(c, X_RAX, X_RSP, 0);
+        x_load_at(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 8);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 56);
+        x_store_mem(c, X_RAX, X_RSP, 64);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_math_nan_check(c, X_RAX, done);
+        x_math_inf_check(c, X_RAX, done);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_math_nan_check(c, X_RAX, done);
+        x_math_inf_check(c, X_RAX, done);
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_movq_xmm_r(c, 0, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 8);
+        x_movq_xmm_r(c, 1, X_RAX);
+        x_comisd(c, 0, 1);
+        x_jcc(c, XCC_AE, done);
+        if (op == OP_ROOT) {
+            x_load_mem(c, X_RAX, X_RSP, 0);
+            x_store_mem(c, X_RAX, X_RSP, 72);
+            x_load_mem(c, X_RAX, X_RSP, 8);
+            x_store_mem(c, X_RAX, X_RSP, 80);
+            x_calc_call_float(c, callee, 72, 96);
+            x_calc_call_float(c, callee, 80, 104);
+            x_load_mem(c, X_RAX, X_RSP, 96);
+            x_math_nan_check(c, X_RAX, done);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_math_nan_check(c, X_RAX, done);
+            x_load_mem(c, X_RAX, X_RSP, 96);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            size_t not_lo = x_new_label(c);
+            x_jcc(c, XCC_NE, not_lo);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_store_mem(c, X_RAX, X_RSP, 56);
+            x_mov_ri(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 64);
+            x_jmp(c, done);
+            x_set_label(c, not_lo);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            size_t bracket = x_new_label(c);
+            x_jcc(c, XCC_NE, bracket);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_store_mem(c, X_RAX, X_RSP, 56);
+            x_mov_ri(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 64);
+            x_jmp(c, done);
+            x_set_label(c, bracket);
+            x_load_mem(c, X_RAX, X_RSP, 96);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            x_setcc(c, XCC_B, X_RAX);
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            x_setcc(c, XCC_B, X_RAX);
+            x_alu_rr(c, 0x39, X_RAX, X_RCX);
+            x_jcc(c, XCC_E, done);
+            x_mov_ri(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 16);
+            size_t loop = x_new_label(c);
+            size_t finish = x_new_label(c);
+            x_set_label(c, loop);
+            x_load_mem(c, X_RAX, X_RSP, 16);
+            x_alu_ri(c, 7, X_RAX, 200);
+            x_jcc(c, XCC_AE, finish);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x5C, 0, 1);
+            x_fconst(c, 2, 0x4000000000000000ULL);
+            x_fop(c, 0x5E, 0, 2);
+            x_fop(c, 0x58, 1, 0);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 88);
+            x_calc_call_float(c, callee, 88, 104);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_math_nan_check(c, X_RAX, done);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            size_t narrow = x_new_label(c);
+            x_jcc(c, XCC_NE, narrow);
+            x_load_mem(c, X_RAX, X_RSP, 88);
+            x_store_mem(c, X_RAX, X_RSP, 72);
+            x_store_mem(c, X_RAX, X_RSP, 80);
+            x_jmp(c, finish);
+            x_set_label(c, narrow);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            x_setcc(c, XCC_B, X_RAX);
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 96);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_fconst(c, 1, 0);
+            x_comisd(c, 0, 1);
+            x_setcc(c, XCC_B, X_RAX);
+            x_alu_rr(c, 0x39, X_RAX, X_RCX);
+            size_t move_hi = x_new_label(c);
+            x_jcc(c, XCC_NE, move_hi);
+            x_load_mem(c, X_RAX, X_RSP, 88);
+            x_store_mem(c, X_RAX, X_RSP, 72);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_store_mem(c, X_RAX, X_RSP, 96);
+            size_t count = x_new_label(c);
+            x_jmp(c, count);
+            x_set_label(c, move_hi);
+            x_load_mem(c, X_RAX, X_RSP, 88);
+            x_store_mem(c, X_RAX, X_RSP, 80);
+            x_set_label(c, count);
+            x_load_mem(c, X_RAX, X_RSP, 16);
+            x_alu_ri(c, 0, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 16);
+            x_jmp(c, loop);
+            x_set_label(c, finish);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x5C, 0, 1);
+            x_fconst(c, 2, 0x4000000000000000ULL);
+            x_fop(c, 0x5E, 0, 2);
+            x_fop(c, 0x58, 1, 0);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 56);
+            x_mov_ri(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 64);
+        } else {
+            x_load_mem(c, X_RAX, X_RSP, 0);
+            x_store_mem(c, X_RAX, X_RSP, 72);
+            x_load_mem(c, X_RAX, X_RSP, 8);
+            x_store_mem(c, X_RAX, X_RSP, 80);
+            /* x1 = hi - invphi * (hi - lo), slot 88 */
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_movq_xmm_r(c, 2, X_RAX);
+            x_fop(c, 0x5C, 2, 1);
+            x_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            x_fop(c, 0x59, 3, 2);
+            x_fop(c, 0x5C, 0, 3);
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 88);
+            /* x2 = lo + invphi * (hi - lo), slot 104 */
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x5C, 0, 1);
+            x_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            x_fop(c, 0x59, 3, 0);
+            x_fop(c, 0x58, 1, 3);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 104);
+            x_calc_call_float(c, callee, 88, 40);
+            x_calc_call_float(c, callee, 104, 48);
+            x_load_mem(c, X_RAX, X_RSP, 40);
+            x_math_nan_check(c, X_RAX, done);
+            x_load_mem(c, X_RAX, X_RSP, 48);
+            x_math_nan_check(c, X_RAX, done);
+            x_mov_ri(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 16);
+            size_t loop = x_new_label(c);
+            size_t finish = x_new_label(c);
+            x_set_label(c, loop);
+            x_load_mem(c, X_RAX, X_RSP, 16);
+            x_alu_ri(c, 7, X_RAX, 200);
+            x_jcc(c, XCC_AE, finish);
+            x_load_mem(c, X_RAX, X_RSP, 40);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 48);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_comisd(c, 0, 1);
+            size_t right = x_new_label(c);
+            x_jcc(c, XCC_AE, right);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_store_mem(c, X_RAX, X_RSP, 80);
+            x_load_mem(c, X_RAX, X_RSP, 88);
+            x_store_mem(c, X_RAX, X_RSP, 104);
+            x_load_mem(c, X_RAX, X_RSP, 40);
+            x_store_mem(c, X_RAX, X_RSP, 48);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_movq_xmm_r(c, 2, X_RAX);
+            x_fop(c, 0x5C, 2, 1);
+            x_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            x_fop(c, 0x59, 3, 2);
+            x_fop(c, 0x5C, 0, 3);
+            x_movq_r_xmm(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 88);
+            x_calc_call_float(c, callee, 88, 40);
+            x_load_mem(c, X_RAX, X_RSP, 40);
+            x_math_nan_check(c, X_RAX, done);
+            size_t count = x_new_label(c);
+            x_jmp(c, count);
+            x_set_label(c, right);
+            x_load_mem(c, X_RAX, X_RSP, 88);
+            x_store_mem(c, X_RAX, X_RSP, 72);
+            x_load_mem(c, X_RAX, X_RSP, 104);
+            x_store_mem(c, X_RAX, X_RSP, 88);
+            x_load_mem(c, X_RAX, X_RSP, 48);
+            x_store_mem(c, X_RAX, X_RSP, 40);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x5C, 0, 1);
+            x_fconst(c, 3, 0x3fe3c6ef372fe950ULL);
+            x_fop(c, 0x59, 3, 0);
+            x_fop(c, 0x58, 1, 3);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 104);
+            x_calc_call_float(c, callee, 104, 48);
+            x_load_mem(c, X_RAX, X_RSP, 48);
+            x_math_nan_check(c, X_RAX, done);
+            x_set_label(c, count);
+            x_load_mem(c, X_RAX, X_RSP, 16);
+            x_alu_ri(c, 0, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 16);
+            x_jmp(c, loop);
+            x_set_label(c, finish);
+            x_load_mem(c, X_RAX, X_RSP, 80);
+            x_movq_xmm_r(c, 0, X_RAX);
+            x_load_mem(c, X_RAX, X_RSP, 72);
+            x_movq_xmm_r(c, 1, X_RAX);
+            x_fop(c, 0x5C, 0, 1);
+            x_fconst(c, 2, 0x4000000000000000ULL);
+            x_fop(c, 0x5E, 0, 2);
+            x_fop(c, 0x58, 1, 0);
+            x_movq_r_xmm(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 56);
+            x_mov_ri(c, X_RAX, 1);
+            x_store_mem(c, X_RAX, X_RSP, 64);
+        }
+        x_set_label(c, done);
+        x_load_mem(c, X_RAX, X_RSP, 56);
+        x_load_mem(c, X_RDX, X_RSP, 64);
+        x_alu_ri(c, 0, X_RSP, 160);
+        x_store_at(c, X_RAX, 2);
+        x_store_at(c, X_RDX, 1);
+        return;
+    }
+}
+
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
@@ -35109,6 +38459,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     for (int i = 0; i < XWIN_COUNT; i++) win[i] = x_new_label(&c);
     size_t aud[AUD_COUNT];
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = x_new_label(&c);
+    size_t lbl_stats = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -35322,6 +38673,9 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     uses_maps, io, uses_files, win, uses_window,
                     aud, uses_audio, prog_uses_string_power(prog),
                     prog_uses_sets(prog));
+    }
+    if (prog_uses_stats(prog)) {
+        x_emit_stats(&c, lbl_stats, heap);
     }
     if (uses_io) {
         x_emit_io(&c, lbl_trap_stub, heap, io);
@@ -36243,6 +39597,54 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_alu_ri(&c, 5, X_R12, 1);
                     x_store_top(&c, X_RAX);
                     break;
+                case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+                case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+                case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+                case OP_FARRAY_VAR_SAMPLE:
+                case OP_FARRAY_STD_POP:
+                case OP_FARRAY_STD_SAMPLE:
+                case OP_FARRAY_MEDIAN: case OP_FARRAY_MODE:
+                case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+                case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+                case OP_ARRAY_RANGE:
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, in->op - OP_FARRAY_SUM);
+                    x_mov_ri(&c, X_R8, 0);
+                    x_call(&c, lbl_stats);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_FARRAY_PERCENTILE:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_mov_ri(&c, X_RDX, in->op - OP_FARRAY_SUM);
+                    x_call(&c, lbl_stats);
+                    x_store_at(&c, X_RAX, 1);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_FARRAY_CORRELATION:
+                case OP_FARRAY_REGRESSION:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_mov_ri(&c, X_RDX, in->op - OP_FARRAY_SUM);
+                    x_call(&c, lbl_stats);
+                    x_push_val(&c, X_RAX);
+                    if (in->op == OP_FARRAY_REGRESSION) {
+                        x_push_val(&c, X_R8);
+                    }
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_DERIVATIVE: case OP_PARTIAL:
+                case OP_GRADIENT: case OP_INTEGRAL:
+                case OP_ROOT: case OP_MINIMIZE: {
+                    Function *callee = find_function(prog,
+                                                    in->ops[0]);
+                    size_t callee_index =
+                        (size_t)(callee - prog->funcs);
+                    x_emit_calculus(&c, in->op,
+                                    lbl_fn[callee_index], heap);
+                    break;
+                }
                 case OP_CLOCK_MS:
                     x_call(&c, io[IO_CLOCK]);
                     x_push_val(&c, X_RAX);
@@ -36982,6 +40384,7 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
+    size_t lbl_stats = bin_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -37123,6 +40526,9 @@ static int emit_bin(Program *prog, const char *out_path,
        Input and files imply the heap runtime above. The graphics
        save helper also calls the file helpers, so a framebuffer
        program without file use still needs this runtime. */
+    if (prog_uses_stats(prog)) {
+        bin_emit_stats(&c, lbl_stats, heap);
+    }
     if (prog_uses_io(prog) || prog_uses_gfx(prog)) {
         bin_emit_io(&c, macos, lbl_trap_stub, heap, io);
     }
@@ -38145,6 +41551,80 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
+                case OP_FARRAY_SUM: case OP_FARRAY_MEAN:
+                case OP_FARRAY_MIN: case OP_FARRAY_MAX:
+                case OP_FARRAY_RANGE: case OP_FARRAY_VAR_POP:
+                case OP_FARRAY_VAR_SAMPLE:
+                case OP_FARRAY_STD_POP:
+                case OP_FARRAY_STD_SAMPLE:
+                case OP_FARRAY_MEDIAN: case OP_FARRAY_MODE: {
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, in->op - OP_FARRAY_SUM, 0);
+                    bin_movz(&c, 2, 0, 0);
+                    bin_bl(&c, lbl_stats);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_FARRAY_PERCENTILE: {
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_movz(&c, 1, in->op - OP_FARRAY_SUM, 0);
+                    bin_bl(&c, lbl_stats);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_FARRAY_CORRELATION:
+                case OP_FARRAY_REGRESSION: {
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_movz(&c, 1, in->op - OP_FARRAY_SUM, 0);
+                    bin_bl(&c, lbl_stats);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    if (in->op == OP_FARRAY_REGRESSION) {
+                        bin_str_stack(&c, 2, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    }
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
+                case OP_ARRAY_MIN: case OP_ARRAY_MAX:
+                case OP_ARRAY_RANGE: {
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, in->op - OP_FARRAY_SUM, 0);
+                    bin_movz(&c, 2, 0, 0);
+                    bin_bl(&c, lbl_stats);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_DERIVATIVE: case OP_PARTIAL:
+                case OP_GRADIENT: case OP_INTEGRAL:
+                case OP_ROOT: case OP_MINIMIZE: {
+                    Function *callee = find_function(prog,
+                                                    in->ops[0]);
+                    size_t callee_index =
+                        (size_t)(callee - prog->funcs);
+                    bin_emit_calculus(&c, in->op,
+                                      lbl_fn[callee_index], heap);
+                    break;
+                }
                 case OP_CLOCK_MS:
                     bin_bl(&c, io[IO_CLOCK]);
                     bin_str_stack(&c, 0, 19, 20);
@@ -38909,7 +42389,9 @@ static int cmd_pack(const char *in_path, const char *out_path) {
     while (work_count > 0) {
         Function *fn = &prog.funcs[work[--work_count]];
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
-            if (fn->instrs[pc].op != OP_CALL) continue;
+            if (fn->instrs[pc].op != OP_CALL &&
+                (fn->instrs[pc].op < OP_DERIVATIVE ||
+                 fn->instrs[pc].op > OP_MINIMIZE)) continue;
             Function *callee = find_function(&prog, fn->instrs[pc].ops[0]);
             size_t ci = (size_t)(callee - prog.funcs);
             if (!reachable[ci]) {

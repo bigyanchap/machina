@@ -230,6 +230,33 @@ that returns an int exit code.
   canonical NaN out, except pow with exponent zero or base one
   gives 1. Sqrt of a negative is NaN, log of zero is -inf, round
   is half away from zero, abs of the smallest int traps R003.
+- Statistics (840-858) borrow the array and answer value then
+  ok; check ok before trusting the value. Empty arrays are
+  undefined for every statistic, sum included. Any NaN element
+  makes a float statistic undefined. Infinity is allowed for
+  sum, min, max, range, median, percentile, and mode, and
+  refused for mean, variance, standard deviation, correlation,
+  and regression. Variance and correlation are two-pass.
+  Median, percentile, and mode sort a copy that counts one
+  allocation and never move the caller array. Percentile
+  percent is on the stack, 0 to 100, linear interpolation with
+  rank = percent / 100 * (n - 1). Mode ties answer the
+  smallest most frequent value. Int sum and range overflow
+  answer ok false, never a trap. See `examples/stats.machina`.
+- Calculus (860-865) names a function by number as an operand.
+  The checker proves the signature and that the caller declares
+  the callee effects, like CALL. Derivative is central
+  difference with h = 6.055454452393343e-06 * max(1, abs(x)).
+  Partial and gradient borrow the point and clone it for every
+  evaluation, one counted allocation per clone, so the caller
+  point never changes; gradient returns an owned float array.
+  Integral is Simpson rule, steps even from 2 to 1000000,
+  invalid answers ok false with zero evaluations. Root is
+  bisection and minimize is golden section search, 200
+  iterations each, invalid brackets answer ok false. Depth and
+  the interpreter instruction budget are shared with the
+  caller; derivative of derivative works until the 256 frame
+  limit. See `examples/calculus.machina`.
 - Build long strings with a builder (610-614), not concat in a loop:
   one allocation with reused capacity against one allocation per
   piece. Concat (607) is for joining two finished strings.
@@ -254,8 +281,8 @@ that returns an int exit code.
   and Windows. The interpreter
   already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
   bools, string literals, calls, jumps, contracts. Heap types,
-  input, files, string power, sets, float-to-string, and math
-  are refused by name (E300) in emit-asm; use
+  input, files, string power, sets, float-to-string, math,
+  statistics, and calculus are refused by name (E300) in emit-asm; use
   emit-bin for heap types. The native binary has no instruction
   budget, so emit only for trusted programs.
 - Direct binary: `machina emit-bin [--target T]
@@ -290,7 +317,8 @@ that returns an int exit code.
   recursive drop), maps (630-634, string keys to int
   values, open addressing, tombstones, growth at 70 percent,
   owned key copies, deep clone), string power (650-661),
-  sets (670-675), and math (820-836). Map and set hash seed comes from
+  sets (670-675), math (820-836), statistics (840-858), and
+  calculus (860-865). Map and set hash seed comes from
   the operating system: getrandom on Linux, getentropy on
   macOS, BCryptGenRandom on Windows. The allocator is
   emitted code over mmap on Linux and macOS and VirtualAlloc
@@ -344,7 +372,8 @@ that returns an int exit code.
   stack buffer, and counts no allocation. FLOAT_TO_STRING
   (659) reuses that formatter and counts one allocation for
   the string it returns. Math helpers are emitted only when
-  math opcodes are used, and string and set helpers only
+  math opcodes are used, the statistics helper only when
+  statistics opcodes are used, and string and set helpers only
   when those opcodes are used, so programs without them do
   not carry them.
   `machina verify` names every interpreter-only instruction

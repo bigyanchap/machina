@@ -91,6 +91,16 @@ def main():
                  "ababab\n1 two 1\n0.841470984807897\n"
                  "1.4142135623731\n1024\ntrue\ntrue\nfalse\n"
                  "true\n3\ntrue\ntrue\n2\n",
+        "stats": "mean 5\nmedian 4.5\nstddev 2\nmode 4\n"
+                 "percentile75 5.5\ncorrelation 1\n"
+                 "intercept 0\nslope 2\nint sum 14\n"
+                 "int mean 2.8\n",
+        "calculus": "derivative sin at 1 0.540302305863103\n"
+                    "integral sin 0 to pi 2.00000000000108\n"
+                    "gradient x 5.99999999994575\n"
+                    "gradient y 7.99999999989508\n"
+                    "root sin 3.14159265358979\n"
+                    "minimum 2\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -162,7 +172,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 17,
+          explain_ok == len(example_files) == 19,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -4085,6 +4095,374 @@ def main():
                   verified.returncode == 0
                   and "PASS" in verified.stdout,
                   verified.stdout + verified.stderr)
+
+
+
+        # Iteration 26: statistics and calculus. Crafted programs
+        # run in the interpreter and as linux-x64 native binaries
+        # through power_diff; stdout must match exactly, and the
+        # numbers must match Python statistics and known calculus
+        # values within the stated error.
+        import math as _math2
+        import statistics as _stats
+
+        def multi_program(funcs, entry=1):
+            lines = [f"1001 3 {entry} {len(funcs)} 0 0 0 0 0", ""]
+            for fid, params, locals_, ret, effects, fbody in funcs:
+                header = [2001, fid, len(params)] + list(params) + \
+                    [locals_, ret, effects, len(fbody)]
+                lines.append(" ".join(map(str, header)))
+                lines += ["  " + " ".join(map(str, ins))
+                          for ins in fbody]
+                lines.append("2999")
+            return "\n".join(lines) + "\n"
+
+        def farray_body(values):
+            out = [push_int(0), [640]]
+            for v in values:
+                if v and isinstance(v[0], list):
+                    out += v
+                else:
+                    out.append(v)
+                out.append([644])
+            return out
+
+        def pf(v):
+            sign = 1 if v < 0 else 0
+            text = repr(abs(float(v)))
+            if "." in text:
+                whole, frac = text.split(".")
+                return [102, sign, int(whole + frac), len(frac)]
+            return [102, sign, int(text), 0]
+
+        nan_ins = [push_float(0), push_float(0), [204]]
+        inf_ins = [push_float(1), push_float(0), [204]]
+
+        # Empty and single-element arrays, every float statistic.
+        body = []
+        body += farray_body([])
+        for op in range(840, 852):
+            if op == 850:
+                body.append(pf(50))
+            body += [[op], [703], [705], [702], [705]]
+        body += [[105]]
+        body += farray_body([pf(7)])
+        for op in range(840, 852):
+            if op == 850:
+                body.append(pf(50))
+            body += [[op], [703], [705], [702], [705]]
+        body += [[105], [505]]
+        empty_want = "false\n0\n" * 12
+        single_want = ("true\n7\ntrue\n7\ntrue\n7\ntrue\n7\n"
+                       "true\n0\ntrue\n0\nfalse\n0\ntrue\n0\n"
+                       "false\n0\ntrue\n7\ntrue\n7\ntrue\n7\n")
+        power_diff("stats empty and single", program(body),
+                   empty_want + single_want)
+
+        # NaN refuses every float statistic; infinity is allowed
+        # where order defines the answer and refused where sums
+        # would be undefined. Median must not mutate its array.
+        body = []
+        body += farray_body([pf(1), nan_ins, pf(3)])
+        for op in (840, 841, 842, 845, 849, 851):
+            body += [[op], [703], [705], [702], [705]]
+        body += [[105]]
+        body += farray_body([pf(1), inf_ins, pf(3)])
+        for op in (840, 841, 842, 843, 844, 845, 849, 851):
+            body += [[op], [703], [705], [702], [705]]
+        body += [[105]]
+        body += farray_body([pf(3), pf(1), pf(2)])
+        body += [[849], [703], [705], [702], [705]]
+        for index in range(3):
+            body += [push_int(index), [641], [702], [705]]
+        body += [[105]]
+        # Mode tie answers the smallest most frequent value.
+        body += farray_body([pf(2), pf(1), pf(2), pf(1), pf(3)])
+        body += [[851], [703], [705], [702], [705], [105]]
+        # Hostile percentiles.
+        body += farray_body([pf(1), pf(2), pf(3)])
+        for percent in (pf(-1), pf(101), nan_ins, pf(0), pf(100)):
+            if percent and isinstance(percent[0], list):
+                body += percent
+            else:
+                body.append(percent)
+            body += [[850], [703], [705], [702], [705]]
+        body += [[105], [505]]
+        power_diff("stats nan inf median mode percentile",
+                   program(body),
+                   "false\n0\n" * 6
+                   + "true\ninf\nfalse\n0\ntrue\n1\ntrue\ninf\n"
+                     "true\ninf\nfalse\n0\ntrue\n3\ntrue\n1\n"
+                   + "true\n2\n3\n1\n2\n"
+                   + "true\n1\n"
+                   + "false\n0\nfalse\n0\nfalse\n0\n"
+                     "true\n1\ntrue\n3\n")
+
+        # Correlation and regression: unequal lengths, constant
+        # arrays, and a known line.
+        body = []
+        body += farray_body([pf(1), pf(2), pf(3)])
+        body += farray_body([pf(1), pf(2)])
+        body += [[852], [703], [705], [702], [705]]
+        body += [[853], [703], [705], [702], [705],
+                 [702], [705], [105], [105]]
+        body += farray_body([pf(2), pf(2), pf(2)])
+        body += farray_body([pf(1), pf(2), pf(3)])
+        body += [[852], [703], [705], [702], [705]]
+        body += [[853], [703], [705], [702], [705],
+                 [702], [705], [105], [105]]
+        body += farray_body([pf(1), pf(2), pf(3), pf(4)])
+        body += farray_body([pf(3), pf(5), pf(7), pf(9)])
+        body += [[852], [703], [705], [702], [705]]
+        body += [[853], [703], [705], [702], [705],
+                 [702], [705], [105], [105], [505]]
+        power_diff("stats correlation regression", program(body),
+                   "false\n0\nfalse\n0\n0\n"
+                   "false\n0\nfalse\n0\n0\n"
+                   "true\n1\ntrue\n1\n2\n")
+
+        # Int statistics: empty, overflow sum and range answer
+        # ok false, never a trap.
+        body = []
+        body += [push_int(0), [601]]
+        for op in range(854, 859):
+            body += [[op], [703], [705]]
+            body += [[702], [705]] if op == 855 else [[701], [705]]
+        body += [[105]]
+        body += [push_int(0), [601],
+                 push_int(9223372036854775807), [615],
+                 push_int(1), [615]]
+        body += [[854], [703], [705], [701], [705]]
+        body += [[858], [703], [705], [701], [705], [105]]
+        body += [push_int(0), [601],
+                 push_int(9223372036854775807), [615],
+                 push_int(-9223372036854775807), push_int(1), [202], [615]]
+        body += [[858], [703], [705], [701], [705], [105], [505]]
+        power_diff("stats int empty overflow", program(body),
+                   "false\n0\n" * 5
+                   + "false\n0\ntrue\n9223372036854775806\n"
+                   + "false\n0\n")
+
+        # Accuracy against the Python statistics module.
+        data = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+        body = []
+        body += farray_body([pf(v) for v in data])
+        for op in (840, 841, 845, 846, 847, 848, 849):
+            body += [[op], [105], [702], [705]]
+        body += [pf(25), [850], [105], [702], [705]]
+        body += [pf(75), [850], [105], [702], [705]]
+        body += [[105], [505]]
+        path = tmp / "stats-accuracy.machina"
+        path.write_text(program(body))
+        run(["seal", str(path)])
+        got = run(["run", str(path)])
+        lines = got.stdout.splitlines()
+        want = [sum(data), _stats.mean(data),
+                _stats.pvariance(data), _stats.variance(data),
+                _stats.pstdev(data), _stats.stdev(data),
+                _stats.median(data), 4.0, 5.5]
+        check("stats accuracy vs python statistics",
+              len(lines) == len(want) and all(
+                  abs(float(a) - b) < 1e-12
+                  for a, b in zip(lines, want)),
+              f"{lines} vs {want}")
+
+        # Calculus functions: sin, cube, x squared plus y
+        # squared, (x - 2) squared, derivative of sin as its own
+        # function for the second derivative.
+        sin_fn = (2, [2], 1, 2, 0, [[401, 0], [831], [504]])
+        cube_fn = (4, [2], 1, 2, 0,
+                   [[401, 0], [401, 0], [203], [401, 0], [203],
+                    [504]])
+        exp_fn = (6, [2], 1, 2, 0, [[401, 0], [834], [504]])
+        quad_fn = (3, [9], 3, 2, 0,
+                   [[401, 0], push_int(0), [641], [402, 1],
+                    push_int(1), [641], [402, 2], [105],
+                    [401, 1], [401, 1], [203],
+                    [401, 2], [401, 2], [203], [201], [504]])
+        sq_fn = (5, [2], 2, 2, 0,
+                 [[401, 0], pf(2), [202], [402, 1],
+                  [401, 1], [401, 1], [203], [504]])
+        dsin_fn = (7, [2], 1, 2, 0, [[401, 0], [860, 2], [504]])
+        body = []
+        body += [pf(1), [860, 2], [702], [705]]
+        body += [pf(2), [860, 4], [702], [705]]
+        body += [pf(1), [860, 6], [702], [705]]
+        body += [pf(1), [860, 7], [702], [705]]
+        body += farray_body([pf(3), pf(4)])
+        body += [push_int(0), [861, 3], [703], [705],
+                 [702], [705]]
+        body += [push_int(1), [861, 3], [703], [705],
+                 [702], [705]]
+        body += [push_int(-1), [861, 3], [703], [705],
+                 [702], [705]]
+        body += [push_int(2), [861, 3], [703], [705],
+                 [702], [705]]
+        body += [[862, 3], [703], [705],
+                 push_int(0), [641], [702], [705],
+                 push_int(1), [641], [702], [705],
+                 [105], [105]]
+        # Caller point unchanged after partial and gradient.
+        body += farray_body([pf(3), pf(4)])
+        body += [[862, 3], [105], [105],
+                 push_int(0), [641], [702], [705],
+                 push_int(1), [641], [702], [705], [105]]
+        body += [pf(0), [102, 0, 314159265358979, 14],
+                 push_int(1000), [863, 2], [703], [705],
+                 [702], [705]]
+        body += [pf(0), pf(1), push_int(100), [863, 4],
+                 [703], [705], [702], [705]]
+        # Hostile integral requests: odd, zero, huge, negative.
+        for steps in (3, 0, 1000002, -2):
+            body += [pf(0), pf(1), push_int(steps), [863, 2],
+                     [703], [705], [702], [705]]
+        body += [pf(3), pf(4), [864, 2], [703], [705],
+                 [702], [705]]
+        body += [pf(0), pf(1), [864, 4], [703], [705],
+                 [702], [705]]
+        body += [pf(4), pf(3), [864, 2], [703], [705],
+                 [702], [705]]
+        body += [pf(0), pf(5), [865, 5], [703], [705],
+                 [702], [705]]
+        body += [pf(5), pf(0), [865, 5], [703], [705],
+                 [702], [705], [505]]
+        calc_text = multi_program(
+            [(1, [], 0, 0, 1, body), sin_fn, quad_fn, cube_fn,
+             sq_fn, exp_fn, dsin_fn])
+        calc_path = power_diff("calculus native parity", calc_text)
+        if calc_path is not None:
+            got = run(["run", str(calc_path)])
+            lines = got.stdout.splitlines()
+            numeric = [float(x) for x in lines
+                       if x not in ("true", "false")]
+            check("calculus accuracy vs known values",
+                  abs(numeric[0] - _math2.cos(1)) < 1e-10
+                  and abs(numeric[1] - 12) < 1e-9
+                  and abs(numeric[2] - _math2.e) < 1e-10
+                  and abs(numeric[3] + _math2.sin(1)) < 1e-7
+                  and abs(numeric[4] - 6) < 1e-9
+                  and abs(numeric[5] - 8) < 1e-9
+                  and numeric[6] == 0 and numeric[7] == 0
+                  and abs(numeric[8] - 6) < 1e-9
+                  and abs(numeric[9] - 8) < 1e-9
+                  and numeric[10] == 3 and numeric[11] == 4
+                  and abs(numeric[12] - 2) < 1e-9
+                  and abs(numeric[13] - 0.25) < 1e-12
+                  and numeric[14:18] == [0, 0, 0, 0]
+                  and abs(numeric[18] - _math2.pi) < 1e-12
+                  and numeric[19] == 0 and numeric[20] == 0
+                  and abs(numeric[21] - 2) < 1e-9
+                  and numeric[22] == 0,
+                  f"{lines}")
+            explained = run(["explain", str(calc_path)])
+            check("explain calculus no unknown",
+                  explained.returncode == 0
+                  and "unknown" not in explained.stdout.lower()
+                  and "derivative of function2" in explained.stdout
+                  and "gradient of function3" in explained.stdout,
+                  explained.stdout + explained.stderr)
+            verified = run(["verify", str(calc_path)])
+            check("verify calculus native parity",
+                  verified.returncode == 0
+                  and "PASS" in verified.stdout,
+                  verified.stdout + verified.stderr)
+            asm_out = tmp / "calculus-asm.s"
+            got_asm = run(["emit-asm", "--target", "linux-arm64",
+                           str(calc_path), str(asm_out)])
+            check("emit-asm refuses calculus by name",
+                  got_asm.returncode != 0
+                  and "E300" in got_asm.stderr
+                  and "DERIVATIVE" in got_asm.stderr,
+                  got_asm.stderr)
+            for target in ("linux-arm64", "macos-arm64",
+                           "windows-x64"):
+                out = tmp / f"calculus-{target}.bin"
+                got_bin = run(["emit-bin", "--target", target,
+                               str(calc_path), str(out)])
+                check(f"emit-bin calculus {target}",
+                      got_bin.returncode == 0 and out.exists()
+                      and out.stat().st_size > 0, got_bin.stderr)
+            # Instruction budget is shared with calculus calls.
+            budgeted = run(["run", "--max-steps", "50",
+                            str(calc_path)])
+            check("calculus shares instruction budget",
+                  budgeted.returncode != 0
+                  and "R001" in budgeted.stderr,
+                  budgeted.stderr)
+            # Sorted copy counts one allocation: a tiny budget
+            # refuses the median in the interpreter.
+            med_body = []
+            med_body += farray_body([pf(3), pf(1), pf(2)])
+            med_body += [[849], [105], [702], [705], [105], [505]]
+            med_path = tmp / "stats-alloc.machina"
+            med_path.write_text(program(med_body))
+            run(["seal", str(med_path)])
+            alloc = run(["run", "--max-allocs", "1",
+                         str(med_path)])
+            check("median sorted copy counts allocation",
+                  alloc.returncode != 0
+                  and "R011" in alloc.stderr, alloc.stderr)
+
+        # Recursive derivative traps R004 on both backends.
+        rec_fn = (2, [2], 1, 2, 0, [[401, 0], [860, 2], [504]])
+        rec_text = multi_program(
+            [(1, [], 0, 0, 1,
+              [pf(1), [860, 2], [702], [705], [505]]), rec_fn])
+        rec_path = tmp / "calculus-depth.machina"
+        rec_path.write_text(rec_text)
+        run(["seal", str(rec_path)])
+        interp = run(["run", str(rec_path)])
+        native_path = tmp / "calculus-depth.native"
+        run(["emit-bin", "--target", "linux-x64", str(rec_path),
+             str(native_path)])
+        native = subprocess.run([str(native_path)],
+                                capture_output=True, text=True,
+                                errors="replace")
+        check("recursive derivative depth trap",
+              interp.returncode != 0 and native.returncode != 0
+              and "R004" in interp.stderr
+              and "R004" in native.stderr,
+              f"{interp.stderr!r} {native.stderr!r}")
+        # Checker rejections E285 to E292.
+        loud_fn = (2, [2], 1, 2, 1,
+                   [[401, 0], [702], [705], [401, 0], [504]])
+        wrong_sig_fn = (2, [1], 1, 2, 0, [pf(1), [504]])
+        reject26 = [
+            ("farray stat wrong type",
+             program([push_int(1), [841], [105], [105], [505]]),
+             "E285"),
+            ("percentile wrong type",
+             program(farray_body([pf(1)]) + [push_int(50), [850],
+                     [105], [105], [105], [505]]),
+             "E286"),
+            ("correlation wrong type",
+             program(farray_body([pf(1)]) + [push_int(1), [852],
+                     [105], [105], [105], [105], [505]]),
+             "E287"),
+            ("array stat wrong type",
+             program([pf(1), [854], [105], [105], [505]]),
+             "E288"),
+            ("calculus unknown function",
+             program([pf(1), [860, 99], [105], [505]]),
+             "E289"),
+            ("calculus wrong signature",
+             multi_program([(1, [], 0, 0, 1,
+                             [pf(1), [860, 2], [105], [505]]),
+                            wrong_sig_fn]),
+             "E290"),
+            ("calculus undeclared effects",
+             multi_program([(1, [], 0, 0, 0,
+                             [pf(1), [860, 2], [105], [505]]),
+                            loud_fn]),
+             "E291"),
+            ("calculus wrong stack type",
+             multi_program([(1, [], 0, 0, 1,
+                             [push_int(1), [860, 2], [105], [505]]),
+                            sin_fn]),
+             "E292"),
+        ]
+        for name, text, code in reject26:
+            expect_seal_reject(tmp, name, text, code)
 
 
         # Differential fuzz subset (iteration 24): generated valid

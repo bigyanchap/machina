@@ -3,10 +3,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 25. It is
+This manual covers everything built through iteration 26. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-139 opcodes.
+163 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -29,7 +29,7 @@ the truth, and the document that is wrong gets fixed.
 - [9. The checker](#9-the-checker)
 - [10. Error codes](#10-error-codes)
 - [11. Data in depth](#11-data-in-depth)
-- [12. Math in depth](#12-math-in-depth)
+- [12. Math, statistics, and calculus in depth](#12-math-statistics-and-calculus-in-depth)
 - [13. Host services in depth](#13-host-services-in-depth)
 - [14. Graphics, window, and audio](#14-graphics-window-and-audio)
 - [15. Native compilation](#15-native-compilation)
@@ -511,7 +511,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 139 opcodes. Stack effect is written as `before -> after`,
+All 163 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -697,6 +697,56 @@ opcodes. Network effect 64 is reserved and has no opcodes yet.
 | 835 | LOG | `float -> float` | Natural logarithm. Zero gives -inf, negative gives NaN. | none | emit-bin all 4; emit-asm E300 |
 | 836 | POW | `float float -> float` | Power, base then exponent. Negative base with a non-integer exponent gives NaN. | none | emit-bin all 4; emit-asm E300 |
 
+#### Statistics
+
+Statistics borrow the array. Undefined answers value 0 and ok
+false. Empty is undefined for every statistic. Any NaN element
+is undefined. Infinity rules, two-pass variance, sorted copies,
+percentile interpolation, and mode ties are defined in chapter
+12. Effect none for every row. Native emit-bin all 4; emit-asm
+E300 for every row.
+
+| Opcode | Name | Operands / stack | Meaning |
+|---|---|---|---|
+| 840 | FARRAY_SUM | `farray -> farray float bool` | Sum in index order. |
+| 841 | FARRAY_MEAN | `farray -> farray float bool` | Mean. Refuses infinity. |
+| 842 | FARRAY_MIN | `farray -> farray float bool` | Smallest value. |
+| 843 | FARRAY_MAX | `farray -> farray float bool` | Largest value. |
+| 844 | FARRAY_RANGE | `farray -> farray float bool` | Largest minus smallest. |
+| 845 | FARRAY_VAR_POP | `farray -> farray float bool` | Population variance, two-pass. Refuses infinity. |
+| 846 | FARRAY_VAR_SAMPLE | `farray -> farray float bool` | Sample variance, two-pass, needs 2 or more. Refuses infinity. |
+| 847 | FARRAY_STD_POP | `farray -> farray float bool` | Population standard deviation. Refuses infinity. |
+| 848 | FARRAY_STD_SAMPLE | `farray -> farray float bool` | Sample standard deviation, needs 2 or more. Refuses infinity. |
+| 849 | FARRAY_MEDIAN | `farray -> farray float bool` | Median, percentile 50, sorted copy counts one allocation. |
+| 850 | FARRAY_PERCENTILE | `farray float -> farray float bool` | Percentile, percent on stack 0 to 100, linear interpolation, sorted copy counts one allocation. |
+| 851 | FARRAY_MODE | `farray -> farray float bool` | Smallest most frequent value, sorted copy counts one allocation. |
+| 852 | FARRAY_CORRELATION | `farray farray -> farray farray float bool` | Correlation of xs and ys. Unequal lengths or zero variance answer ok false. Refuses infinity. |
+| 853 | FARRAY_REGRESSION | `farray farray -> farray farray float float bool` | Regression of ys on xs: slope, intercept, ok. Refuses infinity. |
+| 854 | ARRAY_SUM | `array -> array int bool` | Int sum, checked, overflow answers ok false. |
+| 855 | ARRAY_MEAN | `array -> array float bool` | Int mean as float, converted and added in index order. |
+| 856 | ARRAY_MIN | `array -> array int bool` | Smallest int. |
+| 857 | ARRAY_MAX | `array -> array int bool` | Largest int. |
+| 858 | ARRAY_RANGE | `array -> array int bool` | Int range, checked, overflow answers ok false. |
+
+#### Calculus
+
+Calculus names a function by number. The checker proves the
+signature and callee effects, like CALL. Native code calls the
+real function. Effect is the callee declared effects, declared
+by the caller. Native emit-bin all 4; emit-asm E300 for every
+row. Definitions, step size, bounds, and accuracy are in
+chapter 12.
+
+| Opcode | Name | Operands / stack | Meaning |
+|---|---|---|---|
+| 860 | DERIVATIVE | function id ; `float -> float` | Derivative at x by central difference. Callee is float to float. |
+| 861 | PARTIAL | function id ; `farray int -> farray float bool` | Partial derivative at a point along one coordinate. Borrows the point, clones it per evaluation. Bad index answers ok false. Callee is float array to float. |
+| 862 | GRADIENT | function id ; `farray -> farray farray bool` | Gradient at a point, owned float array below ok. Borrows the point. Empty point gives empty gradient, ok true. |
+| 863 | INTEGRAL | function id ; `float float int -> float bool` | Simpson integral from a to b, steps even 2 to 1000000, finite bounds, else ok false with zero evaluations. |
+| 864 | ROOT | function id ; `float float -> float bool` | Bisection root between a and b, 200 iterations. No sign change answers ok false. |
+| 865 | MINIMIZE | function id ; `float float -> float bool` | Golden section minimum point between a and b, 200 iterations. Local bracket, not a global proof. |
+
+
 #### Graphics and window
 
 | Opcode | Name | Operands / stack | Meaning | Effect | Native |
@@ -840,6 +890,14 @@ bytes.
 | E282 | Int min or max on wrong types. |
 | E283 | Unary float math on wrong types. |
 | E284 | Binary float math on wrong types. |
+| E285 | Float array statistic on a non-float-array. |
+| E286 | Percentile needs a float array and a float percent. |
+| E287 | Correlation or regression needs two float arrays. |
+| E288 | Int array statistic on a non-int-array. |
+| E289 | Calculus names a function that does not exist. |
+| E290 | Calculus target signature wrong for the instruction. |
+| E291 | Calculus callee effects not declared by the caller. |
+| E292 | Calculus stack arguments have the wrong types. |
 | E300 | Native emission does not support this opcode. The opcode is named. Emit-asm refuses heap, host, string power, set, math, window, and audio opcodes this way. |
 | E301 | Too many parameters for native emission. Emit-bin and emit-asm support at most 8 parameters. |
 | E302 | Unknown native target. The supported targets are named. |
@@ -967,7 +1025,7 @@ and returns all work. Equality on sets is rejected. The table is
 open addressing with a keyed splitmix64 hash seeded from the
 operating system, growth at 70 percent used including tombstones.
 
-## 12. Math in depth
+## 12. Math, statistics, and calculus in depth
 
 Math opcodes 820 to 836 need no effect. One definition is shared
 by the interpreter and the emitted ARM64 and x86-64 code: the
@@ -1019,10 +1077,114 @@ print nan and -nan. Every backend prints byte-identical text.
 The formatter was compared against the C library form on 858282
 values with zero mismatches.
 
-Statistics and calculus are not in the language yet. Average,
-standard deviation, median, derivatives, partial derivatives, and
-gradient are roadmap work. Today an agent writes loops for them,
-or central differences with ordinary calls.
+
+### 12.1 Statistics in depth
+
+Statistics opcodes 840 to 858 borrow the array: the owner stays
+below the result and the ok bool. Check ok before trusting the
+value. Undefined answers value 0 and ok false, never a trap.
+Empty arrays are undefined for every statistic, sum included.
+Sample variance and sample standard deviation need at least 2
+elements. Population forms of one element are 0, ok true.
+
+One definition, same operation order, bit-identical on the
+interpreter and emitted ARM64 and x86-64 code. Sums run in
+index order. Variance, correlation, and regression are
+two-pass: mean first, then squared or cross deviations in
+index order. Standard deviation is the hardware square root
+of the variance. Accuracy is checked against the Python
+statistics module in the suite, within 1e-12 on the pinned
+dataset, and the crafted differential tests compare every
+statistic between interpreter and linux-x64 native exactly.
+
+Any NaN element makes every float statistic undefined.
+Infinity is allowed where order defines the answer: sum, min,
+max, range, median, percentile, mode. Mean, variance,
+standard deviation, correlation, and regression refuse
+infinite elements with ok false.
+
+Median, percentile, and mode sort a copy, never the caller
+array. The copy counts one allocation and is freed after the
+answer, so a tight allocation budget refuses it with R011.
+Percentile percent is on the stack, a number from 0 to 100,
+else ok false. Interpolation is exact: rank = percent / 100 *
+(n - 1), lo is rank truncated, frac is rank minus lo, answer
+sorted[lo] + frac * (sorted[lo + 1] - sorted[lo]), with plain
+sorted[lo] at the last index, at frac 0, or when neighbours
+are equal. Median is percentile 50 by the same formula. Mode
+is exact-equality frequency, ties answer the smallest most
+frequent value. Correlation is sxy / sqrt(sxx * syy),
+undefined at unequal lengths or zero sxx or syy. Regression
+answers slope sxy / sxx, then intercept mean_y - slope *
+mean_x, then ok, undefined at zero sxx.
+
+Int sum and int range are checked: overflow answers ok false
+and value 0, never a trap, never a wrap. Int mean converts
+each element to float and adds in index order, then divides
+by the length. See examples/stats.machina: mean 5, median 4.5,
+population standard deviation 2, mode 4, percentile 75 is 5.5,
+correlation 1, intercept 0, slope 2, int sum 14, int mean 2.8.
+
+### 12.2 Calculus in depth
+
+Calculus opcodes 860 to 865 name a function by number. The
+checker proves the function exists, proves its signature, and
+proves the caller declares the callee effects, like CALL. A
+function named only by calculus is reachable for pack and
+explain. Native code calls the real function. Nothing is
+symbolic: answers come from evaluating the function.
+
+Derivative and partial derivative use the central difference
+(f(x + h) - f(x - h)) / (2h), step h = 6.055454452393343e-06
+* max(1, abs(x)), the cube root of machine epsilon scaled by
+magnitude. Measured in the suite: sin at 1 against cos(1)
+within 1e-10, x cubed at 2 against 12 within 1e-9, exp at 1
+against e within 1e-10, second derivative of sin at 1 through
+a derivative-taking function against -sin(1) within 1e-7.
+Derivative of derivative works until the depth limit. A
+derivative at NaN uses step 1 and follows the function and
+IEEE arithmetic; there is no ok bool on derivative.
+
+Partial and gradient borrow the point. Each evaluation clones
+the point, replaces one coordinate in the clone, and moves the
+clone into the callee. Each clone counts one allocation.
+Gradient counts one more for its owned result array, allocated
+before the first evaluation. The caller point never changes.
+Bad partial index answers 0 and ok false with zero
+evaluations. Empty point gradient is an empty array, ok true,
+zero evaluations. Gradient of x squared plus y squared at
+(3, 4) is (6, 8) within 1e-9 in the suite.
+
+Integral is Simpson rule. Steps means intervals, valid only
+even, 2 to 1000000, finite bounds, else value 0 and ok false
+with zero evaluations. Evaluation points are a + i * h, i
+from 0 to steps, weights 1, 4, 2, onward to 4, 1, summed in
+index order, answer sum * h / 3, h = (b - a) / steps.
+Reversed bounds work through negative h. Equal bounds answer
+0 when steps is valid. Integral of sin from 0 to pi is 2
+within 1e-9 in the suite, integral of x cubed from 0 to 1 is
+0.25 within 1e-12.
+
+Root is bisection, minimize is golden section search. Both
+need finite bounds with a below b, else ok false with zero
+evaluations, and both run at most 200 iterations. Root: NaN
+endpoint or same sign at both ends answers ok false, exact
+zero endpoint answers that endpoint, exact zero midpoint
+stops early, NaN midpoint answers ok false, answer is the
+final bracket midpoint. Root of sin between 3 and 4 is pi
+within 1e-12 in the suite. Minimize: NaN function value
+answers ok false, answer is the final bracket midpoint. It
+finds a local minimum bracket for a unimodal function, not a
+global proof.
+
+Depth and budget are shared. In the interpreter every callee
+instruction counts toward the instruction budget, and calculus
+nesting counts toward 256 frames. Native code has no
+instruction budget, the documented native limit, but the depth
+counter is shared, so self-differentiation traps R004 on every
+backend instead of recursing forever. See
+examples/calculus.machina.
+
 
 ## 13. Host services in depth
 
@@ -1174,7 +1336,7 @@ Emit-bin writes a complete executable. Machina computes every
 machine instruction word itself and writes the file headers byte
 by byte. No assembly letters, no assembler, no linker, no C
 compiler in the path. Every opcode is native on all four targets.
-Helpers are feature-gated: math, string, set, float formatting,
+Helpers are feature-gated: math, statistics, string, set, float formatting,
 window, and audio code is emitted only when used, so programs
 without them do not carry them. At most 8 parameters, E301.
 Unknown target is E302. Oversize programs and fixups are E303.
@@ -1342,7 +1504,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 444 tests at iteration 25, including a
+Make test is the suite, 476 tests at iteration 26, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1382,7 +1544,7 @@ and its opcode dictionary complete against the source table.
 
 ## 19. All examples
 
-Seventeen sealed examples. Run commands assume the tool is built
+Nineteen sealed examples. Run commands assume the tool is built
 with make. Outputs below are exact, verified by running.
 
 | Example | What it shows | Run | Expected output |
@@ -1404,6 +1566,8 @@ with make. Outputs below are exact, verified by running.
 | window.machina | Animated window, steering, keys | `./machina run --allow-effects 33 examples/window.machina` | With a display: `true` and an animated sunset highway with a lime supercar; arrows or A and D steer, ESC or close quits. Headless: `false`, clean exit |
 | audio.machina | Engine rev tones and PCM write | `./machina run --allow-effects 129 examples/audio.machina` | With a device: `true` and you hear tones sweeping 70 to 420 hertz. Headless or ALSA-only Linux: `false`, clean exit. Volume low first |
 | power.machina | String power, sets, math | `./machina run examples/power.machina` | Lines: `machina numbers`, `MACHINA`, `6`, `machina`, `true`, `42`, `true`, `2.5`, `3.14159265358979`, `ababab`, `1 two 1`, `0.841470984807897`, `1.4142135623731`, `1024`, `true`, `true`, `false`, `true`, `3`, `true`, `true`, `2` |
+| stats.machina | Statistics: mean, median, stddev, mode, percentile, correlation, regression, int sum and mean | `./machina run examples/stats.machina` | Lines: `mean 5`, `median 4.5`, `stddev 2`, `mode 4`, `percentile75 5.5`, `correlation 1`, `intercept 0`, `slope 2`, `int sum 14`, `int mean 2.8` |
+| calculus.machina | Calculus: derivative, integral, gradient, root, minimize | `./machina run examples/calculus.machina` | Lines: `derivative sin at 1 0.540302305863103`, `integral sin 0 to pi 2.00000000000108`, `gradient x 5.99999999994575`, `gradient y 7.99999999989508`, `root sin 3.14159265358979`, `minimum 2` |
 
 Every example verifies PASS with `./machina verify
 examples/<name>.machina`, with named NOTEs for stronger effects
@@ -1451,24 +1615,18 @@ platform notes stated honestly.
 
 ## 21. Roadmap
 
-Done through iteration 25: numeric source and dictionary, seal,
+Done through iteration 26: numeric source and dictionary, seal,
 packed form, checker, ownership, records, builder, input, confined
 files, maps, sets, float arrays, contracts and refinement, string
-power, math, native binaries for linux-arm64, macos-arm64,
+power, math, statistics, calculus, native binaries for linux-arm64, macos-arm64,
 windows-x64, and linux-x64 with run proof on linux-x64, graphics
 framebuffer, window on Mac, Linux, and Windows, audio, explain,
 verify, guardrails, differential fuzzing.
 
 Next domains, toward everything Python and Rust are useful for:
 
-- Statistics: sum, average, min, max, range, variance, standard
-  deviation population and sample, median, percentile, mode,
-  correlation, linear regression. One stable definition, empty
-  array answers ok false, accuracy checked against Python.
-- Calculus: numeric derivative by function number, partial
-  derivative over a float array point, gradient, integral, root
-  finding, optimization. Numeric, not symbolic. The checker proves
-  the function shape; effects still declared.
+- More data power: map values beyond int, string set, split
+  and join, JSON value type, dates.
 - CLI power: command-line arguments, environment, directory
   listing, file metadata, delete and rename under confinement,
   exit codes, standard error.
@@ -1522,6 +1680,8 @@ Next domains, toward everything Python and Rust are useful for:
 - Checker: the program that proves types, stack shape, ownership,
   effects, and contracts before running.
 - Clone: explicit deep copy, opcode 108. The cost is visible.
+- Derivative: numeric central difference of a named function,
+  opcode 860. Partial and gradient are 861 and 862.
 - Confinement: file access limited to an allowed directory
   subtree.
 - Contract: ASSERT, REQUIRE, or ENSURE. A checked promise with
@@ -1550,6 +1710,9 @@ Next domains, toward everything Python and Rust are useful for:
 - Opcode: an instruction number.
 - Owned: exactly one owner at a time, proved by the checker.
 - Packed form: the varint distribution form, .machbin.
+- Percentile: rank = percent / 100 * (n - 1) into the sorted
+  copy, linear interpolation, opcode 850. Median is percentile
+  50.
 - Parity: interpreter and native giving the same answer, byte
   exact where claimed.
 - Seal: the SHA-256 integrity digest in the header. Not a

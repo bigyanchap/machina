@@ -316,6 +316,164 @@ emit-bin on linux-arm64, macos-arm64, windows-x64, and
 linux-x64. emit-asm is scalar scaffolding and refuses them by
 name (E300).
 
+### Statistics
+
+Statistics borrow the array: the owner stays on the stack below
+the result and the ok bool. Check ok before trusting the value.
+An undefined statistic answers value 0 and ok false, never a
+trap and never a crash. Empty arrays are undefined for every
+statistic, sum included. Sample variance and sample standard
+deviation also need at least 2 elements; population forms of a
+single element are 0 and ok true.
+
+One definition runs in the interpreter and in emitted ARM64 and
+x86-64 code, with the same operation order, so results are
+bit-identical on every backend. Sums run in index order.
+Variance, correlation, and regression are two-pass: mean first,
+then squared or cross deviations in index order. That is the
+numerically stable form, not sum of squares minus square of sum.
+Standard deviation is the hardware square root of the variance.
+
+Any NaN element makes every float statistic undefined, ok
+false. Infinity is allowed where order defines the answer:
+sum, min, max, range, median, percentile, and mode. Mean,
+variance, standard deviation, correlation, and regression
+refuse infinite elements with ok false, because their sums
+would be undefined.
+
+Median, percentile, and mode sort a copy, never the caller
+array. The copy counts one allocation, freed after the answer,
+so the allocation budget sees it and can refuse it with R011.
+Percentile takes the percent on the stack. Percent must be a
+number from 0 to 100; NaN or outside that range answers ok
+false. Interpolation is exact: rank = percent / 100 * (n - 1),
+lo is rank truncated, frac is rank minus lo, and the answer is
+sorted[lo] + frac * (sorted[lo + 1] - sorted[lo]), with the
+plain sorted[lo] when lo is the last index, frac is 0, or the
+two neighbours are equal. Median is percentile 50 by the same
+formula. Mode is the most frequent value by exact equality;
+ties answer the smallest most frequent value.
+
+Correlation and regression take two float arrays, xs below ys.
+Unequal lengths answer ok false. Correlation is
+sxy / sqrt(sxx * syy) and is undefined when either sxx or syy
+is 0. Regression answers slope sxy / sxx below intercept
+mean_y - slope * mean_x below ok, and is undefined when sxx
+is 0.
+
+Int sum and int range use checked arithmetic: overflow answers
+ok false and value 0, never a trap and never a wrapped value.
+Int mean converts each element to float and adds in index
+order, then divides by the length, so very large ints lose
+precision exactly as that definition says.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 840 | `farray -> farray float bool` | Sum. Borrows. |
+| 841 | `farray -> farray float bool` | Mean. Borrows. Refuses infinity. |
+| 842 | `farray -> farray float bool` | Smallest value. Borrows. |
+| 843 | `farray -> farray float bool` | Largest value. Borrows. |
+| 844 | `farray -> farray float bool` | Range, largest minus smallest. Borrows. |
+| 845 | `farray -> farray float bool` | Population variance, two-pass. Borrows. Refuses infinity. |
+| 846 | `farray -> farray float bool` | Sample variance, two-pass, needs 2 or more. Borrows. Refuses infinity. |
+| 847 | `farray -> farray float bool` | Population standard deviation. Borrows. Refuses infinity. |
+| 848 | `farray -> farray float bool` | Sample standard deviation, needs 2 or more. Borrows. Refuses infinity. |
+| 849 | `farray -> farray float bool` | Median, percentile 50. Borrows, sorts a copy, one allocation. |
+| 850 | `farray float -> farray float bool` | Percentile, percent on the stack, linear interpolation as defined above. Borrows, sorts a copy, one allocation. |
+| 851 | `farray -> farray float bool` | Mode, smallest most frequent value. Borrows, sorts a copy, one allocation. |
+| 852 | `farray farray -> farray farray float bool` | Correlation of xs and ys. Borrows both. Refuses infinity. |
+| 853 | `farray farray -> farray farray float float bool` | Least squares regression of ys on xs: slope, then intercept, then ok. Borrows both. Refuses infinity. |
+| 854 | `array -> array int bool` | Int sum, checked: overflow answers ok false. Borrows. |
+| 855 | `array -> array float bool` | Int mean as float. Borrows. |
+| 856 | `array -> array int bool` | Smallest int. Borrows. |
+| 857 | `array -> array int bool` | Largest int. Borrows. |
+| 858 | `array -> array int bool` | Int range, checked: overflow answers ok false. Borrows. |
+
+See `examples/stats.machina`.
+
+### Calculus
+
+Calculus instructions name a function by number, as an operand.
+The checker proves the named function exists, proves its
+signature, and proves the caller declares every effect the
+callee declares, exactly like CALL. A function named only by a
+calculus instruction is reachable: pack keeps it and explain
+counts it. Native code calls the real function, as many times
+as the definition says. There is no symbolic calculus: every
+answer is numeric, computed by evaluating the function.
+
+Derivatives use the central difference (f(x + h) - f(x - h)) /
+(2h) with step h = 6.055454452393343e-06 * max(1, abs(x)), the
+cube root of machine epsilon scaled by magnitude. That step
+balances truncation error against rounding error for smooth
+functions. Measured against known values in the test suite:
+derivative of sin at 1 matches cos(1) within 1e-10, derivative
+of x cubed at 2 matches 12 within 1e-9, derivative of exp at 1
+matches e within 1e-10, and the second derivative of sin at 1,
+through a function that itself takes a derivative, matches
+-sin(1) within 1e-7. A derivative at a non-finite x has no ok
+bool; the step becomes 1 for NaN and the result follows the
+function and IEEE arithmetic. Derivative of derivative works,
+nested as deep as the call depth limit allows.
+
+Partial and gradient take a point, a float array, borrowed
+below the result. The point never changes: each evaluation
+clones the point, replaces one coordinate in the clone, and
+moves the clone into the callee like a call argument. Each
+clone counts one allocation. Gradient also counts one
+allocation for the owned float array it returns, allocated
+before the first evaluation. An empty point gives an empty
+gradient and ok true, with zero evaluations. A partial index
+outside the point answers value 0 and ok false, with zero
+evaluations.
+
+Integral is Simpson rule: steps is the number of intervals,
+valid only when even and from 2 to 1000000, with finite
+bounds. An invalid request answers value 0 and ok false, with
+zero evaluations. Valid requests evaluate at a + i * h for i
+from 0 to steps, weights 1, 4, 2, and so on, ending 4, 1, sum
+in index order, answer sum * h / 3 where h = (b - a) / steps.
+A reversed interval works through negative h. Equal bounds
+answer 0 when steps is valid.
+
+Root is bisection: finite bounds with a below b, or ok false
+with zero evaluations. Endpoint values that are NaN, or the
+same sign at both ends, answer ok false. An exact zero at an
+endpoint answers that endpoint. Otherwise 200 bisection
+iterations run, stopping early on an exact zero midpoint; a
+NaN midpoint answers ok false. The answer is the midpoint of
+the final bracket. Minimize is golden section search with the
+same bound rules: 200 iterations, a NaN function value answers
+ok false, and the answer is the midpoint of the final bracket.
+It finds a local minimum bracket for a unimodal function; it
+is not a global proof, and a function with several valleys can
+land in any of them.
+
+Call depth and instruction budget are shared with the caller
+in the interpreter: every instruction the callee runs counts
+toward the budget, and calculus nesting counts toward the 256
+frame limit, so a function that takes its own derivative traps
+R004 instead of recursing forever. Native code has no
+instruction budget, the same documented limit as every native
+program, but the depth counter is shared, so nested calculus
+and recursion trap R004 past 256 frames on every target.
+
+| Opcode | Operand | Stack | Meaning |
+|---|---|---|---|
+| 860 | function id | `float -> float` | Derivative of a float to float function at x, central difference. |
+| 861 | function id | `farray int -> farray float bool` | Partial derivative of a float array to float function at a point along one coordinate. Borrows the point. Bad index answers ok false. |
+| 862 | function id | `farray -> farray farray bool` | Gradient at a point: owned float array of partials below ok. Borrows the point. |
+| 863 | function id | `float float int -> float bool` | Integral from a to b by Simpson rule with steps intervals. Invalid steps or bounds answer ok false. |
+| 864 | function id | `float float -> float bool` | Root between a and b by bisection. No sign change answers ok false. |
+| 865 | function id | `float float -> float bool` | Minimum point between a and b by golden section search. |
+
+Statistics and calculus are native in emit-bin on linux-arm64,
+macos-arm64, windows-x64, and linux-x64. The statistics helper
+is emitted only for programs that use statistics, so other
+binaries keep their exact old bytes. emit-asm refuses
+statistics and calculus by name (E300). See
+`examples/calculus.machina`.
+
 | 810 | `bool ->` | Assert. Traps if false. Provably false is a check error. |
 | 811 | `bool ->` | Require: entry contract, traps blaming the caller. |
 | 812 | `bool ->` | Ensure: exit contract, traps blaming the function. |
