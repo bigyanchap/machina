@@ -111,6 +111,20 @@ blueprint is in [blueprint.md](blueprint.md).
   on the build machine, so the dummy path is what is proved
   here; the Mac hearing verdict is pending. Non-audio
   binaries keep their exact old bytes.
+- linux-x64 native target and first native run proof
+  (iteration 23): emit-bin --target linux-x64 writes a static
+  ELF64 x86-64 executable, raw syscalls, no libc, no imports,
+  every opcode native including X11 window and OSS audio.
+  The build machine is x86_64 Linux, so the test suite now
+  emits every example for linux-x64 and runs it, comparing
+  stdout, exit code, and files with the interpreter, plus
+  crafted heap, map, record, IO, graphics, confinement, and
+  trap programs. Running caught bugs no encoding check could:
+  a divide helper that destroyed a divisor held in rdx, a
+  display number zeroed by a scratch register, and graphics
+  argument loads clobbering the height register, which also
+  affected the Windows target. Mac, ARM64 Linux, and Windows
+  native runs are still unverified on real hardware.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -172,12 +186,17 @@ blueprint is in [blueprint.md](blueprint.md).
    in its own separate GitHub repository, never in this repo,
    sealed, checked, and shipped.
 
-## The 100 iterations
+## Iterations: quality gate, not count
 
 Each iteration is one turn of the loop: check the language, write demo
-programs, look at the output, adjust again. Iterations are counted honestly as they happen.
-Generated demo batches verify authenticity; they are not counted as
-design iterations.
+programs, look at the output, adjust again. Iterations are counted
+honestly as they happen. Generated demo batches verify authenticity;
+they are not counted as design iterations. Bigyan clarified on
+2026-12-31: the 100 number was a quality signal, a way to say do not
+ship a compiler with errors. It is not a quota. Iterate until the
+compiler is error-free by proof. Faster is welcome, batch related
+work freely, never ship known errors to hit a number, and never pad
+iterations to reach a number.
 
 ## End todo
 

@@ -207,7 +207,7 @@ that returns an int exit code.
 - Native: `machina emit-asm [--target T] <file.machina> <file.s>`
   writes assembly, no C involved. Targets today: macos-arm64
   (default) and linux-arm64. Linux x64 assembly is planned;
-  Windows is emit-bin only. Machina must work on Mac, Linux,
+  Windows and linux-x64 are emit-bin only. Machina must work on Mac, Linux,
   and Windows. The interpreter
   already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
   bools, string literals, calls, jumps, contracts. Heap types,
@@ -220,7 +220,12 @@ that returns an int exit code.
   every instruction and the file headers itself. Targets:
   linux-arm64 (ELF, the default), macos-arm64 (Mach-O with an
   ad-hoc code signature written by Machina, no codesign tool),
-  and windows-x64 (PE32+ with a hand-written import table).
+  windows-x64 (PE32+ with a hand-written import table), and
+  linux-x64 (static ELF, raw syscalls, no libc, no imports).
+  On an x86_64 Linux machine the linux-x64 binary runs as
+  emitted, and the test suite proves it: every example is
+  emitted and run there, output compared with the
+  interpreter.
   Windows imports grow only with the features used: the base
   five kernel32 names GetStdHandle, WriteFile, ExitProcess,
   VirtualAlloc, and VirtualFree; ReadFile for input;
@@ -253,22 +258,24 @@ that returns an int exit code.
   operating system except saving a PPM, which goes through
   the same confined file open, so native saves stay inside
   the current directory subtree. Window opcodes (912-916) are
-  native on all three targets. A window-using Mac binary binds
+  native on all four targets. A window-using Mac binary binds
   exactly _dlopen and _dlsym from libSystem through a hand-written
   dyld bind stream, and the emitted runtime dlopens AppKit,
   CoreGraphics, and libobjc from fixed system paths, mirroring
   the interpreter window. A window-using linux-arm64 binary
   speaks the X11 wire protocol over raw socket syscalls and
-  stays a static ELF with no interpreter segment; it reads
+  stays a static ELF with no interpreter segment; the same
+  holds for linux-x64. It reads
   DISPLAY from the environment, accepts :n, :n.screen, unix/:n,
   and localhost:n through /tmp/.X11-unix/X<n>, reads no
   authentication cookie, and gets a dummy when the server
   demands one. A window-using windows-x64 binary imports
   user32 and gdi32 as named above. emit-asm refuses window
   opcodes by name (E300). Audio opcodes (920-924) are native
-  on all three targets too. An audio-using Mac binary binds
+  on all four targets too. An audio-using Mac binary binds
   exactly _dlopen and _dlsym and loads AudioToolbox from its
-  fixed system path. An audio-using linux-arm64 binary opens
+  fixed system path. An audio-using Linux binary (ARM64 or
+  x86-64) opens
   the OSS device /dev/dsp with raw syscalls and stays a
   static ELF; ALSA is not spoken yet, so a Linux machine
   with only ALSA gets a dummy device, and verify names that
@@ -284,13 +291,14 @@ that returns an int exit code.
   by final path before opening. Native random is seeded by
   the operating system and differs run to run; the
   interpreter is deterministic. PRINT_FLOAT (702) is native
-  on all three targets since iteration 20, and in emit-asm:
+  on all four targets since iteration 20, and in emit-asm:
   one exact integer formatter, mirrored in emitted code,
   prints byte-identical %.15g text everywhere. The formatter
   is emitted only when PRINT_FLOAT is used, uses a fixed
   stack buffer, and counts no allocation.
   `machina verify` names every interpreter-only instruction
-  in the program. Native run is not yet verified on ARM64,
+  in the program. Native run is verified on x86_64 Linux by
+  the test suite. Native run is not yet verified on ARM64,
   on a Mac, or on Windows; encodings, signature page hashes,
   PE structure, and imports are verified in the test suite.
   Emit only for trusted programs, same as emit-asm.
@@ -413,7 +421,7 @@ that returns an int exit code.
   never POP or CLONE it, including inside a record.
   GFX_SLEEP_MS (916) sleeps, clamped to 0 to 60000. All five
   need the graphics effect (32) declared, and granted in the
-  interpreter. Native emit-bin supports them on all three
+  interpreter. Native emit-bin supports them on all four
   targets; emit-asm refuses them by name (E300). See
   `examples/window.machina`. Exact steps on Bigyan's MacBook.
   If a step is done, you can skip it. One idea per step:
@@ -497,7 +505,7 @@ that returns an int exit code.
   record. All five need the audio effect (128) declared,
   and granted in the interpreter; it is not in the default
   mask. Opening counts one allocation, dummy included.
-  Native emit-bin supports them on all three targets;
+  Native emit-bin supports them on all four targets;
   emit-asm refuses them by name (E300). See
   `examples/audio.machina`, an engine rev: queued tones
   sweeping up, then one PCM array write. Exact steps on

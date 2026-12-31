@@ -29,13 +29,18 @@ Rules that never change:
   adjust again. Record each iteration in the maintainer private log,
   never in this repository. The iteration log is private. Do not
   create or push ITERATIONS.md here.
-- Keep going until the whole goal is met: at least 100
-  iterations, Mac, Linux, and Windows, ending with the racing
+- Keep going until the whole goal is met: Mac, Linux, and
+  Windows, ending with the racing
   game built in Machina, in its own separate GitHub
   repository that Bigyan creates himself, never in this
   repo. One iteration or one verify PASS is
   not done. Stop only at the goal, at Bigyan's word, or at a
   named blocker that needs his decision. See GUARDRAILS.md.
+  Quality gate, not count: iterate until the compiler is
+  error-free by proof. The 100 number was a quality signal,
+  not a quota. Faster is welcome, batch related work freely,
+  never ship known errors to hit a number, and never pad
+  iterations to reach a number. Count iterations honestly.
 - No version numbers for the tool. This is building, not releases.
   Track progress by iteration count only. The language format number
   inside programs stays, it is part of the sealed format.

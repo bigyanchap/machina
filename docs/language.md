@@ -244,11 +244,12 @@ Each requires its effect declared in the function.
 A framebuffer is a picture in memory. Frames are observable by
 saving them as PPM images, or by presenting them in a window.
 The interpreter opens a real window on macOS, Linux, and
-Windows, and native emit-bin binaries open one on all three
+Windows, and native emit-bin binaries open one on all four
 targets: macos-arm64 binds only dlopen and dlsym from
 libSystem and loads AppKit from its fixed system path,
-linux-arm64 speaks the X11 wire protocol over the Unix socket
-with raw syscalls and no library, and windows-x64 imports
+linux-arm64 and linux-x64 speak the X11 wire protocol over
+the Unix socket with raw syscalls and no library, and
+windows-x64 imports
 user32 and gdi32 only for window programs. On Linux the
 display comes from the DISPLAY environment variable, in the
 forms :n, :n.screen, unix/:n, and localhost:n, all through the

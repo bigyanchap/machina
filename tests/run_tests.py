@@ -2051,7 +2051,7 @@ def main():
             win_program(open_ok + [[620, 1], [105], [105],
                                    [505]],
                         shapes=((1, (11,)),)), "E228")
-        # Window demo: verify reports native parity on all three
+        # Window demo: verify reports native parity on all four
         # targets, the Mac binary binds only dlopen and dlsym, the
         # Linux binary is a static X11 ELF with no interpreter,
         # the Windows binary imports user32 and gdi32, explain
@@ -2063,8 +2063,8 @@ def main():
         check("verify window native parity pass",
               got.returncode == 0 and "verify: PASS" in got.stdout
               and "native parity    PASS" in got.stdout
-              and "linux-arm64, macos-arm64, and windows-x64"
-                  in got.stdout,
+              and "linux-arm64, macos-arm64, windows-x64, "
+                  "and linux-x64" in got.stdout,
               got.stdout + got.stderr)
         win_mac = tmp / "win-mac.bin"
         got = run(["emit-bin", "--target", "macos-arm64",
@@ -3198,6 +3198,334 @@ def main():
                     missing.append(form)
             check("emit-bin print float windows forms match clang",
                   not missing, f"missing {missing}")
+
+        # linux-x64 run proof (iteration 23): this host can run
+        # the emitted binaries when it is x86_64 Linux, the first
+        # native run proof in the project. Every example is
+        # emitted and run, output compared with the interpreter.
+        # On any other host the section skips cleanly.
+        import platform as _platform
+        lx_host = (sys.platform.startswith("linux")
+                   and _platform.machine() in ("x86_64", "AMD64"))
+        if lx_host:
+            lx_dir = tmp / "linux-x64-run"
+            lx_dir.mkdir()
+
+            def lx_emit(source, name):
+                out = lx_dir / name
+                got = run(["emit-bin", "--target", "linux-x64",
+                           str(source), str(out)])
+                check(f"linux-x64 emit {name}",
+                      got.returncode == 0 and out.exists()
+                      and "numeric x86-64 ELF" in got.stdout,
+                      got.stdout + got.stderr)
+                return out
+
+            def lx_run(exe, cwd=None, inp=None, env=None,
+                       timeout=10):
+                return subprocess.run(
+                    [str(exe)], capture_output=True, text=True,
+                    errors="replace", cwd=cwd, input=inp, env=env,
+                    timeout=timeout)
+
+            # ELF shape: machine 62, one PT_LOAD R+X, no interp.
+            hello_exe = lx_emit(ROOT / "examples" / "hello.machina",
+                                "hello")
+            elf = hello_exe.read_bytes()
+            check("linux-x64 ELF shape",
+                  elf[:4] == b"\x7fELF" and elf[4] == 2
+                  and _struct.unpack_from("<H", elf, 18)[0] == 62
+                  and _struct.unpack_from("<H", elf, 56)[0] == 1
+                  and _struct.unpack_from("<I", elf, 64)[0] == 1
+                  and _struct.unpack_from("<I", elf, 68)[0] == 5
+                  and b"/lib" not in elf[:128],
+                  "ELF header or program header wrong")
+
+            for name, want in list(expected.items()) + [
+                    ("squares", "385\n")]:
+                exe = lx_emit(ROOT / "examples" / f"{name}.machina",
+                              name)
+                got = lx_run(exe)
+                check(f"linux-x64 run {name}",
+                      got.returncode == 0 and got.stdout == want,
+                      f"rc={got.returncode} got {got.stdout!r} "
+                      f"want {want!r} err {got.stderr!r}")
+
+            exe = lx_emit(ROOT / "examples" / "effects.machina",
+                          "effects")
+            got = lx_run(exe)
+            check("linux-x64 run effects in range",
+                  got.returncode == 0
+                  and got.stdout.strip().isdigit()
+                  and 0 <= int(got.stdout) < 100,
+                  f"rc={got.returncode} {got.stdout!r} "
+                  f"{got.stderr!r}")
+
+            exe = lx_emit(ROOT / "examples" / "echo.machina",
+                          "echo")
+            got = lx_run(exe, inp="hello native\n")
+            check("linux-x64 run echo stdin",
+                  got.returncode == 0
+                  and got.stdout == "hello native\n",
+                  f"rc={got.returncode} {got.stdout!r}")
+
+            files_cwd = lx_dir / "files-cwd"
+            files_cwd.mkdir()
+            exe = lx_emit(ROOT / "examples" / "files.machina",
+                          "files")
+            got = lx_run(exe, cwd=files_cwd)
+            check("linux-x64 run files roundtrip",
+                  got.returncode == 0
+                  and got.stdout == "written by numbers\n"
+                  and (files_cwd / "note.txt").read_text()
+                      == "written by numbers",
+                  f"rc={got.returncode} {got.stdout!r} "
+                  f"{got.stderr!r}")
+
+            race_cwd = lx_dir / "race-cwd"
+            race_cwd.mkdir()
+            exe = lx_emit(ROOT / "examples" / "race.machina",
+                          "race")
+            got = lx_run(exe, cwd=race_cwd, timeout=30)
+            interp_cwd = lx_dir / "race-interp"
+            interp_cwd.mkdir()
+            interp = run(["run", "--allow-effects", "49",
+                          "--allow-dir", str(interp_cwd),
+                          str(ROOT / "examples" / "race.machina")])
+            native_ppm = race_cwd / "race.ppm"
+            interp_ppm = interp_cwd / "race.ppm"
+            check("linux-x64 run race PPM matches interpreter",
+                  got.returncode == 0 and got.stdout == "true\n"
+                  and interp.returncode == 0
+                  and native_ppm.exists() and interp_ppm.exists()
+                  and native_ppm.read_bytes()
+                      == interp_ppm.read_bytes(),
+                  f"rc={got.returncode} {got.stdout!r} "
+                  f"interp rc={interp.returncode}")
+
+            exe = lx_emit(ROOT / "examples" / "audio.machina",
+                          "audio")
+            got = lx_run(exe)
+            check("linux-x64 run audio dummy or true",
+                  got.returncode == 0
+                  and got.stdout in ("false\n", "true\n"),
+                  f"rc={got.returncode} {got.stdout!r} "
+                  f"{got.stderr!r}")
+
+            # Window: no DISPLAY is a dummy, Xvfb prints true.
+            exe = lx_emit(ROOT / "examples" / "window.machina",
+                          "window")
+            no_disp = {k: v for k, v in os.environ.items()
+                       if k != "DISPLAY"}
+            got = lx_run(exe, env=no_disp)
+            check("linux-x64 run window no DISPLAY dummy",
+                  got.returncode == 0 and got.stdout == "false\n",
+                  f"rc={got.returncode} {got.stdout!r}")
+            xvfb = shutil.which("Xvfb")
+            if xvfb:
+                disp = 90 + (os.getpid() % 8)
+                server = subprocess.Popen(
+                    [xvfb, f":{disp}", "-screen", "0",
+                     "1280x800x24"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+                try:
+                    import time as _time
+                    sock = pathlib.Path(
+                        f"/tmp/.X11-unix/X{disp}")
+                    for _ in range(50):
+                        if sock.exists():
+                            break
+                        _time.sleep(0.1)
+                    x_env = dict(os.environ)
+                    x_env["DISPLAY"] = f":{disp}"
+                    proc = subprocess.Popen(
+                        [str(exe)], stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True,
+                        env=x_env)
+                    try:
+                        out, _err = proc.communicate(timeout=3)
+                        window_out = out
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        out, _err = proc.communicate()
+                        window_out = out
+                    check("linux-x64 run window under Xvfb true",
+                          window_out.startswith("true\n"),
+                          f"got {window_out!r}")
+                finally:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+
+            # Crafted programs: native output equals interpreter.
+            def lx_crafted(name, text, effects="1", inp=None,
+                           cwd=None, trap_code=None):
+                path = lx_dir / f"{name}.machina"
+                path.write_text(text)
+                sealed = run(["seal", str(path)])
+                check(f"linux-x64 crafted {name} seals",
+                      sealed.returncode == 0, sealed.stderr)
+                interp = subprocess.run(
+                    [str(BIN), "run", "--allow-effects", effects,
+                     "--allow-dir", str(cwd or lx_dir), str(path)],
+                    capture_output=True, text=True, input=inp,
+                    cwd=cwd)
+                exe = lx_emit(path, name)
+                native = lx_run(exe, inp=inp, cwd=cwd)
+                if trap_code:
+                    # Native trap messages omit the value the
+                    # interpreter prints; code and exit must match.
+                    same = (native.returncode != 0
+                            and interp.returncode != 0
+                            and native.stdout == interp.stdout
+                            and trap_code in native.stderr
+                            and trap_code in interp.stderr)
+                else:
+                    same = (native.returncode == interp.returncode
+                            and native.stdout == interp.stdout
+                            and native.stderr == interp.stderr)
+                check(f"linux-x64 crafted {name} matches", same,
+                      f"native rc={native.returncode} "
+                      f"{native.stdout!r} {native.stderr!r} vs "
+                      f"interp rc={interp.returncode} "
+                      f"{interp.stdout!r} {interp.stderr!r}")
+                return native
+
+            # Heap, map, record, builder in one program.
+            lx_crafted("heapmap", program([
+                push_int(4), [630], [402, 0],
+                [401, 0], [104, 3, 107, 101, 121], push_int(41),
+                [631], [703], [705], [105], [402, 0],
+                [401, 0], [104, 3, 107, 101, 121], [632],
+                [703], [705], [701], [705], [105], [402, 0],
+                [404, 0],
+                push_int(64), [610], [402, 1],
+                [401, 1], [104, 2, 104, 105], [611], [105],
+                [402, 1],
+                [401, 1], push_int(42), [612], [402, 1],
+                [401, 1], [614], [704], [705], [105],
+                push_int(7), push_int(35), [620, 1], [402, 2],
+                [401, 2], [621, 0], [701], [705], [402, 2],
+                [401, 2], [621, 1], [701], [705], [402, 2],
+                [404, 2], [505]],
+                locals_=3, effects=1,
+                shapes=((1, (1, 1)),)))
+            # Read int and line from stdin.
+            lx_crafted("readio", program([
+                [709], [703], [705], [701], [705],
+                [708], [105], [704], [705], [105], [505]],
+                effects=3),
+                effects="3", inp="42\nsecond line\n")
+            # Float printing parity.
+            lx_crafted("floats", program([
+                [102, 0, 314159, 5], [702], [705],
+                [102, 1, 25, 1], [702], [705],
+                push_int(1), [801], push_int(3), [801], [204],
+                [702], [705], [505]], effects=1))
+            # Confinement refusals run native: dotdot, absolute,
+            # symlink component. Each prints false, creates
+            # nothing outside.
+            conf_cwd = lx_dir / "conf-cwd"
+            conf_cwd.mkdir()
+            outside = lx_dir / "outside"
+            outside.mkdir()
+            try:
+                (conf_cwd / "link").symlink_to(outside)
+                have_link = True
+            except OSError:
+                have_link = False
+            for label, path_text in (
+                    ("dotdot", "../escape.txt"),
+                    ("absolute", "/tmp/machina-escape.txt"),
+                    ("symlink", "link/evil.txt")):
+                if label == "symlink" and not have_link:
+                    continue
+                cps = [ord(ch) for ch in path_text]
+                native = lx_crafted(
+                    f"conf-{label}", program([
+                        [104, len(cps)] + cps, push_int(1), [710],
+                        [703], [705], [713], [105], [505]],
+                        effects=17),
+                    effects="17", cwd=conf_cwd)
+                check(f"linux-x64 confinement {label} false",
+                      native.stdout == "false\n", native.stdout)
+            check("linux-x64 confinement created nothing",
+                  not (lx_dir / "escape.txt").exists()
+                  and not (outside / "evil.txt").exists()
+                  and not pathlib.Path(
+                      "/tmp/machina-escape.txt").exists())
+            # Subdirectory roundtrip through the component walk.
+            (conf_cwd / "sub").mkdir(exist_ok=True)
+            sub_path = [ord(ch) for ch in "sub/note.txt"]
+            data = [ord(ch) for ch in "deep"]
+            lx_crafted("subdir", program([
+                [104, len(sub_path)] + sub_path, push_int(1),
+                [710], [105], [402, 0],
+                [401, 0], [104, len(data)] + data, [712],
+                [703], [705], [105], [402, 0],
+                [401, 0], [713], [105],
+                [104, len(sub_path)] + sub_path, push_int(0),
+                [710], [105], [402, 0],
+                [401, 0], [711], [105], [704], [705], [105],
+                [402, 0],
+                [401, 0], [713], [105], [505]],
+                locals_=1, effects=17),
+                effects="17", cwd=conf_cwd)
+
+            # Graphics ops differential: rect, line, disc, set,
+            # get. Run proof caught rect height clobbered by the
+            # argument load scratch register.
+            def gfx_op(args, opcode):
+                body = [[401, 0]]
+                for a in args:
+                    body.append(push_int(a))
+                body += [[opcode], [402, 0]]
+                return body
+            gfx_body = [push_int(8), push_int(8), [901], [105],
+                        [402, 0]]
+            gfx_body += gfx_op([1314880], 902)
+            gfx_body += gfx_op([1, 1, 4, 3, 16711680], 904)
+            gfx_body += gfx_op([0, 7, 7, 0, 65280], 905)
+            gfx_body += gfx_op([6, 6, 2, 255], 906)
+            gfx_body += gfx_op([0, 0, 1193046], 903)
+            for gx, gy in [(0, 0), (2, 2), (4, 4), (7, 7),
+                           (6, 6), (0, 7)]:
+                gfx_body += [[401, 0], push_int(gx), push_int(gy),
+                             [907], [701], [705], [402, 0]]
+            gfx_body += [[404, 0], [505]]
+            lx_crafted("gfx", program(gfx_body, locals_=1,
+                                      effects=33),
+                       effects="33")
+
+            # Traps: nonzero exit with the same message.
+            lx_crafted("trap-overflow", program([
+                push_int(9223372036854775807), push_int(1),
+                [201], [701], [705], [505]]), trap_code="R003")
+            lx_crafted("trap-divzero", program([
+                [709], [105], push_int(1), [107], [204],
+                [701], [705], [505]], effects=3),
+                effects="3", inp="0\n", trap_code="R002")
+            lx_crafted("trap-bounds", program([
+                push_int(2), [601], [402, 0],
+                [401, 0], push_int(5), [602],
+                [701], [705], [402, 0], [404, 0], [505]], locals_=1),
+                trap_code="R006")
+            lx_crafted("trap-contract", program([
+                [709], [105], [813, 0, 0, 0, 10],
+                [701], [705], [505]], effects=3),
+                effects="3", inp="42\n", trap_code="R023")
+
+            # Unknown target names all four.
+            got = run(["emit-bin", "--target", "plan9",
+                       str(ROOT / "examples" / "hello.machina"),
+                       str(lx_dir / "plan9")])
+            check("emit-bin unknown target names four",
+                  got.returncode != 0 and "E302" in got.stderr
+                  and "linux-x64" in got.stderr, got.stderr)
+
 
         # Fuzz: mutated programs must never crash the tool. Any exit
         # code 0, 1 or 2 is fine; a signal is a security bug.

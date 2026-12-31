@@ -49,7 +49,10 @@ stranger test.
   checked against clang's assembler in the test suite, every
   Mac signature page hash is recomputed and checked, and the
   Windows PE headers, imports, and RIP-relative targets are
-  parsed back and checked. Heap types are native on all three
+  parsed back and checked. The linux-x64 target runs on the
+  x86_64 Linux build machine since iteration 23, and the test
+  suite runs every example natively there against the
+  interpreter. Heap types are native on all four
   emit-bin targets since iteration 14, records and maps
   since iteration 15, input, files, clock, and random
   since iteration 16, and the graphics framebuffer since
@@ -60,10 +63,10 @@ stranger test.
   in iteration 21: X11 over the Unix socket with no library
   on Linux, user32 and gdi32 imports only for window
   programs on Windows. Verify reports native parity PASS
-  for the window program on all three targets. A program
+  for the window program on all four targets. A program
   without window opcodes keeps the exact old layout and
   import surface everywhere, proved byte-identical in
-  tests. Audio lands in iteration 22 on all three targets:
+  tests. Audio lands in iteration 22 on all targets:
   AudioQueue on macOS through the same dlopen and dlsym
   binding, OSS /dev/dsp on Linux over raw syscalls, winmm
   imports only for audio programs on Windows. ALSA is not
@@ -94,8 +97,9 @@ An agent working on Machina keeps going until the whole goal is
 met, not until one task feels finished. The goal, from Bigyan's
 blueprint: a numeric language only AI understands, fast, memory
 efficient, lightweight, strong checking, working on Mac,
-Linux, and Windows, iterated at least 100 times with demo
-programs proving each step, ending with a beautiful car racing
+Linux, and Windows, iterated with demo programs proving each
+step until the compiler is error-free by proof, ending with a
+beautiful car racing
 game built in Machina on a MacBook. The racing game lives in
 its own separate GitHub repository, never in this repo.
 Bigyan creates that repository himself; agents build the game
@@ -105,6 +109,12 @@ the language only.
 
 - One iteration done is not the goal done. Record it, then take
   the next one.
+- Quality gate, not count (Bigyan, 2026-12-31): the 100 number
+  was a quality signal, a way to say do not ship a compiler
+  with errors. It is not a quota. If work can go faster, go
+  faster and batch related work. Never ship known errors to
+  hit a number, and never pad iterations to reach a number.
+  Count iterations honestly.
 - Verify PASS on one program is not the goal done. It is one
   gate inside the loop.
 - Stop only when the goal is met, when Bigyan says stop, or when

@@ -173,7 +173,7 @@ Audio plays too: one linear device, queued PCM samples and
 generated sine tones with a fade in and out, through
 AudioQueue on macOS, the OSS device /dev/dsp on Linux when
 present, and waveOut on Windows, in the interpreter and in
-native binaries on all three targets. ALSA is not spoken
+native binaries on all four targets. ALSA is not spoken
 yet, so a Linux machine with only ALSA gets a dummy device;
 verify names that limit. The audio example revs like an
 engine, tones sweeping up, and prints true when a device
@@ -205,7 +205,15 @@ clock, and BCryptGenRandom from bcrypt.dll for map seeds
 and random, user32 with gdi32 for window programs, and
 winmm for audio programs.
 Hello is 8192 bytes, much of it PE section
-padding; files is 15360 bytes. Native run is not yet
+padding; files is 15360 bytes. For x86-64 Linux,
+emit-bin --target linux-x64 writes a static ELF with raw
+syscalls, no libc, and no imports: fib is 2024 bytes, hello
+is 6872 bytes, window is 77552 bytes, audio is 11641 bytes.
+That target runs on the build machine, so the test suite
+emits every example for linux-x64 and runs it, comparing
+output with the interpreter: the first native run proof in
+the project. It caught real bugs the encodings alone hid.
+Native run is not yet
 verified on ARM64 hardware, a Mac, or Windows; the encodings
 are verified against clang's assembler in the test suite,
 every Mac signature page hash is recomputed and checked, and
@@ -218,7 +226,9 @@ desktop app, made using Machina.
 
 Machina is built by iteration: check the language, check the code's
 authenticity by writing demo programs, look at the output, adjust
-again, at least 100 times.
+again, until the compiler is error-free by proof. The 100 number
+was a quality signal, not a quota: faster is welcome, and
+iterations are never padded to reach a number.
 
 ## Layout
 

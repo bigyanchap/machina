@@ -47,13 +47,17 @@ source is a security bug, not a cosmetic bug.
   and file writers, so the test suite checks the instruction
   forms it emits against clang's assembler and decodes branch
   and address targets in the emitted binary. That check caught
-  real encoding bugs before they shipped. Honest limit: the
-  binary has not run on ARM64, on a Mac, or on Windows yet, so
-  encoding proof is not run proof. The interpreter stays the
-  safe default for untrusted programs.
+  real encoding bugs before they shipped. Since iteration 23
+  the linux-x64 target runs on the x86_64 Linux build machine,
+  and the test suite emits every example for it and runs it,
+  comparing output with the interpreter. That run proof caught
+  bugs encoding checks hid. Honest limit: the binary has not
+  run on ARM64, on a Mac, or on Windows yet, so for those
+  targets encoding proof is not run proof. The interpreter
+  stays the safe default for untrusted programs.
 - **The native allocator is emitted code, not a library.**
   Heap types (owned string, int array, float array, builder,
-  records, and maps) compile to native code on all three
+  records, and maps) compile to native code on all four
   emit-bin targets. The
   allocator is written in emitted instructions: a first-fit
   free list with splitting, then bump allocation inside arena
@@ -184,7 +188,7 @@ source is a security bug, not a cosmetic bug.
   still returns a linear dummy file that must be closed
   exactly once, on every backend.
 - **Graphics is a framebuffer, and a window on all three
-  platforms.** Drawing writes
+  platforms, four native targets.** Drawing writes
   only inside one owned allocation. Coordinates clamp to a
   fixed window, then clip to the framebuffer, on every
   backend, so hostile coordinates cannot write outside the
@@ -267,7 +271,7 @@ source is a security bug, not a cosmetic bug.
   allocator state page and answers close, key, erase, and
   paint messages only. emit-asm still refuses window
   opcodes by name (E300), and verify reports native parity
-  on all three targets.
+  on all four targets.
   A native binary has no runner grant, so the declared
   graphics effect and the explain output are the gate a
   human reads before running it.
@@ -300,14 +304,15 @@ source is a security bug, not a cosmetic bug.
   AudioToolbox from the fixed path; audio globals sit after
   the window globals in the same read-write, never
   executable __DATA page, and a program without audio or
-  window opcodes binds nothing. A native linux-arm64 audio
-  binary opens /dev/dsp with raw syscalls and stays static.
+  window opcodes binds nothing. A native Linux audio binary,
+  ARM64 or x86-64, opens /dev/dsp with raw syscalls and stays
+  static.
   A native windows-x64 audio binary imports six winmm names,
   waveOutOpen, waveOutPrepareHeader, waveOutWrite,
   waveOutUnprepareHeader, waveOutReset, and waveOutClose,
   plus Sleep from kernel32; those imports arrive only for
   audio programs. emit-asm refuses audio opcodes by name
-  (E300), and verify reports native parity on all three
+  (E300), and verify reports native parity on all four
   targets with a note naming the Linux OSS limit. A native
   binary has no runner grant, so the declared audio effect
   and the explain output are the gate a human reads before
