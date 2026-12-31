@@ -1,5 +1,7 @@
 # Machina
 
+/məˈʃiːnə/
+
 **A programming language by AI, for AI.**
 
 Machina source code is written in full numbers, such that only AI 
@@ -244,3 +246,11 @@ iterations are never padded to reach a number.
   The complete manual, book, and dictionary is
   [docs/DETAILED-DOCUMENTATION.md](docs/DETAILED-DOCUMENTATION.md)
 - `tests/`: the test suite, `make test`
+
+## License
+
+Machina is licensed under the Apache License, Version 2.0.
+It is free for anyone to use, including large enterprises,
+for anything, including commercial use. The license includes
+a patent grant. It gives no rights to the Machina name.
+See [LICENSE](LICENSE) for the full text.

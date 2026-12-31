@@ -90,6 +90,13 @@ commits. Iterations are a quality signal, not a quota: iterate
 until the compiler is error-free by proof, batch related work,
 never ship known errors to hit a number, never pad iterations.
 
+License: Machina is licensed under the Apache License, Version
+2.0, Copyright 2026 Bigyan Chapagain. It is free for anyone to
+use, including large enterprises, for anything, including
+commercial use. The license includes a patent grant. It gives
+no rights to the Machina name. The full text is in the LICENSE
+file at the repository root.
+
 ## 2. Quick start
 
 Build the tool. One command, no dependencies beyond a C compiler:

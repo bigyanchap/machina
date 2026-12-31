@@ -5,6 +5,8 @@ programs. Machina source is numbers only. The meaning of every number
 is fixed in [language.md](language.md). Read that next; this guide is
 the workflow. The complete manual, book, and dictionary covering
 everything is [DETAILED-DOCUMENTATION.md](DETAILED-DOCUMENTATION.md).
+Machina is licensed under the Apache License, Version 2.0. See
+the LICENSE file at the repository root.
 
 ## The loop
 
