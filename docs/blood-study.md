@@ -239,3 +239,22 @@ files. Three mechanisms were applied in numeric form:
   once, file descriptors named as the example. A Machina file is
   linear: closed exactly once, never copied, cloned, or discarded,
   including inside a record.
+
+## Revisit, iteration 6: collections
+
+Blood's collections and its security guidance were revisited for
+maps and richer arrays:
+
+- **Replace scans with a map.** Blood's perf guidance says replace
+  loop scans with Map or Set. Machina gained a string-to-int map
+  (630-634), open addressing, power-of-two capacity, growth at 70
+  percent load. Measured at 1000 keys, same answer both ways: map
+  insert and lookup about 2.3 ms, array scan about 85 ms.
+- **Secure hash for untrusted keys.** Blood warns hash maps need a
+  secure variant for untrusted keys. Machina map hashing is keyed
+  with a per-process seed, so collisions cannot be precomputed.
+  Iteration order is not exposed, so program output stays
+  deterministic.
+- **Growable buffers.** Blood Vec wraps a growable buffer with
+  capacity beside length. Machina arrays and float arrays now carry
+  capacity and double on push (615-617, 640-645).

@@ -75,6 +75,7 @@ def main():
         "types": "7\ntrue\n7\n",
         "ownership": "ownedowned\n24\n",
         "records": "30\nBigyan 2026\n",
+        "maps": "3\n2\n10\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -328,6 +329,43 @@ def main():
             input="42\n", capture_output=True, text=True)
         check("read int", got.stdout == "true\n42\n",
               got.stdout + got.stderr)
+
+        # Maps and richer arrays.
+        _, got = seal_and_run(tmp, "map replace remove miss", program([
+            push_int(4), [630], [402, 0],
+            [401, 0], [104, 1, 97], push_int(1), [631], [703], [705],
+            [105], [402, 0],
+            [401, 0], [104, 1, 97], push_int(9), [631], [703], [705],
+            [105], [402, 0],
+            [401, 0], [104, 1, 98], [632], [703], [705], [105],
+            [105], [402, 0],
+            [401, 0], [104, 1, 97], [633], [703], [705], [105],
+            [402, 0],
+            [401, 0], [634], [701], [705], [402, 0], [404, 0],
+            [505]], locals_=1))
+        check("map replace remove miss", got is not None
+              and got.stdout == "false\ntrue\nfalse\ntrue\n0\n",
+              got.stdout if got else "no run")
+        body = [push_int(0), [601]]
+        for v in (5, 3, 8, 1):
+            body += [push_int(v), [615]]
+        body += [[617], push_int(0), [602], [701], [705],
+                 [616], [703], [705], [701], [705], [105], [505]]
+        _, got = seal_and_run(tmp, "array push sort pop", program(body))
+        check("array push sort pop", got is not None
+              and got.stdout == "1\ntrue\n8\n", got.stdout if got else "no")
+        _, got = seal_and_run(tmp, "float array", program([
+            push_int(0), [640],
+            [102, 0, 15, 1], [644],
+            [102, 0, 25, 1], [644],
+            push_int(0), [641], [702], [705],
+            push_int(1), [641], [702], [705],
+            [105], [505]]))
+        check("float array push get", got is not None
+              and got.stdout == "1.5\n2.5\n", got.stdout if got else "no")
+        expect_seal_reject(tmp, "map put wrong types", program([
+            push_int(4), [630], push_int(1), push_int(2), [631],
+            [105], [105], [505]]), "E238")
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"

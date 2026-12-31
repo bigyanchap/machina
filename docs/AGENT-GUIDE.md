@@ -50,7 +50,8 @@ numbers that run are exactly the numbers that were checked.
   because it keeps programs diffable.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
-`6` builder, and `100 + shape id` for a record shape. Shapes are
+`6` builder, `7` file, `8` map, `9` float array, and
+`100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
 count must match. See `examples/records.machina`.
@@ -141,6 +142,11 @@ This program is `examples/fib.machina`. It prints `6765`.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Maps and arrays: MAP_NEW (630) takes a capacity hint. MAP_PUT
+  (631), MAP_GET (632), and MAP_REMOVE (633) borrow the key string
+  and return an ok or replaced bool; MAP_LEN is 634. Arrays grow:
+  ARRAY_PUSH (615), ARRAY_POP (616), ARRAY_SORT (617). Float arrays
+  are type 9, operations 640-645. See `examples/maps.machina`.
 - Input and files: READ_LINE (708) and READ_INT (709) return the
   value and an ok bool. FILE_OPEN (710) takes a path string and mode
   int (0 read, 1 write, 2 append) and returns a linear file and an

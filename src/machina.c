@@ -1,5 +1,5 @@
 /*
- * Machina v0.4
+ * Machina v0.5
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -30,6 +30,8 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
+#include <unistd.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ */
 /* Language constants. These numbers are the language. See docs.       */
@@ -47,7 +49,7 @@
 
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
-    T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7
+    T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9
 };
 
 enum {
@@ -79,8 +81,13 @@ enum {
     OP_BUILDER_NEW = 610, OP_BUILDER_PUSH_STRING = 611,
     OP_BUILDER_PUSH_INT = 612, OP_BUILDER_PUSH_CP = 613,
     OP_BUILDER_FINISH = 614,
+    OP_ARRAY_PUSH = 615, OP_ARRAY_POP = 616, OP_ARRAY_SORT = 617,
     OP_RECORD_NEW = 620, OP_RECORD_GET = 621, OP_RECORD_SET = 622,
     OP_RECORD_SPLIT = 623,
+    OP_MAP_NEW = 630, OP_MAP_PUT = 631, OP_MAP_GET = 632,
+    OP_MAP_REMOVE = 633, OP_MAP_LEN = 634,
+    OP_FARRAY_NEW = 640, OP_FARRAY_GET = 641, OP_FARRAY_SET = 642,
+    OP_FARRAY_LEN = 643, OP_FARRAY_PUSH = 644, OP_FARRAY_POP = 645,
     OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802
 };
 
@@ -140,6 +147,8 @@ static const char *type_name(int t) {
         case T_ARRAY: return "array";
         case T_BUILDER: return "builder";
         case T_FILE: return "file";
+        case T_MAP: return "map";
+        case T_FARRAY: return "float array";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -148,7 +157,8 @@ static const char *type_name(int t) {
    Copy types are cheap scalars and copy freely. */
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
-           t == T_FILE || t >= RECORD_TYPE_BASE;
+           t == T_FILE || t == T_MAP || t == T_FARRAY ||
+           t >= RECORD_TYPE_BASE;
 }
 
 /* Linear types must be consumed exactly once: a file handle is
@@ -220,6 +230,20 @@ static const char *opcode_name(uint64_t op) {
         case OP_RECORD_GET: return "RECORD_GET";
         case OP_RECORD_SET: return "RECORD_SET";
         case OP_RECORD_SPLIT: return "RECORD_SPLIT";
+        case OP_ARRAY_PUSH: return "ARRAY_PUSH";
+        case OP_ARRAY_POP: return "ARRAY_POP";
+        case OP_ARRAY_SORT: return "ARRAY_SORT";
+        case OP_MAP_NEW: return "MAP_NEW";
+        case OP_MAP_PUT: return "MAP_PUT";
+        case OP_MAP_GET: return "MAP_GET";
+        case OP_MAP_REMOVE: return "MAP_REMOVE";
+        case OP_MAP_LEN: return "MAP_LEN";
+        case OP_FARRAY_NEW: return "FARRAY_NEW";
+        case OP_FARRAY_GET: return "FARRAY_GET";
+        case OP_FARRAY_SET: return "FARRAY_SET";
+        case OP_FARRAY_LEN: return "FARRAY_LEN";
+        case OP_FARRAY_PUSH: return "FARRAY_PUSH";
+        case OP_FARRAY_POP: return "FARRAY_POP";
         case OP_FLOAT_TO_INT: return "FLOAT_TO_INT";
         default: return "UNKNOWN";
     }
@@ -252,6 +276,11 @@ static int operand_count(uint64_t op) {
         case OP_READ_LINE: case OP_READ_INT: case OP_FILE_OPEN:
         case OP_FILE_READ_LINE: case OP_FILE_WRITE_STRING:
         case OP_FILE_CLOSE:
+        case OP_ARRAY_PUSH: case OP_ARRAY_POP: case OP_ARRAY_SORT:
+        case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
+        case OP_MAP_REMOVE: case OP_MAP_LEN:
+        case OP_FARRAY_NEW: case OP_FARRAY_GET: case OP_FARRAY_SET:
+        case OP_FARRAY_LEN: case OP_FARRAY_PUSH: case OP_FARRAY_POP:
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
@@ -583,9 +612,9 @@ static Shape *find_shape(Program *p, uint64_t id) {
 }
 
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-7; a record shape is 100 + shape id. */
+   Base types are 0-9; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_FILE) {
+    if (token <= T_FARRAY) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -1150,6 +1179,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             case OP_EQ: case OP_NE:
                 CPOP(b); CPOP(a);
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
+                    a == T_MAP || a == T_FARRAY ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -1490,6 +1520,102 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 break;
             }
+            case OP_ARRAY_PUSH:
+                CPOP(b); CPOP(a);
+                if (a != T_ARRAY || b != T_INT) {
+                    check_fail(fn, pc, "E234: ARRAY_PUSH needs array, "
+                        "int"); goto done;
+                }
+                CPUSH(T_ARRAY); break;
+            case OP_ARRAY_POP:
+                if (work.depth < 1 || work.stack[work.depth - 1] != T_ARRAY) {
+                    check_fail(fn, pc, "E235: ARRAY_POP needs an array");
+                    goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL); break;
+            case OP_ARRAY_SORT:
+                if (work.depth < 1 || work.stack[work.depth - 1] != T_ARRAY) {
+                    check_fail(fn, pc, "E236: ARRAY_SORT needs an array");
+                    goto done;
+                }
+                break;
+            case OP_MAP_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E237: MAP_NEW needs an int "
+                        "capacity"); goto done;
+                }
+                CPUSH(T_MAP); break;
+            case OP_MAP_PUT:
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_MAP ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E238: MAP_PUT needs map, key "
+                        "string, value int"); goto done;
+                }
+                CPOP(a);
+                CPUSH(T_BOOL); break;
+            case OP_MAP_GET: case OP_MAP_REMOVE:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_MAP ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E239: map operation needs map, "
+                        "key string"); goto done;
+                }
+                if (in->op == OP_MAP_GET) CPUSH(T_INT);
+                CPUSH(T_BOOL); break;
+            case OP_MAP_LEN:
+                if (work.depth < 1 || work.stack[work.depth - 1] != T_MAP) {
+                    check_fail(fn, pc, "E240: MAP_LEN needs a map");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_FARRAY_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E241: FARRAY_NEW needs an int "
+                        "length"); goto done;
+                }
+                CPUSH(T_FARRAY); break;
+            case OP_FARRAY_GET:
+                CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FARRAY || b != T_INT) {
+                    check_fail(fn, pc, "E242: FARRAY_GET needs float "
+                        "array, int"); goto done;
+                }
+                CPUSH(T_FLOAT); break;
+            case OP_FARRAY_SET:
+                CPOP(c); CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FARRAY ||
+                    b != T_INT || c != T_FLOAT) {
+                    check_fail(fn, pc, "E243: FARRAY_SET needs float "
+                        "array, int, float"); goto done;
+                }
+                break;
+            case OP_FARRAY_LEN:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FARRAY) {
+                    check_fail(fn, pc, "E244: FARRAY_LEN needs a float "
+                        "array"); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_FARRAY_PUSH:
+                CPOP(b); CPOP(a);
+                if (a != T_FARRAY || b != T_FLOAT) {
+                    check_fail(fn, pc, "E245: FARRAY_PUSH needs float "
+                        "array, float"); goto done;
+                }
+                CPUSH(T_FARRAY); break;
+            case OP_FARRAY_POP:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FARRAY) {
+                    check_fail(fn, pc, "E246: FARRAY_POP needs a float "
+                        "array"); goto done;
+                }
+                CPUSH(T_FLOAT); CPUSH(T_BOOL); break;
             case OP_READ_LINE:
                 if (require_effect(fn, pc, E_INPUT, "input") != 0)
                     goto done;
@@ -1677,8 +1803,30 @@ typedef struct {
 
 typedef struct {
     int64_t len;
+    int64_t cap;
     int64_t data[];
 } MArray;
+
+typedef struct {
+    int64_t len;
+    int64_t cap;
+    double data[];
+} MFArray;
+
+/* String-keyed map to int values: open addressing, power-of-two
+   capacity, tombstones on remove, grows at 70 percent load. Keys
+   are owned copies. The hash is keyed with a per-process seed, so
+   untrusted keys cannot be precomputed to collide. */
+typedef struct {
+    MString *key;       /* NULL empty, (MString *)1 tombstone */
+    int64_t value;
+} MapEntry;
+
+typedef struct {
+    size_t count;
+    size_t cap;
+    MapEntry *entries;
+} MMap;
 
 /* Growable string builder: capacity is reused across pushes, so
    building a long string is one allocation, not one per piece.
@@ -1709,6 +1857,8 @@ typedef struct {
         MBuilder *bd;
         MRecord *r;
         MFile *file;
+        MMap *map;
+        MFArray *fa;
     } v;
 } Value;
 
@@ -1732,6 +1882,15 @@ static void value_drop(Value x) {
     else if (x.type == T_FILE) {
         if (x.v.file->f) fclose(x.v.file->f);
         free(x.v.file);
+    }
+    else if (x.type == T_FARRAY) free(x.v.fa);
+    else if (x.type == T_MAP) {
+        for (size_t i = 0; i < x.v.map->cap; i++) {
+            MString *key = x.v.map->entries[i].key;
+            if (key && key != (MString *)1) free(key);
+        }
+        free(x.v.map->entries);
+        free(x.v.map);
     }
     else if (x.type >= RECORD_TYPE_BASE) {
         for (int i = 0; i < x.v.r->shape->field_count; i++) {
@@ -1763,8 +1922,38 @@ static Value value_clone(Value x) {
         MArray *arr = xmalloc(sizeof(MArray) +
                               (size_t)x.v.a->len * sizeof(int64_t));
         arr->len = x.v.a->len;
+        arr->cap = x.v.a->len;
         memcpy(arr->data, x.v.a->data, (size_t)arr->len * sizeof(int64_t));
         Value y = { T_ARRAY, { .a = arr } };
+        return y;
+    }
+    if (x.type == T_FARRAY) {
+        MFArray *arr = xmalloc(sizeof(MFArray) +
+                               (size_t)x.v.fa->len * sizeof(double));
+        arr->len = x.v.fa->len;
+        arr->cap = x.v.fa->len;
+        memcpy(arr->data, x.v.fa->data,
+               (size_t)arr->len * sizeof(double));
+        Value y = { T_FARRAY, { .fa = arr } };
+        return y;
+    }
+    if (x.type == T_MAP) {
+        MMap *map = xmalloc(sizeof(MMap));
+        map->count = x.v.map->count;
+        map->cap = x.v.map->cap;
+        map->entries = xcalloc(map->cap, sizeof(MapEntry));
+        for (size_t i = 0; i < map->cap; i++) {
+            MString *key = x.v.map->entries[i].key;
+            if (key && key != (MString *)1) {
+                MString *copy = xmalloc(sizeof(MString) +
+                                        key->byte_len + 1);
+                *copy = *key;
+                memcpy(copy->bytes, key->bytes, key->byte_len + 1);
+                map->entries[i].key = copy;
+                map->entries[i].value = x.v.map->entries[i].value;
+            }
+        }
+        Value y = { T_MAP, { .map = map } };
         return y;
     }
     if (x.type == T_BUILDER) {
@@ -1990,6 +2179,80 @@ static FILE *confined_open(const MString *path, int64_t mode) {
         !under_root(root_real, file_real)) return NULL;
     const char *m = mode == 0 ? "rb" : mode == 1 ? "wb" : "ab";
     return fopen(joined, m);
+}
+
+static uint64_t map_hash_seed(void) {
+    static uint64_t seed = 0;
+    if (!seed) {
+        seed = (uint64_t)time(NULL) * 1000000007ULL ^
+               ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed;
+        seed ^= seed >> 33; seed *= 0xff51afd7ed558ccdULL;
+        seed ^= seed >> 33;
+        if (!seed) seed = 1;
+    }
+    return seed;
+}
+
+static uint64_t map_hash(const MString *key) {
+    uint64_t h = 1469598103934665603ULL ^ map_hash_seed();
+    for (size_t i = 0; i < key->byte_len; i++) {
+        h ^= (unsigned char)key->bytes[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool key_equal(const MString *a, const MString *b) {
+    return a->byte_len == b->byte_len &&
+           memcmp(a->bytes, b->bytes, a->byte_len) == 0;
+}
+
+/* Slot for key, or the first reusable slot if absent. */
+static size_t map_slot(MMap *map, const MString *key, bool *found) {
+    size_t mask = map->cap - 1;
+    size_t i = (size_t)map_hash(key) & mask;
+    size_t reusable = SIZE_MAX;
+    for (;;) {
+        MString *k = map->entries[i].key;
+        if (!k) {
+            *found = false;
+            return reusable != SIZE_MAX ? reusable : i;
+        }
+        if (k == (MString *)1) {
+            if (reusable == SIZE_MAX) reusable = i;
+        } else if (key_equal(k, key)) {
+            *found = true;
+            return i;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+static void map_grow(MMap *map) {
+    size_t ncap = map->cap * 2;
+    MapEntry *entries = xcalloc(ncap, sizeof(MapEntry));
+    MapEntry *old = map->entries;
+    size_t ocap = map->cap;
+    map->entries = entries;
+    map->cap = ncap;
+    for (size_t i = 0; i < ocap; i++) {
+        MString *key = old[i].key;
+        if (key && key != (MString *)1) {
+            bool found;
+            size_t slot = map_slot(map, key, &found);
+            map->entries[slot].key = key;
+            map->entries[slot].value = old[i].value;
+        }
+    }
+    free(old);
+}
+
+static int compare_int64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
 }
 
 /* Allocation budget and stats, after Blood's @budget and profile:
@@ -2246,6 +2509,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 MArray *arr = xcalloc(1, sizeof(MArray) +
                                       (size_t)a.v.i * sizeof(int64_t));
                 arr->len = a.v.i;
+                arr->cap = a.v.i;
                 Value x = { T_ARRAY, { .a = arr } };
                 VPUSH(x);
                 break;
@@ -2486,6 +2750,184 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                     VPUSH(a.v.r->fields[i]);
                 }
                 free(a.v.r);
+                break;
+            }
+            case OP_ARRAY_PUSH: {
+                b = VPOP(); a = VPOP();
+                MArray *arr = a.v.a;
+                if (arr->len == arr->cap) {
+                    int64_t ncap = arr->cap ? arr->cap * 2 : 8;
+                    if (!count_alloc(sizeof(MArray) +
+                                     (size_t)ncap * sizeof(int64_t))) {
+                        value_drop(a);
+                        fail("R011: allocation budget of %" PRIu64
+                             " exceeded", g_max_allocs);
+                        goto done;
+                    }
+                    arr = xrealloc(arr, sizeof(MArray) +
+                                   (size_t)ncap * sizeof(int64_t));
+                    arr->cap = ncap;
+                }
+                arr->data[arr->len++] = b.v.i;
+                Value y = { T_ARRAY, { .a = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_ARRAY_POP: {
+                a = frame->stack[frame->depth - 1];
+                bool ok = a.v.a->len > 0;
+                int64_t value = ok ? a.v.a->data[--a.v.a->len] : 0;
+                VPUSH(value_int(value)); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_ARRAY_SORT:
+                a = frame->stack[frame->depth - 1];
+                qsort(a.v.a->data, (size_t)a.v.a->len, sizeof(int64_t),
+                      compare_int64);
+                break;
+            case OP_MAP_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > 100000000) {
+                    fail("R015: map capacity %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                size_t cap = 16;
+                while (cap < (size_t)a.v.i * 2) cap *= 2;
+                if (!count_alloc(sizeof(MMap) + cap * sizeof(MapEntry))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MMap *map = xmalloc(sizeof(MMap));
+                map->count = 0;
+                map->cap = cap;
+                map->entries = xcalloc(cap, sizeof(MapEntry));
+                Value y = { T_MAP, { .map = map } };
+                VPUSH(y);
+                break;
+            }
+            case OP_MAP_PUT: {
+                c = VPOP();
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                MMap *map = a.v.map;
+                if ((map->count + 1) * 10 >= map->cap * 7) {
+                    count_alloc(map->cap * 2 * sizeof(MapEntry));
+                    map_grow(map);
+                }
+                bool found;
+                size_t slot = map_slot(map, b.v.s, &found);
+                if (!found) {
+                    MString *key = xmalloc(sizeof(MString) +
+                                           b.v.s->byte_len + 1);
+                    *key = *b.v.s;
+                    memcpy(key->bytes, b.v.s->bytes,
+                           b.v.s->byte_len + 1);
+                    map->entries[slot].key = key;
+                    map->count++;
+                    count_alloc(sizeof(MString) + b.v.s->byte_len + 1);
+                }
+                map->entries[slot].value = c.v.i;
+                VPUSH(value_bool(found));
+                break;
+            }
+            case OP_MAP_GET: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool found;
+                size_t slot = map_slot(a.v.map, b.v.s, &found);
+                int64_t value = found ? a.v.map->entries[slot].value : 0;
+                VPUSH(value_int(value)); VPUSH(value_bool(found));
+                break;
+            }
+            case OP_MAP_REMOVE: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool found;
+                size_t slot = map_slot(a.v.map, b.v.s, &found);
+                if (found) {
+                    free(a.v.map->entries[slot].key);
+                    a.v.map->entries[slot].key = (MString *)1;
+                    a.v.map->count--;
+                }
+                VPUSH(value_bool(found));
+                break;
+            }
+            case OP_MAP_LEN:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int((int64_t)a.v.map->count));
+                break;
+            case OP_FARRAY_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > MAX_ARRAY_LEN) {
+                    fail("R005: array length %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                if (!count_alloc(sizeof(MFArray) +
+                                 (size_t)a.v.i * sizeof(double))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MFArray *arr = xcalloc(1, sizeof(MFArray) +
+                                       (size_t)a.v.i * sizeof(double));
+                arr->len = a.v.i;
+                arr->cap = a.v.i;
+                Value y = { T_FARRAY, { .fa = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_FARRAY_GET:
+                b = VPOP(); a = frame->stack[frame->depth - 1];
+                if (b.v.i < 0 || b.v.i >= a.v.fa->len) {
+                    fail("R006: array index %" PRId64 " out of bounds",
+                         b.v.i);
+                    goto done;
+                }
+                VPUSH(value_float(a.v.fa->data[b.v.i]));
+                break;
+            case OP_FARRAY_SET:
+                c = VPOP(); b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                if (b.v.i < 0 || b.v.i >= a.v.fa->len) {
+                    fail("R006: array index %" PRId64 " out of bounds",
+                         b.v.i);
+                    goto done;
+                }
+                a.v.fa->data[b.v.i] = c.v.f;
+                break;
+            case OP_FARRAY_LEN:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(a.v.fa->len));
+                break;
+            case OP_FARRAY_PUSH: {
+                b = VPOP(); a = VPOP();
+                MFArray *arr = a.v.fa;
+                if (arr->len == arr->cap) {
+                    int64_t ncap = arr->cap ? arr->cap * 2 : 8;
+                    if (!count_alloc(sizeof(MFArray) +
+                                     (size_t)ncap * sizeof(double))) {
+                        value_drop(a);
+                        fail("R011: allocation budget of %" PRIu64
+                             " exceeded", g_max_allocs);
+                        goto done;
+                    }
+                    arr = xrealloc(arr, sizeof(MFArray) +
+                                   (size_t)ncap * sizeof(double));
+                    arr->cap = ncap;
+                }
+                arr->data[arr->len++] = b.v.f;
+                Value y = { T_FARRAY, { .fa = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_FARRAY_POP: {
+                a = frame->stack[frame->depth - 1];
+                bool ok = a.v.fa->len > 0;
+                double value = ok ? a.v.fa->data[--a.v.fa->len] : 0.0;
+                VPUSH(value_float(value)); VPUSH(value_bool(ok));
                 break;
             }
             case OP_READ_LINE: {
@@ -2932,7 +3374,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.4, a programming language in full numbers,\n"
+    printf("Machina 0.5, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -2955,7 +3397,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.4 (language version 3)\n");
+        printf("machina 0.5 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {

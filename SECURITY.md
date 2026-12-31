@@ -17,6 +17,10 @@ source is a security bug, not a cosmetic bug.
   run grants console, clock, and random by default. Stronger effects
   run only with an explicit `--allow-effects` grant from the person
   running the program.
+- **Map hashing is keyed.** Map keys hash with a per-process seed,
+  so untrusted keys cannot be precomputed to collide and degrade
+  lookups. Iteration order is not exposed, so outputs stay
+  deterministic.
 - **Files are confined.** Granting the file effect reaches only the
   `--allow-dir` subtree, default the current directory. Absolute
   paths, parent components, embedded NULs, and symlink escapes are
@@ -31,7 +35,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.4 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.5 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and
@@ -57,8 +61,8 @@ Stated plainly, so nobody over-trusts it:
   that were checked; it does not prove who wrote them. Author
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
-- **Ownership covers strings, arrays, builders, records, and
-  files.** Record nesting is capped at depth 256 so drop and clone
+- **Ownership covers strings, arrays, builders, records, files,
+  maps, and float arrays.** Record nesting is capped at depth 256 so drop and clone
   recursion cannot overflow the stack. When maps or network handles
   arrive, they must enter as owned or linear types under the same
   checker, or the guarantee weakens.

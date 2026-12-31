@@ -185,3 +185,30 @@ example. Recorded in docs/blood-study.md.
 
 Toolchain binary is now about 71 KB, up from 67 KB. Recorded here
 per the lightness budget.
+
+## Iteration 6: 2026-12-31, maps and richer arrays
+
+Blood's collections and security guidance were revisited first:
+replace scans with a map, secure hashing for untrusted keys,
+growable buffers with capacity beside length. Recorded in
+docs/blood-study.md.
+
+- Map type (8): string keys to int values, MAP_NEW, PUT, GET,
+  REMOVE, LEN (630-634). Open addressing, power-of-two capacity,
+  tombstones, growth at 70 percent load, owned key copies, explicit
+  deep clone. Hashing is keyed with a per-process seed so untrusted
+  keys cannot be precomputed to collide; iteration order is not
+  exposed, so output stays deterministic. Measured at 1000 keys,
+  same answer both ways: map insert plus lookup about 2.3 ms,
+  array scan about 85 ms, interleaved runs.
+- Arrays grow: ARRAY_PUSH (615) doubles capacity, ARRAY_POP (616)
+  returns value and ok bool, ARRAY_SORT (617) sorts in place.
+- Float arrays (type 9, operations 640-645): new, get, set, len,
+  push, pop, same borrow and ownership discipline.
+- New demo: examples/maps.machina. Tests grew to 80, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer. Language stays
+  version 3, tool is 0.5.
+
+Toolchain binary is now about 96 KB, up from 71 KB. The jump is
+recorded here per the lightness budget; a size pass is owed before
+native compilation claims are made.

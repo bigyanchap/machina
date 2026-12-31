@@ -45,6 +45,8 @@ return becomes the process exit code.
 | 5 | array | Fixed-length array of ints, zero-filled at creation. |
 | 6 | builder | Growable string builder with reused capacity. |
 | 7 | file | Linear file handle. Close exactly once. |
+| 8 | map | String keys to int values. Open addressing, keyed hash. |
+| 9 | float array | Growable array of floats. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -72,7 +74,7 @@ and random by default; input and file need an explicit
 
 ## Ownership
 
-Strings, arrays, builders, records, and files are owned types.
+Strings, arrays, builders, records, files, maps, and float arrays are owned types.
 Files are linear: a file must be closed exactly once with
 FILE_CLOSE, never copied, cloned, or discarded, including inside
 a record. Every owned value has exactly
@@ -188,6 +190,20 @@ written on every path to the read.
 | 621 | field | `record -> record field` | Copy a copy field out. Borrows the record. Owned fields use RECORD_SPLIT. |
 | 622 | field | `record value -> record` | Replace a field; the old value is dropped. |
 | 623 | | `record -> fields...` | Split: consume the record, move every field out in order. |
+| 615 | `array int -> array` | Push, growing capacity by doubling. |
+| 616 | `array -> array int bool` | Pop. Bool false when empty. |
+| 617 | `array -> array` | Sort in place, ascending. |
+| 630 | `int -> map` | New map with capacity hint. |
+| 631 | `map string int -> map string bool` | Put. Borrows the key. Bool true if replaced. |
+| 632 | `map string -> map string int bool` | Get. Bool false if absent, value 0. |
+| 633 | `map string -> map string bool` | Remove. Bool true if present. |
+| 634 | `map -> map int` | Entry count. |
+| 640 | `int -> float array` | New float array, zero-filled. |
+| 641 | `float array int -> float array float` | Element at index. Borrows. |
+| 642 | `float array int float -> float array` | Set element. Borrows. |
+| 643 | `float array -> float array int` | Length. Borrows. |
+| 644 | `float array float -> float array` | Push, growing by doubling. |
+| 645 | `float array -> float array float bool` | Pop. Bool false when empty. |
 
 Index out of bounds is a runtime error.
 
