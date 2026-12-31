@@ -17,6 +17,17 @@ source is a security bug, not a cosmetic bug.
   run grants console, clock, and random by default. Stronger effects
   run only with an explicit `--allow-effects` grant from the person
   running the program.
+- **Native code bypasses C.** emit-asm turns checked numbers into
+  ARM64 assembly directly. No C semantics and no undefined behavior
+  enter the program; overflow, division, contract, and refinement
+  traps are explicit instructions, and unsupported operations are
+  refused by name. The assembler and linker only translate the
+  chosen instructions. Honest limits: the native binary has no
+  instruction budget and no effect grants, deep recursion uses the
+  machine stack, and an emitter bug could corrupt memory where the
+  interpreter would trap cleanly. The interpreter stays the safe
+  default for untrusted programs; native is opt-in for trusted
+  ones. The toolchain itself is still written in C today.
 - **Contracts trap, and literals are proven.** ASSERT, REQUIRE, and
   ENSURE trap at run time with blame in the message; REFINE_RANGE
   traps outside its range. The checker tracks known constants
@@ -42,7 +53,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.6 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.7 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and

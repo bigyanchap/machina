@@ -8,6 +8,7 @@ verified against Python. Run from the repo root: make test
 import os
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -400,6 +401,47 @@ def main():
         check("runtime require trap", got is not None
               and got.returncode != 0 and "R021" in got.stderr,
               got.stderr if got else "no run")
+
+        # Native ARM64 assembly, no C. Assembles for macOS ARM64
+        # when clang is present; running it needs a Mac.
+        asm_path = tmp / "fib.s"
+        got = run(["emit-asm",
+                   str(ROOT / "examples" / "fib.machina"),
+                   str(asm_path)])
+        asm_text = asm_path.read_text() if asm_path.exists() else ""
+        check("emit-asm fib", got.returncode == 0
+              and "_main:" in asm_text and "svc #0x80" in asm_text
+              and "#include" not in asm_text, got.stderr)
+        clang = shutil.which("clang")
+        if clang:
+            got = subprocess.run(
+                [clang, "-target", "arm64-apple-darwin", "-c",
+                 str(asm_path), "-o", str(tmp / "fib.o")],
+                capture_output=True, text=True)
+            check("emit-asm assembles for macOS ARM64",
+                  got.returncode == 0, got.stderr)
+        linux_asm = tmp / "fib-linux.s"
+        got = run(["emit-asm", "--target", "linux-arm64",
+                   str(ROOT / "examples" / "fib.machina"),
+                   str(linux_asm)])
+        linux_text = (linux_asm.read_text()
+                      if linux_asm.exists() else "")
+        check("emit-asm linux target", got.returncode == 0
+              and "_start:" in linux_text
+              and "svc #0\n" in linux_text, got.stderr)
+        if clang:
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(linux_asm), "-o", str(tmp / "fib-linux.o")],
+                capture_output=True, text=True)
+            check("emit-asm assembles for Linux ARM64",
+                  got.returncode == 0, got.stderr)
+        got = run(["emit-asm",
+                   str(ROOT / "examples" / "maps.machina"),
+                   str(tmp / "maps.s")])
+        check("emit-asm refuses unsupported by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "MAP_NEW" in got.stderr, got.stderr)
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"

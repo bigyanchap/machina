@@ -142,6 +142,15 @@ This program is `examples/fib.machina`. It prints `6765`.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Native: `machina emit-asm [--target T] <file.machina> <file.s>`
+  writes assembly, no C involved. Targets today: macos-arm64
+  (default) and linux-arm64. Windows x64 and Linux x64 are planned;
+  Machina must work on Mac, Linux, and Windows. The interpreter
+  already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
+  bools, string literals, calls, jumps, contracts. Heap types,
+  input, and files are refused by name (E300); the interpreter runs
+  those. The native binary has no instruction budget, so emit only
+  for trusted programs.
 - Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
   ENSURE (812, exit, blames the function) take a bool and trap if
   false. REFINE_RANGE (813) takes lo sign, lo, hi sign, hi operands

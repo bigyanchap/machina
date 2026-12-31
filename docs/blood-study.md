@@ -277,3 +277,17 @@ Blood's refinement and contract rules were revisited:
   path merges. A constant survives a merge only if both paths
   agree. Division by a literal zero and a provably false contract
   are check errors, not run-time surprises.
+
+## Revisit, iteration 8: native code without C
+
+Blood compiles to native code through LLVM. Machina first reached
+for the simpler path, emitting C, and Bigyan challenged it on
+security grounds: is C not a flaw? The honest answer shaped the
+iteration. C moves trust into a compiler and its undefined
+behavior. So Machina bypasses C altogether: checked numbers become
+ARM64 assembly directly, every instruction chosen by the emitter,
+traps explicit. The assembler and linker only translate. Writing
+the Mach-O binary ourselves, dropping even the assembler, is a
+later iteration; Apple Silicon code signing is part of that work.
+The toolchain itself is still C today; self-hosting is the
+long-term answer.

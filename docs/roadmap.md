@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.6
+## Done: version 0.7
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -23,6 +23,10 @@ blueprint is in [blueprint.md](blueprint.md).
   (iteration 6)
 - Refinement ranges and contracts with constant tracking in the
   checker (iteration 7)
+- Native ARM64 assembly emission bypassing C, core subset,
+  macos-arm64 and linux-arm64 targets (iteration 8). Machina must
+  work on Mac, Linux, and Windows; Mac is only where Bigyan
+  develops it today.
 - Demo programs and a test suite with 100 generated, verified demos
 - Human README, agent documentation in Markdown
 - Compile-time ownership for strings and arrays: moves, explicit

@@ -238,3 +238,41 @@ are not a general proof system. Recorded in docs/blood-study.md.
 - New demo: examples/contracts.machina. Tests grew to 89, passing
   under AddressSanitizer and UndefinedBehaviorSanitizer. Language
   stays version 3, tool is 0.6. Binary about 92 KB.
+
+## Iteration 8: 2026-12-31, native ARM64 bypassing C
+
+This iteration first reached for C emission, the simplest native
+path. Bigyan challenged it: C programming, is that not a security
+flaw? He was right to ask. C moves trust into a compiler and its
+undefined behavior. At his direction the C emitter was dropped
+before any push, and Machina now bypasses C altogether.
+
+- emit-asm turns a sealed, checked program into ARM64 assembly for
+  macOS on Apple Silicon. Numbers straight to machine numbers.
+  Every instruction is chosen by the emitter; overflow, division,
+  contract, and refinement traps are explicit. Unsupported
+  operations are refused by name (E300); the interpreter runs
+  those. Build on a Mac with clang -o program file.s, where clang
+  acts only as assembler and linker.
+- Supported subset: ints, floats, bools, string literals, calls,
+  jumps, locals, contracts, refinement. Heap types, input, files,
+  and float printing are not yet supported.
+- Verified here: hello, fib, loop, and contracts emit assembly
+  that assembles cleanly for arm64-apple-darwin. Running the
+  native binary needs Bigyan's Mac; that verdict is pending and
+  is not claimed. Tests grew to 92, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer.
+- Honest limits, recorded in SECURITY.md: no instruction budget
+  or effect grants in the native binary, deep recursion uses the
+  machine stack, an emitter bug could corrupt memory where the
+  interpreter traps cleanly. Interpreter stays the safe default
+  for untrusted programs. Toolchain itself is still C today;
+  self-hosting is the long-term answer. Language stays version 3,
+  tool is 0.7. Binary about 108 KB.
+
+Cross-platform note, same day: Bigyan clarified Machina must work
+on Mac, Linux, and Windows, not only Mac; Mac examples are only
+because he develops there today. The interpreter already runs on
+all three. Native targets now include linux-arm64 beside
+macos-arm64, both assembling cleanly here. Windows x64 and Linux
+x64 native targets are planned work, refused by name until built.
