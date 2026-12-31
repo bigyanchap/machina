@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.10
+## Done: version 0.11
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -40,6 +40,12 @@ blueprint is in [blueprint.md](blueprint.md).
   computed by Machina itself, no codesign tool (iteration 11).
   Structure and every page hash verified in tests; run verdict
   pending Bigyan's MacBook. PE for Windows later.
+- Human-readable explain (iteration 12): plain summary of what a
+  program can and cannot do, seal and checker status, visible
+  text, contracts, then readable pseudocode folded by rule from
+  the checked program. Prominent at the top of the README, where
+  a seasoned developer looks first. Exact disassembly kept as
+  explain --raw. Explain refuses an unchecked program.
 - Demo programs and a test suite with 100 generated, verified demos
 - Human README, agent documentation in Markdown
 - Compile-time ownership for strings and arrays: moves, explicit

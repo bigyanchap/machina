@@ -95,6 +95,63 @@ def main():
     check("effects deterministic", first == second and first.isdigit()
           and 0 <= int(first) < 100, f"{first!r} vs {second!r}")
 
+    # Explain: the human trust surface. Plain summary first, then
+    # readable pseudocode folded by rule. No opcode names, no bare
+    # effect mask in the readable form.
+    got = run(["explain", str(ROOT / "examples" / "fib.machina")])
+    check("explain fib summary and pseudocode",
+          got.returncode == 0
+          and "What this program does, in plain words" in got.stdout
+          and "Seal: matches. Checker: passed." in got.stdout
+          and "- print to the console" in got.stdout
+          and "- use the network" in got.stdout
+          and "if arg0 < 2:" in got.stdout
+          and "return function2(arg0 - 1) + function2(arg0 - 2)"
+              in got.stdout
+          and "PUSH_INT" not in got.stdout
+          and "effects 1" not in got.stdout,
+          got.stdout + got.stderr)
+    got = run(["explain", str(ROOT / "examples" / "files.machina")])
+    check("explain files in words",
+          got.returncode == 0
+          and "read and write files inside the allowed folder only"
+              in got.stdout
+          and "- use the network" in got.stdout
+          and '"note.txt"' in got.stdout
+          and 'local0 = open file "note.txt" for writing' in got.stdout
+          and "effects 17" not in got.stdout,
+          got.stdout + got.stderr)
+    got = run(["explain", str(ROOT / "examples" / "loop.machina")])
+    check("explain loop as while",
+          got.returncode == 0
+          and "while local0 <= 100000:" in got.stdout,
+          got.stdout + got.stderr)
+    got = run(["explain", str(ROOT / "examples" / "contracts.machina")])
+    check("explain contracts in words",
+          got.returncode == 0
+          and "Contracts: 2 check(s)" in got.stdout
+          and "require_in_range(arg0, 0, 100)" in got.stdout
+          and "blame this function" in got.stdout,
+          got.stdout + got.stderr)
+    got = run(["explain", "--raw",
+               str(ROOT / "examples" / "fib.machina")])
+    check("explain raw keeps disassembly",
+          got.returncode == 0 and "PUSH_INT 20" in got.stdout
+          and "can: print to the console" in got.stdout,
+          got.stdout + got.stderr)
+    explain_ok = 0
+    example_files = sorted((ROOT / "examples").glob("*.machina"))
+    for example in example_files:
+        got = run(["explain", str(example)])
+        if (got.returncode == 0
+                and "What this program does, in plain words"
+                in got.stdout
+                and "unknown value" not in got.stdout):
+            explain_ok += 1
+    check("explain all examples",
+          explain_ok == len(example_files) == 13,
+          f"{explain_ok}/{len(example_files)} explained")
+
     with tempfile.TemporaryDirectory() as td:
         tmp = pathlib.Path(td)
 
@@ -115,6 +172,11 @@ def main():
         result = run(["check", str(path)])
         check("tamper detected", result.returncode != 0
               and "E100" in result.stderr, result.stderr)
+        result = run(["explain", str(path)])
+        check("explain refuses tampered program",
+              result.returncode != 0 and "E100" in result.stderr
+              and "What this program does" not in result.stdout,
+              result.stdout + result.stderr)
 
         # Checker rejections. Seal refuses anything the checker rejects.
         expect_seal_reject(tmp, "type error", program([

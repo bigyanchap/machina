@@ -11,6 +11,50 @@ Humans read this README. AI agents learn Machina from the Markdown
 documentation in [docs/](docs/), starting with
 [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md).
 
+## Humans can read it back: `explain`
+
+Machina is written in numbers, but no human is asked to trust numbers
+blind. One command turns any checked program back into plain words:
+what it can do, what it cannot do, and readable pseudocode folded
+from the instructions by fixed rules. It is generated from the
+checked program itself, never written by a model, so it cannot
+flatter or invent. Explain refuses a program with a broken seal.
+
+```sh
+./machina explain examples/fib.machina
+```
+
+```text
+What this program does, in plain words
+  File: examples/fib.machina
+  Seal: matches. Checker: passed. The numbers below are
+        the numbers that were checked.
+  Starts in function 1, the entry point. It returns nothing.
+  Size: 2 function(s) reachable from the entry point, 21 instruction(s).
+  It can:
+    - print to the console
+  It cannot:
+    - read input from the user
+    - read the clock
+    - use randomness
+    - touch files
+    - draw graphics
+    - use the network
+    - play audio
+  ...
+function 2 (arg0: integer) -> integer
+  can: nothing outside itself; it only computes
+  if arg0 < 2:
+    return arg0
+  return function2(arg0 - 1) + function2(arg0 - 2)
+```
+
+That is an excerpt of the real output. The full output adds size,
+visible text, contracts, and every function. For the exact
+opcode-by-opcode disassembly, use `machina explain --raw <file>`.
+When an agent hands a Machina program to a human, it shows the
+explain output with it. That is the human trust surface.
+
 ## What a Machina program looks like
 
 This is `examples/hello.machina`. It prints `Hello from Machina`.
@@ -82,12 +126,13 @@ make
 make test
 ```
 
-`explain` decodes a numeric program back into human words, for review.
-It is a reading tool. Machina code is still written in numbers.
+`explain` is the human trust surface described at the top of this
+README: plain summary first, readable pseudocode second, exact
+disassembly with `--raw`. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.10 is a working reference implementation: lexer, parser,
+Version 0.11 is a working reference implementation: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
 arrays, records with numbered fields, a string builder, functions,

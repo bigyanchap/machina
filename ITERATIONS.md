@@ -387,3 +387,59 @@ Verification:
 - Tests grew to 115, passing under AddressSanitizer and
   UndefinedBehaviorSanitizer. Tool is 0.10, language stays
   version 3.
+
+## Iteration 12: 2026-12-31, human-readable explain, prominent
+
+Bigyan's words: "I want the explaination to be more readable. And I
+want you to put explanation feature in prominent place where the eye
+of seasoned developer falls immediately."
+
+Explain was disassembly: PUSH_INT, CALL, effects 17. A programmer
+could read it; a human could not get the sense of it, and a seasoned
+developer had to decode a mask to learn what a program may touch.
+That is a trust problem at the center of a language only AI reads.
+
+Now `machina explain <file>` leads with a plain summary, then
+readable pseudocode:
+
+- Summary first: seal matches, checker passed, entry point and
+  return, reachable size, what the program can do and cannot do as
+  plain bullet lists (effects always in words, never a bare mask),
+  file and input grant notes, visible text inside the program,
+  contracts present, ownership proved by the checker.
+- Pseudocode second: stack instructions folded into expressions by
+  fixed rules from the dictionary, deterministic, never written by
+  a model, so it cannot flatter or invent. Locals are arg0, local0,
+  temp1. Plain if and while shapes are recognized; anything else
+  shows labeled steps and go-to lines exactly as written, with no
+  structure claimed that is not there. Borrowed owners, ignored
+  ok flags, clones, drops, and contracts are said in words.
+  Fib reads as: if arg0 < 2, return arg0; return
+  function2(arg0 - 1) + function2(arg0 - 2). Files reads as open,
+  write, close, open, print line, close, with the allowed-folder
+  limit in the summary and the network in the cannot list.
+- The old opcode disassembly stays as `machina explain --raw`.
+- Explain refuses any program the checker refuses, broken seal
+  included. A summary of an unchecked program would mislead.
+- README puts explain at the top, right after the opening lines,
+  before the numeric example: numbers in, plain words out, with a
+  real captured excerpt. AGENT-GUIDE and GUARDRAILS now say agents
+  must show explain output when handing a program to a human, and
+  must not replace it with their own summary. SECURITY.md states
+  the limit plainly: explain shows what the numbers do, not
+  whether the program is wise, correct, or wanted.
+
+Verification:
+
+- Tests: fib summary and pseudocode with no opcode names and no
+  bare mask, files in words with no network, loop as while,
+  contracts in words, raw keeps PUSH_INT, all 13 examples explain
+  cleanly with no unknown values, tampered program explain refused
+  with E100 and no summary printed.
+- Writing the renderer caught a real reading bug before shipping:
+  CLONE keeps the original below the copy, and the first renderer
+  popped it, producing unknown values in the ownership demo. The
+  all-examples test now guards that.
+- Tests grew to 122, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer. Tool is 0.11, language stays
+  version 3. Not pushed; Bigyan judges readability himself first.

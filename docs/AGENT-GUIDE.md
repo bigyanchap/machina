@@ -18,8 +18,17 @@ the workflow.
    declared effects, and call contracts.
 4. Run it: `./machina run program.machina`
    Running checks first. A program that fails a check never runs.
-5. When a human asks what a program does, decode it:
+5. Show the human what it does:
    `./machina explain program.machina`
+   Explain is the human trust surface. It leads with a plain
+   summary: what the program can do, what it cannot do, seal and
+   checker status, visible text, contracts. Then readable
+   pseudocode, folded from the instructions by fixed rules, never
+   written by a model. When you hand a Machina program to a human,
+   show the explain output with it. Do not summarize it in your own
+   words instead. Explain refuses a program the checker refuses,
+   broken seal included. For exact review, the old opcode
+   disassembly is `./machina explain --raw program.machina`.
 
 If you change even one number after sealing, the seal no longer
 matches and the checker rejects the program with error E100. Seal
@@ -185,6 +194,12 @@ that returns an int exit code.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Explain before handing over: `machina explain <file.machina>`
+  is how a human gets the sense of a numeric program in seconds.
+  Effects are always shown in words, never as a bare mask. If the
+  pseudocode shows steps and go-to lines instead of if or while,
+  the shape was not a plain if or while; do not claim structure
+  that is not there.
 - Verify before shipping: `machina verify <file.machina>` runs
   every stage and gives one verdict. Ship only on PASS. A wrong
   opcode number is refused with the nearest valid number named.

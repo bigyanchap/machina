@@ -1,5 +1,5 @@
 /*
- * Machina v0.10
+ * Machina v0.11
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -11,7 +11,7 @@
  * Commands:
  *   machina check   <file>           verify seal, types, effects
  *   machina run     <file.machina>   check, then run
- *   machina explain <file.machina>   decode numbers into human words
+ *   machina explain [--raw] <file>   plain summary and pseudocode
  *   machina seal    <file.machina>   write the SHA-256 integrity seal
  *   machina pack    <in.machina> <out.machbin>   packed distribution form
  *   machina version
@@ -3288,10 +3288,1597 @@ done:
 }
 
 /* ------------------------------------------------------------------ */
-/* Explain: decode numbers into human words for review.                */
+/* Explain: the human trust surface.                                   */
+/*                                                                     */
+/* Programs are numbers for machines, but a human handing over or     */
+/* receiving one must be able to get the sense of it in seconds.     */
+/* Explain therefore leads with a plain summary (what the program     */
+/* can do, what it cannot do, seal and checker status, visible       */
+/* text, contracts), then readable pseudocode folded from the stack  */
+/* instructions by fixed rules from the dictionary. It is generated  */
+/* deterministically from the checked program, never by a model, so  */
+/* it cannot flatter or invent. The old opcode disassembly remains   */
+/* available with --raw for exact review. Explain refuses a program  */
+/* the checker refuses, including a broken seal: a summary of an     */
+/* unchecked program would be a lie by omission.                     */
 /* ------------------------------------------------------------------ */
 
-static void explain_program(Program *prog) {
+static char *x_strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = xmalloc(n);
+    memcpy(p, s, n);
+    return p;
+}
+
+static char *x_vfmt(const char *fmt, va_list ap)
+    __attribute__((format(printf, 1, 0)));
+static char *x_vfmt(const char *fmt, va_list ap) {
+    char stack_buf[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int need = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    if (need < 0) need = 0;
+    if (need < (int)sizeof(stack_buf)) {
+        va_end(ap2);
+        return x_strdup(stack_buf);
+    }
+    char *buf = NULL;
+    size_t buf_len = 0;
+    FILE *mem = open_memstream(&buf, &buf_len);
+    if (!mem) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
+    vfprintf(mem, fmt, ap2);
+    fclose(mem);
+    va_end(ap2);
+    return buf;
+}
+
+static char *x_fmt(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+static char *x_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char *buf = x_vfmt(fmt, ap);
+    va_end(ap);
+    return buf;
+}
+
+static char *x_join2(const char *a, const char *b) {
+    return x_fmt("%s%s", a, b);
+}
+
+/* Type in words a seasoned developer and a normal human both read. */
+static char *x_type_words(Program *prog, int t) {
+    switch (t) {
+        case T_VOID: return x_strdup("nothing");
+        case T_INT: return x_strdup("integer");
+        case T_FLOAT: return x_strdup("float");
+        case T_BOOL: return x_strdup("boolean");
+        case T_STRING: return x_strdup("string");
+        case T_ARRAY: return x_strdup("array of integers");
+        case T_BUILDER: return x_strdup("string builder");
+        case T_FILE: return x_strdup("file handle");
+        case T_MAP: return x_strdup("map from string to integer");
+        case T_FARRAY: return x_strdup("array of floats");
+        default:
+            if (t >= RECORD_TYPE_BASE &&
+                t - RECORD_TYPE_BASE < (int)prog->shape_count) {
+                return x_fmt("record (shape %" PRIu64 ")",
+                             prog->shapes[t - RECORD_TYPE_BASE].id);
+            }
+            return x_strdup("value");
+    }
+}
+
+struct XEffectWord {
+    uint64_t bit;
+    const char *can;
+    const char *cannot;
+};
+static const struct XEffectWord X_EFFECTS[] = {
+    { E_CONSOLE,  "print to the console", "print to the console" },
+    { E_INPUT,    "read input from the user", "read input from the user" },
+    { E_CLOCK,    "read the clock", "read the clock" },
+    { E_RANDOM,   "use randomness", "use randomness" },
+    { E_FILE,     "read and write files inside the allowed folder only",
+                  "touch files" },
+    { E_GRAPHICS, "draw graphics", "draw graphics" },
+    { E_NETWORK,  "use the network", "use the network" },
+    { E_AUDIO,    "play audio", "play audio" },
+};
+#define X_EFFECT_COUNT (sizeof(X_EFFECTS) / sizeof(X_EFFECTS[0]))
+
+/* Print an effect mask as a plain list, never as a bare number. */
+static void x_print_effects(uint64_t mask, bool can) {
+    size_t total = 0, seen = 0;
+    for (size_t i = 0; i < X_EFFECT_COUNT; i++) {
+        bool has = (mask & X_EFFECTS[i].bit) != 0;
+        if (has == can) total++;
+    }
+    if (total == 0) {
+        printf(can ? "nothing outside itself; it only computes"
+                   : "nothing; every effect is declared");
+        return;
+    }
+    for (size_t i = 0; i < X_EFFECT_COUNT; i++) {
+        bool has = (mask & X_EFFECTS[i].bit) != 0;
+        if (has != can) continue;
+        seen++;
+        if (seen > 1) printf(seen == total ? (total == 2 ? " and " : ", and ")
+                                           : ", ");
+        printf("%s", can ? X_EFFECTS[i].can : X_EFFECTS[i].cannot);
+    }
+}
+
+/* One folded expression on the simulated stack. */
+typedef struct {
+    char *text;
+    char *statement_text; /* for flag results: the plain statement */
+    char *flag_note;      /* what ignoring this flag means */
+    int prec;             /* binding strength, for parentheses */
+    int type;             /* internal type code, -1 unknown */
+    int origin_slot;      /* slot it was loaded from, -1 none */
+    bool simple;          /* a name or literal, safe to repeat */
+    bool side_effect;     /* repeating the text would repeat work */
+    bool silent_drop;     /* dropping it needs no line */
+    bool is_flag;         /* an ok/replaced/found boolean result */
+    bool flag_on_value;   /* flag note belongs to the value below */
+    bool has_int;
+    int64_t int_value;
+} XExpr;
+
+static XExpr *x_expr(char *text, int prec, int type) {
+    XExpr *e = xcalloc(1, sizeof(XExpr));
+    e->text = text;
+    e->prec = prec;
+    e->type = type;
+    e->origin_slot = -1;
+    return e;
+}
+
+static void x_expr_free(XExpr *e) {
+    if (!e) return;
+    free(e->text);
+    free(e->statement_text);
+    free(e->flag_note);
+    free(e);
+}
+
+static XExpr *x_expr_clone(const XExpr *e) {
+    XExpr *c = xcalloc(1, sizeof(XExpr));
+    *c = *e;
+    c->text = x_strdup(e->text);
+    c->statement_text = e->statement_text ? x_strdup(e->statement_text) : NULL;
+    c->flag_note = e->flag_note ? x_strdup(e->flag_note) : NULL;
+    return c;
+}
+
+typedef struct {
+    XExpr **items;
+    size_t count;
+    size_t cap;
+} XStack;
+
+static void x_stack_push(XStack *s, XExpr *e) {
+    if (s->count == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 16;
+        s->items = xrealloc(s->items, s->cap * sizeof(XExpr *));
+    }
+    s->items[s->count++] = e;
+}
+
+static XExpr *x_stack_pop(XStack *s) {
+    if (s->count == 0) {
+        XExpr *e = x_expr(x_strdup("unknown value"), 8, -1);
+        e->simple = true;
+        return e;
+    }
+    return s->items[--s->count];
+}
+
+static XExpr *x_stack_peek(XStack *s) {
+    if (s->count == 0) {
+        x_stack_push(s, x_expr(x_strdup("unknown value"), 8, -1));
+    }
+    return s->items[s->count - 1];
+}
+
+static void x_stack_clear(XStack *s) {
+    for (size_t i = 0; i < s->count; i++) x_expr_free(s->items[i]);
+    free(s->items);
+    s->items = NULL;
+    s->count = s->cap = 0;
+}
+
+static XStack x_stack_clone(const XStack *s) {
+    XStack c = { NULL, 0, 0 };
+    for (size_t i = 0; i < s->count; i++) {
+        x_stack_push(&c, x_expr_clone(s->items[i]));
+    }
+    return c;
+}
+
+typedef struct {
+    Program *prog;
+    Function *fn;
+    char **lines;
+    size_t line_count;
+    size_t line_cap;
+    int temp_count;
+    int slot_types[MAX_SLOTS];
+    bool *jump_targets;
+    size_t suppress_label_once;
+    bool *label_has_stack;
+    XStack *label_stacks;
+} XCtx;
+
+static void x_line(XCtx *ctx, int indent, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void x_line(XCtx *ctx, int indent, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char *body = x_vfmt(fmt, ap);
+    va_end(ap);
+    char *line = xmalloc((size_t)indent * 2 + strlen(body) + 1);
+    memset(line, ' ', (size_t)indent * 2);
+    strcpy(line + (size_t)indent * 2, body);
+    free(body);
+    if (ctx->line_count == ctx->line_cap) {
+        ctx->line_cap = ctx->line_cap ? ctx->line_cap * 2 : 32;
+        ctx->lines = xrealloc(ctx->lines, ctx->line_cap * sizeof(char *));
+    }
+    ctx->lines[ctx->line_count++] = line;
+}
+
+static void x_annotate_last_line(XCtx *ctx, const char *note) {
+    if (ctx->line_count == 0 || !note) return;
+    char *old = ctx->lines[ctx->line_count - 1];
+    if (strstr(old, note)) return;
+    ctx->lines[ctx->line_count - 1] = x_fmt("%s (%s)", old, note);
+    free(old);
+}
+
+static char *x_slot_name(XCtx *ctx, uint64_t slot) {
+    if (slot < (uint64_t)ctx->fn->param_count) {
+        return x_fmt("arg%" PRIu64, slot);
+    }
+    return x_fmt("local%" PRIu64, slot - (uint64_t)ctx->fn->param_count);
+}
+
+/* Give a complex expression a temp name, with the work on its own
+   line, so later lines can repeat the name safely. */
+static void x_materialize(XCtx *ctx, int indent, XExpr *e) {
+    char *name = x_fmt("temp%d", ++ctx->temp_count);
+    x_line(ctx, indent, "%s = %s", name, e->text);
+    free(e->text);
+    free(e->statement_text);
+    e->statement_text = NULL;
+    e->text = name;
+    e->prec = 8;
+    e->simple = true;
+    e->side_effect = false;
+    e->origin_slot = -1;
+    e->silent_drop = false;
+    e->is_flag = false;
+    free(e->flag_note);
+    e->flag_note = NULL;
+    e->has_int = false;
+}
+
+static char *x_paren(const XExpr *e, int parent_prec, bool right) {
+    bool need = e->prec < parent_prec ||
+                (right && e->prec == parent_prec && parent_prec < 8);
+    if (need) return x_fmt("(%s)", e->text);
+    return x_strdup(e->text);
+}
+
+static char *x_quoted_string(const Instr *in, size_t cap_cp) {
+    size_t shown = in->str_len < cap_cp ? in->str_len : cap_cp;
+    size_t cap = shown * 4 + 64;
+    char *buf = xmalloc(cap);
+    size_t pos = 0;
+    buf[pos++] = '"';
+    for (size_t i = 0; i < shown; i++) {
+        uint64_t cp = in->str[i];
+        const char *esc = NULL;
+        if (cp == '"') esc = "\\\"";
+        else if (cp == '\\') esc = "\\\\";
+        else if (cp == '\n') esc = "\\n";
+        else if (cp == '\r') esc = "\\r";
+        else if (cp == '\t') esc = "\\t";
+        if (esc) {
+            size_t n = strlen(esc);
+            memcpy(buf + pos, esc, n);
+            pos += n;
+        } else if (cp < 0x20 || cp == 0x7f) {
+            pos += (size_t)snprintf(buf + pos, cap - pos,
+                                    "\\u{%" PRIx64 "}", cp);
+        } else {
+            pos += (size_t)encode_utf8(cp, buf + pos);
+        }
+    }
+    buf[pos++] = '"';
+    buf[pos] = '\0';
+    if (in->str_len > cap_cp) {
+        char *out = x_fmt("%s (truncated, %zu characters total)",
+                          buf, in->str_len);
+        free(buf);
+        return out;
+    }
+    return buf;
+}
+
+static void x_record_label_stack(XCtx *ctx, size_t target, XStack *stack) {
+    if (target >= ctx->fn->instr_count) return;
+    if (ctx->label_has_stack[target]) return;
+    ctx->label_stacks[target] = x_stack_clone(stack);
+    ctx->label_has_stack[target] = true;
+}
+
+static void x_clear_label_stacks(XCtx *ctx, size_t start, size_t end) {
+    if (end > ctx->fn->instr_count) end = ctx->fn->instr_count;
+    for (size_t i = start; i < end; i++) {
+        if (ctx->label_has_stack[i]) {
+            x_stack_clear(&ctx->label_stacks[i]);
+            ctx->label_has_stack[i] = false;
+        }
+    }
+}
+
+/* Before a jump, name every pending value, so the label it lands on
+   can refer to the same names. */
+static void x_materialize_stack(XCtx *ctx, int indent, XStack *stack) {
+    for (size_t i = 0; i < stack->count; i++) {
+        XExpr *e = stack->items[i];
+        if (!e->simple || e->side_effect) x_materialize(ctx, indent, e);
+    }
+}
+
+/* A borrowed owner stays below the result. If it came from a slot,
+   storing it back or dropping it is a real line. If it is a literal
+   or a folded value, dropping it after the read needs no line. */
+static void x_borrow_owner(XCtx *ctx, int indent, XExpr *owner) {
+    if (owner->side_effect) x_materialize(ctx, indent, owner);
+    else if (owner->origin_slot < 0) owner->silent_drop = true;
+}
+
+static void x_push_flag(XStack *stack, char *text, char *statement_text,
+                        const char *note, bool on_value) {
+    XExpr *e = x_expr(text, 8, T_BOOL);
+    e->statement_text = statement_text;
+    e->flag_note = x_strdup(note);
+    e->is_flag = true;
+    e->flag_on_value = on_value;
+    e->side_effect = true;
+    x_stack_push(stack, e);
+}
+
+static void x_binary(XStack *stack, const char *symbol, int prec,
+                     int result_type) {
+    bool assoc = strcmp(symbol, "+") == 0 || strcmp(symbol, "*") == 0 ||
+                 strcmp(symbol, "and") == 0 || strcmp(symbol, "or") == 0;
+    XExpr *b = x_stack_pop(stack);
+    XExpr *a = x_stack_pop(stack);
+    char *at = x_paren(a, prec, false);
+    char *bt = assoc && b->prec == prec ? x_strdup(b->text)
+                                        : x_paren(b, prec, true);
+    XExpr *e = x_expr(x_fmt("%s %s %s", at, symbol, bt), prec,
+                      result_type >= 0 ? result_type : a->type);
+    e->side_effect = a->side_effect || b->side_effect;
+    free(at);
+    free(bt);
+    x_expr_free(a);
+    x_expr_free(b);
+    x_stack_push(stack, e);
+}
+
+static char *x_negated(const XExpr *e) {
+    static const struct { const char *from; const char *to; } flips[] = {
+        { " == ", " != " }, { " != ", " == " },
+        { " <= ", " > " },  { " >= ", " < " },
+        { " < ", " >= " },  { " > ", " <= " },
+    };
+    if (strncmp(e->text, "not ", 4) == 0) return x_strdup(e->text + 4);
+    for (size_t i = 0; i < sizeof(flips) / sizeof(flips[0]); i++) {
+        const char *hit = strstr(e->text, flips[i].from);
+        if (hit && e->prec >= 3 && e->prec <= 4) {
+            return x_fmt("%.*s%s%s", (int)(hit - e->text), e->text,
+                         flips[i].to, hit + strlen(flips[i].from));
+        }
+    }
+    if (e->prec >= 8) return x_fmt("not %s", e->text);
+    return x_fmt("not (%s)", e->text);
+}
+
+static void x_render_range(XCtx *ctx, size_t start, size_t end,
+                           int indent, XStack *stack,
+                           size_t suppress_label);
+
+/* Snapshot for structured-render trials: if the shape does not fit,
+   roll back every line and name the trial produced and fall back to
+   labeled steps. Never force structure that is not there. */
+typedef struct {
+    size_t line_count;
+    int temp_count;
+    int slot_types[MAX_SLOTS];
+    XStack stack;
+} XSnapshot;
+
+static XSnapshot x_snapshot(XCtx *ctx, XStack *stack) {
+    XSnapshot s;
+    s.line_count = ctx->line_count;
+    s.temp_count = ctx->temp_count;
+    memcpy(s.slot_types, ctx->slot_types, sizeof(s.slot_types));
+    s.stack = x_stack_clone(stack);
+    return s;
+}
+
+static void x_rollback(XCtx *ctx, XStack *stack, XSnapshot *snap,
+                       size_t clear_start, size_t clear_end) {
+    while (ctx->line_count > snap->line_count) {
+        free(ctx->lines[--ctx->line_count]);
+    }
+    ctx->temp_count = snap->temp_count;
+    memcpy(ctx->slot_types, snap->slot_types, sizeof(ctx->slot_types));
+    x_stack_clear(stack);
+    *stack = snap->stack;
+    snap->stack.items = NULL;
+    snap->stack.count = snap->stack.cap = 0;
+    x_clear_label_stacks(ctx, clear_start, clear_end);
+}
+
+static void x_snapshot_done(XSnapshot *snap) {
+    x_stack_clear(&snap->stack);
+}
+
+/* True if some jump outside [src_start, src_end) lands inside
+   [dst_start, dst_end): structuring would hide that entry point. */
+static bool x_external_target(XCtx *ctx, size_t src_start, size_t src_end,
+                              size_t dst_start, size_t dst_end) {
+    Function *fn = ctx->fn;
+    for (size_t pc = 0; pc < fn->instr_count; pc++) {
+        Instr *in = &fn->instrs[pc];
+        if (in->op != OP_JMP && in->op != OP_JMP_IF_FALSE) continue;
+        size_t target = (size_t)in->ops[0];
+        if (target >= dst_start && target < dst_end &&
+            (pc < src_start || pc >= src_end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True if a jump inside [start, end) leaves the range to somewhere
+   other than the allowed exit. */
+static bool x_jump_leaves(XCtx *ctx, size_t start, size_t end,
+                          size_t allowed_exit) {
+    Function *fn = ctx->fn;
+    for (size_t pc = start; pc < end; pc++) {
+        Instr *in = &fn->instrs[pc];
+        if (in->op != OP_JMP && in->op != OP_JMP_IF_FALSE) continue;
+        size_t target = (size_t)in->ops[0];
+        if ((target < start || target >= end) && target != allowed_exit) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool x_try_while(XCtx *ctx, size_t *pc_io, size_t end,
+                        int indent, XStack *stack) {
+    Function *fn = ctx->fn;
+    size_t pc = *pc_io;
+    if (stack->count != 0) return false;
+    /* Find: condition, jump-if-false to exit, body, jump back here. */
+    size_t jf = SIZE_MAX, exit_pc = 0;
+    for (size_t i = pc; i < end; i++) {
+        Instr *in = &fn->instrs[i];
+        if (in->op == OP_JMP || in->op == OP_RETURN ||
+            in->op == OP_HALT) {
+            break;
+        }
+        if (in->op == OP_JMP_IF_FALSE) {
+            size_t target = (size_t)in->ops[0];
+            if (target > i + 1 && target <= end && target >= 2 &&
+                fn->instrs[target - 1].op == OP_JMP &&
+                (size_t)fn->instrs[target - 1].ops[0] == pc) {
+                jf = i;
+                exit_pc = target;
+            }
+            break;
+        }
+    }
+    if (jf == SIZE_MAX) return false;
+    if (x_external_target(ctx, pc, exit_pc, pc, exit_pc)) return false;
+    if (x_jump_leaves(ctx, jf + 1, exit_pc - 1, exit_pc)) return false;
+
+    XSnapshot snap = x_snapshot(ctx, stack);
+    x_render_range(ctx, pc, jf, indent, stack, pc);
+    if (ctx->line_count != snap.line_count || stack->count != 1) {
+        x_rollback(ctx, stack, &snap, pc, exit_pc);
+        return false;
+    }
+    XExpr *cond = x_stack_pop(stack);
+    x_line(ctx, indent, "while %s:", cond->text);
+    x_expr_free(cond);
+    x_render_range(ctx, jf + 1, exit_pc - 1, indent + 1, stack, SIZE_MAX);
+    if (stack->count != 0) {
+        x_rollback(ctx, stack, &snap, pc, exit_pc);
+        return false;
+    }
+    x_snapshot_done(&snap);
+    bool only_jf = true;
+    for (size_t i = 0; i < fn->instr_count; i++) {
+        Instr *in = &fn->instrs[i];
+        if ((in->op == OP_JMP || in->op == OP_JMP_IF_FALSE) &&
+            (size_t)in->ops[0] == exit_pc && i != jf) {
+            only_jf = false;
+        }
+    }
+    if (only_jf) ctx->suppress_label_once = exit_pc;
+    *pc_io = exit_pc;
+    return true;
+}
+
+static bool x_try_if(XCtx *ctx, size_t *pc_io, size_t end,
+                     int indent, XStack *stack) {
+    Function *fn = ctx->fn;
+    size_t pc = *pc_io;
+    size_t target = (size_t)fn->instrs[pc].ops[0];
+    if (stack->count != 1) return false;
+    if (target <= pc + 1 || target > end) return false;
+    size_t block_end = target;
+    size_t else_start = SIZE_MAX, structured_end = target;
+    if (block_end >= 1 && fn->instrs[block_end - 1].op == OP_JMP) {
+        size_t jump_to = (size_t)fn->instrs[block_end - 1].ops[0];
+        if (jump_to > target && jump_to <= end) {
+            else_start = target;
+            structured_end = jump_to;
+            block_end = target - 1;
+        }
+    }
+    if (x_external_target(ctx, pc, structured_end, pc + 1,
+                          structured_end)) {
+        return false;
+    }
+    if (x_jump_leaves(ctx, pc + 1, block_end, structured_end)) return false;
+    if (else_start != SIZE_MAX &&
+        x_jump_leaves(ctx, else_start, structured_end, structured_end)) {
+        return false;
+    }
+
+    XSnapshot snap = x_snapshot(ctx, stack);
+    XExpr *cond = x_stack_pop(stack);
+    x_line(ctx, indent, "if %s:", cond->text);
+    x_expr_free(cond);
+    x_render_range(ctx, pc + 1, block_end, indent + 1, stack, SIZE_MAX);
+    if (stack->count != 0) {
+        x_rollback(ctx, stack, &snap, pc, structured_end);
+        return false;
+    }
+    if (else_start != SIZE_MAX) {
+        x_line(ctx, indent, "else:");
+        x_render_range(ctx, else_start, structured_end, indent + 1,
+                       stack, else_start);
+        if (stack->count != 0) {
+            x_rollback(ctx, stack, &snap, pc, structured_end);
+            return false;
+        }
+    }
+    x_snapshot_done(&snap);
+    if (structured_end == target) {
+        bool only_jf = true;
+        for (size_t i = 0; i < fn->instr_count; i++) {
+            Instr *in = &fn->instrs[i];
+            if ((in->op == OP_JMP || in->op == OP_JMP_IF_FALSE) &&
+                (size_t)in->ops[0] == structured_end && i != pc) {
+                only_jf = false;
+            }
+        }
+        if (only_jf) ctx->suppress_label_once = structured_end;
+    }
+    *pc_io = structured_end;
+    return true;
+}
+
+static void x_flush_stack(XCtx *ctx, int indent, XStack *stack) {
+    while (stack->count > 0) {
+        XExpr *e = x_stack_pop(stack);
+        if (e->is_flag && e->statement_text) {
+            x_line(ctx, indent, "%s (%s)", e->statement_text,
+                   e->flag_note ? e->flag_note : "result ignored");
+        } else if (!e->silent_drop) {
+            x_line(ctx, indent, "discard %s", e->text);
+        }
+        x_expr_free(e);
+    }
+}
+
+/* Render one instruction. Returns how many extra instructions were
+   consumed (a following print-newline folded into a print line). */
+static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
+                             int indent, XStack *stack) {
+    Program *prog = ctx->prog;
+    Function *fn = ctx->fn;
+    Instr *in = &fn->instrs[pc];
+    uint64_t op = in->op;
+    bool newline_next = pc + 1 < end &&
+                        fn->instrs[pc + 1].op == OP_PRINT_NEWLINE &&
+                        !ctx->jump_targets[pc + 1];
+    /* Print string borrows, so the common shape is print, pop,
+       print newline. Fold all three into one print line. */
+    bool newline_after_pop = op == OP_PRINT_STRING && pc + 2 < end &&
+        fn->instrs[pc + 1].op == OP_POP &&
+        fn->instrs[pc + 2].op == OP_PRINT_NEWLINE &&
+        !ctx->jump_targets[pc + 1] && !ctx->jump_targets[pc + 2];
+    size_t newline_extra = newline_next ? 1
+                           : newline_after_pop ? 2 : 0;
+
+    switch (op) {
+        case OP_PUSH_INT: {
+            int64_t v = in->ops[0] ? -(int64_t)in->ops[1]
+                                   : (int64_t)in->ops[1];
+            XExpr *e = x_expr(x_fmt("%" PRId64, v), 8, T_INT);
+            e->simple = true;
+            e->has_int = true;
+            e->int_value = v;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_PUSH_FLOAT: {
+            double val = (double)in->ops[1];
+            for (uint64_t k = 0; k < in->ops[2]; k++) val /= 10.0;
+            if (in->ops[0]) val = -val;
+            char num[64];
+            snprintf(num, sizeof(num), "%.15g", val);
+            if (!strchr(num, '.') && !strchr(num, 'e')) {
+                strncat(num, ".0", sizeof(num) - strlen(num) - 1);
+            }
+            XExpr *e = x_expr(x_strdup(num), 8, T_FLOAT);
+            e->simple = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_PUSH_BOOL: {
+            XExpr *e = x_expr(x_strdup(in->ops[0] ? "true" : "false"),
+                              8, T_BOOL);
+            e->simple = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_PUSH_STRING: {
+            XExpr *e = x_expr(x_quoted_string(in, 200), 8, T_STRING);
+            e->simple = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_POP: {
+            XExpr *e = x_stack_pop(stack);
+            if (e->is_flag) {
+                if (e->flag_on_value && stack->count > 0) {
+                    XExpr *below = x_stack_peek(stack);
+                    char *joined = x_fmt("%s (%s)", below->text,
+                                         e->flag_note);
+                    free(below->text);
+                    below->text = joined;
+                    below->prec = 8;
+                } else if (e->statement_text) {
+                    x_line(ctx, indent, "%s (%s)", e->statement_text,
+                           e->flag_note);
+                } else {
+                    x_annotate_last_line(ctx, e->flag_note);
+                }
+            } else if (e->silent_drop) {
+                /* Borrowed key, printed string, split field: the
+                   line that used it already says what happened. */
+            } else if (e->origin_slot >= 0 && e->simple &&
+                       e->type >= 0 && is_owned(e->type)) {
+                bool exits_next = pc + 1 < end &&
+                    (fn->instrs[pc + 1].op == OP_RETURN ||
+                     fn->instrs[pc + 1].op == OP_HALT);
+                bool named_below = false;
+                for (size_t i = 0; i < stack->count; i++) {
+                    if (strstr(stack->items[i]->text, e->text)) {
+                        named_below = true;
+                    }
+                }
+                if (!exits_next && !named_below) {
+                    x_line(ctx, indent, "drop %s (frees it)", e->text);
+                }
+            } else {
+                x_line(ctx, indent, "discard %s", e->text);
+            }
+            x_expr_free(e);
+            return 0;
+        }
+        case OP_DUP: {
+            XExpr *top = x_stack_peek(stack);
+            if (top->side_effect) x_materialize(ctx, indent, top);
+            x_stack_push(stack, x_expr_clone(top));
+            return 0;
+        }
+        case OP_SWAP: {
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            x_stack_push(stack, b);
+            x_stack_push(stack, a);
+            return 0;
+        }
+        case OP_CLONE: {
+            /* Clone keeps the original below the copy: two owners. */
+            XExpr *a = x_stack_peek(stack);
+            if (a->side_effect || a->origin_slot >= 0) {
+                x_materialize(ctx, indent, a);
+            }
+            XExpr *e = x_expr(x_fmt("clone(%s)", a->text), 8, a->type);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ADD: x_binary(stack, "+", 5, -1); return 0;
+        case OP_SUB: x_binary(stack, "-", 5, -1); return 0;
+        case OP_MUL: x_binary(stack, "*", 6, -1); return 0;
+        case OP_DIV: x_binary(stack, "/", 6, -1); return 0;
+        case OP_MOD: x_binary(stack, "%", 6, T_INT); return 0;
+        case OP_NEG: {
+            XExpr *a = x_stack_pop(stack);
+            if (a->has_int) {
+                a->int_value = -a->int_value;
+                free(a->text);
+                a->text = x_fmt("%" PRId64, a->int_value);
+                x_stack_push(stack, a);
+            } else {
+                char *at = x_paren(a, 7, false);
+                XExpr *e = x_expr(x_fmt("-%s", at), 7, a->type);
+                e->side_effect = a->side_effect;
+                free(at);
+                x_expr_free(a);
+                x_stack_push(stack, e);
+            }
+            return 0;
+        }
+        case OP_EQ: x_binary(stack, "==", 3, T_BOOL); return 0;
+        case OP_NE: x_binary(stack, "!=", 3, T_BOOL); return 0;
+        case OP_LT: x_binary(stack, "<", 4, T_BOOL); return 0;
+        case OP_LE: x_binary(stack, "<=", 4, T_BOOL); return 0;
+        case OP_GT: x_binary(stack, ">", 4, T_BOOL); return 0;
+        case OP_GE: x_binary(stack, ">=", 4, T_BOOL); return 0;
+        case OP_AND: x_binary(stack, "and", 2, T_BOOL); return 0;
+        case OP_OR: x_binary(stack, "or", 1, T_BOOL); return 0;
+        case OP_NOT: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_negated(a), 2, T_BOOL);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_LOAD: {
+            char *name = x_slot_name(ctx, in->ops[0]);
+            int type = in->ops[0] < MAX_SLOTS
+                           ? ctx->slot_types[in->ops[0]] : -1;
+            XExpr *e = x_expr(name, 8, type);
+            e->simple = true;
+            e->origin_slot = (int)in->ops[0];
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STORE: {
+            XExpr *a = x_stack_pop(stack);
+            if (a->origin_slot == (int)in->ops[0] && a->simple) {
+                /* Borrowed owner stored back where it came from. */
+            } else {
+                char *name = x_slot_name(ctx, in->ops[0]);
+                x_line(ctx, indent, "%s = %s", name, a->text);
+                free(name);
+            }
+            if (in->ops[0] < MAX_SLOTS && a->type >= 0) {
+                ctx->slot_types[in->ops[0]] = a->type;
+            }
+            x_expr_free(a);
+            return 0;
+        }
+        case OP_DROP_LOCAL: {
+            char *name = x_slot_name(ctx, in->ops[0]);
+            int type = in->ops[0] < MAX_SLOTS
+                           ? ctx->slot_types[in->ops[0]] : -1;
+            if (type == T_FILE) {
+                x_line(ctx, indent, "close %s by dropping it", name);
+            } else if (type >= 0 && is_owned(type)) {
+                x_line(ctx, indent, "drop %s (frees its memory)", name);
+            } else {
+                x_line(ctx, indent, "drop %s", name);
+            }
+            free(name);
+            return 0;
+        }
+        case OP_JMP: {
+            size_t target = (size_t)in->ops[0];
+            x_materialize_stack(ctx, indent, stack);
+            x_record_label_stack(ctx, target, stack);
+            x_line(ctx, indent, "go to step %zu", target);
+            return 0;
+        }
+        case OP_JMP_IF_FALSE: {
+            size_t target = (size_t)in->ops[0];
+            XExpr *cond = x_stack_pop(stack);
+            x_materialize_stack(ctx, indent, stack);
+            x_record_label_stack(ctx, target, stack);
+            char *neg = x_negated(cond);
+            x_line(ctx, indent, "if %s, go to step %zu", neg, target);
+            free(neg);
+            x_expr_free(cond);
+            return 0;
+        }
+        case OP_CALL: {
+            Function *callee = find_function(prog, in->ops[0]);
+            size_t argc = (size_t)in->ops[1];
+            XExpr **args = xcalloc(argc ? argc : 1, sizeof(XExpr *));
+            for (size_t i = argc; i-- > 0;) args[i] = x_stack_pop(stack);
+            char *text = x_fmt("function%" PRIu64 "(", in->ops[0]);
+            for (size_t i = 0; i < argc; i++) {
+                char *joined = x_fmt("%s%s%s", text, i ? ", " : "",
+                                     args[i]->text);
+                free(text);
+                text = joined;
+                x_expr_free(args[i]);
+            }
+            free(args);
+            char *closed = x_join2(text, ")");
+            free(text);
+            if (callee && callee->return_type == T_VOID) {
+                x_line(ctx, indent, "call %s", closed);
+                free(closed);
+            } else {
+                XExpr *e = x_expr(closed, 8,
+                                  callee ? callee->return_type : -1);
+                e->side_effect = true;
+                x_stack_push(stack, e);
+            }
+            return 0;
+        }
+        case OP_RETURN: {
+            if (fn->return_type == T_VOID) {
+                x_line(ctx, indent, "return");
+            } else {
+                XExpr *a = x_stack_pop(stack);
+                x_line(ctx, indent, "return %s", a->text);
+                x_expr_free(a);
+            }
+            return 0;
+        }
+        case OP_HALT:
+            x_line(ctx, indent, "stop");
+            return 0;
+        case OP_ARRAY_NEW: case OP_FARRAY_NEW:
+        case OP_BUILDER_NEW: case OP_MAP_NEW: {
+            XExpr *a = x_stack_pop(stack);
+            const char *what = op == OP_ARRAY_NEW ? "new array of integers"
+                : op == OP_FARRAY_NEW ? "new array of floats"
+                : op == OP_BUILDER_NEW ? "new string builder"
+                : "new map";
+            const char *arg = op == OP_BUILDER_NEW ||
+                              op == OP_MAP_NEW ? "capacity " : "length ";
+            int type = op == OP_ARRAY_NEW ? T_ARRAY
+                : op == OP_FARRAY_NEW ? T_FARRAY
+                : op == OP_BUILDER_NEW ? T_BUILDER : T_MAP;
+            XExpr *e = x_expr(x_fmt("%s (%s%s)", what, arg, a->text),
+                              5, type);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ARRAY_GET: case OP_FARRAY_GET: {
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("%s[%s]", owner->text, index->text),
+                              8, op == OP_ARRAY_GET ? T_INT : T_FLOAT);
+            e->side_effect = index->side_effect;
+            x_expr_free(index);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ARRAY_SET: case OP_FARRAY_SET: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "%s[%s] = %s", owner->text,
+                   index->text, value->text);
+            x_expr_free(index);
+            x_expr_free(value);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_ARRAY_LEN: case OP_FARRAY_LEN:
+        case OP_STRING_LEN: case OP_MAP_LEN: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what = op == OP_MAP_LEN ? "entry count of"
+                                               : "length of";
+            XExpr *e = x_expr(x_fmt("%s %s", what, owner->text), 5, T_INT);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_GET: {
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("character code at %s[%s]",
+                                    owner->text, index->text), 5, T_INT);
+            e->side_effect = index->side_effect;
+            x_expr_free(index);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_CONCAT: {
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("join(%s, %s)", a->text, b->text),
+                              8, T_STRING);
+            e->side_effect = a->side_effect || b->side_effect;
+            x_expr_free(a);
+            x_expr_free(b);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_STRING_PUSH: {
+            XExpr *cp = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("append character code %s to %s",
+                                    cp->text, a->text), 5, T_STRING);
+            e->side_effect = a->side_effect || cp->side_effect;
+            x_expr_free(a);
+            x_expr_free(cp);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_INT_TO_STRING: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("text of %s", a->text), 5, T_STRING);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_BUILDER_PUSH_STRING: case OP_BUILDER_PUSH_INT:
+        case OP_BUILDER_PUSH_CP: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            const char *what = op == OP_BUILDER_PUSH_CP
+                ? "append character code" : "append";
+            x_line(ctx, indent, "%s %s to %s", what, value->text,
+                   owner->text);
+            x_stack_push(stack, owner);
+            if (op == OP_BUILDER_PUSH_STRING) {
+                value->silent_drop = true;
+                x_stack_push(stack, value);
+            } else {
+                x_expr_free(value);
+            }
+            return 0;
+        }
+        case OP_BUILDER_FINISH: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("finished text of %s", a->text),
+                              5, T_STRING);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ARRAY_PUSH: case OP_FARRAY_PUSH: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "append %s to %s", value->text,
+                   owner->text);
+            x_expr_free(value);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_ARRAY_POP: case OP_FARRAY_POP: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("last value popped from %s",
+                                    owner->text), 8,
+                              op == OP_ARRAY_POP ? T_INT : T_FLOAT);
+            e->side_effect = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_fmt("that pop from %s found a value",
+                              owner->text),
+                        NULL, "empty flag ignored", true);
+            return 0;
+        }
+        case OP_ARRAY_SORT: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "sort %s in place, smallest first",
+                   owner->text);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_RECORD_NEW: {
+            Shape *shape = find_shape(prog, in->ops[0]);
+            int fields = shape ? shape->field_count : 0;
+            XExpr **vals = xcalloc(fields ? fields : 1, sizeof(XExpr *));
+            for (int i = fields; i-- > 0;) vals[i] = x_stack_pop(stack);
+            char *text = x_fmt("new record (shape %" PRIu64 ") with ",
+                               in->ops[0]);
+            for (int i = 0; i < fields; i++) {
+                char *joined = x_fmt("%s%sfield %d = %s", text,
+                                     i ? ", " : "", i, vals[i]->text);
+                free(text);
+                text = joined;
+                x_expr_free(vals[i]);
+            }
+            free(vals);
+            int type = shape ? RECORD_TYPE_BASE +
+                               (int)(shape - prog->shapes) : -1;
+            x_stack_push(stack, x_expr(text, 5, type));
+            return 0;
+        }
+        case OP_RECORD_GET: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            int type = -1;
+            if (owner->type >= RECORD_TYPE_BASE &&
+                owner->type - RECORD_TYPE_BASE <
+                    (int)prog->shape_count) {
+                Shape *shape = &prog->shapes[owner->type -
+                                             RECORD_TYPE_BASE];
+                if (in->ops[0] < (uint64_t)shape->field_count) {
+                    type = shape->field_types[in->ops[0]];
+                }
+            }
+            XExpr *e = x_expr(x_fmt("%s.field%" PRIu64, owner->text,
+                                    in->ops[0]), 8, type);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RECORD_SET: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "%s.field%" PRIu64 " = %s", owner->text,
+                   in->ops[0], value->text);
+            x_expr_free(value);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_RECORD_SPLIT: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "split %s into its fields", owner->text);
+            Shape *shape = NULL;
+            if (owner->type >= RECORD_TYPE_BASE &&
+                owner->type - RECORD_TYPE_BASE <
+                    (int)prog->shape_count) {
+                shape = &prog->shapes[owner->type - RECORD_TYPE_BASE];
+            }
+            int fields = shape ? shape->field_count : 0;
+            for (int i = 0; i < fields; i++) {
+                XExpr *e = x_expr(x_fmt("field %d from %s", i,
+                                        owner->text), 8,
+                                  shape->field_types[i]);
+                e->silent_drop = true;
+                x_stack_push(stack, e);
+            }
+            x_expr_free(owner);
+            return 0;
+        }
+        case OP_MAP_PUT: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *key = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("%s[%s] = %s", owner->text,
+                                    key->text, value->text);
+            char *flag_text = x_fmt("putting %s in %s replaced an "
+                                    "old value", key->text, owner->text);
+            x_expr_free(value);
+            key->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, key);
+            x_push_flag(stack, flag_text, statement,
+                        "replaced flag ignored", false);
+            return 0;
+        }
+        case OP_MAP_GET: {
+            XExpr *key = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("%s[%s]", owner->text, key->text),
+                              8, T_INT);
+            e->side_effect = true;
+            char *flag_text = x_fmt("%s was present in %s", key->text,
+                                    owner->text);
+            key->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, key);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "absent flag ignored; value is 0 if absent",
+                        true);
+            return 0;
+        }
+        case OP_MAP_REMOVE: {
+            XExpr *key = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("remove %s from %s", key->text,
+                                    owner->text);
+            char *flag_text = x_fmt("removing %s from %s found an entry",
+                                    key->text, owner->text);
+            key->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, key);
+            x_push_flag(stack, flag_text, statement,
+                        "found flag ignored", false);
+            return 0;
+        }
+        case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL: {
+            XExpr *a = x_stack_pop(stack);
+            x_line(ctx, indent, newline_extra ? "print line %s"
+                                              : "print %s", a->text);
+            x_expr_free(a);
+            return newline_extra;
+        }
+        case OP_PRINT_STRING: {
+            XExpr *a = x_stack_peek(stack);
+            if (a->side_effect && !newline_after_pop) {
+                x_materialize(ctx, indent, a);
+            }
+            x_line(ctx, indent, newline_extra ? "print line %s"
+                                              : "print %s", a->text);
+            a->silent_drop = true;
+            if (newline_after_pop) {
+                /* The pop instruction was folded into this line, so
+                   the borrowed string leaves the stack here. */
+                x_expr_free(x_stack_pop(stack));
+            }
+            return newline_extra;
+        }
+        case OP_PRINT_NEWLINE:
+            x_line(ctx, indent, "print a new line");
+            return 0;
+        case OP_CLOCK_MS: {
+            XExpr *e = x_expr(x_strdup("clock time in milliseconds"),
+                              5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RANDOM_INT: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("random integer below %s", a->text),
+                              5, T_INT);
+            e->side_effect = true;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_READ_LINE: case OP_READ_INT: {
+            bool is_line = op == OP_READ_LINE;
+            XExpr *e = x_expr(x_strdup(is_line
+                ? "one line read from the user"
+                : "one integer read from the user"), 5,
+                is_line ? T_STRING : T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup(is_line ? "that read reached input"
+                                         : "that read parsed"),
+                        NULL,
+                        is_line ? "end-of-input flag ignored"
+                                : "parse flag ignored",
+                        true);
+            return 0;
+        }
+        case OP_FILE_OPEN: {
+            XExpr *mode = x_stack_pop(stack);
+            XExpr *path = x_stack_pop(stack);
+            const char *how = NULL;
+            if (mode->has_int) {
+                how = mode->int_value == 0 ? "for reading"
+                    : mode->int_value == 1 ? "for writing"
+                    : mode->int_value == 2 ? "for appending" : NULL;
+            }
+            char *text = how
+                ? x_fmt("open file %s %s", path->text, how)
+                : x_fmt("open file %s with mode %s", path->text,
+                        mode->text);
+            XExpr *e = x_expr(text, 5, T_FILE);
+            e->side_effect = true;
+            x_expr_free(path);
+            x_expr_free(mode);
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("that open succeeded"), NULL,
+                        "success flag ignored", true);
+            return 0;
+        }
+        case OP_FILE_READ_LINE: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("one line read from %s",
+                                    owner->text), 5, T_STRING);
+            e->side_effect = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_fmt("that read from %s reached a line",
+                              owner->text),
+                        NULL, "end-of-file flag ignored", true);
+            return 0;
+        }
+        case OP_FILE_WRITE_STRING: {
+            XExpr *text = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("write %s to %s", text->text,
+                                    owner->text);
+            char *flag_text = x_fmt("writing to %s succeeded",
+                                    owner->text);
+            text->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, text);
+            x_push_flag(stack, flag_text, statement,
+                        "success flag ignored", false);
+            return 0;
+        }
+        case OP_FILE_CLOSE: {
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("close %s", owner->text);
+            char *flag_text = x_fmt("closing %s succeeded", owner->text);
+            x_expr_free(owner);
+            x_push_flag(stack, flag_text, statement,
+                        "success flag ignored", false);
+            return 0;
+        }
+        case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT: {
+            XExpr *a = x_stack_pop(stack);
+            bool to_float = op == OP_INT_TO_FLOAT;
+            XExpr *e = x_expr(x_fmt("%s as %s", a->text,
+                                    to_float ? "a float" : "an integer"),
+                              8, to_float ? T_FLOAT : T_INT);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE: {
+            XExpr *a = x_stack_pop(stack);
+            const char *what = op == OP_ASSERT ? "assert"
+                : op == OP_REQUIRE ? "require" : "ensure";
+            const char *blame = op == OP_ASSERT
+                ? "or stop"
+                : op == OP_REQUIRE
+                ? "or stop and blame the caller"
+                : "or stop and blame this function";
+            x_line(ctx, indent, "%s %s, %s", what, a->text, blame);
+            x_expr_free(a);
+            return 0;
+        }
+        case OP_REFINE_RANGE: case OP_CHECK_RANGE: {
+            int64_t lo = in->ops[0] ? -(int64_t)in->ops[1]
+                                    : (int64_t)in->ops[1];
+            int64_t hi = in->ops[2] ? -(int64_t)in->ops[3]
+                                    : (int64_t)in->ops[3];
+            XExpr *a = x_stack_pop(stack);
+            if (op == OP_REFINE_RANGE) {
+                XExpr *e = x_expr(
+                    x_fmt("require_in_range(%s, %" PRId64 ", %" PRId64 ")",
+                          a->text, lo, hi), 8, T_INT);
+                e->side_effect = true;
+                x_expr_free(a);
+                x_stack_push(stack, e);
+            } else {
+                if (a->side_effect) x_materialize(ctx, indent, a);
+                char *flag_text = x_fmt("%s is between %" PRId64
+                                        " and %" PRId64,
+                                        a->text, lo, hi);
+                x_stack_push(stack, a);
+                x_push_flag(stack, flag_text, NULL,
+                            "range check result ignored", true);
+            }
+            return 0;
+        }
+        default:
+            x_line(ctx, indent, "instruction %" PRIu64 " (%s)", op,
+                   opcode_name(op));
+            return 0;
+    }
+}
+
+static void x_render_range(XCtx *ctx, size_t start, size_t end,
+                           int indent, XStack *stack,
+                           size_t suppress_label) {
+    size_t pc = start;
+    while (pc < end) {
+        if (x_try_while(ctx, &pc, end, indent, stack)) continue;
+        if (pc == ctx->suppress_label_once) {
+            ctx->suppress_label_once = SIZE_MAX;
+        } else if (pc != suppress_label && ctx->jump_targets[pc]) {
+            bool backward = false;
+            for (size_t i = 0; i < ctx->fn->instr_count; i++) {
+                Instr *in = &ctx->fn->instrs[i];
+                if ((in->op == OP_JMP || in->op == OP_JMP_IF_FALSE) &&
+                    (size_t)in->ops[0] == pc && i > pc) {
+                    backward = true;
+                }
+            }
+            x_line(ctx, indent, "step %zu:%s", pc,
+                   backward ? "  (a loop repeats from here)" : "");
+            bool falls_through = pc > 0 &&
+                ctx->fn->instrs[pc - 1].op != OP_JMP &&
+                ctx->fn->instrs[pc - 1].op != OP_RETURN &&
+                ctx->fn->instrs[pc - 1].op != OP_HALT;
+            if (!falls_through && ctx->label_has_stack[pc]) {
+                x_stack_clear(stack);
+                *stack = x_stack_clone(&ctx->label_stacks[pc]);
+            }
+        }
+        if (ctx->fn->instrs[pc].op == OP_JMP_IF_FALSE &&
+            x_try_if(ctx, &pc, end, indent, stack)) {
+            continue;
+        }
+        pc += 1 + x_render_instr(ctx, pc, end, indent, stack);
+    }
+}
+
+static bool *x_reachable_functions(Program *prog) {
+    bool *reach = xcalloc(prog->func_count ? prog->func_count : 1,
+                          sizeof(bool));
+    Function *entry = find_function(prog, prog->entry_id);
+    if (!entry) return reach;
+    size_t *queue = xmalloc((prog->func_count ? prog->func_count : 1) *
+                            sizeof(size_t));
+    size_t head = 0, tail = 0;
+    reach[entry - prog->funcs] = true;
+    queue[tail++] = (size_t)(entry - prog->funcs);
+    while (head < tail) {
+        Function *fn = &prog->funcs[queue[head++]];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            if (fn->instrs[pc].op != OP_CALL) continue;
+            Function *callee = find_function(prog, fn->instrs[pc].ops[0]);
+            if (callee && !reach[callee - prog->funcs]) {
+                reach[callee - prog->funcs] = true;
+                queue[tail++] = (size_t)(callee - prog->funcs);
+            }
+        }
+    }
+    free(queue);
+    return reach;
+}
+
+static void explain_program(Program *prog, const char *path) {
+    bool *reach = x_reachable_functions(prog);
+    Function *entry = find_function(prog, prog->entry_id);
+    uint64_t effects = 0;
+    size_t reach_funcs = 0, reach_instrs = 0;
+    size_t contracts = 0, asserts = 0, requires = 0, ensures = 0,
+           refines = 0, range_checks = 0;
+    char **strings = NULL;
+    size_t string_count = 0, string_cap = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        if (!reach[i]) continue;
+        Function *fn = &prog->funcs[i];
+        reach_funcs++;
+        reach_instrs += fn->instr_count;
+        effects |= fn->effects;
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            switch (in->op) {
+                case OP_ASSERT: asserts++; contracts++; break;
+                case OP_REQUIRE: requires++; contracts++; break;
+                case OP_ENSURE: ensures++; contracts++; break;
+                case OP_REFINE_RANGE: refines++; contracts++; break;
+                case OP_CHECK_RANGE: range_checks++; contracts++; break;
+                case OP_PUSH_STRING: {
+                    char *text = x_quoted_string(in, 120);
+                    bool seen = false;
+                    for (size_t s = 0; s < string_count; s++) {
+                        if (strcmp(strings[s], text) == 0) seen = true;
+                    }
+                    if (seen) {
+                        free(text);
+                    } else {
+                        if (string_count == string_cap) {
+                            string_cap = string_cap ? string_cap * 2 : 8;
+                            strings = xrealloc(strings, string_cap *
+                                               sizeof(char *));
+                        }
+                        strings[string_count++] = text;
+                    }
+                    break;
+                }
+                default: break;
+            }
+        }
+    }
+
+    printf("What this program does, in plain words\n");
+    printf("  File: %s\n", path);
+    printf("  Seal: matches. Checker: passed. The numbers below are\n"
+           "        the numbers that were checked.\n");
+    printf("  Starts in function %" PRIu64 ", the entry point. ",
+           prog->entry_id);
+    if (entry && entry->return_type == T_INT) {
+        printf("It returns an integer as the exit code.\n");
+    } else {
+        printf("It returns nothing.\n");
+    }
+    printf("  Size: %zu function(s) reachable from the entry point, "
+           "%zu instruction(s)", reach_funcs, reach_instrs);
+    if (reach_funcs != prog->func_count) {
+        printf(", plus %zu unreachable function(s)",
+               prog->func_count - reach_funcs);
+    }
+    printf(".\n");
+    printf("  It can:\n");
+    {
+        bool any = false;
+        for (size_t i = 0; i < X_EFFECT_COUNT; i++) {
+            if (effects & X_EFFECTS[i].bit) {
+                printf("    - %s\n", X_EFFECTS[i].can);
+                any = true;
+            }
+        }
+        if (!any) printf("    - nothing outside itself; it only "
+                         "computes\n");
+    }
+    printf("  It cannot:\n");
+    {
+        bool any = false;
+        for (size_t i = 0; i < X_EFFECT_COUNT; i++) {
+            if (!(effects & X_EFFECTS[i].bit)) {
+                printf("    - %s\n", X_EFFECTS[i].cannot);
+                any = true;
+            }
+        }
+        if (!any) printf("    - nothing; every effect is declared\n");
+    }
+    if (effects & (E_GRAPHICS | E_NETWORK | E_AUDIO)) {
+        printf("  Note: graphics, network, and audio are reserved "
+               "permissions;\n        no instruction for them exists "
+               "yet, so declaring one does nothing today.\n");
+    }
+    if (effects & E_FILE) {
+        printf("  Files need an explicit grant when run, and stay "
+               "inside the\n        allowed folder. Absolute paths "
+               "and escapes are refused.\n");
+    }
+    if (effects & E_INPUT) {
+        printf("  Input needs an explicit grant when run.\n");
+    }
+    if (string_count > 0) {
+        printf("  Text inside the program: ");
+        size_t shown = string_count < 12 ? string_count : 12;
+        for (size_t s = 0; s < shown; s++) {
+            printf("%s%s", s ? ", " : "", strings[s]);
+        }
+        if (string_count > shown) {
+            printf(", and %zu more", string_count - shown);
+        }
+        printf(".\n");
+    } else {
+        printf("  Text inside the program: none.\n");
+    }
+    if (contracts > 0) {
+        printf("  Contracts: %zu check(s) that stop the program if "
+               "broken", contracts);
+        bool first = true;
+        struct { size_t n; const char *word; } parts[] = {
+            { asserts, "assert" }, { requires, "require" },
+            { ensures, "ensure" }, { refines, "range requirement" },
+            { range_checks, "range check" },
+        };
+        printf(" (");
+        for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+            if (parts[i].n == 0) continue;
+            printf("%s%zu %s%s", first ? "" : ", ", parts[i].n,
+                   parts[i].word, parts[i].n == 1 ? "" : "s");
+            first = false;
+        }
+        printf(").\n");
+    } else {
+        printf("  Contracts: none.\n");
+    }
+    printf("  Ownership: every owned value has one owner. The checker\n"
+           "        proved no use after move, no leak, no double free.\n");
+
+    printf("\nHow to read the pseudocode below\n");
+    printf("  Names like arg0, local0, and temp1 are invented for "
+           "reading.\n  Function numbers and step numbers are real. "
+           "Integer division\n  truncates toward zero. Overflow, "
+           "division by zero, and reading\n  outside an array or "
+           "string stop the program with an error.\n  Where the "
+           "shape is not a plain if or while, steps and go-to\n  "
+           "lines show the jumps exactly as written.\n");
+
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        Shape *shape = &prog->shapes[i];
+        printf("\nrecord shape %" PRIu64 ":\n", shape->id);
+        for (int fi = 0; fi < shape->field_count; fi++) {
+            char *words = x_type_words(prog, shape->field_types[fi]);
+            printf("  field %d: %s\n", fi, words);
+            free(words);
+        }
+    }
+
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        printf("\nfunction %" PRIu64, fn->id);
+        if (fn->id == prog->entry_id) printf(" (entry point)");
+        if (!reach[i]) printf(" (not reachable from the entry point)");
+        printf(" (");
+        for (int p = 0; p < fn->param_count; p++) {
+            char *words = x_type_words(prog, fn->param_types[p]);
+            printf("%sarg%d: %s", p ? ", " : "", p, words);
+            free(words);
+        }
+        char *ret = x_type_words(prog, fn->return_type);
+        printf(") -> %s\n", ret);
+        free(ret);
+        printf("  can: ");
+        x_print_effects(fn->effects, true);
+        printf("\n");
+
+        XCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.suppress_label_once = SIZE_MAX;
+        ctx.prog = prog;
+        ctx.fn = fn;
+        for (int s = 0; s < MAX_SLOTS; s++) ctx.slot_types[s] = -1;
+        for (int p = 0; p < fn->param_count; p++) {
+            ctx.slot_types[p] = fn->param_types[p];
+        }
+        ctx.jump_targets = xcalloc(fn->instr_count ? fn->instr_count : 1,
+                                   sizeof(bool));
+        ctx.label_has_stack = xcalloc(fn->instr_count ? fn->instr_count
+                                                      : 1, sizeof(bool));
+        ctx.label_stacks = xcalloc(fn->instr_count ? fn->instr_count : 1,
+                                   sizeof(XStack));
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            if ((in->op == OP_JMP || in->op == OP_JMP_IF_FALSE) &&
+                in->ops[0] < fn->instr_count) {
+                ctx.jump_targets[in->ops[0]] = true;
+            }
+        }
+        XStack stack = { NULL, 0, 0 };
+        x_render_range(&ctx, 0, fn->instr_count, 1, &stack, SIZE_MAX);
+        x_flush_stack(&ctx, 1, &stack);
+        for (size_t li = 0; li < ctx.line_count; li++) {
+            printf("%s\n", ctx.lines[li]);
+            free(ctx.lines[li]);
+        }
+        free(ctx.lines);
+        x_stack_clear(&stack);
+        x_clear_label_stacks(&ctx, 0, fn->instr_count);
+        free(ctx.jump_targets);
+        free(ctx.label_has_stack);
+        free(ctx.label_stacks);
+    }
+
+    printf("\nFor the exact opcode-by-opcode disassembly:\n"
+           "  machina explain --raw %s\n", path);
+
+    for (size_t s = 0; s < string_count; s++) free(strings[s]);
+    free(strings);
+    free(reach);
+}
+
+/* Raw disassembly, kept for exact review: machina explain --raw. */
+static void explain_raw_program(Program *prog) {
     printf("Machina version %" PRIu64 ", entry function %" PRIu64 "\n",
            (uint64_t)MACHINA_VERSION, prog->entry_id);
     for (size_t i = 0; i < prog->shape_count; i++) {
@@ -3314,8 +4901,10 @@ static void explain_program(Program *prog) {
         for (int p = 0; p < fn->param_count; p++) {
             printf("%s%s", p ? ", " : "", type_name(fn->param_types[p]));
         }
-        printf(") -> %s, locals %d, effects %" PRIu64 "\n",
-               type_name(fn->return_type), fn->local_count, fn->effects);
+        printf(") -> %s, locals %d, can: ",
+               type_name(fn->return_type), fn->local_count);
+        x_print_effects(fn->effects, true);
+        printf("\n");
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             Instr *in = &fn->instrs[pc];
             printf("  %4zu  %s", pc, opcode_name(in->op));
@@ -5355,13 +6944,15 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.10, a programming language in full numbers,\n"
+    printf("Machina 0.11, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
            "                  <file>\n"
-           "  machina explain <file>\n"
+           "  machina explain [--raw] <file>  plain summary and\n"
+           "                  readable pseudocode; --raw is the exact\n"
+           "                  opcode disassembly\n"
            "  machina seal    <file.machina>\n"
            "  machina pack    <file.machina> <file.machbin>\n"
            "  machina verify  <file.machina>  one gate, one verdict\n"
@@ -5384,7 +6975,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.10 (language version 3)\n");
+        printf("machina 0.11 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -5394,6 +6985,7 @@ int main(int argc, char **argv) {
 
     uint64_t max_steps = DEFAULT_MAX_STEPS;
     bool want_stats = false;
+    bool explain_raw = false;
     uint64_t allowed_effects = DEFAULT_ALLOWED_EFFECTS;
     const char *paths[2] = { NULL, NULL };
     int path_count = 0;
@@ -5404,6 +6996,8 @@ int main(int argc, char **argv) {
             g_max_allocs = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--stats") == 0) {
             want_stats = true;
+        } else if (strcmp(argv[i], "--raw") == 0) {
+            explain_raw = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
             allowed_effects = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--allow-dir") == 0 && i + 1 < argc) {
@@ -5555,7 +7149,19 @@ int main(int argc, char **argv) {
 
     int rc = 0;
     if (strcmp(cmd, "explain") == 0) {
-        explain_program(&prog);
+        /* Explain is the human trust surface, so it refuses any
+           program the checker refuses, broken seal included. A
+           summary of an unchecked program would mislead. */
+        if (check_program(&prog, &tokens) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            fprintf(stderr, "machina: explain refused; fix the "
+                            "program and seal it first\n");
+            rc = 1;
+        } else if (explain_raw) {
+            explain_raw_program(&prog);
+        } else {
+            explain_program(&prog, path);
+        }
     } else if (strcmp(cmd, "check") == 0) {
         if (check_program(&prog, &tokens) != 0) {
             fprintf(stderr, "machina: %s\n", g_error);
