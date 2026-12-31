@@ -52,8 +52,9 @@ source is a security bug, not a cosmetic bug.
   encoding proof is not run proof. The interpreter stays the
   safe default for untrusted programs.
 - **The native allocator is emitted code, not a library.**
-  Heap types (owned string, int array, float array, builder)
-  compile to native code on all three emit-bin targets. The
+  Heap types (owned string, int array, float array, builder,
+  records, and maps) compile to native code on all three
+  emit-bin targets. The
   allocator is written in emitted instructions: a first-fit
   free list with splitting, then bump allocation inside arena
   chunks. Linux and macOS chunks come from the mmap syscall;
@@ -70,7 +71,16 @@ source is a security bug, not a cosmetic bug.
   allocations, not malloc internals. Allocation failure traps
   R016 with a named message, never a null dereference. Bounds,
   capacity, and codepoint traps carry the interpreter codes
-  R005, R006, R007, R012, and R013. Honest limits: the free
+  R005, R006, R007, R012, R013, R014, and R015. Record clone
+  and drop walk read-only shape metadata emitted after the
+  string literals: 72 bytes per shape, a field count byte and
+  one type byte per field. The metadata comes from the checked
+  program and is never written by native code. A deep clone
+  counts one allocation at the top, matching the interpreter;
+  nested field and map key copies use the raw allocator. Map
+  growth and new key copies count without trapping, because
+  the interpreter counts those two events without checking the
+  result. Honest limits: the free
   list does not coalesce, array sort is insertion sort where
   the interpreter sorts faster, and an emitter or allocator
   bug could corrupt memory where the interpreter would trap
@@ -80,8 +90,13 @@ source is a security bug, not a cosmetic bug.
   binary imports exactly five kernel32 functions:
   GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
   VirtualFree. The last two exist only for the heap allocator.
-  The import table is written by Machina, and those five names
-  are the whole surface: no other DLL, no other function. Every address in
+  A program that hashes map keys also imports
+  BCryptGenRandom from bcrypt.dll, only for the map hash seed.
+  That is added surface, weighed and kept narrow: one function,
+  one 8 byte buffer, system preferred random source, and no
+  bcrypt import at all in programs without maps. The import
+  table is written by Machina, and those names are the whole
+  surface. Every address in
   the code is RIP-relative, so the image carries no relocation
   fixups and loads at any base; DYNAMIC_BASE and NX_COMPAT are
   set. One numeric difference is known: converting an
@@ -109,7 +124,17 @@ source is a security bug, not a cosmetic bug.
 - **Map hashing is keyed.** Map keys hash with a per-process seed,
   so untrusted keys cannot be precomputed to collide and degrade
   lookups. Iteration order is not exposed, so outputs stay
-  deterministic.
+  deterministic. Native map programs seed from the operating
+  system: getrandom on Linux, getentropy on macOS, and
+  BCryptGenRandom on Windows. If that call fails, native code
+  falls back to mixing process and address values, with the
+  time stamp counter on Windows. That fallback is weaker than
+  the operating system source and exists only so a failed seed
+  call cannot make maps unusable. Native maps use open
+  addressing, tombstones, owned key copies, and growth before
+  lookup when live plus tombstone entries reach 70 percent.
+  Counting tombstones in the growth rule keeps a remove and
+  insert cycle from filling the table with tombstones.
 - **Files are confined.** Granting the file effect reaches only the
   `--allow-dir` subtree, default the current directory. Absolute
   paths, parent components, embedded NULs, and symlink escapes are

@@ -152,20 +152,23 @@ assembly for macOS and Linux, for the scalar core subset.
 emit-bin goes further: Machina computes every instruction
 itself and writes the whole executable itself, no assembly
 letters, no assembler, no linker. It also compiles the heap
-types: owned strings, int arrays, float arrays, and the string
-builder, with an allocator written in emitted instructions and
-the same allocation budget as the interpreter. Records, maps,
-files, input, and float printing still run in the interpreter
-only and are refused by name. For Linux it writes ELF; the
-hello program is a 4136 byte executable, most of it the heap
-runtime its string needs, and fib, which needs no heap, is
-1557 bytes. For the Mac it writes Mach-O with an ad-hoc code
-signature computed by Machina itself, no codesign tool, because
-Apple Silicon will not run an unsigned binary. For Windows it
-writes a PE32+ x86-64 executable with a hand-written import
-table for five kernel32 functions: GetStdHandle, WriteFile,
-ExitProcess, VirtualAlloc, and VirtualFree; hello is 6144
-bytes, much of it PE section padding. Native run is not yet
+types: owned strings, int arrays, float arrays, the string
+builder, records, and maps, with an allocator written in
+emitted instructions and the same allocation budget as the
+interpreter. Files, input, clock, random, and float printing
+still run in the interpreter only and are refused by name.
+For Linux it writes ELF; the hello program is a 6096 byte
+executable, most of it the heap runtime its string needs, and
+fib, which needs no heap, is 1672 bytes. Records is 6808
+bytes and maps is 7024 bytes. For the Mac it writes Mach-O
+with an ad-hoc code signature computed by Machina itself, no
+codesign tool, because Apple Silicon will not run an unsigned
+binary. For Windows it writes a PE32+ x86-64 executable with
+a hand-written import table for five kernel32 functions:
+GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
+VirtualFree. Map programs also import BCryptGenRandom from
+bcrypt.dll for the hash seed, and only map programs do that.
+Hello is 8192 bytes, much of it PE section padding. Native run is not yet
 verified on ARM64 hardware, a Mac, or Windows; the encodings
 are verified against clang's assembler in the test suite,
 every Mac signature page hash is recomputed and checked, and

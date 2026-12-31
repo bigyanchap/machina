@@ -219,18 +219,26 @@ that returns an int exit code.
   every instruction and the file headers itself. Targets:
   linux-arm64 (ELF, the default), macos-arm64 (Mach-O with an
   ad-hoc code signature written by Machina, no codesign tool),
-  and windows-x64 (PE32+ with a hand-written kernel32 import
-  table: GetStdHandle, WriteFile, ExitProcess, VirtualAlloc,
-  VirtualFree, nothing else). emit-bin supports the core subset
-  plus the heap types: owned strings (push, len, get, concat,
-  push codepoint, int to string, equality, clone, print), int
-  arrays and float arrays (new, get, set, len, push, pop, sort
-  for int arrays), and the builder (610-614). The allocator is
+  and windows-x64 (PE32+ with a hand-written import table:
+  GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
+  VirtualFree from kernel32, plus BCryptGenRandom from
+  bcrypt.dll only when the program hashes map keys). emit-bin
+  supports the core subset plus the heap types: owned strings
+  (push, len, get, concat, push codepoint, int to string,
+  equality, clone, print), int arrays and float arrays (new,
+  get, set, len, push, pop, sort for int arrays), the builder
+  (610-614), records (620-623, nested records and owned fields,
+  deep clone, recursive drop), and maps (630-634, string keys
+  to int values, open addressing, tombstones, growth at 70
+  percent, owned key copies, deep clone). Map hash seed comes
+  from the operating system: getrandom on Linux, getentropy
+  on macOS, BCryptGenRandom on Windows. The allocator is
   emitted code over mmap on Linux and macOS and VirtualAlloc
   on Windows, with the same 10000000 allocation budget as the
   interpreter; failure traps R016, budget traps R011, bounds
-  trap R006 and R007. Records, maps, files, input, clock,
-  random, and PRINT_FLOAT (702) are refused by name (E300);
+  trap R006 and R007, record depth traps R014, map capacity
+  traps R015. Files, input, clock, random, and PRINT_FLOAT
+  (702) are refused by name (E300);
   float printing stays refused until a formatter matches the
   interpreter %.15g output exactly. `machina verify` names
   every interpreter-only instruction in the program. Native
@@ -250,7 +258,8 @@ that returns an int exit code.
   The same steps with hello print `Hello from Machina`, loop
   prints `5000050000`, contracts prints `84`, squares prints
   `385`, ownership prints `ownedowned` then `24`, array prints
-  `150`. If Windows refuses to run it, copy the exact message
+  `150`, records prints `30` then `Bigyan 2026`, maps prints
+  `3`, `2`, then `10`. If Windows refuses to run it, copy the exact message
   or error code. That message is the verdict this iteration is
   waiting for. Note: a downloaded .exe can draw a SmartScreen
   warning because it is unsigned; that warning is about
@@ -269,7 +278,8 @@ that returns an int exit code.
   The same steps with hello print `Hello from Machina`, loop
   prints `5000050000`, contracts prints `84`, squares prints
   `385`, ownership prints `ownedowned` then `24`, array prints
-  `150`. If macOS refuses to run it, copy the exact message.
+  `150`, records prints `30` then `Bigyan 2026`, maps prints
+  `3`, `2`, then `10`. If macOS refuses to run it, copy the exact message.
   That message is the verdict this iteration is waiting for.
 - Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
   ENSURE (812, exit, blames the function) take a bool and trap if

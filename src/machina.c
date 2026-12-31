@@ -5002,10 +5002,10 @@ static bool emit_supported(uint64_t op) {
 }
 
 /* emit-bin supports more than emit-asm: the heap types (owned
-   string, int array, float array, builder) compile to native code
-   with an allocator written in emitted instructions, on all three
-   targets. emit-asm stays the scalar scaffolding. Records, maps,
-   files, input, clock, random, and PRINT_FLOAT remain
+   string, int array, float array, builder, records, and maps)
+   compile to native code with an allocator written in emitted
+   instructions, on all three targets. emit-asm stays the scalar
+   scaffolding. Files, input, clock, random, and PRINT_FLOAT remain
    interpreter-only and are refused by name (E300). PRINT_FLOAT
    stays refused because the interpreter prints with %.15g and a
    native formatter with exact parity is not built yet; a wrong
@@ -5024,17 +5024,40 @@ static bool emit_bin_supported(uint64_t op) {
         case OP_ARRAY_PUSH: case OP_ARRAY_POP: case OP_ARRAY_SORT:
         case OP_FARRAY_NEW: case OP_FARRAY_GET: case OP_FARRAY_SET:
         case OP_FARRAY_LEN: case OP_FARRAY_PUSH: case OP_FARRAY_POP:
+        case OP_RECORD_NEW: case OP_RECORD_GET: case OP_RECORD_SET:
+        case OP_RECORD_SPLIT:
+        case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
+        case OP_MAP_REMOVE: case OP_MAP_LEN:
             return true;
         default:
             return false;
     }
 }
 
-/* Heap types the native allocator manages. Records, maps, and
-   files are owned too but stay interpreter-only for now. */
+/* Heap types the native allocator manages. Files are owned too
+   but stay interpreter-only for now. */
 static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
-           t == T_FARRAY;
+           t == T_MAP || t == T_FARRAY ||
+           t >= RECORD_TYPE_BASE;
+}
+
+/* Map hashing needs a per-process seed. A program needs the seed
+   source only when it can hash a key. */
+static bool prog_uses_maps(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            switch (fn->instrs[pc].op) {
+                case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
+                case OP_MAP_REMOVE:
+                    return true;
+                default:
+                    break;
+            }
+        }
+    }
+    return false;
 }
 
 /* Does this program need the native heap runtime? Any heap
@@ -5066,6 +5089,10 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_FARRAY_NEW: case OP_FARRAY_GET:
                 case OP_FARRAY_SET: case OP_FARRAY_LEN:
                 case OP_FARRAY_PUSH: case OP_FARRAY_POP:
+                case OP_RECORD_NEW: case OP_RECORD_GET:
+                case OP_RECORD_SET: case OP_RECORD_SPLIT:
+                case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
+                case OP_MAP_REMOVE: case OP_MAP_LEN:
                 case OP_PRINT_STRING:
                     return true;
                 default:
@@ -5198,13 +5225,36 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     break;
                 }
                 case OP_RECORD_GET: {
-                    /* The record is below; field type is not
-                       needed by native code, records are refused. */
-                    cur[d++] = T_INT; break;
+                    int rec = d > 0 ? cur[d - 1] : T_INT;
+                    int field_type = T_INT;
+                    if (rec >= RECORD_TYPE_BASE &&
+                        rec - RECORD_TYPE_BASE <
+                            (int)prog->shape_count) {
+                        Shape *shape =
+                            &prog->shapes[rec - RECORD_TYPE_BASE];
+                        if (in->ops[0] <
+                                (uint64_t)shape->field_count) {
+                            field_type =
+                                shape->field_types[in->ops[0]];
+                        }
+                    }
+                    cur[d++] = (uint8_t)field_type;
+                    break;
                 }
                 case OP_RECORD_SET: d--; break;
                 case OP_RECORD_SPLIT: {
-                    /* Field types unknown here; refused anyway. */
+                    int rec = d > 0 ? cur[d - 1] : T_INT;
+                    d--;
+                    if (rec >= RECORD_TYPE_BASE &&
+                        rec - RECORD_TYPE_BASE <
+                            (int)prog->shape_count) {
+                        Shape *shape =
+                            &prog->shapes[rec - RECORD_TYPE_BASE];
+                        for (int f = 0; f < shape->field_count; f++) {
+                            cur[d++] =
+                                (uint8_t)shape->field_types[f];
+                        }
+                    }
                     break;
                 }
                 case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
@@ -6035,6 +6085,18 @@ static void bin_orr_reg(BinCode *c, int rd, int rn, int rm) {
     bin_word(c, 0xAA000000u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rd);
 }
+static void bin_and_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x8A000000u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_eor_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0xCA000000u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_mul_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9B007C00u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
 /* and rd, rn, #(2^k - 1) for k in 1..63 */
 static void bin_and_mask(BinCode *c, int rd, int rn, int k) {
     bin_word(c, 0x92400000u | ((uint32_t)(k - 1) << 10) |
@@ -6074,13 +6136,15 @@ enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
        DATA_MSG_ENSURE, DATA_MSG_REFINE, DATA_MSG_ARRAY_LEN,
        DATA_MSG_ARRAY_INDEX, DATA_MSG_STRING_INDEX,
        DATA_MSG_ALLOC_BUDGET, DATA_MSG_BAD_CP, DATA_MSG_BUILDER_CAP,
-       DATA_MSG_ALLOC_FAIL, DATA_FIXED_COUNT };
+       DATA_MSG_ALLOC_FAIL, DATA_MSG_RECORD_DEPTH,
+       DATA_MSG_MAP_CAP, DATA_FIXED_COUNT };
 
 /* Trap stub indexes, in message order from DATA_MSG_OVERFLOW. */
 enum { TRAP_OVERFLOW = 0, TRAP_DIVZERO, TRAP_ASSERT, TRAP_REQUIRE,
        TRAP_ENSURE, TRAP_REFINE, TRAP_ARRAY_LEN, TRAP_ARRAY_INDEX,
        TRAP_STRING_INDEX, TRAP_ALLOC_BUDGET, TRAP_BAD_CP,
-       TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_COUNT };
+       TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_RECORD_DEPTH,
+       TRAP_MAP_CAP, TRAP_COUNT };
 
 static const char *const bin_messages[] = {
     "true", "false", "\n",
@@ -6097,21 +6161,32 @@ static const char *const bin_messages[] = {
     "machina: R012: bad codepoint\n",
     "machina: R013: builder capacity out of range\n",
     "machina: R016: allocation failed, out of memory\n",
+    "machina: R014: record nesting deeper than 256\n",
+    "machina: R015: map capacity out of range\n",
 };
 
 
 /* ------------------------------------------------------------------ */
 /* Native heap runtime, written in emitted instructions. One object  */
-/* layout for string, builder, int array, and float array:           */
+/* layout for string, builder, arrays, records, and maps:            */
 /*   [len][cap][cp_len][kind][data...]                               */
-/* len is byte length for text, element count for arrays. cp_len is  */
-/* codepoints for text, unused for arrays. kind is the type code.    */
+/* len is byte length for text, element count for arrays, field     */
+/* count for records, and live entry count for maps. cap is the     */
+/* matching capacity. cp_len is codepoints for text, nesting depth  */
+/* for records, and live plus tombstone entries for maps. kind is   */
+/* the type code; record kind is 16 plus the shape index. Record     */
+/* data is one 8 byte slot per field. Map data is cap entries of    */
+/* [key pointer][value], inline in the map allocation; key 0 is     */
+/* empty and key 1 is a tombstone. Shape metadata is read-only      */
+/* data after the string literals: 72 bytes per shape, one field    */
+/* count byte, then one type byte per field, padded. Clone and      */
+/* drop read it to walk owned fields through any nesting.           */
 /* The allocator block header sits 16 bytes before the object:       */
 /*   [block size][free-list next]                                    */
 /* Allocator state lives in the first page of the first mmap chunk,  */
 /* pointed to by x22 on ARM64 and r14 on x86-64, both callee-saved   */
 /* registers the value-stack frame already preserves:                 */
-/*   [free head][arena cursor][arena end][allocation count]          */
+/*   [free head][arena cursor][arena end][allocation count][seed]    */
 /* Allocation is first-fit over a free list with splitting, then     */
 /* bump allocation inside arena chunks from mmap (Linux/macOS) or    */
 /* VirtualAlloc (Windows). Freed blocks return to the free list;     */
@@ -6120,23 +6195,34 @@ static const char *const bin_messages[] = {
 /* Every allocation event counts against the same budget as the      */
 /* interpreter, 10000000, and traps R011 past it. Operating system   */
 /* chunk requests do not count, matching the interpreter counting    */
-/* language allocations, not malloc internals. Allocation failure    */
-/* traps R016, never a null dereference.                             */
+/* language allocations, not malloc internals. Clone counts one     */
+/* allocation at the top, like the interpreter, and nested copies    */
+/* use the raw allocator. Map growth and key copies count without    */
+/* trapping, matching the interpreter counting those events without  */
+/* checking the result. Allocation failure traps R016, never a      */
+/* null dereference. Map hash seed comes from the operating system   */
+/* when the program hashes keys: getrandom on Linux, getentropy on  */
+/* macOS, BCryptGenRandom on Windows.                                */
 /* ------------------------------------------------------------------ */
 
-enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_FREE, HEAP_GROW, HEAP_MEMCPY,
+enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
+       HEAP_FREE, HEAP_DROP, HEAP_GROW, HEAP_MEMCPY,
        HEAP_MEMSET0, HEAP_UTF8, HEAP_INT_FORMAT, HEAP_STR_FROM,
        HEAP_CONCAT, HEAP_STR_PUSH, HEAP_INT_STR, HEAP_BUILDER_NEW,
        HEAP_BUILDER_RESERVE, HEAP_BUILDER_PUSH_STR,
        HEAP_BUILDER_PUSH_INT, HEAP_BUILDER_PUSH_CP, HEAP_CLONE,
+       HEAP_CLONE_RAW, HEAP_CLONE_SOFT,
        HEAP_ARRAY_NEW, HEAP_ARRAY_PUSH, HEAP_ARRAY_SORT,
-       HEAP_STRING_GET, HEAP_STR_EQ, HEAP_COUNT };
+       HEAP_STRING_GET, HEAP_STR_EQ, HEAP_MAP_NEW, HEAP_MAP_HASH,
+       HEAP_MAP_SLOT, HEAP_MAP_GROW, HEAP_MAP_PUT, HEAP_MAP_GET,
+       HEAP_MAP_REMOVE, HEAP_COUNT };
 
 /* Emit the ARM64 heap runtime. Helpers take arguments in x0-x2,
    return in x0, clobber x0-x15, and preserve x19-x22, x29, and
    the value stack. trap_stub holds the trap label indexes. */
 static void bin_emit_heap(BinCode *c, bool macos,
-                          const size_t *trap_stub, size_t *heap) {
+                          const size_t *trap_stub, size_t *heap,
+                          size_t shape_meta_label, bool uses_maps) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -6156,6 +6242,43 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_imm(c, 1, 1048576);
     bin_add_reg(c, 1, 0, 1);
     bin_str_off(c, 1, 22, 16);            /* arena end */
+    if (uses_maps) {
+        /* Seed the map hash from the operating system. Linux
+           getrandom fills 8 bytes or reports how many it wrote;
+           macOS getentropy returns 0 on success. A failed call
+           falls back to mixing the heap address, stack address,
+           and process id. That fallback is weaker and exists so
+           an old kernel cannot make maps unusable. */
+        size_t seed_done = bin_new_label(c);
+        size_t seed_fallback = bin_new_label(c);
+        bin_add_imm(c, 0, 22, 32);
+        bin_movz(c, 1, 8, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, macos, 278, 500);
+        if (macos) {
+            bin_cmp_imm0(c, 0);
+            bin_bcond(c, CC_NE, seed_fallback);
+        } else {
+            bin_cmp_imm(c, 0, 8);
+            bin_bcond(c, CC_NE, seed_fallback);
+        }
+        bin_b(c, seed_done);
+        bin_set_label(c, seed_fallback);
+        bin_word(c, 0x910003E3u);         /* mov x3, sp */
+        bin_eor_reg(c, 3, 3, 22);
+        bin_syscall(c, macos, 172, 20);   /* getpid */
+        bin_eor_reg(c, 0, 0, 3);
+        bin_imm(c, 1, 0x9E3779B97F4A7C15ULL);
+        bin_mul_reg(c, 0, 0, 1);
+        bin_str_off(c, 0, 22, 32);
+        bin_set_label(c, seed_done);
+        bin_ldr_off(c, 0, 22, 32);
+        size_t seed_nonzero = bin_new_label(c);
+        bin_cbnz(c, 0, seed_nonzero);
+        bin_movz(c, 0, 1, 0);
+        bin_str_off(c, 0, 22, 32);
+        bin_set_label(c, seed_nonzero);
+    }
     bin_ret(c);
 
     /* alloc(x0 size) -> x0 object pointer, 16 byte aligned. */
@@ -6166,6 +6289,20 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_imm(c, 2, DEFAULT_MAX_ALLOCS);
     bin_cmp_reg(c, 1, 2);
     bin_bcond(c, CC_HI, trap_stub[TRAP_ALLOC_BUDGET]);
+    size_t alloc_body = bin_new_label(c);
+    bin_b(c, alloc_body);
+    /* Raw allocation for nested clone copies: the top clone
+       already counted one allocation, like the interpreter. */
+    bin_set_label(c, heap[HEAP_ALLOC_RAW]);
+    bin_b(c, alloc_body);
+    /* Soft allocation for map growth and key copies: counted,
+       but the interpreter does not check those two counts, so
+       native code does not trap on them either. */
+    bin_set_label(c, heap[HEAP_ALLOC_SOFT]);
+    bin_ldr_off(c, 1, 22, 24);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 22, 24);
+    bin_set_label(c, alloc_body);
     bin_imm(c, 2, 1ULL << 62);
     bin_cmp_reg(c, 0, 2);
     bin_bcond(c, CC_HS, trap_stub[TRAP_ALLOC_FAIL]);
@@ -6790,39 +6927,175 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
-    /* clone(x0 object, x1 kind) -> deep copy. Capacity of the
-       copy is its length, matching the interpreter clone. */
+    /* clone(x0 object, x1 kind) -> deep copy. The top copy
+       counts one allocation, matching the interpreter. Nested
+       record fields and map keys use clone_raw, so a deep clone
+       still counts once. clone_soft counts without trapping and
+       is only for a new map key. String, builder, and array copy
+       capacity is length. Map copy keeps capacity, drops
+       tombstones, and deep-copies keys. Record copy walks the
+       shape metadata and deep-copies owned fields. */
     bin_set_label(c, heap[HEAP_CLONE]);
+    bin_movz(c, 2, 0, 0);
+    size_t clone_body = bin_new_label(c);
+    bin_b(c, clone_body);
+    bin_set_label(c, heap[HEAP_CLONE_RAW]);
+    bin_movz(c, 2, 1, 0);
+    bin_b(c, clone_body);
+    bin_set_label(c, heap[HEAP_CLONE_SOFT]);
+    bin_movz(c, 2, 2, 0);
+    bin_set_label(c, clone_body);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
-    bin_sub_imm(c, 31, 31, 48);
-    bin_str_off(c, 0, 31, 0);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);             /* source */
+    bin_str_off(c, 2, 31, 24);            /* allocation mode */
+    bin_ldr_off(c, 3, 0, 24);             /* kind */
+    bin_cmp_imm(c, 3, T_MAP);
+    size_t clone_not_map = bin_new_label(c);
+    bin_bcond(c, CC_NE, clone_not_map);
+    bin_ldr_off(c, 2, 0, 8);              /* map capacity */
+    bin_lsl_imm(c, 2, 2, 4);
+    bin_add_imm(c, 2, 2, 32);
+    size_t clone_have_size = bin_new_label(c);
+    bin_b(c, clone_have_size);
+    bin_set_label(c, clone_not_map);
     bin_ldr_off(c, 2, 0, 0);              /* len */
-    bin_cmp_imm(c, 1, T_ARRAY);
-    size_t clone_text = bin_new_label(c);
-    size_t clone_size = bin_new_label(c);
-    bin_bcond(c, CC_EQ, clone_size);
-    bin_cmp_imm(c, 1, T_FARRAY);
-    bin_bcond(c, CC_NE, clone_text);
-    bin_set_label(c, clone_size);
+    bin_cmp_imm(c, 3, T_ARRAY);
+    size_t clone_slots = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_slots);
+    bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, clone_slots);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_HS, clone_slots);
+    bin_add_imm(c, 2, 2, 33);             /* text plus terminator */
+    bin_b(c, clone_have_size);
+    bin_set_label(c, clone_slots);
     bin_lsl_imm(c, 2, 2, 3);
     bin_add_imm(c, 2, 2, 32);
-    size_t clone_alloc = bin_new_label(c);
-    bin_b(c, clone_alloc);
-    bin_set_label(c, clone_text);
-    bin_add_imm(c, 2, 2, 33);
-    bin_set_label(c, clone_alloc);
-    bin_str_off(c, 2, 31, 8);
+    bin_set_label(c, clone_have_size);
+    bin_str_off(c, 2, 31, 8);             /* size */
     bin_mov_reg(c, 0, 2);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_cmp_imm(c, 2, 1);
+    size_t clone_alloc_raw = bin_new_label(c);
+    size_t clone_alloc_soft = bin_new_label(c);
+    size_t clone_allocated = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_alloc_raw);
+    bin_cmp_imm(c, 2, 2);
+    bin_bcond(c, CC_EQ, clone_alloc_soft);
     bin_bl(c, heap[HEAP_ALLOC]);
-    bin_str_off(c, 0, 31, 16);
+    bin_b(c, clone_allocated);
+    bin_set_label(c, clone_alloc_raw);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    bin_b(c, clone_allocated);
+    bin_set_label(c, clone_alloc_soft);
+    bin_bl(c, heap[HEAP_ALLOC_SOFT]);
+    bin_set_label(c, clone_allocated);
+    bin_str_off(c, 0, 31, 16);            /* destination */
     bin_ldr_off(c, 1, 31, 0);
     bin_ldr_off(c, 2, 31, 8);
     bin_bl(c, heap[HEAP_MEMCPY]);
     bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 3, 0, 24);             /* kind */
+    bin_cmp_imm(c, 3, T_MAP);
+    size_t clone_map = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_map);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    size_t clone_record = bin_new_label(c);
+    bin_bcond(c, CC_HS, clone_record);
     bin_ldr_off(c, 1, 0, 0);
     bin_str_off(c, 1, 0, 8);              /* cap = len */
-    bin_add_imm(c, 31, 31, 48);
+    size_t clone_done = bin_new_label(c);
+    bin_b(c, clone_done);
+    bin_set_label(c, clone_map);
+    bin_ldr_off(c, 1, 0, 0);              /* live count */
+    bin_str_off(c, 1, 0, 16);             /* used = count */
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 32);            /* index */
+    size_t clone_map_loop = bin_new_label(c);
+    bin_set_label(c, clone_map_loop);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 0, 8);              /* capacity */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, clone_done);
+    bin_lsl_imm(c, 2, 1, 4);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);              /* entry */
+    bin_str_off(c, 2, 31, 40);
+    bin_ldr_off(c, 3, 2, 0);              /* key */
+    bin_cmp_imm(c, 3, 1);
+    size_t clone_map_live = bin_new_label(c);
+    bin_bcond(c, CC_HI, clone_map_live);
+    bin_str_off(c, 31, 2, 0);             /* tombstone to empty */
+    size_t clone_map_next = bin_new_label(c);
+    bin_b(c, clone_map_next);
+    bin_set_label(c, clone_map_live);
+    bin_mov_reg(c, 0, 3);
+    bin_movz(c, 1, T_STRING, 0);
+    bin_bl(c, heap[HEAP_CLONE_RAW]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_str_off(c, 0, 2, 0);
+    bin_set_label(c, clone_map_next);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, clone_map_loop);
+    bin_set_label(c, clone_record);
+    bin_sub_imm(c, 3, 3, RECORD_TYPE_BASE);
+    bin_lsl_imm(c, 4, 3, 6);
+    bin_lsl_imm(c, 3, 3, 3);
+    bin_add_reg(c, 3, 4, 3);              /* shape index * 72 */
+    bin_adr_data(c, 4, shape_meta_label);
+    bin_add_reg(c, 4, 4, 3);
+    bin_str_off(c, 4, 31, 40);            /* metadata */
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 32);            /* field index */
+    size_t clone_record_loop = bin_new_label(c);
+    bin_set_label(c, clone_record_loop);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 0, 0);              /* field count */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, clone_done);
+    bin_ldr_off(c, 4, 31, 40);
+    bin_add_imm(c, 4, 4, 1);
+    bin_ldrb_reg(c, 3, 4, 1);             /* field type */
+    bin_str_off(c, 3, 31, 48);
+    bin_cmp_imm(c, 3, T_STRING);
+    size_t clone_field_owned = bin_new_label(c);
+    size_t clone_field_next = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_ARRAY);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_BUILDER);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_MAP);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, clone_field_next);
+    bin_set_label(c, clone_field_owned);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_lsl_imm(c, 2, 1, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);              /* field slot */
+    bin_str_off(c, 2, 31, 56);
+    bin_ldr_off(c, 0, 2, 0);
+    bin_ldr_off(c, 1, 31, 48);
+    bin_bl(c, heap[HEAP_CLONE_RAW]);
+    bin_ldr_off(c, 2, 31, 56);
+    bin_str_off(c, 0, 2, 0);
+    bin_set_label(c, clone_field_next);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, clone_record_loop);
+    bin_set_label(c, clone_done);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_add_imm(c, 31, 31, 96);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
@@ -7036,13 +7309,446 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_set_label(c, seq_no);
     bin_movz(c, 0, 0, 0);
     bin_ret(c);
+
+    /* drop(x0 object): free an owned value exactly once, walking
+       record fields and map keys through any nesting. Null is a
+       no-op for a moved-from local. */
+    bin_set_label(c, heap[HEAP_DROP]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    size_t drop_done = bin_new_label(c);
+    bin_cbz(c, 0, drop_done);
+    bin_ldr_off(c, 1, 0, 24);             /* kind */
+    bin_cmp_imm(c, 1, T_MAP);
+    size_t drop_map = bin_new_label(c);
+    bin_bcond(c, CC_EQ, drop_map);
+    bin_cmp_imm(c, 1, RECORD_TYPE_BASE);
+    size_t drop_record = bin_new_label(c);
+    bin_bcond(c, CC_HS, drop_record);
+    size_t drop_free = bin_new_label(c);
+    bin_b(c, drop_free);
+    bin_set_label(c, drop_map);
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 8);             /* index */
+    size_t drop_map_loop = bin_new_label(c);
+    bin_set_label(c, drop_map_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 0, 8);              /* capacity */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, drop_free);
+    bin_lsl_imm(c, 2, 1, 4);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);
+    bin_ldr_off(c, 3, 2, 0);              /* key */
+    bin_cmp_imm(c, 3, 1);
+    size_t drop_map_next = bin_new_label(c);
+    bin_bcond(c, CC_LS, drop_map_next);
+    bin_mov_reg(c, 0, 3);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, drop_map_next);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_b(c, drop_map_loop);
+    bin_set_label(c, drop_record);
+    bin_sub_imm(c, 1, 1, RECORD_TYPE_BASE);
+    bin_lsl_imm(c, 2, 1, 6);
+    bin_lsl_imm(c, 1, 1, 3);
+    bin_add_reg(c, 1, 2, 1);              /* shape index * 72 */
+    bin_adr_data(c, 2, shape_meta_label);
+    bin_add_reg(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 16);            /* metadata */
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 8);             /* field index */
+    size_t drop_record_loop = bin_new_label(c);
+    bin_set_label(c, drop_record_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 0, 0);              /* field count */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, drop_free);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_add_imm(c, 4, 4, 1);
+    bin_ldrb_reg(c, 3, 4, 1);             /* field type */
+    bin_cmp_imm(c, 3, T_STRING);
+    size_t drop_field_owned = bin_new_label(c);
+    size_t drop_field_next = bin_new_label(c);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_ARRAY);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_BUILDER);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_MAP);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, drop_field_next);
+    bin_set_label(c, drop_field_owned);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_lsl_imm(c, 2, 1, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);
+    bin_ldr_off(c, 0, 2, 0);              /* field value */
+    bin_bl(c, heap[HEAP_DROP]);
+    bin_set_label(c, drop_field_next);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_b(c, drop_record_loop);
+    bin_set_label(c, drop_free);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, drop_done);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_new(x0 capacity hint) -> map. Internal capacity is a
+       power of two, at least 16, at least twice the hint. */
+    bin_set_label(c, heap[HEAP_MAP_NEW]);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LT, trap_stub[TRAP_MAP_CAP]);
+    bin_imm(c, 1, 100000000ULL);
+    bin_cmp_reg(c, 0, 1);
+    bin_bcond(c, CC_GT, trap_stub[TRAP_MAP_CAP]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 48);
+    bin_lsl_imm(c, 1, 0, 1);              /* hint * 2 */
+    bin_movz(c, 2, 16, 0);                /* capacity */
+    size_t map_new_cap = bin_new_label(c);
+    size_t map_new_alloc = bin_new_label(c);
+    bin_set_label(c, map_new_cap);
+    bin_cmp_reg(c, 2, 1);
+    bin_bcond(c, CC_HS, map_new_alloc);
+    bin_lsl_imm(c, 2, 2, 1);
+    bin_b(c, map_new_cap);
+    bin_set_label(c, map_new_alloc);
+    bin_str_off(c, 2, 31, 0);
+    bin_lsl_imm(c, 0, 2, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 8);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_str_off(c, 31, 0, 0);             /* count */
+    bin_ldr_off(c, 1, 31, 0);
+    bin_str_off(c, 1, 0, 8);              /* capacity */
+    bin_str_off(c, 31, 0, 16);            /* used */
+    bin_movz(c, 1, T_MAP, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_add_imm(c, 31, 31, 48);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_hash(x0 key string) -> keyed hash. Same byte loop and
+       finalizer as the interpreter, with the operating system
+       seed from allocator state. */
+    bin_set_label(c, heap[HEAP_MAP_HASH]);
+    bin_ldr_off(c, 1, 0, 0);              /* byte length */
+    bin_add_imm(c, 2, 0, 32);             /* bytes */
+    bin_imm(c, 0, 1469598103934665603ULL);
+    bin_ldr_off(c, 3, 22, 32);            /* seed */
+    bin_eor_reg(c, 0, 0, 3);
+    bin_movz(c, 3, 0, 0);                 /* index */
+    bin_imm(c, 4, 1099511628211ULL);
+    size_t hash_loop = bin_new_label(c);
+    size_t hash_final = bin_new_label(c);
+    bin_set_label(c, hash_loop);
+    bin_cmp_reg(c, 3, 1);
+    bin_bcond(c, CC_HS, hash_final);
+    bin_ldrb_reg(c, 5, 2, 3);
+    bin_eor_reg(c, 0, 0, 5);
+    bin_mul_reg(c, 0, 0, 4);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, hash_loop);
+    bin_set_label(c, hash_final);
+    bin_lsr_imm(c, 1, 0, 33);
+    bin_eor_reg(c, 0, 0, 1);
+    bin_imm(c, 1, 0xff51afd7ed558ccdULL);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_lsr_imm(c, 1, 0, 33);
+    bin_eor_reg(c, 0, 0, 1);
+    bin_imm(c, 1, 0xc4ceb9fe1a85ec53ULL);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_lsr_imm(c, 1, 0, 33);
+    bin_eor_reg(c, 0, 0, 1);
+    bin_ret(c);
+
+    /* map_slot(x0 map, x1 key) -> x0 slot, x1 found. Linear
+       probing, first tombstone is reused for an absent key. */
+    bin_set_label(c, heap[HEAP_MAP_SLOT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 0, 8);
+    bin_sub_imm(c, 2, 2, 1);              /* mask */
+    bin_str_off(c, 2, 31, 16);
+    bin_mov_reg(c, 0, 1);
+    bin_bl(c, heap[HEAP_MAP_HASH]);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_and_reg(c, 0, 0, 2);
+    bin_str_off(c, 0, 31, 24);            /* index */
+    bin_imm(c, 0, UINT64_MAX);
+    bin_str_off(c, 0, 31, 32);            /* reusable */
+    size_t slot_loop = bin_new_label(c);
+    size_t slot_absent = bin_new_label(c);
+    size_t slot_done = bin_new_label(c);
+    bin_set_label(c, slot_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_lsl_imm(c, 2, 1, 4);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);              /* entry */
+    bin_str_off(c, 2, 31, 40);
+    bin_ldr_off(c, 3, 2, 0);              /* entry key */
+    bin_cbz(c, 3, slot_absent);
+    bin_cmp_imm(c, 3, 1);
+    size_t slot_live = bin_new_label(c);
+    bin_bcond(c, CC_NE, slot_live);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_imm0(c, 4);
+    size_t slot_next = bin_new_label(c);
+    bin_bcond(c, CC_GE, slot_next);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, slot_next);
+    bin_set_label(c, slot_live);
+    bin_mov_reg(c, 0, 3);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_STR_EQ]);
+    bin_cbz(c, 0, slot_next);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_movz(c, 1, 1, 0);
+    bin_b(c, slot_done);
+    bin_set_label(c, slot_next);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_add_imm(c, 1, 1, 1);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_and_reg(c, 1, 1, 2);
+    bin_str_off(c, 1, 31, 24);
+    bin_b(c, slot_loop);
+    bin_set_label(c, slot_absent);
+    bin_ldr_off(c, 0, 31, 32);            /* reusable */
+    bin_cmp_imm0(c, 0);
+    size_t slot_absent_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, slot_absent_done);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_set_label(c, slot_absent_done);
+    bin_movz(c, 1, 0, 0);
+    bin_set_label(c, slot_done);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_grow(x0 old) -> new map with twice the capacity.
+       Live keys move without copying, tombstones vanish. */
+    bin_set_label(c, heap[HEAP_MAP_GROW]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 0, 8);
+    bin_lsl_imm(c, 1, 1, 1);              /* new capacity */
+    bin_str_off(c, 1, 31, 24);
+    bin_lsl_imm(c, 0, 1, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 32);
+    bin_bl(c, heap[HEAP_ALLOC_SOFT]);
+    bin_str_off(c, 0, 31, 8);             /* new map */
+    bin_ldr_off(c, 1, 31, 32);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 2, 1, 0);              /* count */
+    bin_str_off(c, 2, 0, 0);
+    bin_str_off(c, 2, 0, 16);             /* used = count */
+    bin_ldr_off(c, 2, 31, 24);
+    bin_str_off(c, 2, 0, 8);
+    bin_movz(c, 2, T_MAP, 0);
+    bin_str_off(c, 2, 0, 24);
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 16);            /* index */
+    size_t grow_loop = bin_new_label(c);
+    bin_set_label(c, grow_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 0, 8);              /* old capacity */
+    bin_cmp_reg(c, 1, 2);
+    size_t grow_done = bin_new_label(c);
+    bin_bcond(c, CC_HS, grow_done);
+    bin_lsl_imm(c, 2, 1, 4);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);              /* old entry */
+    bin_ldr_off(c, 3, 2, 0);              /* key */
+    bin_cmp_imm(c, 3, 1);
+    size_t grow_next = bin_new_label(c);
+    bin_bcond(c, CC_LS, grow_next);
+    bin_str_off(c, 3, 31, 40);
+    bin_ldr_off(c, 4, 2, 8);
+    bin_str_off(c, 4, 31, 48);            /* value */
+    bin_ldr_off(c, 0, 31, 8);
+    bin_mov_reg(c, 1, 3);
+    bin_bl(c, heap[HEAP_MAP_SLOT]);
+    bin_ldr_off(c, 2, 31, 8);
+    bin_lsl_imm(c, 0, 0, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_add_reg(c, 0, 2, 0);              /* new entry */
+    bin_ldr_off(c, 3, 31, 40);
+    bin_str_off(c, 3, 0, 0);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_str_off(c, 4, 0, 8);
+    bin_set_label(c, grow_next);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 16);
+    bin_b(c, grow_loop);
+    bin_set_label(c, grow_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_put(x0 map, x1 key, x2 value) -> x0 found, x1 map.
+       Growth happens before lookup at 70 percent used, even for
+       a replacement, matching the interpreter order. */
+    bin_set_label(c, heap[HEAP_MAP_PUT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 0, 16);             /* used */
+    bin_add_imm(c, 3, 3, 1);
+    bin_lsl_imm(c, 4, 3, 3);
+    bin_lsl_imm(c, 5, 3, 1);
+    bin_add_reg(c, 3, 4, 5);              /* (used + 1) * 10 */
+    bin_ldr_off(c, 4, 0, 8);              /* capacity */
+    bin_lsl_imm(c, 5, 4, 3);
+    bin_sub_reg(c, 4, 5, 4);              /* capacity * 7 */
+    bin_cmp_reg(c, 3, 4);
+    size_t put_slot = bin_new_label(c);
+    bin_bcond(c, CC_LO, put_slot);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_MAP_GROW]);
+    bin_str_off(c, 0, 31, 0);
+    bin_set_label(c, put_slot);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_bl(c, heap[HEAP_MAP_SLOT]);
+    bin_str_off(c, 0, 31, 24);            /* slot */
+    bin_str_off(c, 1, 31, 32);            /* found */
+    bin_ldr_off(c, 2, 31, 0);
+    bin_lsl_imm(c, 0, 0, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_add_reg(c, 0, 2, 0);              /* entry */
+    bin_str_off(c, 0, 31, 40);
+    bin_ldr_off(c, 1, 31, 32);
+    size_t put_replace = bin_new_label(c);
+    size_t put_key = bin_new_label(c);
+    bin_cbnz(c, 1, put_replace);
+    bin_ldr_off(c, 3, 0, 0);              /* old key marker */
+    bin_cbnz(c, 3, put_key);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 3, 2, 16);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 2, 16);             /* used */
+    bin_set_label(c, put_key);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_movz(c, 1, T_STRING, 0);
+    bin_bl(c, heap[HEAP_CLONE_SOFT]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_str_off(c, 0, 2, 0);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 3, 2, 0);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 2, 0);              /* count */
+    size_t put_store = bin_new_label(c);
+    bin_b(c, put_store);
+    bin_set_label(c, put_replace);
+    bin_set_label(c, put_store);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 2, 0, 8);
+    bin_ldr_off(c, 0, 31, 32);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_get(x0 map, x1 key) -> x0 value, x1 found */
+    bin_set_label(c, heap[HEAP_MAP_GET]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_MAP_SLOT]);
+    bin_str_off(c, 1, 31, 8);             /* found */
+    size_t map_get_absent = bin_new_label(c);
+    bin_cbz(c, 1, map_get_absent);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_lsl_imm(c, 0, 0, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_add_reg(c, 0, 2, 0);
+    bin_ldr_off(c, 0, 0, 8);
+    size_t map_get_done = bin_new_label(c);
+    bin_b(c, map_get_done);
+    bin_set_label(c, map_get_absent);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, map_get_done);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* map_remove(x0 map, x1 key) -> found. The key is freed and
+       the slot becomes a tombstone. */
+    bin_set_label(c, heap[HEAP_MAP_REMOVE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_MAP_SLOT]);
+    bin_str_off(c, 1, 31, 8);             /* found */
+    size_t map_remove_done = bin_new_label(c);
+    bin_cbz(c, 1, map_remove_done);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_lsl_imm(c, 0, 0, 4);
+    bin_add_imm(c, 0, 0, 32);
+    bin_add_reg(c, 0, 2, 0);              /* entry */
+    bin_str_off(c, 0, 31, 16);
+    bin_ldr_off(c, 0, 0, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 0, 0);              /* tombstone */
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 3, 2, 0);
+    bin_sub_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 2, 0);              /* count */
+    bin_set_label(c, map_remove_done);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
 }
 
 /* ------------------------------------------------------------------ */
 /* Windows x86-64: a second numeric encoder plus a PE32+ writer.      */
 /* Windows has no stable raw syscall surface for console output, so   */
-/* the honest route is a hand-written import table for three          */
-/* kernel32 functions: GetStdHandle, WriteFile, ExitProcess. Every    */
+/* the honest route is a hand-written import table: five kernel32     */
+/* functions, plus BCryptGenRandom from bcrypt.dll only when the       */
+/* program hashes map keys and needs an operating system seed. Every  */
 /* address in the code is RIP-relative, so the image needs no         */
 /* relocation fixups and can load at any base under ASLR.             */
 /* ------------------------------------------------------------------ */
@@ -7068,9 +7774,11 @@ enum { X_RAX = 0, X_RCX = 1, X_RDX = 2, X_RBX = 3, X_RSP = 4,
 enum { XCC_O = 0, XCC_B = 2, XCC_AE = 3, XCC_E = 4, XCC_NE = 5,
        XCC_BE = 6, XCC_A = 7, XCC_P = 0xA, XCC_NP = 0xB,
        XCC_L = 0xC, XCC_GE = 0xD, XCC_LE = 0xE, XCC_G = 0xF };
+/* Import slot indexes in the combined IAT. Slot 5 is the null
+   terminator of the kernel32 array, so the bcrypt slot is 6. */
 enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE = 1,
        XIMP_EXIT_PROCESS = 2, XIMP_VIRTUAL_ALLOC = 3,
-       XIMP_VIRTUAL_FREE = 4, XIMP_COUNT = 5 };
+       XIMP_VIRTUAL_FREE = 4, XIMP_BCRYPT_GEN_RANDOM = 6 };
 
 static void x_byte(X64Code *c, uint8_t b) {
     if (c->count == c->cap) {
@@ -7370,6 +8078,13 @@ static void x_shr_imm(X64Code *c, int reg, int shift) {
     x_byte(c, x_modrm(3, 5, reg));
     x_byte(c, (uint8_t)shift);
 }
+/* imul dst, src (64-bit) */
+static void x_imul_rr(X64Code *c, int dst, int src) {
+    x_rex(c, 1, dst >= 8, 0, src >= 8);
+    x_byte(c, 0x0F);
+    x_byte(c, 0xAF);
+    x_byte(c, x_modrm(3, dst, src));
+}
 /* Load or store a value-stack entry counted from the top:
    back 1 is the top, back 2 below it. Uses r10 as scratch. */
 static void x_load_at(X64Code *c, int reg, int back) {
@@ -7414,7 +8129,8 @@ static void x_exit_with(X64Code *c, int reg) {
    blocks above 512 KiB are allocated directly and released with
    VirtualFree, marked by the low bit of the block size. */
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
-                        size_t *heap) {
+                        size_t *heap, size_t shape_meta_label,
+                        bool uses_maps) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -7434,6 +8150,41 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RCX, X_R14, 8);
     x_lea_mem(c, X_RCX, X_RAX, 1048576);
     x_store_mem(c, X_RCX, X_R14, 16);
+    if (uses_maps) {
+        /* Seed the map hash from the operating system.
+           BCryptGenRandom with a null algorithm handle and
+           BCRYPT_USE_SYSTEM_PREFERRED_RNG (2) is the documented
+           system random source. It is imported only for map
+           programs. A failed call falls back to mixing the time
+           stamp counter, heap address, and stack address. That
+           fallback is weaker and exists so a failed call cannot
+           make maps unusable. */
+        x_mov_ri(c, X_RCX, 0);
+        x_lea_mem(c, X_RDX, X_R14, 32);
+        x_mov_ri(c, X_R8, 8);
+        x_mov_ri(c, X_R9, 2);
+        x_call_iat(c, XIMP_BCRYPT_GEN_RANDOM);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t seed_done = x_new_label(c);
+        size_t seed_fallback = x_new_label(c);
+        x_jcc(c, XCC_NE, seed_fallback);
+        x_jmp(c, seed_done);
+        x_set_label(c, seed_fallback);
+        x_byte(c, 0x0F); x_byte(c, 0x31);  /* rdtsc */
+        x_shl_imm(c, X_RDX, 32);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_alu_rr(c, 0x31, X_RAX, X_R14);
+        x_alu_rr(c, 0x31, X_RAX, X_RSP);
+        x_store_mem(c, X_RAX, X_R14, 32);
+        x_set_label(c, seed_done);
+        x_load_mem(c, X_RAX, X_R14, 32);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t seed_nonzero = x_new_label(c);
+        x_jcc(c, XCC_NE, seed_nonzero);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_R14, 32);
+        x_set_label(c, seed_nonzero);
+    }
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -7452,6 +8203,30 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RDX, DEFAULT_MAX_ALLOCS);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_A, trap_stub[TRAP_ALLOC_BUDGET]);
+    size_t alloc_body = x_new_label(c);
+    x_jmp(c, alloc_body);
+    /* Raw allocation for nested clone copies: the top clone
+       already counted one allocation, like the interpreter. */
+    x_set_label(c, heap[HEAP_ALLOC_RAW]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_jmp(c, alloc_body);
+    /* Soft allocation for map growth and key copies: counted,
+       but the interpreter does not check those two counts, so
+       native code does not trap on them either. */
+    x_set_label(c, heap[HEAP_ALLOC_SOFT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_load_mem(c, X_RAX, X_R14, 24);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_R14, 24);
+    x_set_label(c, alloc_body);
     x_mov_ri(c, X_RDX, 1ULL << 62);
     x_alu_rr(c, 0x39, X_RCX, X_RDX);
     x_jcc(c, XCC_AE, trap_stub[TRAP_ALLOC_FAIL]);
@@ -8113,36 +8888,182 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 72);
     x_ret(c);
 
-    /* clone(rcx object, rdx kind) -> rax deep copy */
+    /* clone(rcx object, rdx kind) -> rax deep copy. The top copy
+       counts one allocation, matching the interpreter. Nested
+       record fields and map keys use clone_raw, so a deep clone
+       still counts once. clone_soft counts without trapping and
+       is only for a new map key. String, builder, and array copy
+       capacity is length. Map copy keeps capacity, drops
+       tombstones, and deep-copies keys. Record copy walks the
+       shape metadata and deep-copies owned fields. */
     x_set_label(c, heap[HEAP_CLONE]);
-    x_push(c, X_RCX);
-    x_load_mem(c, X_R8, X_RCX, 0);
-    x_alu_ri(c, 7, X_RDX, T_ARRAY);
-    size_t clone_text = x_new_label(c);
-    size_t clone_size = x_new_label(c);
-    x_jcc(c, XCC_E, clone_size);
-    x_alu_ri(c, 7, X_RDX, T_FARRAY);
-    x_jcc(c, XCC_NE, clone_text);
-    x_set_label(c, clone_size);
+    x_mov_ri(c, X_R8, 0);
+    size_t clone_body = x_new_label(c);
+    x_jmp(c, clone_body);
+    x_set_label(c, heap[HEAP_CLONE_RAW]);
+    x_mov_ri(c, X_R8, 1);
+    x_jmp(c, clone_body);
+    x_set_label(c, heap[HEAP_CLONE_SOFT]);
+    x_mov_ri(c, X_R8, 2);
+    x_set_label(c, clone_body);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);      /* source */
+    x_store_mem(c, X_R8, X_RSP, 24);      /* allocation mode */
+    x_load_mem(c, X_R9, X_RCX, 24);       /* kind */
+    x_alu_ri(c, 7, X_R9, T_MAP);
+    size_t clone_not_map = x_new_label(c);
+    x_jcc(c, XCC_NE, clone_not_map);
+    x_load_mem(c, X_R8, X_RCX, 8);        /* map capacity */
+    x_shl_imm(c, X_R8, 4);
+    x_alu_ri(c, 0, X_R8, 32);
+    size_t clone_have_size = x_new_label(c);
+    x_jmp(c, clone_have_size);
+    x_set_label(c, clone_not_map);
+    x_load_mem(c, X_R8, X_RCX, 0);        /* len */
+    x_alu_ri(c, 7, X_R9, T_ARRAY);
+    size_t clone_slots = x_new_label(c);
+    x_jcc(c, XCC_E, clone_slots);
+    x_alu_ri(c, 7, X_R9, T_FARRAY);
+    x_jcc(c, XCC_E, clone_slots);
+    x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_AE, clone_slots);
+    x_alu_ri(c, 0, X_R8, 33);             /* text plus terminator */
+    x_jmp(c, clone_have_size);
+    x_set_label(c, clone_slots);
     x_shl_imm(c, X_R8, 3);
     x_alu_ri(c, 0, X_R8, 32);
-    size_t clone_alloc = x_new_label(c);
-    x_jmp(c, clone_alloc);
-    x_set_label(c, clone_text);
-    x_alu_ri(c, 0, X_R8, 33);
-    x_set_label(c, clone_alloc);
-    x_push(c, X_R8);
+    x_set_label(c, clone_have_size);
+    x_store_mem(c, X_R8, X_RSP, 8);       /* size */
     x_mov_rr(c, X_RCX, X_R8);
+    x_load_mem(c, X_R8, X_RSP, 24);
+    x_alu_ri(c, 7, X_R8, 1);
+    size_t clone_alloc_raw = x_new_label(c);
+    size_t clone_alloc_soft = x_new_label(c);
+    size_t clone_allocated = x_new_label(c);
+    x_jcc(c, XCC_E, clone_alloc_raw);
+    x_alu_ri(c, 7, X_R8, 2);
+    x_jcc(c, XCC_E, clone_alloc_soft);
     x_call(c, heap[HEAP_ALLOC]);
-    x_push(c, X_RAX);
+    x_jmp(c, clone_allocated);
+    x_set_label(c, clone_alloc_raw);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    x_jmp(c, clone_allocated);
+    x_set_label(c, clone_alloc_soft);
+    x_call(c, heap[HEAP_ALLOC_SOFT]);
+    x_set_label(c, clone_allocated);
+    x_store_mem(c, X_RAX, X_RSP, 16);     /* destination */
     x_mov_rr(c, X_RCX, X_RAX);
-    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 0);
     x_load_mem(c, X_R8, X_RSP, 8);
     x_call(c, heap[HEAP_MEMCPY]);
-    x_pop(c, X_RAX);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RAX, 24);       /* kind */
+    x_alu_ri(c, 7, X_R9, T_MAP);
+    size_t clone_map = x_new_label(c);
+    x_jcc(c, XCC_E, clone_map);
+    x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
+    size_t clone_record = x_new_label(c);
+    x_jcc(c, XCC_AE, clone_record);
     x_load_mem(c, X_RDX, X_RAX, 0);
-    x_store_mem(c, X_RDX, X_RAX, 8);
-    x_alu_ri(c, 0, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RAX, 8);      /* cap = len */
+    size_t clone_done = x_new_label(c);
+    x_jmp(c, clone_done);
+    x_set_label(c, clone_map);
+    x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
+    x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);     /* index */
+    size_t clone_map_loop = x_new_label(c);
+    x_set_label(c, clone_map_loop);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_load_mem(c, X_R8, X_RAX, 8);        /* capacity */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, clone_done);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);       /* entry */
+    x_store_mem(c, X_R9, X_RSP, 40);
+    x_load_mem(c, X_R10, X_R9, 0);        /* key */
+    x_alu_ri(c, 7, X_R10, 1);
+    size_t clone_map_live = x_new_label(c);
+    x_jcc(c, XCC_A, clone_map_live);
+    x_mov_ri(c, X_R10, 0);
+    x_store_mem(c, X_R10, X_R9, 0);       /* tombstone to empty */
+    size_t clone_map_next = x_new_label(c);
+    x_jmp(c, clone_map_next);
+    x_set_label(c, clone_map_live);
+    x_mov_rr(c, X_RCX, X_R10);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_call(c, heap[HEAP_CLONE_RAW]);
+    x_load_mem(c, X_R9, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_R9, 0);
+    x_set_label(c, clone_map_next);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_jmp(c, clone_map_loop);
+    x_set_label(c, clone_record);
+    x_alu_ri(c, 5, X_R9, RECORD_TYPE_BASE);
+    x_mov_rr(c, X_R10, X_R9);
+    x_shl_imm(c, X_R10, 6);
+    x_shl_imm(c, X_R9, 3);
+    x_alu_rr(c, 0x01, X_R9, X_R10);       /* shape index * 72 */
+    x_lea_data(c, X_R10, shape_meta_label);
+    x_alu_rr(c, 0x01, X_R10, X_R9);
+    x_store_mem(c, X_R10, X_RSP, 40);     /* metadata */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);     /* field index */
+    size_t clone_record_loop = x_new_label(c);
+    x_set_label(c, clone_record_loop);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_load_mem(c, X_R8, X_RAX, 0);        /* field count */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, clone_done);
+    x_load_mem(c, X_R10, X_RSP, 40);
+    x_lea_mem(c, X_R10, X_R10, 1);
+    x_load_byte(c, X_R11, X_R10, X_RDX);  /* field type */
+    x_store_mem(c, X_R11, X_RSP, 48);
+    size_t clone_field_owned = x_new_label(c);
+    size_t clone_field_next = x_new_label(c);
+    x_alu_ri(c, 7, X_R11, T_STRING);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_ARRAY);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_BUILDER);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_MAP);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_FARRAY);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, clone_field_next);
+    x_set_label(c, clone_field_owned);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);       /* field slot */
+    x_store_mem(c, X_R9, X_RSP, 56);
+    x_load_mem(c, X_RCX, X_R9, 0);
+    x_load_mem(c, X_RDX, X_RSP, 48);
+    x_call(c, heap[HEAP_CLONE_RAW]);
+    x_load_mem(c, X_R9, X_RSP, 56);
+    x_store_mem(c, X_RAX, X_R9, 0);
+    x_set_label(c, clone_field_next);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_jmp(c, clone_record_loop);
+    x_set_label(c, clone_done);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
     x_ret(c);
 
     /* array_new(rcx length, rdx kind) -> rax zeroed array */
@@ -8356,10 +9277,466 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_set_label(c, seq_no);
     x_mov_ri(c, X_RAX, 0);
     x_ret(c);
+
+    /* drop(rcx object): free an owned value exactly once, walking
+       record fields and map keys through any nesting. Null is a
+       no-op for a moved-from local. */
+    x_set_label(c, heap[HEAP_DROP]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    size_t drop_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, drop_done);
+    x_load_mem(c, X_R8, X_RCX, 24);       /* kind */
+    x_alu_ri(c, 7, X_R8, T_MAP);
+    size_t drop_map = x_new_label(c);
+    x_jcc(c, XCC_E, drop_map);
+    x_alu_ri(c, 7, X_R8, RECORD_TYPE_BASE);
+    size_t drop_record = x_new_label(c);
+    x_jcc(c, XCC_AE, drop_record);
+    size_t drop_free = x_new_label(c);
+    x_jmp(c, drop_free);
+    x_set_label(c, drop_map);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);      /* index */
+    size_t drop_map_loop = x_new_label(c);
+    x_set_label(c, drop_map_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RAX, 8);        /* capacity */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, drop_free);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_R10, X_R9, 0);        /* key */
+    x_alu_ri(c, 7, X_R10, 1);
+    size_t drop_map_next = x_new_label(c);
+    x_jcc(c, XCC_BE, drop_map_next);
+    x_mov_rr(c, X_RCX, X_R10);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, drop_map_next);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_jmp(c, drop_map_loop);
+    x_set_label(c, drop_record);
+    x_alu_ri(c, 5, X_R8, RECORD_TYPE_BASE);
+    x_mov_rr(c, X_R9, X_R8);
+    x_shl_imm(c, X_R9, 6);
+    x_shl_imm(c, X_R8, 3);
+    x_alu_rr(c, 0x01, X_R8, X_R9);        /* shape index * 72 */
+    x_lea_data(c, X_R9, shape_meta_label);
+    x_alu_rr(c, 0x01, X_R9, X_R8);
+    x_store_mem(c, X_R9, X_RSP, 16);      /* metadata */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);      /* field index */
+    size_t drop_record_loop = x_new_label(c);
+    x_set_label(c, drop_record_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RAX, 0);        /* field count */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, drop_free);
+    x_load_mem(c, X_R9, X_RSP, 16);
+    x_lea_mem(c, X_R9, X_R9, 1);
+    x_load_byte(c, X_R10, X_R9, X_RDX);   /* field type */
+    size_t drop_field_owned = x_new_label(c);
+    size_t drop_field_next = x_new_label(c);
+    x_alu_ri(c, 7, X_R10, T_STRING);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_ARRAY);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_BUILDER);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_MAP);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_FARRAY);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, drop_field_next);
+    x_set_label(c, drop_field_owned);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_RCX, X_R9, 0);        /* field value */
+    x_call(c, heap[HEAP_DROP]);
+    x_set_label(c, drop_field_next);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_jmp(c, drop_record_loop);
+    x_set_label(c, drop_free);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, drop_done);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_new(rcx capacity hint) -> rax map. Internal capacity
+       is a power of two, at least 16, at least twice the hint. */
+    x_set_label(c, heap[HEAP_MAP_NEW]);
+    x_alu_ri(c, 7, X_RCX, 0);
+    x_jcc(c, XCC_L, trap_stub[TRAP_MAP_CAP]);
+    x_mov_ri(c, X_RDX, 100000000ULL);
+    x_alu_rr(c, 0x39, X_RCX, X_RDX);
+    x_jcc(c, XCC_G, trap_stub[TRAP_MAP_CAP]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 48);
+    x_shl_imm(c, X_RCX, 1);               /* hint * 2 */
+    x_mov_ri(c, X_RDX, 16);               /* capacity */
+    size_t map_new_cap = x_new_label(c);
+    size_t map_new_alloc = x_new_label(c);
+    x_set_label(c, map_new_cap);
+    x_alu_rr(c, 0x39, X_RDX, X_RCX);
+    x_jcc(c, XCC_AE, map_new_alloc);
+    x_shl_imm(c, X_RDX, 1);
+    x_jmp(c, map_new_cap);
+    x_set_label(c, map_new_alloc);
+    x_store_mem(c, X_RDX, X_RSP, 0);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_shl_imm(c, X_RCX, 4);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_store_mem(c, X_RCX, X_RSP, 8);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 0);      /* count */
+    x_store_mem(c, X_RDX, X_RAX, 16);     /* used */
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);      /* capacity */
+    x_mov_ri(c, X_RDX, T_MAP);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_hash(rcx key string) -> rax keyed hash. Same byte loop
+       and finalizer as the interpreter, with the operating
+       system seed from allocator state. */
+    x_set_label(c, heap[HEAP_MAP_HASH]);
+    x_load_mem(c, X_R8, X_RCX, 0);        /* byte length */
+    x_lea_mem(c, X_R9, X_RCX, 32);        /* bytes */
+    x_mov_ri(c, X_RAX, 1469598103934665603ULL);
+    x_load_mem(c, X_RDX, X_R14, 32);      /* seed */
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_R10, 0);                /* index */
+    x_mov_ri(c, X_R11, 1099511628211ULL);
+    size_t hash_loop = x_new_label(c);
+    size_t hash_final = x_new_label(c);
+    x_set_label(c, hash_loop);
+    x_alu_rr(c, 0x39, X_R10, X_R8);
+    x_jcc(c, XCC_AE, hash_final);
+    x_load_byte(c, X_RDX, X_R9, X_R10);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_imul_rr(c, X_RAX, X_R11);
+    x_alu_ri(c, 0, X_R10, 1);
+    x_jmp(c, hash_loop);
+    x_set_label(c, hash_final);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 33);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0xff51afd7ed558ccdULL);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 33);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0xc4ceb9fe1a85ec53ULL);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 33);
+    x_alu_rr(c, 0x31, X_RAX, X_RDX);
+    x_ret(c);
+
+    /* map_slot(rcx map, rdx key) -> rax slot, rdx found. Linear
+       probing, first tombstone is reused for an absent key. */
+    x_set_label(c, heap[HEAP_MAP_SLOT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RCX, 8);
+    x_alu_ri(c, 5, X_R8, 1);              /* mask */
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_call(c, heap[HEAP_MAP_HASH]);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_alu_rr(c, 0x21, X_RAX, X_R8);
+    x_store_mem(c, X_RAX, X_RSP, 24);     /* index */
+    x_mov_ri(c, X_RAX, UINT64_MAX);
+    x_store_mem(c, X_RAX, X_RSP, 32);     /* reusable */
+    size_t slot_loop = x_new_label(c);
+    size_t slot_absent = x_new_label(c);
+    size_t slot_done = x_new_label(c);
+    x_set_label(c, slot_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);       /* entry */
+    x_store_mem(c, X_R9, X_RSP, 40);
+    x_load_mem(c, X_R10, X_R9, 0);        /* entry key */
+    x_alu_rr(c, 0x85, X_R10, X_R10);
+    x_jcc(c, XCC_E, slot_absent);
+    x_alu_ri(c, 7, X_R10, 1);
+    size_t slot_live = x_new_label(c);
+    x_jcc(c, XCC_NE, slot_live);
+    x_load_mem(c, X_R11, X_RSP, 32);
+    x_alu_ri(c, 7, X_R11, 0);
+    size_t slot_next = x_new_label(c);
+    x_jcc(c, XCC_GE, slot_next);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_jmp(c, slot_next);
+    x_set_label(c, slot_live);
+    x_mov_rr(c, X_RCX, X_R10);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_STR_EQ]);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, slot_next);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_mov_ri(c, X_RDX, 1);
+    x_jmp(c, slot_done);
+    x_set_label(c, slot_next);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_alu_rr(c, 0x21, X_RDX, X_R8);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_jmp(c, slot_loop);
+    x_set_label(c, slot_absent);
+    x_load_mem(c, X_RAX, X_RSP, 32);      /* reusable */
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t slot_absent_done = x_new_label(c);
+    x_jcc(c, XCC_GE, slot_absent_done);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_set_label(c, slot_absent_done);
+    x_mov_ri(c, X_RDX, 0);
+    x_set_label(c, slot_done);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_grow(rcx old) -> rax new map, twice the capacity.
+       Live keys move without copying, tombstones vanish. */
+    x_set_label(c, heap[HEAP_MAP_GROW]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RCX, 8);
+    x_shl_imm(c, X_RDX, 1);               /* new capacity */
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_shl_imm(c, X_RCX, 4);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_store_mem(c, X_RCX, X_RSP, 32);
+    x_call(c, heap[HEAP_ALLOC_SOFT]);
+    x_store_mem(c, X_RAX, X_RSP, 8);      /* new map */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RDX, 0);        /* count */
+    x_store_mem(c, X_R8, X_RAX, 0);
+    x_store_mem(c, X_R8, X_RAX, 16);      /* used = count */
+    x_load_mem(c, X_R8, X_RSP, 24);
+    x_store_mem(c, X_R8, X_RAX, 8);
+    x_mov_ri(c, X_R8, T_MAP);
+    x_store_mem(c, X_R8, X_RAX, 24);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 16);     /* index */
+    size_t grow_loop = x_new_label(c);
+    x_set_label(c, grow_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_load_mem(c, X_R8, X_RAX, 8);        /* old capacity */
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    size_t grow_done = x_new_label(c);
+    x_jcc(c, XCC_AE, grow_done);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);       /* old entry */
+    x_load_mem(c, X_R10, X_R9, 0);        /* key */
+    x_alu_ri(c, 7, X_R10, 1);
+    size_t grow_next = x_new_label(c);
+    x_jcc(c, XCC_BE, grow_next);
+    x_store_mem(c, X_R10, X_RSP, 40);
+    x_load_mem(c, X_R11, X_R9, 8);
+    x_store_mem(c, X_R11, X_RSP, 48);     /* value */
+    x_load_mem(c, X_RCX, X_RSP, 8);
+    x_mov_rr(c, X_RDX, X_R10);
+    x_call(c, heap[HEAP_MAP_SLOT]);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_shl_imm(c, X_RAX, 4);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);      /* new entry */
+    x_load_mem(c, X_R10, X_RSP, 40);
+    x_store_mem(c, X_R10, X_RAX, 0);
+    x_load_mem(c, X_R11, X_RSP, 48);
+    x_store_mem(c, X_R11, X_RAX, 8);
+    x_set_label(c, grow_next);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 16);
+    x_jmp(c, grow_loop);
+    x_set_label(c, grow_done);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_put(rcx map, rdx key, r8 value) -> rax found, rdx map.
+       Growth happens before lookup at 70 percent used, even for
+       a replacement, matching the interpreter order. */
+    x_set_label(c, heap[HEAP_MAP_PUT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_load_mem(c, X_R9, X_RCX, 16);       /* used */
+    x_alu_ri(c, 0, X_R9, 1);
+    x_mov_rr(c, X_R10, X_R9);
+    x_shl_imm(c, X_R10, 3);
+    x_shl_imm(c, X_R9, 1);
+    x_alu_rr(c, 0x01, X_R9, X_R10);       /* (used + 1) * 10 */
+    x_load_mem(c, X_R10, X_RCX, 8);       /* capacity */
+    x_mov_rr(c, X_R11, X_R10);
+    x_shl_imm(c, X_R11, 3);
+    x_alu_rr(c, 0x29, X_R11, X_R10);      /* capacity * 7 */
+    x_alu_rr(c, 0x39, X_R9, X_R11);
+    size_t put_slot = x_new_label(c);
+    x_jcc(c, XCC_B, put_slot);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_MAP_GROW]);
+    x_store_mem(c, X_RAX, X_RSP, 0);
+    x_set_label(c, put_slot);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_call(c, heap[HEAP_MAP_SLOT]);
+    x_store_mem(c, X_RAX, X_RSP, 24);     /* slot */
+    x_store_mem(c, X_RDX, X_RSP, 32);     /* found */
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_shl_imm(c, X_RAX, 4);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);      /* entry */
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    size_t put_replace = x_new_label(c);
+    size_t put_key = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_NE, put_replace);
+    x_load_mem(c, X_R10, X_RAX, 0);       /* old key marker */
+    x_alu_rr(c, 0x85, X_R10, X_R10);
+    x_jcc(c, XCC_NE, put_key);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R10, X_RDX, 16);
+    x_alu_ri(c, 0, X_R10, 1);
+    x_store_mem(c, X_R10, X_RDX, 16);     /* used */
+    x_set_label(c, put_key);
+    x_load_mem(c, X_RCX, X_RSP, 8);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_call(c, heap[HEAP_CLONE_SOFT]);
+    x_load_mem(c, X_RDX, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_RDX, 0);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R10, X_RDX, 0);
+    x_alu_ri(c, 0, X_R10, 1);
+    x_store_mem(c, X_R10, X_RDX, 0);      /* count */
+    size_t put_store = x_new_label(c);
+    x_jmp(c, put_store);
+    x_set_label(c, put_replace);
+    x_set_label(c, put_store);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_store_mem(c, X_R8, X_RAX, 8);
+    x_load_mem(c, X_RAX, X_RSP, 32);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_get(rcx map, rdx key) -> rax value, rdx found */
+    x_set_label(c, heap[HEAP_MAP_GET]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_MAP_SLOT]);
+    x_store_mem(c, X_RDX, X_RSP, 8);      /* found */
+    size_t map_get_absent = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, map_get_absent);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_shl_imm(c, X_RAX, 4);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_load_mem(c, X_RAX, X_RAX, 8);
+    size_t map_get_done = x_new_label(c);
+    x_jmp(c, map_get_done);
+    x_set_label(c, map_get_absent);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, map_get_done);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+
+    /* map_remove(rcx map, rdx key) -> rax found. The key is
+       freed and the slot becomes a tombstone. */
+    x_set_label(c, heap[HEAP_MAP_REMOVE]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 64);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_call(c, heap[HEAP_MAP_SLOT]);
+    x_store_mem(c, X_RDX, X_RSP, 8);      /* found */
+    size_t map_remove_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, map_remove_done);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_shl_imm(c, X_RAX, 4);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);      /* entry */
+    x_store_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RCX, X_RAX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 0);      /* tombstone */
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RDX, 0);
+    x_alu_ri(c, 5, X_R8, 1);
+    x_store_mem(c, X_R8, X_RDX, 0);       /* count */
+    x_set_label(c, map_remove_done);
+    x_load_mem(c, X_RAX, X_RSP, 8);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
 }
 
 static int emit_bin_windows(Program *prog, const char *out_path) {
     bool uses_heap = prog_uses_heap(prog);
+    bool uses_maps = prog_uses_maps(prog);
     X64Code c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = x_new_label(&c);
@@ -8498,12 +9875,16 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     x_ret(&c);
 
     /* Heap runtime, only when the program uses heap types. */
-    if (uses_heap) x_emit_heap(&c, lbl_trap_stub, heap);
+    size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
+    if (uses_heap) {
+        x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
+                    uses_maps);
+    }
 
     /* One numeric function per Machina function. Internal calling
        convention: arguments in rcx, rdx, r8, r9, r10, r11, rsi,
        rdi; result in rax. This is our own convention between
-       Machina functions; only kernel32 calls follow the Windows
+       Machina functions; only Windows system calls follow the Windows
        ABI, and those happen inside the helpers above. */
     static const int arg_regs[8] = { X_RCX, X_RDX, X_R8, X_R9,
                                      X_R10, X_R11, X_RSI, X_RDI };
@@ -8593,7 +9974,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                 case OP_POP:
                     if (is_native_heap(top)) {
                         x_pop_val(&c, X_RCX);
-                        x_call(&c, heap[HEAP_FREE]);
+                        x_call(&c, heap[HEAP_DROP]);
                     } else {
                         x_alu_ri(&c, 5, X_R12, 1);
                     }
@@ -8709,9 +10090,9 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                         }
                         x_push(&c, X_RAX);
                         x_load_at(&c, X_RCX, 2);
-                        x_call(&c, heap[HEAP_FREE]);
+                        x_call(&c, heap[HEAP_DROP]);
                         x_load_at(&c, X_RCX, 1);
-                        x_call(&c, heap[HEAP_FREE]);
+                        x_call(&c, heap[HEAP_DROP]);
                         x_pop(&c, X_RAX);
                         x_alu_ri(&c, 5, X_R12, 1);
                         x_store_top(&c, X_RAX);
@@ -8793,7 +10174,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                            owner first, like the interpreter. */
                         x_push(&c, X_RAX);
                         x_load_local(&c, X_RCX, in->ops[0] * 8);
-                        x_call(&c, heap[HEAP_FREE]);
+                        x_call(&c, heap[HEAP_DROP]);
                         x_pop(&c, X_RAX);
                     }
                     x_store_local(&c, X_RAX, in->ops[0] * 8);
@@ -8805,7 +10186,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                         ? fn->slot_types[in->ops[0]] : T_INT;
                     if (is_native_heap(slot_type)) {
                         x_load_local(&c, X_RCX, in->ops[0] * 8);
-                        x_call(&c, heap[HEAP_FREE]);
+                        x_call(&c, heap[HEAP_DROP]);
                     }
                     x_zero_local(&c, in->ops[0] * 8);
                     break;
@@ -9081,6 +10462,117 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                     x_top_val(&c, X_RCX);
                     x_call(&c, heap[HEAP_ARRAY_SORT]);
                     break;
+                case OP_RECORD_NEW: {
+                    Shape *shape = find_shape(prog, in->ops[0]);
+                    int shape_index =
+                        (int)(shape - prog->shapes);
+                    int fc = shape->field_count;
+                    x_mov_ri(&c, X_R8, 1);
+                    for (int f = 0; f < fc; f++) {
+                        if (shape->field_types[f] <
+                                RECORD_TYPE_BASE) {
+                            continue;
+                        }
+                        x_load_at(&c, X_RAX, fc - f);
+                        x_load_mem(&c, X_RCX, X_RAX, 16);
+                        x_alu_ri(&c, 0, X_RCX, 1);
+                        x_alu_rr(&c, 0x39, X_R8, X_RCX);
+                        size_t keep = x_new_label(&c);
+                        x_jcc(&c, XCC_GE, keep);
+                        x_mov_rr(&c, X_R8, X_RCX);
+                        x_set_label(&c, keep);
+                    }
+                    x_alu_ri(&c, 7, X_R8, 256);
+                    x_jcc(&c, XCC_G,
+                          lbl_trap_stub[TRAP_RECORD_DEPTH]);
+                    x_push(&c, X_R8);
+                    x_mov_ri(&c, X_RCX, 32 + fc * 8);
+                    x_call(&c, heap[HEAP_ALLOC]);
+                    x_pop(&c, X_R8);
+                    for (int f = 0; f < fc; f++) {
+                        x_load_at(&c, X_RCX, fc - f);
+                        x_store_mem(&c, X_RCX, X_RAX,
+                                    32 + f * 8);
+                    }
+                    x_mov_ri(&c, X_RDX, fc);
+                    x_store_mem(&c, X_RDX, X_RAX, 0);
+                    x_store_mem(&c, X_RDX, X_RAX, 8);
+                    x_store_mem(&c, X_R8, X_RAX, 16);
+                    x_mov_ri(&c, X_RDX,
+                             RECORD_TYPE_BASE + shape_index);
+                    x_store_mem(&c, X_RDX, X_RAX, 24);
+                    if (fc > 1) x_alu_ri(&c, 5, X_R12, fc - 1);
+                    x_store_top(&c, X_RAX);
+                    break;
+                }
+                case OP_RECORD_GET:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX,
+                               32 + (int)in->ops[0] * 8);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_RECORD_SET: {
+                    Shape *shape =
+                        &prog->shapes[second - RECORD_TYPE_BASE];
+                    if (is_native_heap(
+                            shape->field_types[in->ops[0]])) {
+                        x_load_at(&c, X_RAX, 2);
+                        x_load_mem(&c, X_RCX, X_RAX,
+                                   32 + (int)in->ops[0] * 8);
+                        x_call(&c, heap[HEAP_DROP]);
+                    }
+                    x_load_at(&c, X_RAX, 2);
+                    x_load_at(&c, X_RCX, 1);
+                    x_store_mem(&c, X_RCX, X_RAX,
+                                32 + (int)in->ops[0] * 8);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    break;
+                }
+                case OP_RECORD_SPLIT: {
+                    Shape *shape =
+                        &prog->shapes[top - RECORD_TYPE_BASE];
+                    int fc = shape->field_count;
+                    x_top_val(&c, X_RAX);
+                    for (int f = 0; f < fc; f++) {
+                        x_load_mem(&c, X_RCX, X_RAX, 32 + f * 8);
+                        if (f == 0) x_store_top(&c, X_RCX);
+                        else x_push_val(&c, X_RCX);
+                    }
+                    x_mov_rr(&c, X_RCX, X_RAX);
+                    x_call(&c, heap[HEAP_FREE]);
+                    break;
+                }
+                case OP_MAP_NEW:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, heap[HEAP_MAP_NEW]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_MAP_PUT:
+                    x_load_at(&c, X_RCX, 3);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_call(&c, heap[HEAP_MAP_PUT]);
+                    x_store_at(&c, X_RDX, 3);
+                    x_store_at(&c, X_RAX, 1);
+                    break;
+                case OP_MAP_GET:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_MAP_GET]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_MAP_REMOVE:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[HEAP_MAP_REMOVE]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_MAP_LEN:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX, 0);
+                    x_push_val(&c, X_RAX);
+                    break;
                 default:
                     break;
             }
@@ -9109,7 +10601,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     /* Data bytes: fixed strings, then program string literals. */
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
-    size_t data_total = DATA_FIXED_COUNT + string_count;
+    size_t data_total = DATA_FIXED_COUNT + string_count + 1;
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define XDATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -9140,6 +10632,19 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
             XDATA_PUSH(0);
         }
     }
+    /* Shape metadata after strings, aligned: 72 bytes per shape,
+       field count byte, then field type bytes. */
+    while (data_len % 8 != 0) XDATA_PUSH(0);
+    data_offset[shape_meta_label] = data_len;
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        Shape *shape = &prog->shapes[i];
+        XDATA_PUSH(shape->field_count);
+        for (int f = 0; f < 64; f++) {
+            XDATA_PUSH(f < shape->field_count
+                           ? shape->field_types[f] : 0);
+        }
+        for (int f = 0; f < 7; f++) XDATA_PUSH(0);
+    }
     #undef XDATA_PUSH
 
     /* PE32+ layout. Headers in the first 512 bytes, then .text,
@@ -9157,23 +10662,29 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         (uint32_t)((c.count + file_align - 1) & ~(file_align - 1));
     uint32_t rdata_rva = text_rva +
         (uint32_t)((c.count + sect_align - 1) & ~(sect_align - 1));
-    /* Import layout inside .rdata. */
-    const uint32_t imp_desc_off = 0;          /* 2 descriptors */
-    const uint32_t imp_ilt_off = 40;          /* 6 entries */
-    const uint32_t imp_iat_off = 88;          /* 6 entries */
-    static const char *const imp_names[XIMP_COUNT] = {
+    /* Import layout inside .rdata. Kernel32 always. Bcrypt only
+       when the program hashes map keys, for the seed source. */
+    const uint32_t imp_desc_off = 0;
+    const uint32_t imp_desc_size = uses_maps ? 60 : 40;
+    const uint32_t imp_entries = uses_maps ? 8 : 6;
+    const uint32_t imp_ilt_off = imp_desc_size;
+    const uint32_t imp_iat_off = imp_ilt_off + imp_entries * 8;
+    static const char *const imp_names[6] = {
         "GetStdHandle", "WriteFile", "ExitProcess",
-        "VirtualAlloc", "VirtualFree"
+        "VirtualAlloc", "VirtualFree", "BCryptGenRandom"
     };
-    uint32_t imp_name_off[XIMP_COUNT];
-    uint32_t cursor = 136;
-    for (int i = 0; i < XIMP_COUNT; i++) {
+    const int imp_name_count = uses_maps ? 6 : 5;
+    uint32_t imp_name_off[6];
+    uint32_t cursor = imp_iat_off + imp_entries * 8;
+    for (int i = 0; i < imp_name_count; i++) {
         imp_name_off[i] = cursor;
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
     uint32_t imp_dll_off = cursor;
     cursor += 13;                             /* kernel32.dll + nul */
+    uint32_t imp_bcrypt_dll_off = cursor;
+    if (uses_maps) cursor += 11;              /* bcrypt.dll + nul */
     uint32_t imports_size = (cursor + 7) & ~7u;
     uint32_t rdata_size = imports_size + (uint32_t)data_len;
     uint32_t rdata_raw_size =
@@ -9291,11 +10802,11 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         /* Directory 1: imports. Directory 5: base relocations.
            Directory 12: import address table. */
         XPUT32(opt + 112 + 1 * 8, rdata_rva + imp_desc_off);
-        XPUT32(opt + 112 + 1 * 8 + 4, 40);
+        XPUT32(opt + 112 + 1 * 8 + 4, imp_desc_size);
         XPUT32(opt + 112 + 5 * 8, reloc_rva);
         XPUT32(opt + 112 + 5 * 8 + 4, 10);
         XPUT32(opt + 112 + 12 * 8, rdata_rva + imp_iat_off);
-        XPUT32(opt + 112 + 12 * 8 + 4, 48);
+        XPUT32(opt + 112 + 12 * 8 + 4, imp_entries * 8);
         /* Section headers. */
         size_t sect = opt + 240;
         struct { const char *name; uint32_t vsize; uint32_t rva;
@@ -9322,23 +10833,37 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         memcpy(image + text_file_off, c.bytes, c.count);
         memcpy(image + rdata_file_off + imports_size, data,
                data_len);
-        /* Import directory: one descriptor for kernel32.dll plus
-           the null descriptor. ILT and IAT start identical; the
-           loader overwrites the IAT with real addresses. */
+        /* Import directory: kernel32 descriptor, bcrypt descriptor
+           only for map programs, then the null descriptor. ILT and
+           IAT start identical; the loader overwrites the IAT with
+           real addresses. */
         size_t rd = rdata_file_off;
         XPUT32(rd + imp_desc_off, rdata_rva + imp_ilt_off);
         XPUT32(rd + imp_desc_off + 12, rdata_rva + imp_dll_off);
         XPUT32(rd + imp_desc_off + 16, rdata_rva + imp_iat_off);
-        for (int i = 0; i < XIMP_COUNT; i++) {
+        if (uses_maps) {
+            XPUT32(rd + imp_desc_off + 20,
+                   rdata_rva + imp_ilt_off + 48);
+            XPUT32(rd + imp_desc_off + 32,
+                   rdata_rva + imp_bcrypt_dll_off);
+            XPUT32(rd + imp_desc_off + 36,
+                   rdata_rva + imp_iat_off + 48);
+        }
+        for (int i = 0; i < imp_name_count; i++) {
+            int slot = i < 5 ? i : XIMP_BCRYPT_GEN_RANDOM;
             uint64_t entry = rdata_rva + imp_name_off[i];
-            XPUT64(rd + imp_ilt_off + (size_t)i * 8, entry);
-            XPUT64(rd + imp_iat_off + (size_t)i * 8, entry);
+            XPUT64(rd + imp_ilt_off + (size_t)slot * 8, entry);
+            XPUT64(rd + imp_iat_off + (size_t)slot * 8, entry);
             /* Hint 0, then the name. The loader searches by name
                when the hint misses, so 0 is always correct. */
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
         memcpy(image + rd + imp_dll_off, "kernel32.dll", 13);
+        if (uses_maps) {
+            memcpy(image + rd + imp_bcrypt_dll_off,
+                   "bcrypt.dll", 11);
+        }
         /* Relocation block: one ABSOLUTE entry, zero fixups. */
         XPUT32(reloc_file_off, text_rva);
         XPUT32(reloc_file_off + 4, 10);
@@ -9507,7 +11032,11 @@ static int emit_bin(Program *prog, const char *out_path,
 
     /* Heap runtime, only when the program uses heap types, so
        scalar programs stay as small as before. */
-    if (uses_heap) bin_emit_heap(&c, macos, lbl_trap_stub, heap);
+    size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
+    if (uses_heap) {
+        bin_emit_heap(&c, macos, lbl_trap_stub, heap,
+                      shape_meta_label, prog_uses_maps(prog));
+    }
 
     /* One numeric function per Machina function. Value stack lives
        in the frame: x19 stack base, x20 stack count, x21 locals. */
@@ -9544,86 +11073,12 @@ static int emit_bin(Program *prog, const char *out_path,
                 }
             }
         }
-        /* Stack types per instruction, propagated like the checker
-           and like emit-asm, so arithmetic knows int from float. */
+        /* Stack types per instruction, propagated like the checker,
+           so arithmetic and ownership know each slot type. */
         size_t n = fn->instr_count;
         int *depths = xmalloc(n * sizeof(int));
         uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
-        for (size_t pc = 0; pc < n; pc++) depths[pc] = -1;
-        depths[0] = 0;
-        for (int iter = 0; iter < 10000; iter++) {
-            bool changed = false;
-            for (size_t pc = 0; pc < n; pc++) {
-                if (depths[pc] < 0) continue;
-                Instr *in = &fn->instrs[pc];
-                uint8_t cur[1024];
-                int d = depths[pc];
-                memcpy(cur, types + pc * (size_t)depth_cap, (size_t)d);
-                int succ[2]; int nsucc = 0; bool fall = true;
-                switch (in->op) {
-                    case OP_PUSH_INT: cur[d++] = T_INT; break;
-                    case OP_PUSH_FLOAT: cur[d++] = T_FLOAT; break;
-                    case OP_PUSH_BOOL: cur[d++] = T_BOOL; break;
-                    case OP_PUSH_STRING: cur[d++] = T_STRING; break;
-                    case OP_POP: d--; break;
-                    case OP_DUP: cur[d] = cur[d - 1]; d++; break;
-                    case OP_SWAP: {
-                        uint8_t t = cur[d - 1];
-                        cur[d - 1] = cur[d - 2]; cur[d - 2] = t;
-                        break;
-                    }
-                    case OP_ADD: case OP_SUB: case OP_MUL:
-                    case OP_DIV: case OP_MOD: d--; break;
-                    case OP_NEG: break;
-                    case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
-                    case OP_GT: case OP_GE: case OP_AND: case OP_OR:
-                        d--; cur[d - 1] = T_BOOL; break;
-                    case OP_NOT: break;
-                    case OP_LOAD: {
-                        int slot = (int)in->ops[0];
-                        cur[d++] = (uint8_t)(slot < fn->param_count
-                            ? fn->param_types[slot] : T_INT);
-                        break;
-                    }
-                    case OP_STORE: d--; break;
-                    case OP_DROP_LOCAL: break;
-                    case OP_JMP:
-                        succ[nsucc++] = (int)in->ops[0]; fall = false;
-                        break;
-                    case OP_JMP_IF_FALSE:
-                        d--; succ[nsucc++] = (int)in->ops[0]; break;
-                    case OP_CALL: {
-                        Function *callee =
-                            find_function(prog, in->ops[0]);
-                        d -= (int)in->ops[1];
-                        if (callee && callee->return_type != T_VOID)
-                            cur[d++] = (uint8_t)callee->return_type;
-                        break;
-                    }
-                    case OP_RETURN: case OP_HALT: fall = false; break;
-                    case OP_PRINT_INT: case OP_PRINT_BOOL: d--; break;
-                    case OP_PRINT_STRING: case OP_PRINT_NEWLINE: break;
-                    case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
-                    case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
-                    case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
-                        d--; break;
-                    case OP_REFINE_RANGE: break;
-                    case OP_CHECK_RANGE: cur[d++] = T_BOOL; break;
-                    default: break;
-                }
-                if (fall && pc + 1 < n) succ[nsucc++] = (int)pc + 1;
-                for (int k = 0; k < nsucc; k++) {
-                    int s = succ[k];
-                    if (depths[s] < 0) {
-                        depths[s] = d;
-                        memcpy(types + (size_t)s * depth_cap, cur,
-                               (size_t)d);
-                        changed = true;
-                    }
-                }
-            }
-            if (!changed) break;
-        }
+        propagate_stack_types(prog, fn, depth_cap, depths, types);
         for (size_t pc = 0; pc < n; pc++) {
             Instr *in = &fn->instrs[pc];
             int d = depths[pc] < 0 ? 0 : depths[pc];
@@ -9677,7 +11132,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 20, 20, 1);
                     if (is_native_heap(top)) {
                         bin_ldr_stack(&c, 0, 19, 20);
-                        bin_bl(&c, heap[HEAP_FREE]);
+                        bin_bl(&c, heap[HEAP_DROP]);
                     }
                     break;
                 case OP_CLONE:
@@ -9793,10 +11248,10 @@ static int emit_bin(Program *prog, const char *out_path,
                         bin_str_off(&c, 0, 31, 0);
                         bin_sub_imm(&c, 9, 20, 2);
                         bin_ldr_stack(&c, 0, 19, 9);
-                        bin_bl(&c, heap[HEAP_FREE]);
+                        bin_bl(&c, heap[HEAP_DROP]);
                         bin_sub_imm(&c, 9, 20, 1);
                         bin_ldr_stack(&c, 0, 19, 9);
-                        bin_bl(&c, heap[HEAP_FREE]);
+                        bin_bl(&c, heap[HEAP_DROP]);
                         bin_ldr_off(&c, 0, 31, 0);
                         bin_add_imm(&c, 31, 31, 16);
                         bin_sub_imm(&c, 20, 20, 1);
@@ -9868,7 +11323,7 @@ static int emit_bin(Program *prog, const char *out_path,
                         bin_sub_imm(&c, 31, 31, 16);
                         bin_str_off(&c, 9, 31, 0);
                         bin_local(&c, true, 0, in->ops[0] * 8);
-                        bin_bl(&c, heap[HEAP_FREE]);
+                        bin_bl(&c, heap[HEAP_DROP]);
                         bin_ldr_off(&c, 9, 31, 0);
                         bin_add_imm(&c, 31, 31, 16);
                     }
@@ -9881,7 +11336,7 @@ static int emit_bin(Program *prog, const char *out_path,
                         ? fn->slot_types[in->ops[0]] : T_INT;
                     if (is_native_heap(slot_type)) {
                         bin_local(&c, true, 0, in->ops[0] * 8);
-                        bin_bl(&c, heap[HEAP_FREE]);
+                        bin_bl(&c, heap[HEAP_DROP]);
                     }
                     bin_local(&c, false, 31, in->ops[0] * 8);
                     break;
@@ -10181,6 +11636,158 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_bl(&c, heap[HEAP_ARRAY_SORT]);
                     break;
+                case OP_RECORD_NEW: {
+                    Shape *shape = find_shape(prog, in->ops[0]);
+                    int shape_index =
+                        (int)(shape - prog->shapes);
+                    int fc = shape->field_count;
+                    /* Depth is one plus the deepest nested record
+                       field, capped at 256 like the interpreter. */
+                    bin_movz(&c, 10, 1, 0);
+                    for (int f = 0; f < fc; f++) {
+                        if (shape->field_types[f] <
+                                RECORD_TYPE_BASE) {
+                            continue;
+                        }
+                        bin_sub_imm(&c, 9, 20, fc - f);
+                        bin_ldr_stack(&c, 11, 19, 9);
+                        bin_ldr_off(&c, 11, 11, 16);
+                        bin_add_imm(&c, 11, 11, 1);
+                        bin_cmp_reg(&c, 10, 11);
+                        size_t keep = bin_new_label(&c);
+                        bin_bcond(&c, CC_GE, keep);
+                        bin_mov_reg(&c, 10, 11);
+                        bin_set_label(&c, keep);
+                    }
+                    bin_cmp_imm(&c, 10, 256);
+                    bin_bcond(&c, CC_GT,
+                              lbl_trap_stub[TRAP_RECORD_DEPTH]);
+                    bin_sub_imm(&c, 31, 31, 16);
+                    bin_str_off(&c, 10, 31, 0);
+                    bin_movz(&c, 0, 32 + fc * 8, 0);
+                    bin_bl(&c, heap[HEAP_ALLOC]);
+                    for (int f = 0; f < fc; f++) {
+                        bin_sub_imm(&c, 9, 20, fc - f);
+                        bin_ldr_stack(&c, 11, 19, 9);
+                        bin_str_off(&c, 11, 0, 32 + f * 8);
+                    }
+                    bin_movz(&c, 11, fc, 0);
+                    bin_str_off(&c, 11, 0, 0);
+                    bin_str_off(&c, 11, 0, 8);
+                    bin_ldr_off(&c, 11, 31, 0);
+                    bin_str_off(&c, 11, 0, 16);
+                    bin_add_imm(&c, 31, 31, 16);
+                    bin_movz(&c, 11,
+                             RECORD_TYPE_BASE + shape_index, 0);
+                    bin_str_off(&c, 11, 0, 24);
+                    if (fc > 1) bin_sub_imm(&c, 20, 20, fc - 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                }
+                case OP_RECORD_GET:
+                    /* Borrow: record stays below the copy field. */
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 10, 10,
+                                32 + (int)in->ops[0] * 8);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_RECORD_SET: {
+                    /* Borrow record, consume value, drop old owned
+                       field through any nesting. Scalar fields are
+                       simply overwritten. */
+                    Shape *shape =
+                        &prog->shapes[second - RECORD_TYPE_BASE];
+                    if (is_native_heap(
+                            shape->field_types[in->ops[0]])) {
+                        bin_sub_imm(&c, 9, 20, 2);
+                        bin_ldr_stack(&c, 10, 19, 9);
+                        bin_ldr_off(&c, 0, 10,
+                                    32 + (int)in->ops[0] * 8);
+                        bin_bl(&c, heap[HEAP_DROP]);
+                    }
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_str_off(&c, 11, 10,
+                                32 + (int)in->ops[0] * 8);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_RECORD_SPLIT: {
+                    int rec_type = top;
+                    Shape *shape =
+                        &prog->shapes[rec_type - RECORD_TYPE_BASE];
+                    int fc = shape->field_count;
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    for (int f = 0; f < fc; f++) {
+                        bin_ldr_off(&c, 11, 10, 32 + f * 8);
+                        if (f == 0) {
+                            bin_sub_imm(&c, 9, 20, 1);
+                        } else {
+                            bin_add_imm(&c, 9, 20, f - 1);
+                        }
+                        bin_str_stack(&c, 11, 19, 9);
+                    }
+                    bin_mov_reg(&c, 0, 10);
+                    bin_bl(&c, heap[HEAP_FREE]);
+                    if (fc > 1) bin_add_imm(&c, 20, 20, fc - 1);
+                    break;
+                }
+                case OP_MAP_NEW:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_MAP_NEW]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_MAP_PUT:
+                    /* Map and key stay, value slot becomes found.
+                       Growth may move the map, so store it back. */
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_bl(&c, heap[HEAP_MAP_PUT]);
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_str_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_MAP_GET:
+                    /* Map and key stay below value and found. */
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_MAP_GET]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_MAP_REMOVE:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[HEAP_MAP_REMOVE]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_MAP_LEN:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 10, 10, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
                 default:
                     break;
             }
@@ -10207,7 +11814,7 @@ static int emit_bin(Program *prog, const char *out_path,
        UTF-8 with a zero terminator, in the same scan order. */
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
-    size_t data_total = DATA_FIXED_COUNT + string_count;
+    size_t data_total = DATA_FIXED_COUNT + string_count + 1;
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -10234,6 +11841,19 @@ static int emit_bin(Program *prog, const char *out_path,
             }
             DATA_PUSH(0);
         }
+    }
+    /* Shape metadata after strings, aligned: 72 bytes per shape,
+       field count byte, then field type bytes. */
+    while (data_len % 8 != 0) DATA_PUSH(0);
+    data_offset[shape_meta_label] = data_len;
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        Shape *shape = &prog->shapes[i];
+        DATA_PUSH(shape->field_count);
+        for (int f = 0; f < 64; f++) {
+            DATA_PUSH(f < shape->field_count
+                          ? shape->field_types[f] : 0);
+        }
+        for (int f = 0; f < 7; f++) DATA_PUSH(0);
     }
     #undef DATA_PUSH
 
@@ -10907,11 +12527,15 @@ int main(int argc, char **argv) {
             free_program(&prog); free_tokens(&tokens);
             return 1;
         }
+        bool uses_maps = prog_uses_maps(&prog);
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
         if (strcmp(target, "windows-x64") == 0) {
             printf("numeric x86-64 PE32+, no assembler, no linker, "
-                   "kernel32 imports written by Machina\n");
+                   "imports written by Machina%s\n",
+                   uses_maps
+                       ? " (kernel32 plus bcrypt for the map seed)"
+                       : " (kernel32)");
         } else {
             printf("numeric ARM64 %s, no assembler, no linker%s\n",
                    strcmp(target, "macos-arm64") == 0 ? "Mach-O"

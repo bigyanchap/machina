@@ -31,11 +31,18 @@ def check(name, condition, detail=""):
         FAILED.append(f"{name}: {detail}")
 
 
-def program(body, locals_=0, effects=1, ret=0, params=()):
-    """One entry function. body is a list of instruction token lists."""
+def program(body, locals_=0, effects=1, ret=0, params=(),
+            shapes=()):
+    """One entry function. body is a list of instruction token lists.
+    shapes is a list of (shape id, field types)."""
     header = [2001, 1, len(params)] + list(params) + \
         [locals_, ret, effects, len(body)]
-    lines = ["1001 3 1 1 0 0 0 0 0", "", " ".join(map(str, header))]
+    lines = [f"1001 3 1 1 {len(shapes)} 0 0 0 0", ""]
+    for shape_id, field_types in shapes:
+        lines.append(" ".join(map(str, [3001, shape_id,
+                                        len(field_types)]
+                                      + list(field_types))))
+    lines.append(" ".join(map(str, header)))
     lines += ["  " + " ".join(map(str, ins)) for ins in body]
     lines.append("2999")
     return "\n".join(lines) + "\n"
@@ -514,7 +521,8 @@ def main():
         # word for word for every form the encoder emits.
         import struct as _struct
         bin_words = set()
-        for name in ("hello", "fib", "loop", "contracts", "squares"):
+        for name in ("hello", "fib", "loop", "contracts", "squares",
+                     "records", "maps"):
             out_bin = tmp / f"{name}.bin"
             got = run(["emit-bin",
                        str(ROOT / "examples" / f"{name}.machina"),
@@ -662,6 +670,14 @@ def main():
                 "sub x1, x0, #16", "ldr x3, [x1]",
                 "str x2, [x1, #8]", "mov x2, #3", "mov x3, #34",
                 "strb wzr, [x2]", "ldr x2, [x0, #16]",
+                # Record and map forms: keyed hash, slot search,
+                # shape metadata walk, getrandom seed.
+                "eor x0, x0, x3", "mul x0, x0, x4",
+                "and x0, x0, x2", "ldrb w5, [x2, x3]",
+                "mov x8, #278", "mov x3, sp",
+                "cmp x10, #256", "ldr x2, [x0, #16]",
+                "str x11, [x0, #32]", "cmp x3, #1",
+                "lsl x2, x1, #4", "lsr x1, x0, #33",
                 "fmov d0, x11", "fmov x11, d0",
                 "fadd d0, d0, d1", "fsub d0, d0, d1",
                 "fmul d0, d0, d1", "fdiv d0, d0, d1",
@@ -699,11 +715,11 @@ def main():
                   got.returncode == 0 and len(words) == len(snippet)
                   and not missing,
                   f"missing {missing} {got.stderr}")
-        got = run(["emit-bin", str(ROOT / "examples" / "maps.machina"),
-                   str(tmp / "maps.bin")])
+        got = run(["emit-bin", str(ROOT / "examples" / "files.machina"),
+                   str(tmp / "files.bin")])
         check("emit-bin refuses unsupported by name",
               got.returncode != 0 and "E300" in got.stderr
-              and "MAP_NEW" in got.stderr, got.stderr)
+              and "FILE_OPEN" in got.stderr, got.stderr)
         # PE32+ for Windows x64, written by Machina: hand-written
         # headers, sections, and a kernel32 import table. Native
         # run is not verified here (no Windows, no wine); what is
@@ -713,7 +729,7 @@ def main():
         win_texts = []
         win_ok_all = True
         for name in ("hello", "fib", "loop", "contracts",
-                     "squares"):
+                     "squares", "records", "maps"):
             out_exe = tmp / f"{name}.exe"
             got = run(["emit-bin", "--target", "windows-x64",
                        str(ROOT / "examples" / f"{name}.machina"),
@@ -787,12 +803,12 @@ def main():
                 if ok:
                     win_texts.append(
                         data[text[4]:text[4] + text[1]])
-                    # Import directory: one kernel32 descriptor,
-                    # then the null descriptor.
+                    # Import directory: kernel32 descriptor, plus
+                    # a bcrypt descriptor for map programs, then
+                    # the null descriptor.
                     doff = rva_off(imp_rva)
                     ilt_rva, _, _, dll_rva, iat_rva = \
                         _struct.unpack_from("<IIIII", data, doff)
-                    null_desc = data[doff + 20:doff + 40]
                     names = []
                     iat_slots = []
                     for i in range(5):
@@ -806,13 +822,32 @@ def main():
                         iat_slots.append(iat_rva + i * 8)
                         ok = ok and ilt_entry == iat_entry \
                             and not ilt_entry >> 63
-                    ok = ok and imp_size == 40 \
-                        and cstr_at(dll_rva) == "kernel32.dll" \
+                    ok = ok and cstr_at(dll_rva) == "kernel32.dll" \
                         and names == ["GetStdHandle", "WriteFile",
                                       "ExitProcess",
                                       "VirtualAlloc",
-                                      "VirtualFree"] \
-                        and null_desc == b"\0" * 20
+                                      "VirtualFree"]
+                    if name == "maps":
+                        b_ilt, _, _, b_dll, b_iat = \
+                            _struct.unpack_from(
+                                "<IIIII", data, doff + 20)
+                        b_ilt_entry = _struct.unpack_from(
+                            "<Q", data, rva_off(b_ilt))[0]
+                        b_iat_entry = _struct.unpack_from(
+                            "<Q", data, rva_off(b_iat))[0]
+                        iat_slots.append(b_iat)
+                        ok = ok and imp_size == 60 \
+                            and cstr_at(b_dll) == "bcrypt.dll" \
+                            and cstr_at(b_ilt_entry + 2) == \
+                                "BCryptGenRandom" \
+                            and b_ilt_entry == b_iat_entry \
+                            and b_iat == iat_rva + 48 \
+                            and data[doff + 40:doff + 60] == \
+                                b"\0" * 20
+                    else:
+                        ok = ok and imp_size == 40 \
+                            and data[doff + 20:doff + 40] == \
+                                b"\0" * 20
                     # Relocation block: present, zero fixups.
                     roff = rva_off(reloc_rva)
                     page_rva, block_size = _struct.unpack_from(
@@ -924,6 +959,14 @@ def main():
                 "movzx eax, byte ptr [rdx+r9]",
                 "mov byte ptr [rcx+r9], al",
                 "test rdx, 1",
+                # Record and map forms: keyed hash, shape walk,
+                # BCryptGenRandom seed call arguments.
+                "imul rax, r11", "mov rax, qword ptr [r14+32]",
+                "xor rax, rdx", "shr rdx, 33", "rdtsc",
+                "xor rcx, rcx", "lea rdx, [r14+32]",
+                "mov r8, 8", "mov r9, 2", "cmp r8, 256",
+                "mov qword ptr [rax+32], rcx",
+                "mov r9, qword ptr [rcx+16]",
                 "ret",
             ]
             missing = []
@@ -968,7 +1011,7 @@ def main():
         import hashlib as _hashlib
         mac_words = set()
         for name in ("hello", "fib", "loop", "contracts",
-                     "squares"):
+                     "squares", "records", "maps"):
             out_mac = tmp / f"{name}-mac.bin"
             got = run(["emit-bin", "--target", "macos-arm64",
                        str(ROOT / "examples" / f"{name}.machina"),
@@ -1091,7 +1134,8 @@ def main():
         if clang:
             mac_snippet = ["mov x16, #4", "mov x16, #1",
                            "svc #0x80", "mov x16, #197",
-                           "mov x3, #4098"]
+                           "mov x3, #4098", "mov x16, #500",
+                           "mov x16, #20"]
             asm = tmp / "mac-enc-check.s"
             asm.write_text(".text\n.globl _main\n_main:\n"
                            + "\n".join(mac_snippet) + "\n")
@@ -1130,7 +1174,8 @@ def main():
                   f"missing {missing} {got.stderr}")
 
 
-        # Native heap types: strings and arrays compile to all
+        # Native heap types: strings, arrays, records, and maps
+        # compile to all
         # three emit-bin targets with an allocator in emitted
         # code. Native run is not verified here (no qemu-aarch64,
         # no wine, no Mac); what is verified is emission, format
@@ -1185,8 +1230,10 @@ def main():
                       b"R011: allocation budget",
                       b"R012: bad codepoint",
                       b"R013: builder capacity",
+                      b"R014: record nesting",
+                      b"R015: map capacity",
                       b"R016: allocation failed"]
-        for name in ("ownership", "array"):
+        for name in ("ownership", "array", "records", "maps"):
             for target, magic in (("linux-arm64", b"\x7fELF"),
                                   ("macos-arm64", None),
                                   ("windows-x64", b"MZ")):
@@ -1216,10 +1263,79 @@ def main():
                     and b"kernel32.dll" in data
             check(f"emit-bin heap coverage {target}", ok,
                   got.stderr)
+        # Crafted nested program: a record holding a record, a
+        # map, and an array. Map growth, replace, remove,
+        # tombstone reuse, clone, record set dropping old owned
+        # fields, split, store over held, drop local, and pop.
+        nested_body = []
+        def nput(key, value, show=False):
+            nested_body.extend([[401, 2], push_str(key),
+                                push_int(value), [631]])
+            if show:
+                nested_body.extend([[703], [705]])
+            else:
+                nested_body.append([105])
+            nested_body.extend([[105], [402, 2]])
+        def nget(key):
+            nested_body.extend([[401, 2], push_str(key), [632],
+                                [703], [705], [701], [705],
+                                [105], [402, 2]])
+        nested_body.extend([push_int(2), [630], [402, 2]])
+        for i in range(20):
+            nput(f"k{i}", i)
+        nput("k3", 33, show=True)
+        nget("k3")
+        nested_body.extend([[401, 2], push_str("k3"), [633],
+                            [703], [705], [105], [402, 2]])
+        nget("k3")
+        nput("k3", 44)
+        nget("k3")
+        nested_body.extend([[401, 2], [634], [701], [705],
+                            [402, 2]])
+        nested_body.extend([
+            push_int(41), push_str("in"), [620, 1], [401, 2],
+            push_int(0), [601], push_int(3), [615],
+            push_int(5), [615], push_int(42), [620, 2], [402, 0],
+            [401, 0], push_int(43), [622, 3],
+            [108], [402, 1], [402, 0],
+            [401, 1], [621, 3], [701], [705], [402, 1],
+            [401, 0], push_int(0), [630], [622, 1], [402, 0],
+            [401, 0], push_int(43), push_str("new"), [620, 1],
+            [622, 0], [402, 0],
+            [401, 1], [623], [701], [705], [604], [701], [705],
+            [105], [634], [701], [705], [105], [623], [704],
+            [705], [105], [701], [705],
+            push_int(1), push_str("x"), [620, 1], push_int(0),
+            [630], push_int(0), [601], push_int(99), [620, 2],
+            [402, 0], [404, 0],
+            push_int(2), push_str("y"), [620, 1], [105], [505],
+        ])
+        nested_path = tmp / "nested-cover.machina"
+        nested_path.write_text(program(
+            nested_body, locals_=3,
+            shapes=[(1, [1, 4]), (2, [101, 8, 5, 1])]))
+        sealed = run(["seal", str(nested_path)])
+        got = run(["run", str(nested_path)])
+        check("nested record map interpreter output",
+              sealed.returncode == 0
+              and got.stdout == "true\ntrue\n33\ntrue\nfalse\n0\n"
+                                "true\n44\n20\n43\n43\n2\n20\n"
+                                "in\n41\n",
+              got.stdout + got.stderr)
+        for target in ("linux-arm64", "macos-arm64", "windows-x64"):
+            out = tmp / f"nested-cover-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(nested_path), str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            ok = got.returncode == 0 and all(
+                text in data for text in trap_texts)
+            if target == "windows-x64":
+                ok = ok and b"BCryptGenRandom" in data \
+                    and b"bcrypt.dll" in data
+            check(f"emit-bin nested record map {target}", ok,
+                  got.stderr)
         # What stays interpreter only is refused by name.
-        for name, opname in (("records", "RECORD_NEW"),
-                             ("maps", "MAP_NEW"),
-                             ("files", "FILE_OPEN"),
+        for name, opname in (("files", "FILE_OPEN"),
                              ("echo", "READ_LINE"),
                              ("types", "PRINT_FLOAT")):
             got = run(["emit-bin",
@@ -1242,6 +1358,8 @@ def main():
             ("bad codepoint trap",
              [push_str("a"), push_int(0xD800), [608], [105], [505]],
              "R012"),
+            ("map capacity trap",
+             [push_int(-1), [630], [105], [505]], "R015"),
         ]
         for label, body, code in trap_cases:
             path = tmp / (label.replace(" ", "-") + ".machina")
@@ -1254,15 +1372,20 @@ def main():
                        str(tmp / "trap-case.bin")])
             check(label + " emits native",
                   got.returncode == 0, got.stderr)
-        # Verify parity: heap programs pass, records note names.
+        # Verify parity: heap, records, and maps pass. Files,
+        # input, and float printing still note by name.
         got = run(["verify", str(heap_path)])
         check("verify heap native parity PASS",
               "native parity    PASS" in got.stdout, got.stdout)
+        for name in ("records", "maps"):
+            got = run(["verify",
+                       str(ROOT / "examples" / f"{name}.machina")])
+            check(f"verify {name} native parity PASS",
+                  "native parity    PASS" in got.stdout, got.stdout)
         got = run(["verify",
-                   str(ROOT / "examples" / "records.machina")])
-        check("verify records note names ops",
-              "RECORD_NEW (620)" in got.stdout
-              and "RECORD_SPLIT (623)" in got.stdout, got.stdout)
+                   str(ROOT / "examples" / "files.machina")])
+        check("verify files note names ops",
+              "FILE_OPEN (710)" in got.stdout, got.stdout)
 
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.
@@ -1270,9 +1393,9 @@ def main():
         check("verify gate PASS", got.returncode == 0
               and "verify: PASS" in got.stdout
               and "native parity    PASS" in got.stdout, got.stdout)
-        got = run(["verify", str(ROOT / "examples" / "maps.machina")])
+        got = run(["verify", str(ROOT / "examples" / "echo.machina")])
         check("verify gate notes interpreter-only native",
-              got.returncode == 0 and "MAP_NEW" in got.stdout,
+              got.returncode == 0 and "READ_LINE" in got.stdout,
               got.stdout)
         bad = tmp / "bad-op.machina"
         bad.write_text("1001 3 1 1 0 0 0 0 0\n"

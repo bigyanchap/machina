@@ -98,7 +98,7 @@ Ownership landed, and reference counting is gone:
   and no ownership cost at run time. Interleaved old and new runs
   of the loop and fib demos were equal within noise.
 - This broke language version 1 semantics, so the language is now
-  version 2 and the tool is 0.2. The seal now also covers the
+  version 2. The seal now also covers the
   header fields, closing a gap where the version number itself was
   outside the digest.
 - Efficiency, measured: checker state is byte-packed, one byte per
@@ -143,8 +143,8 @@ declared once per type.
   checker errors, nesting is capped at depth 256 so drop and clone
   recursion cannot overflow the stack. Packing strips dead shapes
   as well as dead functions.
-- The header gained a shape count, so the language is version 3 and
-  the tool is 0.3. Checker local state widened to two bytes per slot
+- The header gained a shape count, so the language is version 3.
+  Checker local state widened to two bytes per slot
   to carry record type codes.
 - New demo: examples/records.machina builds a name with a builder,
   stores it in a record, reads a field, splits the record. Tests
@@ -181,7 +181,7 @@ example.
   declaring them. New demos: examples/echo.machina and
   examples/files.machina. Tests grew to 74, passing under
   AddressSanitizer and UndefinedBehaviorSanitizer. Language stays
-  version 3; the new numbers are additions, tool is 0.4.
+  version 3; the new numbers are additions.
 
 Toolchain binary is now about 71 KB, up from 67 KB. Recorded here
 per the lightness budget.
@@ -207,7 +207,7 @@ private notes.
   push, pop, same borrow and ownership discipline.
 - New demo: examples/maps.machina. Tests grew to 80, passing under
   AddressSanitizer and UndefinedBehaviorSanitizer. Language stays
-  version 3, tool is 0.5.
+  version 3.
 
 Toolchain binary is now about 96 KB, up from 71 KB. The jump is
 recorded here per the lightness budget; a size pass is owed before
@@ -237,7 +237,7 @@ are not a general proof system.
   initialized, and both builds pass.
 - New demo: examples/contracts.machina. Tests grew to 89, passing
   under AddressSanitizer and UndefinedBehaviorSanitizer. Language
-  stays version 3, tool is 0.6. Binary about 92 KB.
+  stays version 3. Binary about 92 KB.
 
 ## Iteration 8: 2026-12-31, native ARM64 bypassing C
 
@@ -267,8 +267,7 @@ before any push, and Machina now bypasses C altogether.
   machine stack, an emitter bug could corrupt memory where the
   interpreter traps cleanly. Interpreter stays the safe default
   for untrusted programs. Toolchain itself is still C today;
-  self-hosting is the long-term answer. Language stays version 3,
-  tool is 0.7. Binary about 108 KB.
+  self-hosting is the long-term answer. Language stays version 3. Binary about 108 KB.
 
 Cross-platform note, same day: Bigyan clarified Machina must work
 on Mac, Linux, and Windows, not only Mac; Mac examples are only
@@ -300,7 +299,7 @@ the safety story.
   examples/squares.machina and the guide's loop example.
 - GUARDRAILS.md records the loop and the honest limits.
 - Tests grew to 98, passing under AddressSanitizer and
-  UndefinedBehaviorSanitizer. Tool is 0.8, language stays
+  UndefinedBehaviorSanitizer. Language stays
   version 3.
 
 ## Iteration 10: 2026-12-31, direct numeric machine code
@@ -337,7 +336,7 @@ Verification is the point of this iteration:
 - ELF sizes: hello 833 bytes, fib 1182, loop 1030, contracts
   1062, squares 1086.
 - Tests grew to 109, passing under AddressSanitizer and
-  UndefinedBehaviorSanitizer. Tool is 0.9, language stays
+  UndefinedBehaviorSanitizer. Language stays
   version 3.
 
 ## Iteration 11: 2026-12-31, Mach-O for the Mac, signed by Machina
@@ -606,4 +605,107 @@ Verification:
   Exact steps with expected outputs, ownership and array
   included, are in docs/AGENT-GUIDE.md.
 - Tests grew from 129 to 156, passing under AddressSanitizer
+  and UndefinedBehaviorSanitizer. Not pushed.
+
+## Iteration 15: 2026-12-31, native records and maps
+
+Records and maps compile to native code on all three emit-bin
+targets: linux-arm64, macos-arm64, windows-x64. Language stays
+format 3. emit-asm stays the scalar scaffolding and still
+refuses heap types, records, and maps by name.
+
+- One object layout again: length, capacity, third word, kind,
+  then data. A record stores field count, field count, nesting
+  depth, record kind, then one 8 byte slot per field. A map
+  stores live count, capacity, live plus tombstone count, map
+  kind, then capacity entries inline in the same allocation.
+  Each map entry is a key pointer and an int value. Key 0 is
+  empty and key 1 is a tombstone.
+- Shape metadata is read-only data after the string literals:
+  72 bytes per shape, one field count byte, then one type byte
+  per field, padded. Clone and drop read it to walk owned
+  fields through any nesting: records holding strings, arrays,
+  builders, float arrays, maps, and nested records. RECORD_GET
+  borrows and copies a copy field. RECORD_SET drops the old
+  field through any nesting, then stores the new value.
+  RECORD_SPLIT moves fields out and frees only the shell.
+  RECORD_NEW computes depth from nested record fields and
+  traps R014 past 256, matching the interpreter.
+- Maps keep interpreter semantics: capacity hint 0 to
+  100000000, internal power-of-two capacity at least 16 and at
+  least twice the hint, open addressing with linear probing,
+  first tombstone reused, owned key copies, replace returns
+  true, absent get returns 0 and false, remove frees the key
+  and leaves a tombstone, clone keeps capacity and drops
+  tombstones, drop frees live keys and the table. Growth
+  doubles before lookup at 70 percent. Native code counts
+  live plus tombstone entries for that rule, so a remove and
+  insert cycle cannot fill the table with tombstones.
+  Iteration order is still not exposed.
+- Hash seed comes from the operating system when a program
+  hashes map keys: getrandom on Linux, getentropy on macOS,
+  BCryptGenRandom on Windows. The Windows import is added
+  surface, weighed in SECURITY.md: one bcrypt function, only
+  in map programs, for one 8 byte seed. Programs without maps
+  import only the five kernel32 functions. A failed seed call
+  falls back to mixing process and address values, with the
+  time stamp counter on Windows; that fallback is weaker and
+  is stated plainly.
+- Allocation counting matches the interpreter. Record new and
+  map new count one. A deep clone counts one at the top;
+  nested record fields and map keys use the raw allocator.
+  Map growth and new key copies count without trapping,
+  because the interpreter counts those events without checking
+  the result. Allocation failure still traps R016. Map
+  capacity traps R015.
+- ARM64 emit-bin now uses the shared stack-type propagation.
+  Its old inline copy knew only the scalar subset and guessed
+  int for non-parameter locals. That guess could have
+  misread heap, float, record, and map locals. Record get and
+  split now propagate exact field types on both architectures.
+- The maps example key changed to a neutral five-letter key
+  and the example was resealed. Output is unchanged: 3, 2, 10.
+  Explain now shows only neutral text for that example.
+- Sizes grew because the whole heap runtime is emitted when a
+  program uses any heap type. Linux hello 6096, fib 1672,
+  records 6808, maps 7024, ownership 7136, array 7200. Mac
+  binaries stay 16540, one signed page plus signature.
+  Windows hello 8192, fib 3584, records 8704, maps 9216,
+  ownership and array 9216, much of it PE section padding.
+  Splitting the heap runtime by feature is roadmap work.
+
+Verification:
+
+- Records and maps examples emit for linux-arm64,
+  macos-arm64, and windows-x64 with ELF, Mach-O, and PE
+  structure checks. The Windows maps binary parses with two
+  import descriptors, kernel32 and bcrypt, BCryptGenRandom in
+  the second, null descriptor after it, and every IAT call
+  landing on a known slot. Non-map Windows binaries still
+  parse with one kernel32 descriptor and five imports.
+- A crafted nested program is pinned in the interpreter:
+  twenty map inserts with growth, replace, remove, absent get,
+  tombstone reuse, map length, a record holding a nested
+  record, the map, and an array, deep clone, scalar record set, record get,
+  record set dropping an old map and an old nested record,
+  split through clone fields, store over a held record, drop
+  local, and pop. Output is pinned exactly. It emits for all
+  three targets, with R014 and R015 trap text in the bytes.
+- New instruction forms are checked against clang assemblers
+  for both architectures: multiply, xor, shifts, byte loads,
+  metadata addressing, getrandom and getentropy syscall
+  numbers, imul, seed loads, rdtsc, and BCryptGenRandom call
+  arguments. Branch, ADR, RIP-relative, and import call forms
+  are verified by decoding targets.
+- Files, echo, and types still refuse emit-bin by name:
+  FILE_OPEN, READ_LINE, PRINT_FLOAT. Verify reports native
+  parity PASS for records and maps, and notes files and input
+  by name. emit-asm still refuses maps by name.
+- Honest limit: no native binary has run on real hardware
+  yet. There is no qemu-aarch64 and no wine on this machine,
+  and no Mac or Windows run has happened. Encoding proof,
+  structure proof, and signature proof are not run proof.
+  Exact steps with expected outputs, records and maps
+  included, are in docs/AGENT-GUIDE.md.
+- Tests grew from 156 to 174, passing under AddressSanitizer
   and UndefinedBehaviorSanitizer. Not pushed.

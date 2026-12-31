@@ -49,8 +49,13 @@ blueprint is in [blueprint.md](blueprint.md).
   and the builder compile on all three emit-bin targets, with
   an allocator written in emitted instructions over mmap and
   VirtualAlloc, the interpreter allocation budget, and named
-  traps (iteration 14). Records, maps, files, input, and float
-  printing remain interpreter only, refused by name.
+  traps (iteration 14).
+- Native records and maps: nested records, owned fields, deep
+  clone, recursive drop, open-addressing maps with tombstones
+  and growth, and operating system hash seeds compile on all
+  three emit-bin targets (iteration 15). Files, input, clock,
+  random, and float printing remain interpreter only, refused
+  by name.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -76,10 +81,13 @@ blueprint is in [blueprint.md](blueprint.md).
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
    (iteration 11), and Windows PE32+ (iteration 13) directly,
-   and heap types compile on all three (iteration 14). Next:
-   run all three on real hardware and prove parity with the
-   interpreter, then records, maps, input, files, clock,
-   random, and float printing with exact formatting parity. This is where fast,
+   heap types compile on all three (iteration 14), and records
+   and maps compile on all three (iteration 15). Next: run all
+   three on real hardware and prove parity with the
+   interpreter, then input, files, clock, random, and float
+   printing with exact formatting parity. Split the heap
+   runtime by feature so a string program does not carry map
+   and record helpers. This is where fast,
    memory efficient, lightweight becomes a measurement: binary size,
    memory use, and speed against Python, Rust, and other modern
    languages on the same demo programs.
