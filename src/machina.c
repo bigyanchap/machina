@@ -1,5 +1,5 @@
 /*
- * Machina v0.9
+ * Machina v0.10
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -4048,8 +4048,8 @@ static int emit_asm(Program *prog, const char *out_path,
 /* and writes a complete ELF64 executable itself. The encodings       */
 /* below are checked against clang's assembler in the test suite,     */
 /* word by word, for every instruction form used here. Staging is     */
-/* honest: ELF for linux-arm64 first, Mach-O plus Apple code          */
-/* signing next, PE for Windows later.                                */
+/* honest: ELF for linux-arm64 (iteration 10), Mach-O plus ad-hoc     */
+/* Apple code signing for macos-arm64 (iteration 11), PE later.       */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
@@ -4200,7 +4200,15 @@ static void bin_adr_data(BinCode *c, int rd, size_t data_label) {
 }
 
 static void bin_ret(BinCode *c) { bin_word(c, 0xD65F03C0u); }
-static void bin_svc(BinCode *c) { bin_word(c, 0xD4000001u); }
+
+/* One syscall, two operating systems. Linux: number in x8, svc #0.
+   macOS: number in x16, svc #0x80. Arguments stay in x0-x2. */
+static void bin_syscall(BinCode *c, bool macos, int linux_no,
+                        int mac_no) {
+    bin_movz(c, macos ? 16 : 8,
+             (uint64_t)(macos ? mac_no : linux_no), 0);
+    bin_word(c, macos ? 0xD4001001u : 0xD4000001u);
+}
 
 static void bin_stp_pre(BinCode *c, int rt, int rt2) {
     /* stp rt, rt2, [sp, #-16]! */
@@ -4241,11 +4249,11 @@ static const char *const bin_messages[] = {
 
 static int emit_bin(Program *prog, const char *out_path,
                     const char *target) {
-    if (strcmp(target, "linux-arm64") != 0) {
+    bool macos = strcmp(target, "macos-arm64") == 0;
+    if (!macos && strcmp(target, "linux-arm64") != 0) {
         return fail("E302: emit-bin target %s is not built yet; "
-                    "linux-arm64 works now, macos-arm64 (Mach-O plus "
-                    "Apple signing) and windows-x64 are planned",
-                    target);
+                    "linux-arm64 and macos-arm64 work now, "
+                    "windows-x64 is planned", target);
     }
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
@@ -4294,35 +4302,33 @@ static int emit_bin(Program *prog, const char *out_path,
         string_label[i] = DATA_FIXED_COUNT + i;
     }
 
-    /* Entry: call the entry function, exit 0. Linux _start has no
-       return address, so exit is a syscall, never ret. */
+    /* Entry: call the entry function, exit with its return value
+       as the exit code (void entry returns 0). Linux _start has no
+       return address and macOS LC_MAIN entry could return to dyld,
+       but exit is a syscall on both, so behavior is identical and
+       depends on no runtime wrapper. */
     size_t entry_index = 0;
     for (size_t i = 0; i < prog->func_count; i++) {
         if (prog->funcs[i].id == prog->entry_id) entry_index = i;
     }
     bin_bl(&c, lbl_fn[entry_index]);
-    bin_movz(&c, 0, 0, 0);
-    bin_movz(&c, 8, 93, 0);
-    bin_svc(&c);
+    bin_syscall(&c, macos, 93, 1);   /* exit(x0) */
 
     /* Trap helper: x0 message, x1 length. Write to stderr, exit 1. */
     bin_set_label(&c, lbl_trap);
     bin_mov_reg(&c, 2, 1);
     bin_mov_reg(&c, 1, 0);
     bin_movz(&c, 0, 2, 0);
-    bin_movz(&c, 8, 64, 0);
-    bin_svc(&c);
+    bin_syscall(&c, macos, 64, 4);   /* write(2, msg, len) */
     bin_movz(&c, 0, 1, 0);
-    bin_movz(&c, 8, 93, 0);
-    bin_svc(&c);
+    bin_syscall(&c, macos, 93, 1);   /* exit(1) */
 
     /* Write helper: x0 buffer, x1 length, to stdout. */
     bin_set_label(&c, lbl_write);
     bin_mov_reg(&c, 2, 1);
     bin_mov_reg(&c, 1, 0);
     bin_movz(&c, 0, 1, 0);
-    bin_movz(&c, 8, 64, 0);
-    bin_svc(&c);
+    bin_syscall(&c, macos, 64, 4);   /* write(1, buf, len) */
     bin_ret(&c);
 
     /* Print int helper: x0 value, decimal, no newline. Digits are
@@ -4365,8 +4371,7 @@ static int emit_bin(Program *prog, const char *out_path,
     bin_add_imm(&c, 2, 31, 47);
     bin_word(&c, 0xCB000000u | (1u << 16) | (2u << 5) | 2u);
     bin_movz(&c, 0, 1, 0);
-    bin_movz(&c, 8, 64, 0);
-    bin_svc(&c);
+    bin_syscall(&c, macos, 64, 4);   /* write(1, buf, len) */
     bin_add_imm(&c, 31, 31, 48);
     bin_ret(&c);
 
@@ -4690,8 +4695,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     break;
                 case OP_HALT:
                     bin_movz(&c, 0, 0, 0);
-                    bin_movz(&c, 8, 93, 0);
-                    bin_svc(&c);
+                    bin_syscall(&c, macos, 93, 1);   /* exit(0) */
                     break;
                 case OP_PRINT_INT:
                     bin_sub_imm(&c, 20, 20, 1);
@@ -4844,14 +4848,31 @@ static int emit_bin(Program *prog, const char *out_path,
     }
     #undef DATA_PUSH
 
-    /* Layout: ELF header 64, program header 56, code, padding to
-       8, data. One PT_LOAD covers the whole file at 0x400000. */
+    /* Layout. ELF: header 64, program header 56, code, padding to
+       8, data; one PT_LOAD covers the file at 0x400000.
+       Mach-O: header 32 plus 344 bytes of load commands, code,
+       padding to 8, data, padding to a 16384 byte page (the Apple
+       Silicon page size), then the ad-hoc code signature in
+       __LINKEDIT. The signature hashes every page before it. */
     const uint64_t base = 0x400000;
-    const size_t header_size = 64 + 56;
+    const size_t header_size = macos ? 376 : 64 + 56;
     size_t code_offset = header_size;
     size_t code_bytes = c.count * 4;
     size_t data_file_offset = (code_offset + code_bytes + 7) & ~(size_t)7;
-    size_t total_size = data_file_offset + data_len;
+    size_t content_end = data_file_offset + data_len;
+    /* Mach-O signature geometry, fixed before hashing: the
+       CodeDirectory header is 96 bytes (version 0x20400), then the
+       identifier, then one SHA-256 hash per 16384 byte page. */
+    const size_t macho_page = 16384;
+    size_t text_size = (content_end + macho_page - 1) &
+                       ~(macho_page - 1);
+    size_t code_slots = text_size / macho_page;
+    const char *sign_ident = "machina";
+    size_t ident_len = strlen(sign_ident) + 1;
+    size_t hash_offset = 96 + ident_len;
+    size_t cd_length = hash_offset + code_slots * 32;
+    size_t sig_size = 20 + cd_length;   /* superblob header+index+CD */
+    size_t total_size = macos ? text_size + sig_size : content_end;
 
     /* Resolve every fixup numerically. Branch offsets are in
        instruction units from the branch itself. ADR offset is a
@@ -4899,12 +4920,6 @@ static int emit_bin(Program *prog, const char *out_path,
 
     if (rc == 0) {
         uint8_t *image = xcalloc(total_size, 1);
-        /* ELF64 header, little endian, written byte by byte. */
-        image[0] = 0x7f; image[1] = 'E'; image[2] = 'L';
-        image[3] = 'F';
-        image[4] = 2;            /* ELFCLASS64 */
-        image[5] = 1;            /* little endian */
-        image[6] = 1;            /* version */
         #define PUT16(off, v) do { \
             image[off] = (uint8_t)((v) & 0xff); \
             image[(off) + 1] = (uint8_t)(((v) >> 8) & 0xff); \
@@ -4917,42 +4932,171 @@ static int emit_bin(Program *prog, const char *out_path,
             for (int b = 0; b < 8; b++) \
                 image[(off) + b] = (uint8_t)(((uint64_t)(v) >> (8 * b)) & 0xff); \
         } while (0)
-        PUT16(16, 2);            /* ET_EXEC */
-        PUT16(18, 183);          /* EM_AARCH64 */
-        PUT32(20, 1);            /* version */
-        PUT64(24, base + code_offset);   /* entry */
-        PUT64(32, 64);           /* program header offset */
-        PUT64(40, 0);            /* no section headers */
-        PUT32(48, 0);            /* flags */
-        PUT16(52, 64);           /* ELF header size */
-        PUT16(54, 56);           /* program header size */
-        PUT16(56, 1);            /* one program header */
-        PUT16(58, 0);
-        PUT16(60, 0);
-        PUT16(62, 0);
-        /* Program header: one PT_LOAD, read and execute. */
-        PUT32(64, 1);            /* PT_LOAD */
-        PUT32(68, 5);            /* PF_R | PF_X */
-        PUT64(72, 0);            /* offset */
-        PUT64(80, base);         /* virtual address */
-        PUT64(88, base);         /* physical address */
-        PUT64(96, total_size);   /* file size */
-        PUT64(104, total_size);  /* memory size */
-        PUT64(112, 0x1000);      /* alignment */
+        /* Code signing structures are big endian, unlike Mach-O. */
+        #define PUT32BE(off, v) do { \
+            for (int b = 0; b < 4; b++) \
+                image[(off) + b] = (uint8_t)(((uint64_t)(v) >> (8 * (3 - b))) & 0xff); \
+        } while (0)
+        #define PUT64BE(off, v) do { \
+            for (int b = 0; b < 8; b++) \
+                image[(off) + b] = (uint8_t)(((uint64_t)(v) >> (8 * (7 - b))) & 0xff); \
+        } while (0)
+        for (size_t i = 0; i < c.count; i++) {
+            PUT32(code_offset + i * 4, c.words[i]);
+        }
+        memcpy(image + data_file_offset, data, data_len);
+        if (macos) {
+            /* Mach-O 64, ARM64, written byte by byte. No imports:
+               the program talks to the kernel with syscalls, so
+               dyld only has to load __TEXT and call LC_MAIN. */
+            const uint64_t vm_base = 0x100000000ULL;
+            PUT32(0, 0xFEEDFACFu);       /* MH_MAGIC_64 */
+            PUT32(4, 0x0100000Cu);       /* CPU_TYPE_ARM64 */
+            PUT32(8, 0);                 /* CPU_SUBTYPE_ARM64_ALL */
+            PUT32(12, 2);                /* MH_EXECUTE */
+            PUT32(16, 7);                /* load commands */
+            PUT32(20, 344);              /* size of load commands */
+            PUT32(24, 0x200085u);        /* NOUNDEFS|DYLDLINK|TWOLEVEL|PIE */
+            PUT32(28, 0);                /* reserved */
+            /* LC_SEGMENT_64 __TEXT with one __text section. */
+            PUT32(32, 0x19); PUT32(36, 152);
+            memcpy(image + 40, "__TEXT", 7);
+            PUT64(56, vm_base);
+            PUT64(64, text_size);        /* vmsize */
+            PUT64(72, 0);                /* fileoff */
+            PUT64(80, text_size);        /* filesize */
+            PUT32(88, 5); PUT32(92, 5);  /* maxprot, initprot: r-x */
+            PUT32(96, 1);                /* nsects */
+            PUT32(100, 0);               /* flags */
+            memcpy(image + 104, "__text", 7);
+            memcpy(image + 120, "__TEXT", 7);
+            PUT64(136, vm_base + code_offset);
+            PUT64(144, content_end - code_offset);
+            PUT32(152, code_offset);
+            PUT32(156, 2);               /* align 2^2 */
+            PUT32(160, 0); PUT32(164, 0);    /* reloff, nreloc */
+            PUT32(168, 0x80000400u);     /* pure + some instructions */
+            /* LC_SEGMENT_64 __LINKEDIT: only the signature. */
+            PUT32(184, 0x19); PUT32(188, 72);
+            memcpy(image + 192, "__LINKEDIT", 11);
+            PUT64(208, vm_base + text_size);
+            PUT64(216, macho_page);      /* vmsize */
+            PUT64(224, text_size);       /* fileoff */
+            PUT64(232, sig_size);        /* filesize */
+            PUT32(240, 1); PUT32(244, 1);    /* read only */
+            PUT32(248, 0); PUT32(252, 0);
+            /* LC_LOAD_DYLINKER */
+            PUT32(256, 0xE); PUT32(260, 32); PUT32(264, 12);
+            memcpy(image + 268, "/usr/lib/dyld", 14);
+            /* LC_UUID, derived from the code and data bytes so the
+               same program always gets the same identity. */
+            PUT32(288, 0x1B); PUT32(292, 24);
+            {
+                Sha256 hs;
+                unsigned char digest[32];
+                sha256_init(&hs);
+                sha256_update(&hs, image + code_offset,
+                              content_end - code_offset);
+                sha256_final(&hs, digest);
+                memcpy(image + 296, digest, 16);
+                image[296 + 6] = (uint8_t)((image[296 + 6] & 0x0F) | 0x40);
+                image[296 + 8] = (uint8_t)((image[296 + 8] & 0x3F) | 0x80);
+            }
+            /* LC_BUILD_VERSION: macOS 11 is the first Apple
+               Silicon release, so it is the honest minimum. */
+            PUT32(312, 0x32); PUT32(316, 24);
+            PUT32(320, 1);               /* PLATFORM_MACOS */
+            PUT32(324, 0x000B0000u);     /* minos 11.0 */
+            PUT32(328, 0x000B0000u);     /* sdk 11.0 */
+            PUT32(332, 0);               /* ntools */
+            /* LC_MAIN: dyld calls the entry like main; our stub
+               exits by syscall with the entry return as exit code. */
+            PUT32(336, 0x80000028u); PUT32(340, 24);
+            PUT64(344, code_offset);     /* entryoff */
+            PUT64(352, 0);               /* stacksize: default */
+            /* LC_CODE_SIGNATURE */
+            PUT32(360, 0x1D); PUT32(364, 16);
+            PUT32(368, text_size);       /* dataoff */
+            PUT32(372, sig_size);        /* datasize */
+            /* Ad-hoc signature, written by Machina: an embedded
+               signature superblob holding one CodeDirectory with
+               SHA-256 hashes of every 16384 byte page before it.
+               16384 is the Apple Silicon page size, so the hash
+               pages match the pages the kernel maps. Ad-hoc means
+               no identity and no CMS blob: enough for a locally
+               built binary to run, not Developer ID signing and
+               not notarization. */
+            size_t sig = text_size;
+            size_t cd = sig + 20;
+            PUT32BE(sig, 0xFADE0CC0u);   /* CSMAGIC_EMBEDDED_SIGNATURE */
+            PUT32BE(sig + 4, sig_size);
+            PUT32BE(sig + 8, 1);         /* one blob */
+            PUT32BE(sig + 12, 0);        /* CSSLOT_CODEDIRECTORY */
+            PUT32BE(sig + 16, 20);       /* offset of CodeDirectory */
+            PUT32BE(cd, 0xFADE0C02u);    /* CSMAGIC_CODEDIRECTORY */
+            PUT32BE(cd + 4, cd_length);
+            PUT32BE(cd + 8, 0x20400u);   /* version: exec segment */
+            PUT32BE(cd + 12, 0x2u);      /* CS_ADHOC */
+            PUT32BE(cd + 16, hash_offset);
+            PUT32BE(cd + 20, 96);        /* identOffset */
+            PUT32BE(cd + 24, 0);         /* nSpecialSlots */
+            PUT32BE(cd + 28, code_slots);
+            PUT32BE(cd + 32, text_size); /* codeLimit */
+            image[cd + 36] = 32;         /* hashSize */
+            image[cd + 37] = 2;          /* CS_HASHTYPE_SHA256 */
+            image[cd + 38] = 0;          /* platform */
+            image[cd + 39] = 14;         /* pageSize log2: 16384 */
+            /* spare2, scatterOffset, teamOffset, spare3,
+               codeLimit64 stay zero. */
+            PUT64BE(cd + 64, 0);         /* execSegBase */
+            PUT64BE(cd + 72, text_size); /* execSegLimit */
+            PUT64BE(cd + 80, 1);         /* CS_EXECSEG_MAIN_BINARY */
+            /* runtime and preEncryptOffset stay zero: no hardened
+               runtime claim is made. */
+            memcpy(image + cd + 96, sign_ident, ident_len);
+            for (size_t pg = 0; pg < code_slots; pg++) {
+                Sha256 hs;
+                sha256_init(&hs);
+                sha256_update(&hs, image + pg * macho_page,
+                              macho_page);
+                sha256_final(&hs,
+                             image + cd + hash_offset + pg * 32);
+            }
+        } else {
+            /* ELF64 header, little endian, written byte by byte. */
+            image[0] = 0x7f; image[1] = 'E'; image[2] = 'L';
+            image[3] = 'F';
+            image[4] = 2;            /* ELFCLASS64 */
+            image[5] = 1;            /* little endian */
+            image[6] = 1;            /* version */
+            PUT16(16, 2);            /* ET_EXEC */
+            PUT16(18, 183);          /* EM_AARCH64 */
+            PUT32(20, 1);            /* version */
+            PUT64(24, base + code_offset);   /* entry */
+            PUT64(32, 64);           /* program header offset */
+            PUT64(40, 0);            /* no section headers */
+            PUT32(48, 0);            /* flags */
+            PUT16(52, 64);           /* ELF header size */
+            PUT16(54, 56);           /* program header size */
+            PUT16(56, 1);            /* one program header */
+            PUT16(58, 0);
+            PUT16(60, 0);
+            PUT16(62, 0);
+            /* Program header: one PT_LOAD, read and execute. */
+            PUT32(64, 1);            /* PT_LOAD */
+            PUT32(68, 5);            /* PF_R | PF_X */
+            PUT64(72, 0);            /* offset */
+            PUT64(80, base);         /* virtual address */
+            PUT64(88, base);         /* physical address */
+            PUT64(96, total_size);   /* file size */
+            PUT64(104, total_size);  /* memory size */
+            PUT64(112, 0x1000);      /* alignment */
+        }
         #undef PUT16
         #undef PUT32
         #undef PUT64
-        for (size_t i = 0; i < c.count; i++) {
-            uint32_t w = c.words[i];
-            image[code_offset + i * 4] = (uint8_t)(w & 0xff);
-            image[code_offset + i * 4 + 1] =
-                (uint8_t)((w >> 8) & 0xff);
-            image[code_offset + i * 4 + 2] =
-                (uint8_t)((w >> 16) & 0xff);
-            image[code_offset + i * 4 + 3] =
-                (uint8_t)((w >> 24) & 0xff);
-        }
-        memcpy(image + data_file_offset, data, data_len);
+        #undef PUT32BE
+        #undef PUT64BE
         FILE *out = fopen(out_path, "wb");
         if (!out) {
             rc = fail("cannot write %s", out_path);
@@ -4965,7 +5109,6 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         free(image);
     }
-
     free(data);
     free(data_offset);
     free(string_label);
@@ -5212,7 +5355,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.9, a programming language in full numbers,\n"
+    printf("Machina 0.10, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -5224,7 +5367,7 @@ static void usage(void) {
            "  machina verify  <file.machina>  one gate, one verdict\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
            "                   <file.machina> <file.s>  no C\n"
-           "  machina emit-bin [--target linux-arm64]\n"
+           "  machina emit-bin [--target linux-arm64|macos-arm64]\n"
            "                   <file.machina> <program>  no letters,\n"
            "                   no assembler, no linker\n"
            "  machina unpack  <file.machbin> <file.machina>\n"
@@ -5241,7 +5384,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.9 (language version 3)\n");
+        printf("machina 0.10 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -5331,7 +5474,7 @@ int main(int argc, char **argv) {
         }
         if (native) {
             printf("  native parity    PASS  emit-bin ready for "
-                   "linux-arm64, emit-asm for macos-arm64\n");
+                   "linux-arm64 and macos-arm64\n");
         } else {
             printf("  native parity    NOTE  %s (%" PRIu64 ") runs in "
                    "the interpreter only, for now\n",
@@ -5362,7 +5505,10 @@ int main(int argc, char **argv) {
         }
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
-        printf("numeric ARM64 ELF, no assembler, no linker\n");
+        printf("numeric ARM64 %s, no assembler, no linker%s\n",
+               strcmp(target, "macos-arm64") == 0 ? "Mach-O" : "ELF",
+               strcmp(target, "macos-arm64") == 0
+                   ? ", ad-hoc signed by Machina" : "");
         return 0;
     }
     if (strcmp(cmd, "emit-asm") == 0) {

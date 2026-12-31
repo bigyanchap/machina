@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.9
+## Done: version 0.10
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -34,8 +34,12 @@ blueprint is in [blueprint.md](blueprint.md).
   instruction word and writes a complete Linux ELF executable,
   no assembly letters, no assembler, no linker (iteration 10).
   Encodings verified against clang word by word; native run not
-  yet verified on ARM64. Mach-O plus Apple signing next, PE
-  later.
+  yet verified on ARM64.
+- Mach-O for the Mac: emit-bin --target macos-arm64 writes a
+  complete Mach-O ARM64 executable with an ad-hoc code signature
+  computed by Machina itself, no codesign tool (iteration 11).
+  Structure and every page hash verified in tests; run verdict
+  pending Bigyan's MacBook. PE for Windows later.
 - Demo programs and a test suite with 100 generated, verified demos
 - Human README, agent documentation in Markdown
 - Compile-time ownership for strings and arrays: moves, explicit
@@ -53,10 +57,10 @@ blueprint is in [blueprint.md](blueprint.md).
 3. **Graphics and audio.** The reserved effects the racing game
    needs, behind the same declared-effects discipline.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
-   ELF directly (iteration 10). Next: run it on ARM64 and prove
-   parity with the interpreter, then Mach-O plus Apple code
-   signing for the Mac, then PE for Windows, then wider opcode
-   coverage. This is where fast, memory efficient, lightweight
+   ELF (iteration 10) and Mac Mach-O with ad-hoc signing
+   (iteration 11) directly. Next: run both on real ARM64 and on
+   Bigyan's MacBook and prove parity with the interpreter, then
+   PE for Windows, then wider opcode coverage. This is where fast, memory efficient, lightweight
    becomes a measurement: binary size, memory use, and speed
    against Python, Rust, and Blood on the same demo programs.
 5. **Graphics, audio, and the racing game.** The reserved graphics and

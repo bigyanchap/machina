@@ -305,3 +305,15 @@ That check caught real bugs (pair load/store offsets, a swapped
 multiply-subtract operand, a shift overflow in the ELF writer).
 Native run on ARM64 is still unverified; encoding proof is not
 run proof.
+
+## Revisit, iteration 11: signing without the platform tool
+
+Blood's native path trusts the platform toolchain end to end.
+Machina now writes even the Mac code signature itself: an ad-hoc
+CodeDirectory of SHA-256 page hashes, no codesign tool, because
+Apple Silicon will not run an unsigned binary. The lesson is the
+same as iteration 10: trust less, verify more. The test suite
+parses the Mach-O, walks the load commands, and recomputes every
+page hash from the file bytes. Honest limit: ad-hoc is not
+Developer ID and not notarization, and the binary has not run on
+a Mac yet.

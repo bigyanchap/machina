@@ -37,8 +37,10 @@ stranger test.
   reports native readiness by name; interpreter-only operations
   are a NOTE, never a silent difference. emit-bin encodings are
   checked against clang's assembler word by word in the test
-  suite; until the binary runs on ARM64 and matches interpreter
-  output, parity is a target with partial proof, not a claim.
+  suite, and every Mac signature page hash is recomputed and
+  checked; until the binary runs on ARM64 and on a Mac and
+  matches interpreter output, parity is a target with partial
+  proof, not a claim.
 - **Stranger test.** A fresh agent, given only the guide and the
   dictionary, writes a working sealed program. Iteration 9 passed
   on the first attempt: sum of squares, printed 385. Its
@@ -81,5 +83,5 @@ the language only.
   grants. The interpreter stays the safe default for untrusted
   programs.
 - Windows native is planned, not built. Asking for it is refused
-  by name until it exists. The same holds for emit-bin on Mac:
-  Mach-O plus Apple signing is next, refused E302 until built.
+  by name until it exists. The Mac signature is ad-hoc only: no
+  identity, not Developer ID, not notarization.

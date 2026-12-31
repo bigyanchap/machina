@@ -339,3 +339,51 @@ Verification is the point of this iteration:
 - Tests grew to 109, passing under AddressSanitizer and
   UndefinedBehaviorSanitizer. Tool is 0.9, language stays
   version 3.
+
+## Iteration 11: 2026-12-31, Mach-O for the Mac, signed by Machina
+
+emit-bin --target macos-arm64 writes a complete Mach-O 64 ARM64
+executable itself: mach header, __TEXT segment with a __text
+section holding code and data, __LINKEDIT holding only the
+signature, LC_LOAD_DYLINKER, LC_UUID derived from the code bytes,
+LC_BUILD_VERSION (macOS 11 minimum, the first Apple Silicon
+release), LC_MAIN entry, LC_CODE_SIGNATURE. No assembler, no
+linker, no codesign tool, no imported libraries: the program
+talks to the kernel with syscalls (number in x16, svc #0x80),
+parameterized against the Linux form (x8, svc #0) in one helper.
+Entry exits by syscall with the entry return as exit code on both
+systems, matching the interpreter; HALT exits 0.
+
+Apple Silicon will not run an unsigned binary, so Machina writes
+the ad-hoc signature itself: an embedded signature superblob with
+one CodeDirectory (version 0x20400, CS_ADHOC flag, identifier
+machina, no CMS blob), SHA-256 hashes of every 16384 byte page
+before the signature. 16384 is the Apple Silicon page size, so
+hash pages match mapped pages. codeLimit is the signature offset;
+execSegLimit covers __TEXT with the main-binary flag. Ad-hoc is
+not Developer ID and not notarization, and Gatekeeper quarantine
+on downloaded files is a separate matter; both stated plainly in
+SECURITY.md.
+
+Verification:
+
+- Tests emit hello, fib, loop, contracts, and squares for
+  macos-arm64, parse the header (magic, ARM64 CPU, execute
+  filetype), walk all seven load commands, check __TEXT and
+  __text geometry, LC_MAIN entry inside __text, __LINKEDIT and
+  LC_CODE_SIGNATURE agreement, superblob and CodeDirectory
+  fields, identifier, ad-hoc flag, codeLimit, and recompute
+  every page hash from the file bytes.
+- The macOS syscall instruction forms are assembled by clang for
+  arm64-apple-darwin and must appear word for word in an emitted
+  binary, same discipline as the Linux forms.
+- Mach-O sizes: 16540 bytes for each of the five demos. The size
+  is one 16384 byte __TEXT page plus a 156 byte signature; the
+  page is the cost of the format, stated plainly.
+- Honest limit: the binary has NOT run on a Mac here. Run
+  verdict pending Bigyan's MacBook; exact steps and expected
+  outputs are in docs/AGENT-GUIDE.md. Structure proof and hash
+  proof are not run proof.
+- Tests grew to 115, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer. Tool is 0.10, language stays
+  version 3.

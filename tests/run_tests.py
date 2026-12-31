@@ -620,12 +620,180 @@ def main():
         check("emit-bin refuses unsupported by name",
               got.returncode != 0 and "E300" in got.stderr
               and "MAP_NEW" in got.stderr, got.stderr)
-        got = run(["emit-bin", "--target", "macos-arm64",
+        got = run(["emit-bin", "--target", "windows-x64",
                    str(ROOT / "examples" / "hello.machina"),
-                   str(tmp / "hello-mac.bin")])
-        check("emit-bin refuses macos target for now",
+                   str(tmp / "hello-win.bin")])
+        check("emit-bin refuses windows target for now",
               got.returncode != 0 and "E302" in got.stderr
-              and "Mach-O" in got.stderr, got.stderr)
+              and "windows-x64" in got.stderr, got.stderr)
+
+        # Mach-O for macOS ARM64 with an ad-hoc code signature,
+        # all written by Machina: no assembler, no linker, no
+        # codesign tool. Native run is not verified here (no Mac);
+        # what is verified is the full structure and that every
+        # page hash in the CodeDirectory recomputes correctly.
+        import hashlib as _hashlib
+        mac_words = set()
+        for name in ("hello", "fib", "loop", "contracts",
+                     "squares"):
+            out_mac = tmp / f"{name}-mac.bin"
+            got = run(["emit-bin", "--target", "macos-arm64",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out_mac)])
+            data = out_mac.read_bytes() if out_mac.exists() else b""
+            ok = got.returncode == 0 and len(data) > 16384
+            detail = got.stderr
+            if ok:
+                magic, cputype, subtype, filetype, ncmds, \
+                    sizeofcmds, flags = _struct.unpack_from(
+                        "<7I", data, 0)
+                ok = magic == 0xFEEDFACF \
+                    and cputype == 0x0100000C and subtype == 0 \
+                    and filetype == 2 and ncmds == 7 \
+                    and 32 + sizeofcmds == 376
+                cmds = {}
+                off = 32
+                for _ in range(ncmds):
+                    cmd, cmdsize = _struct.unpack_from(
+                        "<II", data, off)
+                    cmds.setdefault(cmd, []).append(off)
+                    off += cmdsize
+                ok = ok and off == 376 \
+                    and len(cmds.get(0x19, [])) == 2 \
+                    and 0xE in cmds and 0x1B in cmds \
+                    and 0x32 in cmds and 0x80000028 in cmds \
+                    and 0x1D in cmds
+                # __TEXT segment and its __text section.
+                text_off = cmds[0x19][0]
+                segname = data[text_off + 8:text_off + 24]
+                vmaddr, vmsize, fileoff, filesize = \
+                    _struct.unpack_from("<4Q", data, text_off + 24)
+                maxprot, initprot, nsects = _struct.unpack_from(
+                    "<3I", data, text_off + 56)
+                sect = text_off + 72
+                sectname = data[sect:sect + 16]
+                sect_addr, sect_size = _struct.unpack_from(
+                    "<2Q", data, sect + 32)
+                sect_offset = _struct.unpack_from(
+                    "<I", data, sect + 48)[0]
+                ok = ok and segname.rstrip(b"\0") == b"__TEXT" \
+                    and vmaddr == 0x100000000 and fileoff == 0 \
+                    and filesize == vmsize \
+                    and filesize % 16384 == 0 \
+                    and (maxprot, initprot, nsects) == (5, 5, 1) \
+                    and sectname.rstrip(b"\0") == b"__text" \
+                    and sect_offset == 376 \
+                    and sect_addr == vmaddr + sect_offset \
+                    and sect_offset + sect_size <= filesize
+                # __LINKEDIT holds only the signature.
+                link_off = cmds[0x19][1]
+                link_name = data[link_off + 8:link_off + 24]
+                link_vmaddr, link_vmsize, link_fileoff, \
+                    link_filesize = _struct.unpack_from(
+                        "<4Q", data, link_off + 24)
+                ok = ok and link_name.rstrip(b"\0") == b"__LINKEDIT" \
+                    and link_fileoff == filesize \
+                    and link_vmaddr == vmaddr + filesize \
+                    and link_fileoff + link_filesize == len(data)
+                # LC_MAIN entry points into __text.
+                main_off = cmds[0x80000028][0]
+                entryoff = _struct.unpack_from(
+                    "<Q", data, main_off + 8)[0]
+                ok = ok and entryoff == sect_offset
+                for i in range(sect_offset,
+                               sect_offset + sect_size - 3, 4):
+                    mac_words.add(_struct.unpack_from(
+                        "<I", data, i)[0])
+                # LC_CODE_SIGNATURE and the superblob.
+                sig_off_cmd = cmds[0x1D][0]
+                sig_off, sig_size = _struct.unpack_from(
+                    "<2I", data, sig_off_cmd + 8)
+                ok = ok and sig_off == link_fileoff \
+                    and sig_size == link_filesize \
+                    and sig_off + sig_size == len(data)
+                super_magic, super_len, super_count, slot_type, \
+                    cd_rel = _struct.unpack_from(
+                        ">5I", data, sig_off)
+                ok = ok and super_magic == 0xFADE0CC0 \
+                    and super_len == sig_size and super_count == 1 \
+                    and slot_type == 0 and cd_rel == 20
+                cd = sig_off + cd_rel
+                cd_magic, cd_len, cd_version, cd_flags, \
+                    hash_off, ident_off, n_special, n_code, \
+                    code_limit = _struct.unpack_from(
+                        ">9I", data, cd)
+                hash_size, hash_type, platform, page_log2 = \
+                    data[cd + 36:cd + 40]
+                exec_base, exec_limit, exec_flags = \
+                    _struct.unpack_from(">3Q", data, cd + 64)
+                ident = data[cd + ident_off:
+                             data.index(b"\0", cd + ident_off)]
+                ok = ok and cd_magic == 0xFADE0C02 \
+                    and cd + cd_len == len(data) \
+                    and cd_version == 0x20400 \
+                    and cd_flags & 0x2 \
+                    and ident == b"machina" \
+                    and n_special == 0 \
+                    and code_limit == sig_off \
+                    and hash_size == 32 and hash_type == 2 \
+                    and platform == 0 and page_log2 == 14 \
+                    and n_code == code_limit // 16384 \
+                    and exec_base == 0 \
+                    and exec_limit == filesize \
+                    and exec_flags & 0x1
+                # Every page hash recomputes from the file bytes.
+                for pg in range(n_code):
+                    want = data[cd + hash_off + pg * 32:
+                                cd + hash_off + (pg + 1) * 32]
+                    got_hash = _hashlib.sha256(
+                        data[pg * 16384:(pg + 1) * 16384]).digest()
+                    ok = ok and want == got_hash
+                detail = (f"len={len(data)} sig={sig_off}+{sig_size} "
+                          f"code_limit={code_limit} "
+                          f"slots={n_code}")
+            check(f"emit-bin {name} Mach-O signed structure", ok,
+                  detail)
+        # macOS syscall forms match clang's assembler too: number
+        # in x16, svc #0x80.
+        if clang:
+            mac_snippet = ["mov x16, #4", "mov x16, #1",
+                           "svc #0x80"]
+            asm = tmp / "mac-enc-check.s"
+            asm.write_text(".text\n.globl _main\n_main:\n"
+                           + "\n".join(mac_snippet) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "arm64-apple-darwin", "-c",
+                 str(asm), "-o", str(tmp / "mac-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "mac-enc-check.o").read_bytes()
+                ncmds = _struct.unpack_from("<I", obj, 16)[0]
+                off = 32
+                for _ in range(ncmds):
+                    cmd, cmdsize = _struct.unpack_from(
+                        "<II", obj, off)
+                    if cmd == 0x19:
+                        nsects = _struct.unpack_from(
+                            "<I", obj, off + 64)[0]
+                        for si in range(nsects):
+                            sect = off + 72 + si * 80
+                            if obj[sect:sect + 16].rstrip(
+                                    b"\0") == b"__text":
+                                size = _struct.unpack_from(
+                                    "<Q", obj, sect + 40)[0]
+                                offset = _struct.unpack_from(
+                                    "<I", obj, sect + 48)[0]
+                                words = list(_struct.unpack_from(
+                                    f"<{size // 4}I", obj, offset))
+                    off += cmdsize
+            missing = [t for t, w in zip(mac_snippet, words)
+                       if w not in mac_words]
+            check("emit-bin macos syscall words match clang",
+                  got.returncode == 0
+                  and len(words) == len(mac_snippet)
+                  and not missing,
+                  f"missing {missing} {got.stderr}")
 
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.

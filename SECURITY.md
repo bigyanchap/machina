@@ -30,14 +30,26 @@ source is a security bug, not a cosmetic bug.
   ones. The toolchain itself is still written in C today.
 - **emit-bin trusts only our own encoder.** No assembler and no
   linker touch the output: Machina computes every ARM64
-  instruction word and writes the ELF file itself. Trust moves
-  into our encoder and ELF writer, so the test suite checks every
-  instruction form it emits against clang's assembler, word for
-  word, and decodes branch and address targets in the emitted
-  binary. That check caught real encoding bugs before they
-  shipped. Honest limit: the binary has not run on ARM64 yet, so
-  encoding proof is not run proof. The interpreter stays the safe
-  default for untrusted programs.
+  instruction word and writes the executable file itself, ELF for
+  Linux and Mach-O for the Mac. Trust moves into our encoder and
+  file writers, so the test suite checks every instruction form
+  it emits against clang's assembler, word for word, and decodes
+  branch and address targets in the emitted binary. That check
+  caught real encoding bugs before they shipped. Honest limit:
+  the binary has not run on ARM64 or on a Mac yet, so encoding
+  proof is not run proof. The interpreter stays the safe default
+  for untrusted programs.
+- **The Mac signature is ad-hoc, and Machina writes it.** Apple
+  Silicon refuses to run an unsigned binary, so emit-bin for
+  macos-arm64 embeds a code signature superblob with a
+  CodeDirectory of SHA-256 page hashes, computed by Machina with
+  no codesign tool. Ad-hoc means no identity: it proves the pages
+  are the pages that were signed, nothing about who signed them.
+  It is not Developer ID signing and not notarization. A binary
+  downloaded from the internet can still carry a quarantine flag,
+  and Gatekeeper can still refuse it; a binary you build locally
+  does not get that flag. Do not treat the ad-hoc signature as
+  trust in the program.
 - **Contracts trap, and literals are proven.** ASSERT, REQUIRE, and
   ENSURE trap at run time with blame in the message; REFINE_RANGE
   traps outside its range. The checker tracks known constants
@@ -63,7 +75,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.9 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.10 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and
