@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Machina test suite.
+
+Covers the shipped examples, checker rejections, runtime errors,
+checksum tampering, and 100 generated demo programs whose outputs are
+verified against Python. Run from the repo root: make test
+"""
+import os
+import pathlib
+import random
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BIN = pathlib.Path(os.environ.get("MACHINA_BIN", ROOT / "machina"))
+PASSED = 0
+FAILED = []
+
+
+def run(args):
+    return subprocess.run([str(BIN)] + args, capture_output=True, text=True, errors="replace")
+
+
+def check(name, condition, detail=""):
+    global PASSED
+    if condition:
+        PASSED += 1
+    else:
+        FAILED.append(f"{name}: {detail}")
+
+
+def program(body, locals_=0, effects=1, ret=0, params=()):
+    """One entry function. body is a list of instruction token lists."""
+    header = [2001, 1, len(params)] + list(params) + \
+        [locals_, ret, effects, len(body)]
+    lines = ["1001 1 1 1 0 0 0 0", "", " ".join(map(str, header))]
+    lines += ["  " + " ".join(map(str, ins)) for ins in body]
+    lines.append("2999")
+    return "\n".join(lines) + "\n"
+
+
+def push_int(v):
+    return [101, 1 if v < 0 else 0, abs(v)]
+
+
+def seal_and_run(tmp, name, text):
+    path = tmp / f"{name}.machina"
+    path.write_text(text)
+    sealed = run(["seal", str(path)])
+    if sealed.returncode != 0:
+        return sealed, None
+    return sealed, run(["run", str(path)])
+
+
+def expect_seal_reject(tmp, name, text, code):
+    path = tmp / f"{name}.machina"
+    path.write_text(text)
+    result = run(["seal", str(path)])
+    check(name, result.returncode != 0 and code in result.stderr,
+          f"expected {code}, got rc={result.returncode} {result.stderr!r}")
+
+
+def main():
+    if not BIN.exists():
+        print("machina binary missing; run make first")
+        return 1
+
+    # Shipped examples: exact expected output.
+    expected = {
+        "hello": "Hello from Machina\n",
+        "fib": "6765\n",
+        "loop": "5000050000\n",
+        "array": "150\n",
+        "types": "7\ntrue\n7\n",
+    }
+    for name, want in expected.items():
+        path = ROOT / "examples" / f"{name}.machina"
+        checked = run(["check", str(path)])
+        check(f"example {name} checks", checked.returncode == 0,
+              checked.stderr)
+        got = run(["run", str(path)])
+        check(f"example {name} output", got.stdout == want,
+              f"got {got.stdout!r} want {want!r}")
+
+    # Effects example: deterministic random in range, same twice.
+    eff = ROOT / "examples" / "effects.machina"
+    first = run(["run", str(eff)]).stdout.strip()
+    second = run(["run", str(eff)]).stdout.strip()
+    check("effects deterministic", first == second and first.isdigit()
+          and 0 <= int(first) < 100, f"{first!r} vs {second!r}")
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+
+        # Letters are not Machina.
+        path = tmp / "letters.machina"
+        path.write_text("1001 1 1 1 0 0 0 0 hello\n")
+        result = run(["check", str(path)])
+        check("letters rejected", result.returncode != 0
+              and "E001" in result.stderr, result.stderr)
+
+        # Tampering after sealing breaks the checksum.
+        text = program([push_int(42), [701], [705], [505]])
+        sealed, got = seal_and_run(tmp, "answer", text)
+        check("sealed program runs", got is not None and got.stdout == "42\n",
+              sealed.stderr)
+        path = tmp / "answer.machina"
+        path.write_text(path.read_text().replace("42", "43"))
+        result = run(["check", str(path)])
+        check("tamper detected", result.returncode != 0
+              and "E100" in result.stderr, result.stderr)
+
+        # Checker rejections. Seal refuses anything the checker rejects.
+        expect_seal_reject(tmp, "type error", program([
+            push_int(1), [104, 1, 65], [201], [105], [505]]), "E140")
+        expect_seal_reject(tmp, "undeclared effect", program([
+            push_int(1), [701], [505]], effects=0), "E120")
+        expect_seal_reject(tmp, "stack underflow", program([
+            [201], [505]]), "E111")
+        expect_seal_reject(tmp, "unassigned local", program([
+            [401, 0], [105], [505]], locals_=1), "E151")
+        expect_seal_reject(tmp, "bad jump", program([
+            [501, 99], [505]]), "E160")
+        expect_seal_reject(tmp, "bad bool", program([
+            [103, 2], [105], [505]]), "E133")
+        expect_seal_reject(tmp, "unknown opcode", program([
+            [999], [505]]), "E022")
+        expect_seal_reject(tmp, "wrong return type", program([
+            [103, 1], [504]], ret=1), "E181")
+        expect_seal_reject(tmp, "local type change", program([
+            push_int(1), [402, 0], [103, 1], [402, 0], [505]],
+            locals_=1), "E152")
+        expect_seal_reject(tmp, "stack merge mismatch", program([
+            [103, 1], [502, 3], push_int(1), [505]]), "E101")
+
+        # Runtime errors in programs the checker rightly accepts.
+        _, got = seal_and_run(tmp, "divzero", program([
+            push_int(1), push_int(0), [204], [701], [505]]))
+        check("division by zero", got.returncode != 0
+              and "R002" in got.stderr, got.stderr)
+        _, got = seal_and_run(tmp, "overflow", program([
+            push_int(9223372036854775807), push_int(1), [201],
+            [701], [505]]))
+        check("integer overflow", got.returncode != 0
+              and "R003" in got.stderr, got.stderr)
+        _, got = seal_and_run(tmp, "oob", program([
+            push_int(3), [601], push_int(9), [602], [701], [505]]))
+        check("array out of bounds", got.returncode != 0
+              and "R006" in got.stderr, got.stderr)
+
+        # Unreachable code warns but still checks.
+        path = tmp / "unreachable.machina"
+        path.write_text(program([[505], push_int(1), [105], [505]]))
+        run(["seal", str(path)])
+        result = run(["check", str(path)])
+        check("unreachable warning", result.returncode == 0
+              and "unreachable" in result.stderr, result.stderr)
+
+        # Packed form: roundtrip, tamper, non-canonical rejection.
+        fib = ROOT / "examples" / "fib.machina"
+        packed = tmp / "fib.machbin"
+        result = run(["pack", str(fib), str(packed)])
+        check("pack succeeds", result.returncode == 0, result.stderr)
+        check("packed is smaller", packed.stat().st_size < fib.stat().st_size,
+              f"{packed.stat().st_size} vs {fib.stat().st_size}")
+        got = run(["run", str(packed)])
+        check("packed runs", got.stdout == "6765\n", got.stdout)
+        unpacked = tmp / "fib-unpacked.machina"
+        run(["unpack", str(packed), str(unpacked)])
+        got = run(["run", str(unpacked)])
+        check("unpacked runs", got.stdout == "6765\n", got.stdout)
+        raw = bytearray(packed.read_bytes())
+        raw[-1] ^= 1
+        tampered = tmp / "tampered.machbin"
+        tampered.write_bytes(bytes(raw))
+        result = run(["check", str(tampered)])
+        check("packed tamper detected", result.returncode != 0,
+              result.stderr)
+        noncanonical = tmp / "noncanonical.machbin"
+        noncanonical.write_bytes(b"MCH1" + bytes([0x81, 0x00]))
+        result = run(["check", str(noncanonical)])
+        check("non-canonical packed rejected",
+              result.returncode != 0 and "E007" in result.stderr,
+              result.stderr)
+        truncated = tmp / "truncated.machbin"
+        truncated.write_bytes(b"MCH1" + bytes([0x81]))
+        result = run(["check", str(truncated)])
+        check("truncated packed rejected",
+              result.returncode != 0 and "E005" in result.stderr,
+              result.stderr)
+
+        # Effect grants: a program declaring the file effect does not
+        # run until the person running it grants that effect.
+        _, got = seal_and_run(tmp, "needsfile", program([[505]], effects=16))
+        check("ungranted effect refused", got.returncode != 0
+              and "E200" in got.stderr, got.stderr)
+        got = run(["run", "--allow-effects", "31",
+                   str(tmp / "needsfile.machina")])
+        check("granted effect runs", got.returncode == 0, got.stderr)
+
+        # Fuzz: mutated programs must never crash the tool. Any exit
+        # code 0, 1 or 2 is fine; a signal is a security bug.
+        rng = random.Random(20261231)
+        seeds = [(ROOT / "examples" / f"{name}.machina").read_bytes()
+                 for name in expected]
+        crashes = 0
+        for trial in range(300):
+            data = bytearray(rng.choice(seeds))
+            for _ in range(rng.randint(1, 8)):
+                if data:
+                    data[rng.randrange(len(data))] = rng.randrange(256)
+            mutant = tmp / "mutant.machina"
+            mutant.write_bytes(bytes(data))
+            for args in (["check", str(mutant)],
+                         ["run", "--max-steps", "100000", str(mutant)],
+                         ["explain", str(mutant)]):
+                result = run(args)
+                if result.returncode not in (0, 1, 2):
+                    crashes += 1
+        check("fuzz mutations never crash", crashes == 0,
+              f"{crashes} crashes in 300 mutants")
+
+        # 100 generated demo programs, outputs verified against Python.
+        generated_ok = 0
+        for i in range(100):
+            a = (i * 37) % 1000 - 500
+            b = (i * 91) % 500
+            c = (i % 17) + 1
+            d = (i * 13) % 200
+            want = (a + b) * c - d
+            text = program([
+                push_int(a), push_int(b), [201],
+                push_int(c), [203],
+                push_int(d), [202],
+                [701], [705], [505]])
+            _, got = seal_and_run(tmp, f"gen{i}", text)
+            if got is not None and got.stdout == f"{want}\n":
+                generated_ok += 1
+            else:
+                FAILED.append(f"generated {i}: got "
+                              f"{got.stdout if got else None!r} want {want}")
+        check("100 generated demos", generated_ok == 100,
+              f"{generated_ok}/100 correct")
+
+    print(f"{PASSED} passed, {len(FAILED)} failed")
+    for failure in FAILED:
+        print("FAIL", failure)
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

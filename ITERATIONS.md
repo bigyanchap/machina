@@ -1,0 +1,76 @@
+# Iteration log
+
+Machina is built by iterating: check the language, check the code's
+authenticity by writing demo programs, look at the output, adjust
+again. At least 100 iterations. Each one is recorded here as it
+happens.
+
+## Iteration 1: 2026-12-31, version 0.1
+
+Checked the blueprint and made three design decisions, recorded so
+they can be struck and changed:
+
+- Whitespace separates numbers. Source is digits and whitespace only,
+  no letters or symbols. One instruction per line is the house style.
+- Interpreter first, native compilation later. The checker and the
+  dictionary are the language; the virtual machine is only its first
+  engine. Fast iteration now, measured speed when the native backend
+  lands.
+- The racing game target is a beautiful original in the style of a
+  classic car racing game, unless a specific game to clone is named.
+
+Built: lexer, parser, checker, stack virtual machine, and the
+`check`, `run`, `explain`, and `seal` commands in one C file with no
+dependencies. Wrote six demo programs in Machina numbers (hello, fib,
+loop, array, types, effects), sealed them, and verified every output.
+Wrote the test suite: examples, checker rejections, runtime errors,
+checksum tampering, and 100 generated demo programs verified against
+known answers. The generated batch is authenticity checking, not 100
+design iterations. The design iteration count stands at 1 of 100.
+
+Adjusted during the iteration: sealing refuses any program the
+checker rejects, so a sealed program is always a checked program.
+Randomness uses a fixed seed in version 1 so demo outputs reproduce
+exactly.
+
+Next iteration candidates: string building, float arrays, records,
+input effect, refinement types. See docs/roadmap.md.
+
+## Iteration 2: 2026-12-31, study Blood, go lighter, harden security
+
+Studied how Blood is made from its own repository: the verdict loop,
+incremental checking over a content-addressed store, ownership
+without lifetimes, effects and failures in signatures, built-in
+property testing and model checking, agent-tested syntax, and an
+honest security policy. Full study in docs/blood-study.md, including
+where numbers genuinely help Machina be lighter than Blood and where
+they do not. Decimal text is not small; the packed form is the size
+win. Agent token cost must be measured, not assumed.
+
+Adjusted from the study, with security treated as a first-class
+requirement:
+
+- The seal is now SHA-256 over a canonical, length-framed encoding,
+  stored as four header numbers. The earlier 64-bit checksum was
+  forgeable by collision crafting; that was a vulnerability, fixed
+  before first publication while the format could still change.
+- Packed distribution form: same numbers, canonical varints, strict
+  parser. About 2.4 times smaller than the decimal text.
+- Effect grants: a run grants console, clock, and random by default.
+  File, graphics, network, and audio need an explicit
+  `--allow-effects` grant from the person running the program.
+- Resource limits on file size and token count, checked allocation
+  everywhere, and error messages that never echo raw untrusted bytes.
+- Checker and virtual machine memory now scale with actual stack
+  depth. Checking a 50001-instruction program dropped from about
+  207 MB and 0.27 seconds to about 12.5 MB and 0.024 seconds.
+- Tests grew to 39, including packed tamper cases, effect grant
+  refusal, and 300 fuzz mutations that must never crash the tool.
+  The suite passes under AddressSanitizer and
+  UndefinedBehaviorSanitizer.
+- SECURITY.md states what is protected and what is not: the seal is
+  not a signature, ownership is not implemented yet, granted effects
+  are trusted, and there has been no independent audit.
+
+Toolchain binary is now about 50 KB, up from 42 KB, for SHA-256 and
+the packed form. Recorded here per the lightness budget.

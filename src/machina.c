@@ -1,0 +1,1905 @@
+/*
+ * Machina v0.1
+ *
+ * A programming language written in full numbers, for AI agents and
+ * machines, not for humans to write by hand.
+ *
+ * This file is the reference implementation: lexer, parser, static
+ * checker, stack virtual machine, and command line tool in one C file.
+ * No dependencies beyond the C standard library and POSIX clock.
+ *
+ * Commands:
+ *   machina check   <file>           verify seal, types, effects
+ *   machina run     <file.machina>   check, then run
+ *   machina explain <file.machina>   decode numbers into human words
+ *   machina seal    <file.machina>   write the SHA-256 integrity seal
+ *   machina pack    <in.machina> <out.machbin>   packed distribution form
+ *   machina version
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* ------------------------------------------------------------------ */
+/* Language constants. These numbers are the language. See docs.       */
+/* ------------------------------------------------------------------ */
+
+#define MACHINA_FORMAT   1001ULL
+#define MACHINA_VERSION  1ULL
+#define FUNC_BEGIN       2001ULL
+#define FUNC_END         2999ULL
+
+enum {
+    T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4, T_ARRAY = 5
+};
+
+enum {
+    E_CONSOLE = 1, E_INPUT = 2, E_CLOCK = 4, E_RANDOM = 8,
+    E_FILE = 16, E_GRAPHICS = 32, E_NETWORK = 64, E_AUDIO = 128
+};
+#define EFFECTS_KNOWN 255ULL
+
+enum {
+    OP_PUSH_INT = 101, OP_PUSH_FLOAT = 102, OP_PUSH_BOOL = 103,
+    OP_PUSH_STRING = 104, OP_POP = 105, OP_DUP = 106, OP_SWAP = 107,
+    OP_ADD = 201, OP_SUB = 202, OP_MUL = 203, OP_DIV = 204,
+    OP_MOD = 205, OP_NEG = 206,
+    OP_EQ = 301, OP_NE = 302, OP_LT = 303, OP_LE = 304,
+    OP_GT = 305, OP_GE = 306, OP_AND = 307, OP_OR = 308, OP_NOT = 309,
+    OP_LOAD = 401, OP_STORE = 402,
+    OP_JMP = 501, OP_JMP_IF_FALSE = 502, OP_CALL = 503,
+    OP_RETURN = 504, OP_HALT = 505,
+    OP_ARRAY_NEW = 601, OP_ARRAY_GET = 602, OP_ARRAY_SET = 603,
+    OP_ARRAY_LEN = 604, OP_STRING_LEN = 605, OP_STRING_GET = 606,
+    OP_PRINT_INT = 701, OP_PRINT_FLOAT = 702, OP_PRINT_BOOL = 703,
+    OP_PRINT_STRING = 704, OP_PRINT_NEWLINE = 705,
+    OP_CLOCK_MS = 706, OP_RANDOM_INT = 707,
+    OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802
+};
+
+#define MAX_PARAMS        16
+#define MAX_SLOTS         256
+#define MAX_FUNCTIONS     1024
+#define MAX_INSTRUCTIONS  100000
+#define MAX_STACK         1024
+#define MAX_CALL_DEPTH    256
+#define MAX_ARRAY_LEN     10000000LL
+#define DEFAULT_MAX_STEPS 100000000ULL
+#define MAX_FILE_BYTES    (64ULL * 1024 * 1024)
+#define MAX_TOKENS        2000000ULL
+#define HEADER_TOKENS     8
+/* Effects a run grants by default: console, clock, random. Anything
+   stronger (file, graphics, network, audio) needs an explicit
+   --allow-effects grant from the person running the program. */
+#define DEFAULT_ALLOWED_EFFECTS (E_CONSOLE | E_CLOCK | E_RANDOM)
+
+static char g_error[512];
+
+static int fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_error, sizeof(g_error), fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+/* Checked allocation. A null dereference on memory exhaustion is a
+   security bug; a clean refusal is not. Sizes reaching these helpers
+   are already bounded by the language limits above. */
+static void *xmalloc(size_t size) {
+    void *p = malloc(size ? size : 1);
+    if (!p) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
+    return p;
+}
+static void *xcalloc(size_t count, size_t size) {
+    void *p = calloc(count ? count : 1, size ? size : 1);
+    if (!p) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
+    return p;
+}
+static void *xrealloc(void *ptr, size_t size) {
+    void *p = realloc(ptr, size ? size : 1);
+    if (!p) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
+    return p;
+}
+
+static const char *type_name(int t) {
+    switch (t) {
+        case T_VOID: return "void";
+        case T_INT: return "int";
+        case T_FLOAT: return "float";
+        case T_BOOL: return "bool";
+        case T_STRING: return "string";
+        case T_ARRAY: return "array";
+        default: return "unknown";
+    }
+}
+
+static const char *opcode_name(uint64_t op) {
+    switch (op) {
+        case OP_PUSH_INT: return "PUSH_INT";
+        case OP_PUSH_FLOAT: return "PUSH_FLOAT";
+        case OP_PUSH_BOOL: return "PUSH_BOOL";
+        case OP_PUSH_STRING: return "PUSH_STRING";
+        case OP_POP: return "POP";
+        case OP_DUP: return "DUP";
+        case OP_SWAP: return "SWAP";
+        case OP_ADD: return "ADD";
+        case OP_SUB: return "SUB";
+        case OP_MUL: return "MUL";
+        case OP_DIV: return "DIV";
+        case OP_MOD: return "MOD";
+        case OP_NEG: return "NEG";
+        case OP_EQ: return "EQ";
+        case OP_NE: return "NE";
+        case OP_LT: return "LT";
+        case OP_LE: return "LE";
+        case OP_GT: return "GT";
+        case OP_GE: return "GE";
+        case OP_AND: return "AND";
+        case OP_OR: return "OR";
+        case OP_NOT: return "NOT";
+        case OP_LOAD: return "LOAD";
+        case OP_STORE: return "STORE";
+        case OP_JMP: return "JMP";
+        case OP_JMP_IF_FALSE: return "JMP_IF_FALSE";
+        case OP_CALL: return "CALL";
+        case OP_RETURN: return "RETURN";
+        case OP_HALT: return "HALT";
+        case OP_ARRAY_NEW: return "ARRAY_NEW";
+        case OP_ARRAY_GET: return "ARRAY_GET";
+        case OP_ARRAY_SET: return "ARRAY_SET";
+        case OP_ARRAY_LEN: return "ARRAY_LEN";
+        case OP_STRING_LEN: return "STRING_LEN";
+        case OP_STRING_GET: return "STRING_GET";
+        case OP_PRINT_INT: return "PRINT_INT";
+        case OP_PRINT_FLOAT: return "PRINT_FLOAT";
+        case OP_PRINT_BOOL: return "PRINT_BOOL";
+        case OP_PRINT_STRING: return "PRINT_STRING";
+        case OP_PRINT_NEWLINE: return "PRINT_NEWLINE";
+        case OP_CLOCK_MS: return "CLOCK_MS";
+        case OP_RANDOM_INT: return "RANDOM_INT";
+        case OP_INT_TO_FLOAT: return "INT_TO_FLOAT";
+        case OP_FLOAT_TO_INT: return "FLOAT_TO_INT";
+        default: return "UNKNOWN";
+    }
+}
+
+/* Fixed operand count, or -1 for PUSH_STRING (variable), -2 unknown. */
+static int operand_count(uint64_t op) {
+    switch (op) {
+        case OP_PUSH_INT: return 2;
+        case OP_PUSH_FLOAT: return 3;
+        case OP_PUSH_BOOL: return 1;
+        case OP_PUSH_STRING: return -1;
+        case OP_LOAD: case OP_STORE: case OP_JMP: case OP_JMP_IF_FALSE:
+            return 1;
+        case OP_CALL: return 2;
+        case OP_POP: case OP_DUP: case OP_SWAP:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+        case OP_MOD: case OP_NEG:
+        case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+        case OP_GT: case OP_GE: case OP_AND: case OP_OR: case OP_NOT:
+        case OP_RETURN: case OP_HALT:
+        case OP_ARRAY_NEW: case OP_ARRAY_GET: case OP_ARRAY_SET:
+        case OP_ARRAY_LEN: case OP_STRING_LEN: case OP_STRING_GET:
+        case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
+        case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
+        case OP_CLOCK_MS: case OP_RANDOM_INT:
+        case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT:
+            return 0;
+        default: return -2;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Source: digits and whitespace only.                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t *values;
+    size_t *span_start;
+    size_t *span_end;
+    size_t count;
+    size_t cap;
+} Tokens;
+
+static char *read_file(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fail("cannot open %s", path); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0) { fclose(f); fail("cannot size %s", path); return NULL; }
+    if ((uint64_t)size > MAX_FILE_BYTES) {
+        fclose(f);
+        fail("E003: file larger than %" PRIu64 " bytes; refusing",
+             MAX_FILE_BYTES);
+        return NULL;
+    }
+    char *buf = xmalloc((size_t)size + 1);
+    size_t got = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static int lex(const char *src, size_t len, Tokens *out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)src[i];
+        if (isspace(c)) { i++; continue; }
+        if (!isdigit(c)) {
+            /* Report the byte value, never the raw byte: untrusted
+               input must not inject terminal escapes into logs. */
+            return fail("E001: Machina source is numbers only; "
+                        "found byte %u at position %zu", c, i);
+        }
+        size_t start = i;
+        uint64_t value = 0;
+        while (i < len && isdigit((unsigned char)src[i])) {
+            unsigned digit = (unsigned)(src[i] - '0');
+            if (value > (UINT64_MAX - digit) / 10) {
+                return fail("E002: number too large at byte %zu", start);
+            }
+            value = value * 10 + digit;
+            i++;
+        }
+        if (out->count == out->cap) {
+            size_t ncap = out->cap ? out->cap * 2 : 256;
+            out->values = xrealloc(out->values, ncap * sizeof(uint64_t));
+            out->span_start = xrealloc(out->span_start, ncap * sizeof(size_t));
+            out->span_end = xrealloc(out->span_end, ncap * sizeof(size_t));
+            if (!out->values || !out->span_start || !out->span_end) {
+                return fail("out of memory");
+            }
+            out->cap = ncap;
+        }
+        if (out->count >= MAX_TOKENS) {
+            return fail("E004: more than %" PRIu64 " numbers; refusing",
+                        MAX_TOKENS);
+        }
+        out->values[out->count] = value;
+        out->span_start[out->count] = start;
+        out->span_end[out->count] = i;
+        out->count++;
+    }
+    return 0;
+}
+
+static void free_tokens(Tokens *t) {
+    free(t->values); free(t->span_start); free(t->span_end);
+    memset(t, 0, sizeof(*t));
+}
+
+/* Integrity seal: SHA-256 over a canonical encoding of every token
+   after the header, stored in the header as four numbers. This makes
+   a sealed program tamper-evident: nobody can change a number and
+   keep the same seal. It is not a signature; anyone can reseal a
+   changed program, so author authenticity needs signing, which is
+   roadmap work. Standard SHA-256, verified against test vectors in
+   the test suite through seal and tamper cases. */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bit_len;
+    unsigned char block[64];
+    size_t block_len;
+} Sha256;
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+    0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+    0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+    0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+    0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+    0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+    0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+    0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+    0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+
+#define ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha256_block(Sha256 *s, const unsigned char *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ROTR(w[i - 15], 7) ^ ROTR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ROTR(w[i - 2], 17) ^ ROTR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = s->state[0], b = s->state[1], c = s->state[2],
+             d = s->state[3], e = s->state[4], f = s->state[5],
+             g = s->state[6], h = s->state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = ROTR(e, 6) ^ ROTR(e, 11) ^ ROTR(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + s1 + ch + SHA256_K[i] + w[i];
+        uint32_t s0 = ROTR(a, 2) ^ ROTR(a, 13) ^ ROTR(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    s->state[0] += a; s->state[1] += b; s->state[2] += c; s->state[3] += d;
+    s->state[4] += e; s->state[5] += f; s->state[6] += g; s->state[7] += h;
+}
+
+static void sha256_init(Sha256 *s) {
+    static const uint32_t init[8] = {
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    };
+    memcpy(s->state, init, sizeof(init));
+    s->bit_len = 0;
+    s->block_len = 0;
+}
+
+static void sha256_update(Sha256 *s, const unsigned char *data, size_t len) {
+    s->bit_len += (uint64_t)len * 8;
+    while (len > 0) {
+        size_t take = 64 - s->block_len;
+        if (take > len) take = len;
+        memcpy(s->block + s->block_len, data, take);
+        s->block_len += take;
+        data += take;
+        len -= take;
+        if (s->block_len == 64) {
+            sha256_block(s, s->block);
+            s->block_len = 0;
+        }
+    }
+}
+
+static void sha256_final(Sha256 *s, unsigned char out[32]) {
+    uint64_t bits = s->bit_len;
+    unsigned char pad = 0x80;
+    sha256_update(s, &pad, 1);
+    unsigned char zero = 0;
+    while (s->block_len != 56) sha256_update(s, &zero, 1);
+    unsigned char lenbuf[8];
+    for (int i = 0; i < 8; i++) lenbuf[i] = (unsigned char)(bits >> (56 - i * 8));
+    /* Feed length without counting it in bit_len again: update adds to
+       bit_len, but bits is already captured, so this is safe. */
+    sha256_update(s, lenbuf, 8);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (unsigned char)(s->state[i] >> 24);
+        out[i * 4 + 1] = (unsigned char)(s->state[i] >> 16);
+        out[i * 4 + 2] = (unsigned char)(s->state[i] >> 8);
+        out[i * 4 + 3] = (unsigned char)s->state[i];
+    }
+}
+
+/* Digest of the program body: domain separator, token count, then
+   each token as 8 little-endian bytes. Length framing means two
+   different token streams cannot encode to the same bytes. */
+static void digest_tokens(const Tokens *t, uint64_t out[4]) {
+    Sha256 s;
+    sha256_init(&s);
+    static const char domain[] = "machina-v1-seal";
+    sha256_update(&s, (const unsigned char *)domain, sizeof(domain));
+    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS : 0;
+    unsigned char buf[8];
+    for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(count >> (b * 8));
+    sha256_update(&s, buf, 8);
+    for (size_t i = HEADER_TOKENS; i < t->count; i++) {
+        uint64_t v = t->values[i];
+        for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(v >> (b * 8));
+        sha256_update(&s, buf, 8);
+    }
+    unsigned char digest[32];
+    sha256_final(&s, digest);
+    for (int i = 0; i < 4; i++) {
+        uint64_t v = 0;
+        for (int b = 0; b < 8; b++) v = (v << 8) | digest[i * 8 + b];
+        out[i] = v;
+    }
+}
+
+/* Packed form: the same numbers, varint encoded, for distribution.
+   Magic "MCH1", then each token as canonical unsigned LEB128.
+   The parser is strict: non-canonical encodings, overlong varints,
+   truncated data, and token floods are all rejected. */
+static const unsigned char PACKED_MAGIC[4] = { 'M', 'C', 'H', '1' };
+
+static bool is_packed(const char *src, size_t len) {
+    return len >= 4 && memcmp(src, PACKED_MAGIC, 4) == 0;
+}
+
+static int unpack_tokens(const char *src, size_t len, Tokens *out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 4;
+    while (i < len) {
+        uint64_t value = 0;
+        int shift = 0;
+        size_t start = i;
+        for (;;) {
+            if (i >= len) return fail("E005: truncated packed program");
+            unsigned char byte = (unsigned char)src[i++];
+            if (shift == 63 && byte > 1) {
+                return fail("E006: packed number too large");
+            }
+            value |= (uint64_t)(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) break;
+            shift += 7;
+            if (shift >= 70) return fail("E006: packed number too large");
+        }
+        /* Canonical form: the encoding must be the shortest one. */
+        size_t encoded_len = i - start;
+        size_t shortest = 1;
+        for (uint64_t v = value; v >= 128; v >>= 7) shortest++;
+        if (encoded_len != shortest) {
+            return fail("E007: non-canonical packed number");
+        }
+        if (out->count >= MAX_TOKENS) {
+            return fail("E004: more than %" PRIu64 " numbers; refusing",
+                        MAX_TOKENS);
+        }
+        if (out->count == out->cap) {
+            size_t ncap = out->cap ? out->cap * 2 : 256;
+            out->values = xrealloc(out->values, ncap * sizeof(uint64_t));
+            out->span_start = xrealloc(out->span_start, ncap * sizeof(size_t));
+            out->span_end = xrealloc(out->span_end, ncap * sizeof(size_t));
+            out->cap = ncap;
+        }
+        out->values[out->count] = value;
+        out->span_start[out->count] = start;
+        out->span_end[out->count] = i;
+        out->count++;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Program representation                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t op;
+    uint64_t ops[3];
+    uint64_t *str;      /* PUSH_STRING codepoints */
+    size_t str_len;
+    size_t token_pos;   /* index of opcode token, for error messages */
+} Instr;
+
+typedef struct {
+    uint64_t id;
+    int param_count;
+    int param_types[MAX_PARAMS];
+    int local_count;
+    int total_slots;
+    int return_type;
+    uint64_t effects;
+    Instr *instrs;
+    size_t instr_count;
+    int max_depth;      /* set by the checker; sizes the VM stack */
+} Function;
+
+typedef struct {
+    uint64_t entry_id;
+    uint64_t digest[4];
+    Function *funcs;
+    size_t func_count;
+} Program;
+
+static Function *find_function(Program *p, uint64_t id) {
+    for (size_t i = 0; i < p->func_count; i++) {
+        if (p->funcs[i].id == id) return &p->funcs[i];
+    }
+    return NULL;
+}
+
+typedef struct {
+    const Tokens *t;
+    size_t pos;
+} Parser;
+
+static int next_token(Parser *p, uint64_t *out, const char *what) {
+    if (p->pos >= p->t->count) {
+        return fail("E010: program ended early; expected %s", what);
+    }
+    *out = p->t->values[p->pos++];
+    return 0;
+}
+
+static int parse_program(const Tokens *t, Program *prog) {
+    memset(prog, 0, sizeof(*prog));
+    Parser p = { t, 0 };
+    uint64_t v;
+
+    if (next_token(&p, &v, "format number 1001") != 0) return -1;
+    if (v != MACHINA_FORMAT) {
+        return fail("E011: program must start with 1001, found %" PRIu64, v);
+    }
+    if (next_token(&p, &v, "language version") != 0) return -1;
+    if (v != MACHINA_VERSION) {
+        return fail("E012: unsupported Machina version %" PRIu64
+                    "; this tool speaks version 1", v);
+    }
+    if (next_token(&p, &prog->entry_id, "entry function id") != 0) return -1;
+    uint64_t func_count;
+    if (next_token(&p, &func_count, "function count") != 0) return -1;
+    if (func_count == 0 || func_count > MAX_FUNCTIONS) {
+        return fail("E013: function count %" PRIu64 " out of range", func_count);
+    }
+    for (int i = 0; i < 4; i++) {
+        if (next_token(&p, &prog->digest[i], "seal digest") != 0) return -1;
+    }
+
+    prog->funcs = xcalloc((size_t)func_count, sizeof(Function));
+    if (!prog->funcs) return fail("out of memory");
+    prog->func_count = (size_t)func_count;
+
+    for (size_t fi = 0; fi < prog->func_count; fi++) {
+        Function *fn = &prog->funcs[fi];
+        if (next_token(&p, &v, "function begin 2001") != 0) return -1;
+        if (v != FUNC_BEGIN) {
+            return fail("E014: expected 2001 to begin a function, "
+                        "found %" PRIu64 " at token %zu", v, p.pos - 1);
+        }
+        if (next_token(&p, &fn->id, "function id") != 0) return -1;
+        for (size_t k = 0; k < fi; k++) {
+            if (prog->funcs[k].id == fn->id) {
+                return fail("E015: duplicate function id %" PRIu64, fn->id);
+            }
+        }
+        uint64_t pc;
+        if (next_token(&p, &pc, "parameter count") != 0) return -1;
+        if (pc > MAX_PARAMS) {
+            return fail("E016: function %" PRIu64 " has too many parameters",
+                        fn->id);
+        }
+        fn->param_count = (int)pc;
+        for (int i = 0; i < fn->param_count; i++) {
+            if (next_token(&p, &v, "parameter type") != 0) return -1;
+            if (v < T_INT || v > T_ARRAY) {
+                return fail("E017: bad parameter type %" PRIu64
+                            " in function %" PRIu64, v, fn->id);
+            }
+            fn->param_types[i] = (int)v;
+        }
+        uint64_t lc;
+        if (next_token(&p, &lc, "local count") != 0) return -1;
+        if (lc > MAX_SLOTS || pc + lc > MAX_SLOTS) {
+            return fail("E018: function %" PRIu64 " has too many locals",
+                        fn->id);
+        }
+        fn->local_count = (int)lc;
+        fn->total_slots = fn->param_count + fn->local_count;
+        if (next_token(&p, &v, "return type") != 0) return -1;
+        if (v > T_ARRAY) {
+            return fail("E019: bad return type %" PRIu64, v);
+        }
+        fn->return_type = (int)v;
+        if (next_token(&p, &fn->effects, "effect mask") != 0) return -1;
+        if (fn->effects & ~EFFECTS_KNOWN) {
+            return fail("E020: function %" PRIu64
+                        " declares unknown effects %" PRIu64,
+                        fn->id, fn->effects);
+        }
+        uint64_t ic;
+        if (next_token(&p, &ic, "instruction count") != 0) return -1;
+        if (ic == 0 || ic > MAX_INSTRUCTIONS) {
+            return fail("E021: function %" PRIu64
+                        " instruction count out of range", fn->id);
+        }
+        fn->instr_count = (size_t)ic;
+        fn->instrs = xcalloc(fn->instr_count, sizeof(Instr));
+        if (!fn->instrs) return fail("out of memory");
+
+        for (size_t ii = 0; ii < fn->instr_count; ii++) {
+            Instr *in = &fn->instrs[ii];
+            in->token_pos = p.pos;
+            if (next_token(&p, &in->op, "opcode") != 0) return -1;
+            int oc = operand_count(in->op);
+            if (oc == -2) {
+                return fail("E022: unknown opcode %" PRIu64
+                            " in function %" PRIu64 " instruction %zu",
+                            in->op, fn->id, ii);
+            }
+            if (oc == -1) { /* PUSH_STRING */
+                uint64_t slen;
+                if (next_token(&p, &slen, "string length") != 0) return -1;
+                if (slen > 100000) {
+                    return fail("E023: string too long in function %"
+                                PRIu64, fn->id);
+                }
+                in->str_len = (size_t)slen;
+                in->str = xmalloc((in->str_len ? in->str_len : 1) *
+                                 sizeof(uint64_t));
+                if (!in->str) return fail("out of memory");
+                for (size_t s = 0; s < in->str_len; s++) {
+                    if (next_token(&p, &in->str[s], "string codepoint") != 0) {
+                        return -1;
+                    }
+                    uint64_t cp = in->str[s];
+                    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                        return fail("E024: bad string codepoint %" PRIu64, cp);
+                    }
+                }
+            } else {
+                for (int o = 0; o < oc; o++) {
+                    if (next_token(&p, &in->ops[o], "operand") != 0) return -1;
+                }
+            }
+        }
+        if (next_token(&p, &v, "function end 2999") != 0) return -1;
+        if (v != FUNC_END) {
+            return fail("E025: expected 2999 to end function %" PRIu64
+                        ", found %" PRIu64, fn->id, v);
+        }
+    }
+    if (p.pos != t->count) {
+        return fail("E026: %" PRIu64 " extra numbers after the last function",
+                    (uint64_t)(t->count - p.pos));
+    }
+    if (!find_function(prog, prog->entry_id)) {
+        return fail("E027: entry function %" PRIu64 " does not exist",
+                    prog->entry_id);
+    }
+    return 0;
+}
+
+static void free_program(Program *p) {
+    for (size_t i = 0; i < p->func_count; i++) {
+        for (size_t j = 0; j < p->funcs[i].instr_count; j++) {
+            free(p->funcs[i].instrs[j].str);
+        }
+        free(p->funcs[i].instrs);
+    }
+    free(p->funcs);
+    memset(p, 0, sizeof(*p));
+}
+
+/* ------------------------------------------------------------------ */
+/* Checker. In the spirit of Blood: types, stack shape, definite      */
+/* assignment, declared effects, and call contracts are all verified  */
+/* before the program is allowed to run.                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool visited;
+    int depth;
+    int stack_cap;     /* allocated size of stack, grows with depth */
+    int *stack;        /* type codes, sized by actual depth, not MAX_STACK */
+    int *local_type;   /* total_slots, T_VOID means unknown */
+    bool *assigned;    /* total_slots */
+} CheckState;
+
+static int g_warnings;
+
+static int check_fail(Function *fn, size_t pc, const char *fmt, ...) {
+    char msg[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    return fail("function %" PRIu64 " instruction %zu (%s): %s",
+                fn->id, pc, opcode_name(fn->instrs[pc].op), msg);
+}
+
+static void state_init(CheckState *s, Function *fn) {
+    s->visited = false;
+    s->depth = 0;
+    s->stack_cap = 0;
+    s->stack = NULL;
+    s->local_type = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
+                           sizeof(int));
+    s->assigned = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
+                         sizeof(bool));
+}
+
+/* Grow the type stack only as deep as the program actually goes.
+   A 50001-instruction program with depth 1 must not allocate a
+   1024-deep stack for every instruction. */
+static void state_ensure_stack(CheckState *s, int need) {
+    if (need <= s->stack_cap) return;
+    int cap = s->stack_cap ? s->stack_cap : 4;
+    while (cap < need) cap *= 2;
+    s->stack = xrealloc(s->stack, (size_t)cap * sizeof(int));
+    s->stack_cap = cap;
+}
+
+static void state_copy(CheckState *dst, const CheckState *src, Function *fn) {
+    dst->depth = src->depth;
+    state_ensure_stack(dst, src->depth);
+    if (src->depth > 0) {
+        memcpy(dst->stack, src->stack, (size_t)src->depth * sizeof(int));
+    }
+    memcpy(dst->local_type, src->local_type,
+           (size_t)fn->total_slots * sizeof(int));
+    memcpy(dst->assigned, src->assigned,
+           (size_t)fn->total_slots * sizeof(bool));
+}
+
+/* Merge src into dst. Returns 1 if dst changed, 0 if same, -1 on error. */
+static int state_merge(CheckState *dst, const CheckState *src,
+                       Function *fn, size_t pc) {
+    if (!dst->visited) {
+        state_copy(dst, src, fn);
+        dst->visited = true;
+        return 1;
+    }
+    if (dst->depth != src->depth) {
+        return check_fail(fn, pc,
+            "E101: stack depth disagrees between paths (%d vs %d)",
+            dst->depth, src->depth);
+    }
+    for (int i = 0; i < dst->depth; i++) {
+        if (dst->stack[i] != src->stack[i]) {
+            return check_fail(fn, pc,
+                "E102: stack type disagrees between paths at slot %d "
+                "(%s vs %s)", i, type_name(dst->stack[i]),
+                type_name(src->stack[i]));
+        }
+    }
+    int changed = 0;
+    for (int i = 0; i < fn->total_slots; i++) {
+        if (dst->local_type[i] != T_VOID && src->local_type[i] != T_VOID &&
+            dst->local_type[i] != src->local_type[i]) {
+            return check_fail(fn, pc,
+                "E103: local %d has type %s on one path and %s on another",
+                i, type_name(dst->local_type[i]),
+                type_name(src->local_type[i]));
+        }
+        if (dst->local_type[i] == T_VOID && src->local_type[i] != T_VOID) {
+            dst->local_type[i] = src->local_type[i];
+            changed = 1;
+        }
+        bool both = dst->assigned[i] && src->assigned[i];
+        if (dst->assigned[i] != both) { dst->assigned[i] = both; changed = 1; }
+    }
+    return changed;
+}
+
+#define CPUSH(t) do { \
+    if (work.depth >= MAX_STACK) \
+        return check_fail(fn, pc, "E110: stack deeper than %d", MAX_STACK); \
+    state_ensure_stack(&work, work.depth + 1); \
+    work.stack[work.depth++] = (t); \
+    if (work.depth > fn->max_depth) fn->max_depth = work.depth; \
+} while (0)
+
+#define CPOP(var) do { \
+    if (work.depth <= 0) \
+        return check_fail(fn, pc, "E111: stack underflow"); \
+    var = work.stack[--work.depth]; \
+} while (0)
+
+static int require_effect(Function *fn, size_t pc, uint64_t effect,
+                          const char *name) {
+    if (!(fn->effects & effect)) {
+        return check_fail(fn, pc,
+            "E120: uses %s but the function does not declare effect %"
+            PRIu64, name, effect);
+    }
+    return 0;
+}
+
+static int check_function(Program *prog, Function *fn, bool is_entry) {
+    fn->max_depth = 0;
+    size_t n = fn->instr_count;
+    CheckState *states = xcalloc(n, sizeof(CheckState));
+    if (!states) return fail("out of memory");
+    for (size_t i = 0; i < n; i++) state_init(&states[i], fn);
+
+    CheckState work;
+    state_init(&work, fn);
+    for (int i = 0; i < fn->param_count; i++) {
+        work.local_type[i] = fn->param_types[i];
+        work.assigned[i] = true;
+    }
+    states[0].visited = true;
+    state_copy(&states[0], &work, fn);
+
+    size_t *queue = xmalloc((n * 4 + 16) * sizeof(size_t));
+    size_t qcap = n * 4 + 16, qhead = 0, qtail = 0;
+    if (!queue) return fail("out of memory");
+    queue[qtail++] = 0;
+    bool saw_exit = false;
+    int rc = -1;
+
+    while (qhead < qtail) {
+        size_t pc = queue[qhead++];
+        Instr *in = &fn->instrs[pc];
+        state_copy(&work, &states[pc], fn);
+        size_t succ[2];
+        int nsucc = 0;
+        bool falls_through = true;
+        int a, b, c;
+
+        switch (in->op) {
+            case OP_PUSH_INT:
+                if (in->ops[0] > 1)
+                    { check_fail(fn, pc, "E130: sign must be 0 or 1"); goto done; }
+                if (in->ops[1] > 9223372036854775807ULL)
+                    { check_fail(fn, pc, "E131: integer magnitude too large"); goto done; }
+                CPUSH(T_INT); break;
+            case OP_PUSH_FLOAT:
+                if (in->ops[0] > 1)
+                    { check_fail(fn, pc, "E130: sign must be 0 or 1"); goto done; }
+                if (in->ops[2] > 18)
+                    { check_fail(fn, pc, "E132: float scale above 18"); goto done; }
+                CPUSH(T_FLOAT); break;
+            case OP_PUSH_BOOL:
+                if (in->ops[0] > 1)
+                    { check_fail(fn, pc, "E133: bool must be 0 or 1"); goto done; }
+                CPUSH(T_BOOL); break;
+            case OP_PUSH_STRING: CPUSH(T_STRING); break;
+            case OP_POP: CPOP(a); break;
+            case OP_DUP:
+                if (work.depth <= 0)
+                    { check_fail(fn, pc, "E111: stack underflow"); goto done; }
+                a = work.stack[work.depth - 1];
+                CPUSH(a); break;
+            case OP_SWAP:
+                if (work.depth < 2)
+                    { check_fail(fn, pc, "E111: stack underflow"); goto done; }
+                a = work.stack[work.depth - 1];
+                work.stack[work.depth - 1] = work.stack[work.depth - 2];
+                work.stack[work.depth - 2] = a;
+                break;
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+                CPOP(b); CPOP(a);
+                if (a != b || (a != T_INT && a != T_FLOAT)) {
+                    check_fail(fn, pc, "E140: arithmetic needs two ints or "
+                        "two floats, got %s and %s",
+                        type_name(a), type_name(b)); goto done;
+                }
+                if (in->op == OP_MOD && a != T_INT) {
+                    check_fail(fn, pc, "E141: MOD is int only"); goto done;
+                }
+                CPUSH(a); break;
+            case OP_NEG:
+                CPOP(a);
+                if (a != T_INT && a != T_FLOAT) {
+                    check_fail(fn, pc, "E140: NEG needs a number"); goto done;
+                }
+                CPUSH(a); break;
+            case OP_EQ: case OP_NE:
+                CPOP(b); CPOP(a);
+                if (a != b || a == T_ARRAY) {
+                    check_fail(fn, pc, "E142: equality needs two values of "
+                        "the same non-array type"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+                CPOP(b); CPOP(a);
+                if (a != b || (a != T_INT && a != T_FLOAT)) {
+                    check_fail(fn, pc, "E143: comparison needs two ints or "
+                        "two floats"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_AND: case OP_OR:
+                CPOP(b); CPOP(a);
+                if (a != T_BOOL || b != T_BOOL) {
+                    check_fail(fn, pc, "E144: logic needs two bools");
+                    goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_NOT:
+                CPOP(a);
+                if (a != T_BOOL) {
+                    check_fail(fn, pc, "E144: NOT needs a bool"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_LOAD: {
+                uint64_t slot = in->ops[0];
+                if (slot >= (uint64_t)fn->total_slots) {
+                    check_fail(fn, pc, "E150: local %" PRIu64
+                        " does not exist", slot); goto done;
+                }
+                if (!work.assigned[slot]) {
+                    check_fail(fn, pc, "E151: local %" PRIu64
+                        " may be read before it is written", slot); goto done;
+                }
+                CPUSH(work.local_type[slot]); break;
+            }
+            case OP_STORE: {
+                uint64_t slot = in->ops[0];
+                if (slot >= (uint64_t)fn->total_slots) {
+                    check_fail(fn, pc, "E150: local %" PRIu64
+                        " does not exist", slot); goto done;
+                }
+                CPOP(a);
+                if (work.local_type[slot] != T_VOID &&
+                    work.local_type[slot] != a) {
+                    check_fail(fn, pc, "E152: local %" PRIu64 " is %s, "
+                        "cannot store %s", slot,
+                        type_name(work.local_type[slot]), type_name(a));
+                    goto done;
+                }
+                work.local_type[slot] = a;
+                work.assigned[slot] = true;
+                break;
+            }
+            case OP_JMP:
+                if (in->ops[0] >= n) {
+                    check_fail(fn, pc, "E160: jump target %" PRIu64
+                        " outside the function", in->ops[0]); goto done;
+                }
+                succ[nsucc++] = (size_t)in->ops[0];
+                falls_through = false;
+                break;
+            case OP_JMP_IF_FALSE:
+                if (in->ops[0] >= n) {
+                    check_fail(fn, pc, "E160: jump target %" PRIu64
+                        " outside the function", in->ops[0]); goto done;
+                }
+                CPOP(a);
+                if (a != T_BOOL) {
+                    check_fail(fn, pc, "E161: conditional jump needs a bool");
+                    goto done;
+                }
+                succ[nsucc++] = (size_t)in->ops[0];
+                break;
+            case OP_CALL: {
+                Function *callee = find_function(prog, in->ops[0]);
+                if (!callee) {
+                    check_fail(fn, pc, "E170: call to unknown function %"
+                        PRIu64, in->ops[0]); goto done;
+                }
+                if (in->ops[1] != (uint64_t)callee->param_count) {
+                    check_fail(fn, pc, "E171: function %" PRIu64 " takes %d "
+                        "arguments, call gives %" PRIu64,
+                        callee->id, callee->param_count, in->ops[1]);
+                    goto done;
+                }
+                if ((callee->effects & ~fn->effects) != 0) {
+                    check_fail(fn, pc, "E172: function %" PRIu64 " uses "
+                        "effects %" PRIu64 " which the caller does not "
+                        "declare", callee->id,
+                        callee->effects & ~fn->effects);
+                    goto done;
+                }
+                if (work.depth < callee->param_count) {
+                    check_fail(fn, pc, "E111: stack underflow"); goto done;
+                }
+                for (int i = 0; i < callee->param_count; i++) {
+                    int got = work.stack[work.depth - callee->param_count + i];
+                    if (got != callee->param_types[i]) {
+                        check_fail(fn, pc, "E173: argument %d of function %"
+                            PRIu64 " must be %s, got %s", i, callee->id,
+                            type_name(callee->param_types[i]),
+                            type_name(got));
+                        goto done;
+                    }
+                }
+                work.depth -= callee->param_count;
+                if (callee->return_type != T_VOID) CPUSH(callee->return_type);
+                break;
+            }
+            case OP_RETURN:
+                if (fn->return_type == T_VOID) {
+                    if (work.depth != 0) {
+                        check_fail(fn, pc, "E180: void function returns "
+                            "with %d values left on the stack", work.depth);
+                        goto done;
+                    }
+                } else {
+                    if (work.depth != 1 ||
+                        work.stack[0] != fn->return_type) {
+                        check_fail(fn, pc, "E181: function must return "
+                            "exactly one %s", type_name(fn->return_type));
+                        goto done;
+                    }
+                }
+                saw_exit = true;
+                falls_through = false;
+                break;
+            case OP_HALT:
+                if (!is_entry) {
+                    check_fail(fn, pc, "E182: HALT is allowed only in the "
+                        "entry function"); goto done;
+                }
+                if (work.depth != 0) {
+                    check_fail(fn, pc, "E183: HALT with values on the stack");
+                    goto done;
+                }
+                saw_exit = true;
+                falls_through = false;
+                break;
+            case OP_ARRAY_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E190: array length must be int");
+                    goto done;
+                }
+                CPUSH(T_ARRAY); break;
+            case OP_ARRAY_GET:
+                CPOP(b); CPOP(a);
+                if (a != T_ARRAY || b != T_INT) {
+                    check_fail(fn, pc, "E191: ARRAY_GET needs array, int");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_ARRAY_SET:
+                CPOP(c); CPOP(b); CPOP(a);
+                if (a != T_ARRAY || b != T_INT || c != T_INT) {
+                    check_fail(fn, pc, "E192: ARRAY_SET needs array, int, int");
+                    goto done;
+                }
+                break;
+            case OP_ARRAY_LEN:
+                CPOP(a);
+                if (a != T_ARRAY) {
+                    check_fail(fn, pc, "E193: ARRAY_LEN needs an array");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_STRING_LEN:
+                CPOP(a);
+                if (a != T_STRING) {
+                    check_fail(fn, pc, "E194: STRING_LEN needs a string");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_STRING_GET:
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_INT) {
+                    check_fail(fn, pc, "E195: STRING_GET needs string, int");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_PRINT_INT: case OP_PRINT_FLOAT:
+            case OP_PRINT_BOOL: case OP_PRINT_STRING: {
+                if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
+                    goto done;
+                int want = in->op == OP_PRINT_INT ? T_INT :
+                           in->op == OP_PRINT_FLOAT ? T_FLOAT :
+                           in->op == OP_PRINT_BOOL ? T_BOOL : T_STRING;
+                CPOP(a);
+                if (a != want) {
+                    check_fail(fn, pc, "E196: print needs %s, got %s",
+                        type_name(want), type_name(a)); goto done;
+                }
+                break;
+            }
+            case OP_PRINT_NEWLINE:
+                if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
+                    goto done;
+                break;
+            case OP_CLOCK_MS:
+                if (require_effect(fn, pc, E_CLOCK, "the clock") != 0)
+                    goto done;
+                CPUSH(T_INT); break;
+            case OP_RANDOM_INT:
+                if (require_effect(fn, pc, E_RANDOM, "randomness") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E197: RANDOM_INT needs an int bound");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_INT_TO_FLOAT:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E198: INT_TO_FLOAT needs an int");
+                    goto done;
+                }
+                CPUSH(T_FLOAT); break;
+            case OP_FLOAT_TO_INT:
+                CPOP(a);
+                if (a != T_FLOAT) {
+                    check_fail(fn, pc, "E198: FLOAT_TO_INT needs a float");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            default:
+                check_fail(fn, pc, "E199: unhandled opcode"); goto done;
+        }
+
+        if (falls_through) {
+            if (pc + 1 >= n) {
+                check_fail(fn, pc, "E184: control falls off the end of "
+                    "the function; end with RETURN or HALT");
+                goto done;
+            }
+            succ[nsucc++] = pc + 1;
+        }
+        for (int s = 0; s < nsucc; s++) {
+            int merged = state_merge(&states[succ[s]], &work, fn, succ[s]);
+            if (merged < 0) goto done;
+            if (merged > 0) {
+                if (qtail == qcap) {
+                    qcap *= 2;
+                    queue = xrealloc(queue, qcap * sizeof(size_t));
+                    if (!queue) { fail("out of memory"); goto done; }
+                }
+                queue[qtail++] = succ[s];
+            }
+        }
+    }
+
+    if (!saw_exit) {
+        fail("function %" PRIu64 ": E185: no reachable RETURN or HALT",
+             fn->id);
+        goto done;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (!states[i].visited) {
+            g_warnings++;
+            fprintf(stderr, "warning: function %" PRIu64
+                    " instruction %zu (%s) is unreachable\n",
+                    fn->id, i, opcode_name(fn->instrs[i].op));
+        }
+    }
+    rc = 0;
+
+done:
+    for (size_t i = 0; i < n; i++) {
+        free(states[i].stack);
+        free(states[i].local_type);
+        free(states[i].assigned);
+    }
+    free(states);
+    free(work.stack); free(work.local_type); free(work.assigned);
+    free(queue);
+    return rc;
+}
+
+static int check_program(Program *prog, const Tokens *tokens) {
+    uint64_t actual[4];
+    digest_tokens(tokens, actual);
+    if (memcmp(actual, prog->digest, sizeof(actual)) != 0) {
+        return fail("E100: seal mismatch; the program was changed "
+                    "after sealing, or never sealed. Run: machina seal "
+                    "<file>");
+    }
+    Function *entry = find_function(prog, prog->entry_id);
+    if (entry->param_count != 0) {
+        return fail("E186: entry function must take no parameters");
+    }
+    if (entry->return_type != T_VOID && entry->return_type != T_INT) {
+        return fail("E187: entry function must return void or int");
+    }
+    g_warnings = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        if (check_function(prog, &prog->funcs[i],
+                           prog->funcs[i].id == prog->entry_id) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Virtual machine. Tagged values, reference counted strings and      */
+/* arrays, checked integer overflow, instruction budget.              */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    long refs;
+    size_t byte_len;
+    size_t cp_len;
+    char *bytes; /* UTF-8, NUL terminated */
+} MString;
+
+typedef struct {
+    long refs;
+    int64_t len;
+    int64_t *data;
+} MArray;
+
+typedef struct {
+    int type;
+    union {
+        int64_t i;
+        double f;
+        bool b;
+        MString *s;
+        MArray *a;
+    } v;
+} Value;
+
+static Value value_int(int64_t i) { Value x = { T_INT, { .i = i } }; return x; }
+static Value value_float(double f) { Value x = { T_FLOAT, { .f = f } }; return x; }
+static Value value_bool(bool b) { Value x = { T_BOOL, { .b = b } }; return x; }
+static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
+
+static void value_incref(Value x) {
+    if (x.type == T_STRING) x.v.s->refs++;
+    else if (x.type == T_ARRAY) x.v.a->refs++;
+}
+
+static void value_decref(Value x) {
+    if (x.type == T_STRING) {
+        if (--x.v.s->refs == 0) { free(x.v.s->bytes); free(x.v.s); }
+    } else if (x.type == T_ARRAY) {
+        if (--x.v.a->refs == 0) { free(x.v.a->data); free(x.v.a); }
+    }
+}
+
+static int encode_utf8(uint64_t cp, char *out) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static Value value_string(const uint64_t *cps, size_t len) {
+    MString *s = xmalloc(sizeof(MString));
+    s->bytes = xmalloc(len * 4 + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < len; i++) pos += (size_t)encode_utf8(cps[i], s->bytes + pos);
+    s->bytes[pos] = '\0';
+    s->byte_len = pos;
+    s->cp_len = len;
+    s->refs = 1;
+    Value x = { T_STRING, { .s = s } };
+    return x;
+}
+
+static int64_t string_codepoint_at(MString *s, int64_t index) {
+    size_t pos = 0;
+    int64_t seen = 0;
+    while (pos < s->byte_len) {
+        unsigned char c = (unsigned char)s->bytes[pos];
+        int width = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        if (seen == index) {
+            uint64_t cp = width == 1 ? c :
+                          width == 2 ? (c & 0x1F) :
+                          width == 3 ? (c & 0x0F) : (c & 0x07);
+            for (int k = 1; k < width; k++) {
+                cp = (cp << 6) | ((unsigned char)s->bytes[pos + (size_t)k] & 0x3F);
+            }
+            return (int64_t)cp;
+        }
+        pos += (size_t)width;
+        seen++;
+    }
+    return -1;
+}
+
+typedef struct {
+    Function *fn;
+    size_t pc;
+    Value *locals;
+    Value *stack;
+    int depth;
+} Frame;
+
+static uint64_t g_random_state = 88172645463325252ULL;
+
+static uint64_t next_random(void) {
+    uint64_t x = g_random_state;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    g_random_state = x;
+    return x;
+}
+
+static int64_t clock_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+#define VPUSH(x) do { frame->stack[frame->depth++] = (x); } while (0)
+#define VPOP() (frame->stack[--frame->depth])
+
+static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
+    Frame *frames = xcalloc(MAX_CALL_DEPTH, sizeof(Frame));
+    if (!frames) return fail("out of memory");
+    int frame_count = 0;
+    uint64_t steps = 0;
+    *exit_code = 0;
+
+    Function *entry = find_function(prog, prog->entry_id);
+    Frame *frame = &frames[frame_count++];
+    frame->fn = entry;
+    frame->pc = 0;
+    frame->depth = 0;
+    frame->locals = xcalloc((size_t)(entry->total_slots ? entry->total_slots : 1),
+                           sizeof(Value));
+    frame->stack = xmalloc((size_t)(entry->max_depth ? entry->max_depth : 1) * sizeof(Value));
+
+    int rc = -1;
+    while (frame_count > 0) {
+        frame = &frames[frame_count - 1];
+        if (++steps > max_steps) {
+            fail("R001: instruction budget of %" PRIu64 " exceeded",
+                 max_steps);
+            goto done;
+        }
+        Instr *in = &frame->fn->instrs[frame->pc++];
+        Value a, b, c;
+
+        switch (in->op) {
+            case OP_PUSH_INT: {
+                int64_t mag = (int64_t)in->ops[1];
+                VPUSH(value_int(in->ops[0] ? -mag : mag));
+                break;
+            }
+            case OP_PUSH_FLOAT: {
+                double val = (double)in->ops[1];
+                for (uint64_t i = 0; i < in->ops[2]; i++) val /= 10.0;
+                VPUSH(value_float(in->ops[0] ? -val : val));
+                break;
+            }
+            case OP_PUSH_BOOL: VPUSH(value_bool(in->ops[0] != 0)); break;
+            case OP_PUSH_STRING: VPUSH(value_string(in->str, in->str_len)); break;
+            case OP_POP: value_decref(VPOP()); break;
+            case OP_DUP:
+                a = frame->stack[frame->depth - 1];
+                value_incref(a);
+                VPUSH(a);
+                break;
+            case OP_SWAP:
+                a = frame->stack[frame->depth - 1];
+                frame->stack[frame->depth - 1] = frame->stack[frame->depth - 2];
+                frame->stack[frame->depth - 2] = a;
+                break;
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: {
+                b = VPOP(); a = VPOP();
+                if (a.type == T_INT) {
+                    int64_t r = 0;
+                    bool overflow = false;
+                    switch (in->op) {
+                        case OP_ADD: overflow = __builtin_add_overflow(a.v.i, b.v.i, &r); break;
+                        case OP_SUB: overflow = __builtin_sub_overflow(a.v.i, b.v.i, &r); break;
+                        case OP_MUL: overflow = __builtin_mul_overflow(a.v.i, b.v.i, &r); break;
+                        case OP_DIV:
+                            if (b.v.i == 0) { fail("R002: division by zero"); goto done; }
+                            if (a.v.i == INT64_MIN && b.v.i == -1) overflow = true;
+                            else r = a.v.i / b.v.i;
+                            break;
+                        case OP_MOD:
+                            if (b.v.i == 0) { fail("R002: modulo by zero"); goto done; }
+                            r = (a.v.i == INT64_MIN && b.v.i == -1) ? 0 : a.v.i % b.v.i;
+                            break;
+                    }
+                    if (overflow) { fail("R003: integer overflow"); goto done; }
+                    VPUSH(value_int(r));
+                } else {
+                    double r = 0;
+                    switch (in->op) {
+                        case OP_ADD: r = a.v.f + b.v.f; break;
+                        case OP_SUB: r = a.v.f - b.v.f; break;
+                        case OP_MUL: r = a.v.f * b.v.f; break;
+                        case OP_DIV: r = a.v.f / b.v.f; break;
+                        default: break;
+                    }
+                    VPUSH(value_float(r));
+                }
+                break;
+            }
+            case OP_NEG:
+                a = VPOP();
+                if (a.type == T_INT) {
+                    if (a.v.i == INT64_MIN) { fail("R003: integer overflow"); goto done; }
+                    VPUSH(value_int(-a.v.i));
+                } else VPUSH(value_float(-a.v.f));
+                break;
+            case OP_EQ: case OP_NE: {
+                b = VPOP(); a = VPOP();
+                bool eq;
+                switch (a.type) {
+                    case T_INT: eq = a.v.i == b.v.i; break;
+                    case T_FLOAT: eq = a.v.f == b.v.f; break;
+                    case T_BOOL: eq = a.v.b == b.v.b; break;
+                    case T_STRING:
+                        eq = a.v.s->byte_len == b.v.s->byte_len &&
+                             memcmp(a.v.s->bytes, b.v.s->bytes,
+                                    a.v.s->byte_len) == 0;
+                        break;
+                    default: eq = false; break;
+                }
+                value_decref(a); value_decref(b);
+                VPUSH(value_bool(in->op == OP_EQ ? eq : !eq));
+                break;
+            }
+            case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
+                b = VPOP(); a = VPOP();
+                bool r;
+                if (a.type == T_INT) {
+                    r = in->op == OP_LT ? a.v.i < b.v.i :
+                        in->op == OP_LE ? a.v.i <= b.v.i :
+                        in->op == OP_GT ? a.v.i > b.v.i : a.v.i >= b.v.i;
+                } else {
+                    r = in->op == OP_LT ? a.v.f < b.v.f :
+                        in->op == OP_LE ? a.v.f <= b.v.f :
+                        in->op == OP_GT ? a.v.f > b.v.f : a.v.f >= b.v.f;
+                }
+                VPUSH(value_bool(r));
+                break;
+            }
+            case OP_AND: b = VPOP(); a = VPOP(); VPUSH(value_bool(a.v.b && b.v.b)); break;
+            case OP_OR:  b = VPOP(); a = VPOP(); VPUSH(value_bool(a.v.b || b.v.b)); break;
+            case OP_NOT: a = VPOP(); VPUSH(value_bool(!a.v.b)); break;
+            case OP_LOAD:
+                a = frame->locals[in->ops[0]];
+                value_incref(a);
+                VPUSH(a);
+                break;
+            case OP_STORE:
+                a = VPOP();
+                value_decref(frame->locals[in->ops[0]]);
+                frame->locals[in->ops[0]] = a;
+                break;
+            case OP_JMP: frame->pc = (size_t)in->ops[0]; break;
+            case OP_JMP_IF_FALSE:
+                a = VPOP();
+                if (!a.v.b) frame->pc = (size_t)in->ops[0];
+                break;
+            case OP_CALL: {
+                Function *callee = find_function(prog, in->ops[0]);
+                if (frame_count >= MAX_CALL_DEPTH) {
+                    fail("R004: call depth above %d", MAX_CALL_DEPTH);
+                    goto done;
+                }
+                Frame *nf = &frames[frame_count];
+                nf->fn = callee;
+                nf->pc = 0;
+                nf->depth = 0;
+                nf->locals = xcalloc((size_t)(callee->total_slots ?
+                                              callee->total_slots : 1),
+                                    sizeof(Value));
+                nf->stack = xmalloc((size_t)(callee->max_depth ? callee->max_depth : 1) * sizeof(Value));
+                for (int i = callee->param_count - 1; i >= 0; i--) {
+                    nf->locals[i] = VPOP();
+                }
+                frame_count++;
+                break;
+            }
+            case OP_RETURN: case OP_HALT: {
+                Value result = value_void();
+                bool has_result = in->op == OP_RETURN &&
+                                  frame->fn->return_type != T_VOID;
+                if (has_result) result = VPOP();
+                for (int i = 0; i < frame->depth; i++) {
+                    value_decref(frame->stack[i]);
+                }
+                for (int i = 0; i < frame->fn->total_slots; i++) {
+                    value_decref(frame->locals[i]);
+                }
+                free(frame->locals);
+                free(frame->stack);
+                frame_count--;
+                if (frame_count == 0) {
+                    if (has_result && result.type == T_INT) {
+                        *exit_code = (int)(result.v.i & 0xff);
+                    }
+                    value_decref(result);
+                    rc = 0;
+                    goto done;
+                }
+                if (has_result) {
+                    Frame *caller = &frames[frame_count - 1];
+                    caller->stack[caller->depth++] = result;
+                }
+                break;
+            }
+            case OP_ARRAY_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > MAX_ARRAY_LEN) {
+                    fail("R005: array length %" PRId64 " out of range", a.v.i);
+                    goto done;
+                }
+                MArray *arr = xmalloc(sizeof(MArray));
+                arr->refs = 1;
+                arr->len = a.v.i;
+                arr->data = xcalloc((size_t)(a.v.i ? a.v.i : 1), sizeof(int64_t));
+                Value x = { T_ARRAY, { .a = arr } };
+                VPUSH(x);
+                break;
+            }
+            case OP_ARRAY_GET:
+                b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i >= a.v.a->len) {
+                    fail("R006: array index %" PRId64 " out of bounds",
+                         b.v.i);
+                    goto done;
+                }
+                c = value_int(a.v.a->data[b.v.i]);
+                value_decref(a);
+                VPUSH(c);
+                break;
+            case OP_ARRAY_SET:
+                c = VPOP(); b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i >= a.v.a->len) {
+                    fail("R006: array index %" PRId64 " out of bounds",
+                         b.v.i);
+                    goto done;
+                }
+                a.v.a->data[b.v.i] = c.v.i;
+                value_decref(a);
+                break;
+            case OP_ARRAY_LEN:
+                a = VPOP();
+                c = value_int(a.v.a->len);
+                value_decref(a);
+                VPUSH(c);
+                break;
+            case OP_STRING_LEN:
+                a = VPOP();
+                c = value_int((int64_t)a.v.s->cp_len);
+                value_decref(a);
+                VPUSH(c);
+                break;
+            case OP_STRING_GET:
+                b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i >= (int64_t)a.v.s->cp_len) {
+                    fail("R007: string index %" PRId64 " out of bounds",
+                         b.v.i);
+                    goto done;
+                }
+                c = value_int(string_codepoint_at(a.v.s, b.v.i));
+                value_decref(a);
+                VPUSH(c);
+                break;
+            case OP_PRINT_INT:
+                a = VPOP(); printf("%" PRId64, a.v.i); break;
+            case OP_PRINT_FLOAT:
+                a = VPOP(); printf("%.15g", a.v.f); break;
+            case OP_PRINT_BOOL:
+                a = VPOP(); printf("%s", a.v.b ? "true" : "false"); break;
+            case OP_PRINT_STRING:
+                a = VPOP();
+                fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stdout);
+                value_decref(a);
+                break;
+            case OP_PRINT_NEWLINE: putchar('\n'); break;
+            case OP_CLOCK_MS: VPUSH(value_int(clock_ms())); break;
+            case OP_RANDOM_INT:
+                a = VPOP();
+                if (a.v.i <= 0) {
+                    fail("R008: RANDOM_INT bound must be positive");
+                    goto done;
+                }
+                VPUSH(value_int((int64_t)(next_random() % (uint64_t)a.v.i)));
+                break;
+            case OP_INT_TO_FLOAT:
+                a = VPOP(); VPUSH(value_float((double)a.v.i)); break;
+            case OP_FLOAT_TO_INT:
+                a = VPOP();
+                if (!isfinite(a.v.f) || a.v.f > 9.223372036854776e18 ||
+                    a.v.f < -9.223372036854776e18) {
+                    fail("R009: float out of int range");
+                    goto done;
+                }
+                VPUSH(value_int((int64_t)a.v.f));
+                break;
+            default:
+                fail("R010: unhandled opcode %" PRIu64, in->op);
+                goto done;
+        }
+    }
+    rc = 0;
+
+done:
+    /* Free any frames left behind by a runtime error. */
+    for (int i = 0; i < frame_count; i++) {
+        Frame *f = &frames[i];
+        if (f->stack) {
+            for (int j = 0; j < f->depth; j++) value_decref(f->stack[j]);
+            free(f->stack);
+        }
+        if (f->locals) {
+            for (int j = 0; j < f->fn->total_slots; j++) {
+                value_decref(f->locals[j]);
+            }
+            free(f->locals);
+        }
+    }
+    free(frames);
+    fflush(stdout);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Explain: decode numbers into human words for review.                */
+/* ------------------------------------------------------------------ */
+
+static void explain_program(Program *prog) {
+    printf("Machina version 1, entry function %" PRIu64 "\n", prog->entry_id);
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        printf("\nfunction %" PRIu64 " (", fn->id);
+        for (int p = 0; p < fn->param_count; p++) {
+            printf("%s%s", p ? ", " : "", type_name(fn->param_types[p]));
+        }
+        printf(") -> %s, locals %d, effects %" PRIu64 "\n",
+               type_name(fn->return_type), fn->local_count, fn->effects);
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            printf("  %4zu  %s", pc, opcode_name(in->op));
+            int oc = operand_count(in->op);
+            if (in->op == OP_PUSH_STRING) {
+                printf(" \"");
+                for (size_t s = 0; s < in->str_len; s++) {
+                    char buf[4];
+                    int w = encode_utf8(in->str[s], buf);
+                    fwrite(buf, 1, (size_t)w, stdout);
+                }
+                printf("\"");
+            } else if (in->op == OP_PUSH_INT) {
+                printf(" %s%" PRIu64, in->ops[0] ? "-" : "", in->ops[1]);
+            } else if (in->op == OP_PUSH_FLOAT) {
+                double val = (double)in->ops[1];
+                for (uint64_t k = 0; k < in->ops[2]; k++) val /= 10.0;
+                printf(" %s%.15g", in->ops[0] ? "-" : "", val);
+            } else {
+                for (int o = 0; o < oc; o++) printf(" %" PRIu64, in->ops[o]);
+            }
+            printf("\n");
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Seal and command line                                               */
+/* ------------------------------------------------------------------ */
+
+static int load_program(const char *path, Tokens *tokens, Program *prog) {
+    size_t len;
+    char *src = read_file(path, &len);
+    if (!src) return -1;
+    int rc = is_packed(src, len) ? unpack_tokens(src, len, tokens)
+                                 : lex(src, len, tokens);
+    free(src);
+    if (rc != 0) { free_tokens(tokens); return -1; }
+    if (parse_program(tokens, prog) != 0) {
+        free_tokens(tokens);
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_pack(const char *in_path, const char *out_path) {
+    Tokens tokens;
+    Program prog;
+    if (load_program(in_path, &tokens, &prog) != 0) return -1;
+    /* Only a sealed, checked program may be packed for distribution. */
+    if (check_program(&prog, &tokens) != 0) {
+        free_program(&prog); free_tokens(&tokens);
+        return -1;
+    }
+    FILE *f = fopen(out_path, "wb");
+    if (!f) {
+        free_program(&prog); free_tokens(&tokens);
+        return fail("cannot write %s", out_path);
+    }
+    fwrite(PACKED_MAGIC, 1, 4, f);
+    size_t bytes = 4;
+    for (size_t i = 0; i < tokens.count; i++) {
+        uint64_t v = tokens.values[i];
+        do {
+            unsigned char byte = (unsigned char)(v & 0x7f);
+            v >>= 7;
+            if (v) byte |= 0x80;
+            fputc(byte, f);
+            bytes++;
+        } while (v);
+    }
+    fclose(f);
+    printf("packed %s into %s (%zu bytes)\n", in_path, out_path, bytes);
+    free_program(&prog);
+    free_tokens(&tokens);
+    return 0;
+}
+
+static int cmd_unpack(const char *in_path, const char *out_path) {
+    Tokens tokens;
+    Program prog;
+    if (load_program(in_path, &tokens, &prog) != 0) return -1;
+    if (check_program(&prog, &tokens) != 0) {
+        free_program(&prog); free_tokens(&tokens);
+        return -1;
+    }
+    FILE *f = fopen(out_path, "wb");
+    if (!f) {
+        free_program(&prog); free_tokens(&tokens);
+        return fail("cannot write %s", out_path);
+    }
+    for (size_t i = 0; i < tokens.count; i++) {
+        fprintf(f, "%s%" PRIu64, i % 16 ? " " : (i ? "\n" : ""),
+                tokens.values[i]);
+    }
+    fprintf(f, "\n");
+    fclose(f);
+    printf("unpacked %s into %s\n", in_path, out_path);
+    free_program(&prog);
+    free_tokens(&tokens);
+    return 0;
+}
+
+static int cmd_seal(const char *path) {
+    size_t len;
+    char *src = read_file(path, &len);
+    if (!src) return -1;
+    if (is_packed(src, len)) {
+        free(src);
+        return fail("E008: seal works on numeric source; unpack first");
+    }
+    Tokens tokens;
+    if (lex(src, len, &tokens) != 0) { free(src); return -1; }
+    if (tokens.count < HEADER_TOKENS + 1 ||
+        tokens.values[0] != MACHINA_FORMAT) {
+        free(src); free_tokens(&tokens);
+        return fail("E011: program must start with 1001 and a full header");
+    }
+    /* Refuse to seal a program that does not parse and check cleanly,
+       apart from the seal itself. */
+    Program prog;
+    if (parse_program(&tokens, &prog) != 0) {
+        free(src); free_tokens(&tokens);
+        return -1;
+    }
+    uint64_t digest[4];
+    digest_tokens(&tokens, digest);
+    memcpy(prog.digest, digest, sizeof(digest));
+    if (check_program(&prog, &tokens) != 0) {
+        free_program(&prog); free(src); free_tokens(&tokens);
+        return -1;
+    }
+    free_program(&prog);
+
+    char digest_text[128];
+    snprintf(digest_text, sizeof(digest_text),
+             "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
+             digest[0], digest[1], digest[2], digest[3]);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(src); free_tokens(&tokens);
+        return fail("cannot write %s", path);
+    }
+    fwrite(src, 1, tokens.span_start[4], f);
+    fputs(digest_text, f);
+    fwrite(src + tokens.span_end[7], 1, len - tokens.span_end[7], f);
+    fclose(f);
+    printf("sealed %s\n", path);
+    free(src);
+    free_tokens(&tokens);
+    return 0;
+}
+
+static void usage(void) {
+    printf("Machina 0.1, a programming language in full numbers,\n"
+           "understood and maintained by AI.\n\n"
+           "  machina check   <file.machina|file.machbin>\n"
+           "  machina run     [--max-steps N] [--allow-effects MASK] <file>\n"
+           "  machina explain <file>\n"
+           "  machina seal    <file.machina>\n"
+           "  machina pack    <file.machina> <file.machbin>\n"
+           "  machina unpack  <file.machbin> <file.machina>\n"
+           "  machina version\n\n"
+           "Effects: 1 console, 2 input, 4 clock, 8 random, 16 file,\n"
+           "32 graphics, 64 network, 128 audio. A run grants console,\n"
+           "clock and random by default; stronger effects need an\n"
+           "explicit --allow-effects grant.\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { usage(); return 2; }
+    const char *cmd = argv[1];
+
+    if (strcmp(cmd, "version") == 0) {
+        printf("machina 0.1 (language version 1)\n");
+        return 0;
+    }
+    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
+        usage();
+        return 0;
+    }
+
+    uint64_t max_steps = DEFAULT_MAX_STEPS;
+    uint64_t allowed_effects = DEFAULT_ALLOWED_EFFECTS;
+    const char *paths[2] = { NULL, NULL };
+    int path_count = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
+            max_steps = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
+            allowed_effects = strtoull(argv[++i], NULL, 10);
+        } else if (path_count < 2) {
+            paths[path_count++] = argv[i];
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (path_count < 1) { usage(); return 2; }
+    const char *path = paths[0];
+
+    if (strcmp(cmd, "seal") == 0) {
+        if (cmd_seal(path) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(cmd, "pack") == 0 || strcmp(cmd, "unpack") == 0) {
+        if (path_count < 2) { usage(); return 2; }
+        int rc = strcmp(cmd, "pack") == 0
+                     ? cmd_pack(paths[0], paths[1])
+                     : cmd_unpack(paths[0], paths[1]);
+        if (rc != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        return 0;
+    }
+
+    Tokens tokens;
+    Program prog;
+    if (load_program(path, &tokens, &prog) != 0) {
+        fprintf(stderr, "machina: %s\n", g_error);
+        return 1;
+    }
+
+    int rc = 0;
+    if (strcmp(cmd, "explain") == 0) {
+        explain_program(&prog);
+    } else if (strcmp(cmd, "check") == 0) {
+        if (check_program(&prog, &tokens) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            rc = 1;
+        } else {
+            size_t total = 0;
+            for (size_t i = 0; i < prog.func_count; i++) {
+                total += prog.funcs[i].instr_count;
+            }
+            printf("OK: %zu function(s), %zu instruction(s), "
+                   "%d warning(s)\n", prog.func_count, total, g_warnings);
+        }
+    } else if (strcmp(cmd, "run") == 0) {
+        if (check_program(&prog, &tokens) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            rc = 1;
+        } else if ((find_function(&prog, prog.entry_id)->effects &
+                    ~allowed_effects) != 0) {
+            fprintf(stderr, "machina: E200: program declares effects %"
+                    PRIu64 " but this run grants only %" PRIu64
+                    "; grant more with --allow-effects if you trust it\n",
+                    find_function(&prog, prog.entry_id)->effects,
+                    allowed_effects);
+            rc = 1;
+        } else {
+            int exit_code = 0;
+            if (run_program(&prog, max_steps, &exit_code) != 0) {
+                fprintf(stderr, "machina: %s\n", g_error);
+                rc = 1;
+            } else {
+                rc = exit_code;
+            }
+        }
+    } else {
+        usage();
+        rc = 2;
+    }
+
+    free_program(&prog);
+    free_tokens(&tokens);
+    return rc;
+}

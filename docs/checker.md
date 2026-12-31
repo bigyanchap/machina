@@ -1,0 +1,88 @@
+# The Machina checker
+
+Machina code is written by machines and read by no human, so the
+checker is the safety net. It runs before sealing and before running.
+A program that fails a check does not run and cannot be sealed.
+
+The design follows the spirit of the Blood programming language: a
+complete verdict, fast, covering types, what a function touches, and
+the contracts between functions, before the program runs at all.
+
+## What is checked
+
+1. **Form.** Source is digits and whitespace only. The header, function
+   markers, counts, and instruction operands parse exactly, with
+   nothing left over.
+2. **Integrity.** The header carries a SHA-256 seal over every
+   number after it. One changed digit anywhere fails the check
+   (E100), and nobody can craft a different program with the same
+   seal. `machina seal` writes the seal, and only after the rest of
+   the check passes, so a sealed program is a checked program. The
+   seal is not a signature: anyone can reseal a changed program.
+   See [../SECURITY.md](../SECURITY.md).
+3. **Types on every path.** The checker walks every reachable path
+   through every function, tracking the type of every stack slot and
+   local. Arithmetic on mixed types, printing the wrong type, storing
+   a bool into an int local: all rejected before run time.
+4. **Stack shape.** Where two paths merge, the stack must have the
+   same depth and the same types. A loop that leaves one more value
+   each time around is rejected, not discovered in production.
+5. **Definite assignment.** A local may be read only if it is written
+   on every path to the read.
+6. **Declared effects.** Printing needs the console effect, the clock
+   needs the clock effect, randomness needs the random effect. A
+   caller must declare every effect its callees use, so a function's
+   header is an honest list of everything it can touch, directly or
+   through calls.
+7. **Call contracts.** The callee exists, the argument count matches,
+   argument types match in order.
+8. **Returns.** A void function returns with an empty stack. A value
+   function returns with exactly one value of the declared type. Every
+   function has a reachable return or halt, and control never falls
+   off the end.
+9. **Ranges.** Signs and bools are 0 or 1, jump targets are inside the
+   function, slots exist, string codepoints are valid Unicode, effect
+   masks use only known effects.
+
+Unreachable instructions produce a warning, not an error, in version 1.
+
+## What is not checked yet
+
+Honest list, in roadmap order: ownership and borrowing of strings and
+arrays (today they are reference counted), refinement types such as
+"int between 1 and 12", incremental rechecking of only what changed,
+property-based tests inside the language, and model checking. These
+are the Blood mechanisms Machina adopts next. See
+[roadmap.md](roadmap.md).
+
+## Error codes
+
+Parse and form errors are E0xx, checker errors E1xx, runtime errors
+R0xx. The message always names the function, instruction index, and
+opcode when it can.
+
+| Code | Meaning |
+|---|---|
+| E001 | Source contains a character that is not a digit or whitespace. |
+| E002 | A number is too large. |
+| E010-E027 | Header, function, or instruction structure is wrong: missing numbers, unknown opcode, duplicate function, bad type or effect numbers, extra numbers after the last function, missing entry function. |
+| E100 | Seal mismatch. The program changed after sealing, or was never sealed. |
+| E003-E008 | File or token limits exceeded, or a packed program is truncated, non-canonical, or sealed in the wrong form. |
+| E200 | The program declares effects this run did not grant. |
+| E101-E103 | Paths disagree: stack depth, stack type, or a local's type differs between paths. |
+| E110-E111 | Stack too deep, or stack underflow. |
+| E120 | A host effect is used without being declared. |
+| E130-E133 | Bad literal: sign, integer magnitude, float scale, or bool out of range. |
+| E140-E144 | Arithmetic, equality, comparison, or logic on wrong types. |
+| E150-E152 | Local does not exist, may be read before written, or stored with the wrong type. |
+| E160-E161 | Jump target outside the function, or conditional jump on a non-bool. |
+| E170-E173 | Call to unknown function, wrong argument count, undeclared callee effects, or wrong argument type. |
+| E180-E187 | Return shape wrong, HALT outside the entry function, control falls off the end, no reachable exit, bad entry function. |
+| E190-E198 | Array, string, print, random, or conversion on wrong types. |
+| R001 | Instruction budget exceeded. |
+| R002 | Division or modulo by zero. |
+| R003 | Integer overflow. Machina never wraps silently. |
+| R004 | Call depth exceeded. |
+| R005-R007 | Array length, array index, or string index out of range. |
+| R008 | Random bound not positive. |
+| R009 | Float out of int range on conversion. |

@@ -1,0 +1,191 @@
+# The Machina dictionary
+
+Every number in Machina has one fixed meaning. This document is the
+complete dictionary for language version 1. If a number is not defined
+here, it is not Machina, and the checker rejects it.
+
+## Source form
+
+A Machina source file contains digits and whitespace only. Numbers are
+unsigned decimal integers. Whitespace separates numbers and carries no
+meaning. There are no comments in source; explanation lives in
+Markdown documentation.
+
+## Program structure
+
+| Number | Meaning |
+|---|---|
+| `1001` | Format number. Every program starts with it. |
+| next | Language version. This document defines version `1`. |
+| next | Entry function id. Execution starts here. |
+| next | Function count. |
+| next four | SHA-256 integrity seal over all following numbers, as four numbers. Written by `machina seal`. Write `0 0 0 0` before sealing. |
+| `2001` | Begin a function. |
+| `2999` | End a function. |
+
+Function header, in order: `2001`, function id, parameter count, one
+type number per parameter, local count, return type, effect mask,
+instruction count. Then exactly that many instructions. Then `2999`.
+Nothing may follow the last function.
+
+The entry function takes no parameters and returns void or int. An int
+return becomes the process exit code.
+
+## Types
+
+| Number | Type | Notes |
+|---|---|---|
+| 0 | void | Return type only. |
+| 1 | int | Signed 64-bit. Overflow is a runtime error, never a wrap. |
+| 2 | float | IEEE 754 double. |
+| 3 | bool | 0 or 1 when pushed. |
+| 4 | string | Unicode codepoints, stored as UTF-8. |
+| 5 | array | Fixed-length array of ints, zero-filled at creation. |
+
+## Effects
+
+A function declares what it touches outside itself, as a sum of:
+
+| Number | Effect |
+|---|---|
+| 1 | console output |
+| 2 | input |
+| 4 | clock |
+| 8 | randomness |
+| 16 | file |
+| 32 | graphics |
+| 64 | network |
+| 128 | audio |
+
+In version 1, console, clock, and random have instructions. The other
+effects are reserved numbers so programs written today keep their
+meaning when those instructions arrive. A caller must declare every
+effect its callees use.
+
+## Instructions
+
+Stack effect is written as `before -> after`, top of stack rightmost.
+
+### Constants and stack
+
+| Opcode | Operands | Stack | Meaning |
+|---|---|---|---|
+| 101 | sign, magnitude | `-> int` | Push integer. Sign 0 positive, 1 negative. |
+| 102 | sign, mantissa, scale | `-> float` | Push sign x mantissa x 10^-scale. Scale at most 18. |
+| 103 | 0 or 1 | `-> bool` | Push boolean. |
+| 104 | length, codepoints | `-> string` | Push string of the given codepoints. |
+| 105 | | `a ->` | Pop and discard. |
+| 106 | | `a -> a a` | Duplicate top. |
+| 107 | | `a b -> b a` | Swap top two. |
+
+### Arithmetic
+
+Both operands must be int, or both float. Result has the same type.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 201 | `a b -> a+b` | Add. |
+| 202 | `a b -> a-b` | Subtract. |
+| 203 | `a b -> a*b` | Multiply. |
+| 204 | `a b -> a/b` | Divide. Int division truncates toward zero. Division by zero is a runtime error for ints. |
+| 205 | `a b -> a%b` | Modulo, int only. |
+| 206 | `a -> -a` | Negate. |
+
+### Comparison and logic
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 301 | `a b -> bool` | Equal. Same type both sides, not array. |
+| 302 | `a b -> bool` | Not equal. |
+| 303 | `a b -> bool` | Less than. Int or float, same type. |
+| 304 | `a b -> bool` | Less or equal. |
+| 305 | `a b -> bool` | Greater than. |
+| 306 | `a b -> bool` | Greater or equal. |
+| 307 | `a b -> bool` | Logical and. Bools only. |
+| 308 | `a b -> bool` | Logical or. Bools only. |
+| 309 | `a -> bool` | Logical not. |
+
+### Locals
+
+Slots are numbered from 0: parameters first, then locals. A slot has
+one type for the whole function, fixed by the parameter declaration or
+the first store. The checker rejects reading a slot that is not
+written on every path to the read.
+
+| Opcode | Operands | Stack | Meaning |
+|---|---|---|---|
+| 401 | slot | `-> a` | Load a copy of the slot. |
+| 402 | slot | `a ->` | Store into the slot. |
+
+### Control
+
+| Opcode | Operands | Stack | Meaning |
+|---|---|---|---|
+| 501 | target | | Jump to instruction index target in this function. |
+| 502 | target | `bool ->` | Jump if false. |
+| 503 | function id, arg count | `args -> result?` | Call. Args pushed in order. Pushes the return value unless void. |
+| 504 | | | Return. Stack must hold exactly the return value, or nothing for void. |
+| 505 | | | Halt the program. Entry function only, empty stack. |
+
+### Arrays and strings
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 601 | `int -> array` | New zero-filled int array of the given length. |
+| 602 | `array int -> int` | Read element at index. |
+| 603 | `array int int ->` | Write value at index. |
+| 604 | `array -> int` | Array length. |
+| 605 | `string -> int` | String length in codepoints. |
+| 606 | `string int -> int` | Codepoint at index. |
+
+Index out of bounds is a runtime error.
+
+### Host effects
+
+Each requires its effect declared in the function.
+
+| Opcode | Effect | Stack | Meaning |
+|---|---|---|---|
+| 701 | console | `int ->` | Print integer. |
+| 702 | console | `float ->` | Print float. |
+| 703 | console | `bool ->` | Print `true` or `false`. |
+| 704 | console | `string ->` | Print string. |
+| 705 | console | | Print newline. |
+| 706 | clock | `-> int` | Monotonic clock, milliseconds. |
+| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 1, so demo programs reproduce exactly. |
+
+### Conversion
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 801 | `int -> float` | Convert. |
+| 802 | `float -> int` | Convert, truncating toward zero. Out of range is a runtime error. |
+
+## Limits in version 1
+
+- 1024 functions, 16 parameters per function, 256 slots per function
+- 100000 instructions per function, stack depth 1024, call depth 256
+- Array length at most 10000000
+- Default instruction budget 100000000 per run, set with
+  `machina run --max-steps N`. A program that exceeds it stops with
+  error R001 instead of running forever.
+
+## Packed form
+
+For distribution, the same numbers pack into a `.machbin` file:
+`machina pack program.machina program.machbin`. The packed form is a
+four-byte magic, then every number as a canonical varint. It is about
+2.4 times smaller than the decimal text in the examples. `check`,
+`run`, and `explain` accept both forms and verify the seal either
+way. `machina unpack` turns a packed program back into numbers for
+audit. Only a sealed, checked program can be packed. The packed
+parser rejects non-canonical encodings, truncated data, and token
+floods; see [../SECURITY.md](../SECURITY.md).
+
+## Versioning
+
+The dictionary only grows by adding numbers. A number that means
+something in version 1 keeps that meaning in every later version, so
+sealed programs stay valid. A breaking change would take a new version
+number in the header, and old programs would still check under their
+own version.

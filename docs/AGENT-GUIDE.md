@@ -1,0 +1,134 @@
+# Agent guide: writing Machina
+
+You are an AI agent. This document teaches you to write Machina
+programs. Machina source is numbers only. The meaning of every number
+is fixed in [language.md](language.md). Read that next; this guide is
+the workflow.
+
+## The loop
+
+1. Write the program as numbers in a `.machina` file. Digits and
+   whitespace only.
+2. Seal it: `./machina seal program.machina`
+   Sealing first runs the full checker. If the checker rejects the
+   program, sealing refuses and tells you why. Fix the numbers and
+   seal again. A sealed program carries a SHA-256 seal in its header.
+3. Check it: `./machina check program.machina`
+   Verifies the seal, types, stack shape, definite assignment,
+   declared effects, and call contracts.
+4. Run it: `./machina run program.machina`
+   Running checks first. A program that fails a check never runs.
+5. When a human asks what a program does, decode it:
+   `./machina explain program.machina`
+
+If you change even one number after sealing, the seal no longer
+matches and the checker rejects the program with error E100. Seal
+again after every change. That is the authenticity mechanism: the
+numbers that run are exactly the numbers that were checked.
+
+## Program shape
+
+```text
+1001 1 <entry function id> <function count> <seal: four numbers>
+
+2001 <id> <parameter count> <parameter types...> <local count>
+     <return type> <effect mask> <instruction count>
+  <instruction>
+  <instruction>
+2999
+```
+
+- Line 1 is the header. `1001` is the format number, `1` is the
+  language version. Write `0 0 0 0` as the seal; `machina seal` replaces
+  it with the real SHA-256 digest.
+- Each function begins with `2001` and ends with `2999`.
+- Parameter types come right after the parameter count, one number per
+  parameter. Locals are extra slots after the parameters. Slot numbers
+  start at 0: parameters first, then locals.
+- The instruction count must match the number of instructions exactly.
+- Whitespace is free. One instruction per line is the house style,
+  because it keeps programs diffable.
+
+Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array.
+
+Effects: a function declares what it touches, as a sum of
+`1` console, `2` input, `4` clock, `8` random, `16` file,
+`32` graphics, `64` network, `128` audio. A function that prints
+declares at least `1`. A caller must declare every effect its callees
+use. The checker enforces both.
+
+## Worked example
+
+Print the 20th Fibonacci number. Two functions: entry `1` prints,
+function `2` computes. Function 2 declares no effects because it
+touches nothing outside itself.
+
+```text
+1001 1 1 2 0 0 0 0
+
+2001 1 0 0 0 1 5
+  101 0 20
+  503 2 1
+  701
+  705
+  505
+2999
+
+2001 2 1 1 0 1 0 16
+  401 0
+  101 0 2
+  303
+  502 6
+  401 0
+  504
+  401 0
+  101 0 1
+  202
+  503 2 1
+  401 0
+  101 0 2
+  202
+  503 2 1
+  201
+  504
+2999
+```
+
+Reading function 2: `401 0` loads slot 0 (the parameter). `101 0 2`
+pushes the integer 2 (sign 0, magnitude 2). `303` is less-than.
+`502 6` jumps to instruction 6 if the comparison is false. So when
+the parameter is below 2, the function loads it and returns it
+(`504`). Otherwise it calls itself with parameter minus 1 and
+parameter minus 2, adds the results (`201`), and returns.
+
+This program is `examples/fib.machina`. It prints `6765`.
+
+## Writing rules
+
+- Integers are sign and magnitude: `101 <0 or 1> <magnitude>`.
+  Negative seven is `101 1 7`.
+- Floats are sign, mantissa, scale: `102 <sign> <mantissa> <scale>`
+  means sign times mantissa times ten to the power of minus scale.
+  3.5 is `102 0 35 1`.
+- Strings are length and codepoints: `104 <length> <codepoint...>`.
+  "Hi" is `104 2 72 105`.
+- Arithmetic needs two ints or two floats. Convert with `801`
+  (int to float) and `802` (float to int). There is no silent mixing.
+- Jump targets are instruction indexes inside the same function,
+  counting from 0.
+- `CALL` is `503 <function id> <argument count>`. Arguments are pushed
+  in order, first argument first.
+- A void function returns with an empty stack. A value function
+  returns with exactly one value of its declared type. The checker
+  verifies this on every path.
+- Declare the smallest effect mask that covers what the function and
+  its callees do. Declaring effects you do not use is allowed;
+  using effects you did not declare is rejected.
+
+## When the checker rejects your program
+
+The error names the function, the instruction index, the opcode, and a
+code. [checker.md](checker.md) explains every code. Fix the cause,
+not the symptom: most rejections are a wrong type on one path, an
+undeclared effect, or a stack that has different shapes where two
+paths merge.
