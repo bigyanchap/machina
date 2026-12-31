@@ -709,3 +709,125 @@ Verification:
   included, are in docs/AGENT-GUIDE.md.
 - Tests grew from 156 to 174, passing under AddressSanitizer
   and UndefinedBehaviorSanitizer. Not pushed.
+
+## Iteration 16: native input, files, clock, and random
+
+Input, files, clock, and random now compile on all three
+emit-bin targets. PRINT_FLOAT stays refused by name; a wrong
+digit would be worse than an honest refusal. Language format
+stays 3. No dictionary meaning changed silently: the two
+backend differences below are written in the dictionary,
+SECURITY.md, and the agent guide.
+
+What was built:
+
+- READ_LINE and READ_INT native on every target, with the
+  interpreter line semantics exactly: newline and one
+  trailing carriage return stripped, the same 1 MiB cap
+  point (1048575 bytes stored, the next byte consumed and
+  discarded), invalid UTF-8 sanitized to the replacement
+  character, ok false only at end of input before any byte.
+  READ_INT parses like the interpreter: leading blanks,
+  optional sign, digits, nothing after, overflow clamped.
+  A buffered reader (8192 bytes) sits behind stdin and every
+  file, so line reads do not syscall per byte.
+- Files native: the linear file type is a heap object whose
+  header carries the operating system handle. Dropping it,
+  including inside a record, closes the handle exactly once.
+  A failed open returns a dummy file with ok false that must
+  still be closed once. Modes read, write, and append;
+  borrow reads and writes; write loops until every byte is
+  out or reports false.
+- Confinement design, the hard part. A native binary has no
+  runner and no grant, so native files are confined to the
+  current directory subtree, always. No baked allow-dir: a
+  baked path would tie the binary to one machine folder and
+  could be wider than the folder it runs in. The program
+  cannot widen its own reach. On Linux and macOS the walk
+  is component by component with openat and O_NOFOLLOW on
+  every component, directories included, so a symlink
+  anywhere in the path is refused, even one pointing inside
+  the tree. Stricter than the interpreter, which allows a
+  symlink resolving inside its allow-dir, and it removes the
+  check-then-open race: each directory descriptor pins the
+  next step. Absolute paths, parent components, embedded
+  NULs, empty paths, and a trailing slash are refused. Hard
+  links inside the tree still reach the linked file, exactly
+  as under the interpreter. On Windows the emitted code
+  converts the path to UTF-16, refuses absolute, drive,
+  device-name, parent, and trailing-dot or trailing-space
+  forms lexically, resolves the parent directory and the
+  current directory to final paths, requires the parent
+  inside, and resolves an existing final component inside
+  too before any truncating open. A race remains between
+  that check and the real open, the same shape as the
+  interpreter race, stated in SECURITY.md.
+- Clock native: monotonic milliseconds. Linux uses the
+  clock_gettime syscall with CLOCK_MONOTONIC, macOS reads
+  the ARM counter registers cntvct_el0 and cntfrq_el0
+  directly because it has no clock_gettime syscall, Windows
+  uses GetTickCount64. Epochs differ; only differences mean
+  anything, and the dictionary says so.
+- Random native: seeded by the operating system on every
+  call, getrandom on Linux, getentropy on macOS,
+  BCryptGenRandom on Windows, with a weaker mixing fallback
+  only if that call fails. The interpreter stays
+  deterministic so demos reproduce. That difference is
+  documented, never silent. A bound at or below zero traps
+  R008 on every backend, with the interpreter message in
+  the native bytes.
+- Windows imports grow only with the features used. Base
+  five kernel32 names always. ReadFile for input.
+  CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
+  GetCurrentDirectoryW for files. GetTickCount64 for the
+  clock. BCryptGenRandom from bcrypt.dll for map seeds and
+  random. Slots are assigned per program; the test suite
+  parses the import table back and checks the exact name
+  list per feature. A plain program still imports exactly
+  the base five.
+- Sizes: Linux echo 9456, files 9896, effects 9440, hello
+  6168, fib 1728. Mac binaries stay 16540, one signed page
+  plus signature. Windows echo 14336, files 15360, effects
+  14336, hello 8192. The IO runtime is emitted whole when
+  any host service is used; splitting it by feature joins
+  the heap runtime split on the roadmap.
+
+Verification:
+
+- Echo, files, and effects emit for linux-arm64,
+  macos-arm64, and windows-x64 with ELF, Mach-O, and PE
+  structure checks. Verify reports native parity PASS for
+  all three; types still notes PRINT_FLOAT by name.
+- A crafted IO program is pinned in the interpreter: clock
+  non-negative, random in range, read int 42, read line,
+  write, a record holding a file dropped by DROP_LOCAL
+  closing it, reopen and read back, append, read back, and
+  four confinement refusals (parent path, absolute path,
+  writing the directory itself, missing file) each returning
+  ok false with the dummy closed true. Output is pinned
+  exactly and the sandbox file content checked. It emits
+  for all three targets with the R008 trap text in the
+  bytes.
+- Confinement is checked in the emitted ARM64 code: the
+  openat, read, write, and close syscall number words are
+  present in the Linux and macOS files binaries. Windows
+  import lists are parsed and checked exactly per feature.
+- New instruction forms are checked against clang
+  assemblers: counter register reads, unsigned divide and
+  multiply-subtract, negative immediates, openat syscall
+  numbers, byte loads and stores, and on Windows word loads
+  and stores for UTF-16, unsigned divide, negate, and rdtsc.
+- Two bugs were caught by the tests before shipping: stack
+  type propagation for FILE_WRITE_STRING and FILE_CLOSE had
+  the wrong depth change, and the macOS AT_FDCWD constant
+  encoded -3 instead of -2. The clang form check caught the
+  second; the sanitizer build caught the first.
+- Honest limit: no native binary has run on real hardware
+  yet. There is no qemu-aarch64 and no wine on this machine,
+  and no Mac or Windows run has happened. Encoding proof,
+  structure proof, import proof, and signature proof are
+  not run proof. Exact steps with expected outputs, echo,
+  files, and effects included, are in docs/AGENT-GUIDE.md.
+- Tests grew from 174 to 198, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer. Not
+  pushed.

@@ -715,11 +715,11 @@ def main():
                   got.returncode == 0 and len(words) == len(snippet)
                   and not missing,
                   f"missing {missing} {got.stderr}")
-        got = run(["emit-bin", str(ROOT / "examples" / "files.machina"),
-                   str(tmp / "files.bin")])
+        got = run(["emit-bin", str(ROOT / "examples" / "types.machina"),
+                   str(tmp / "types.bin")])
         check("emit-bin refuses unsupported by name",
               got.returncode != 0 and "E300" in got.stderr
-              and "FILE_OPEN" in got.stderr, got.stderr)
+              and "PRINT_FLOAT" in got.stderr, got.stderr)
         # PE32+ for Windows x64, written by Machina: hand-written
         # headers, sections, and a kernel32 import table. Native
         # run is not verified here (no Windows, no wine); what is
@@ -1335,15 +1335,314 @@ def main():
             check(f"emit-bin nested record map {target}", ok,
                   got.stderr)
         # What stays interpreter only is refused by name.
-        for name, opname in (("files", "FILE_OPEN"),
-                             ("echo", "READ_LINE"),
-                             ("types", "PRINT_FLOAT")):
+        for name, opname in (("types", "PRINT_FLOAT"),):
             got = run(["emit-bin",
                        str(ROOT / "examples" / f"{name}.machina"),
                        str(tmp / f"{name}-refused.bin")])
             check(f"emit-bin refuses {name} by name",
                   got.returncode != 0 and "E300" in got.stderr
                   and opname in got.stderr, got.stderr)
+        # Native input, files, clock, and random (iteration 16).
+        # A crafted program covers every host instruction, a
+        # record holding a file dropped by DROP_LOCAL, append
+        # mode, and confinement refusals. The interpreter output
+        # is pinned exactly. Native emission is verified by
+        # format, imports, and syscall words; native run stays
+        # unverified here, as everywhere in this suite.
+        io_body = []
+        io_body += [[706], push_int(0), [306], [703], [705]]
+        io_body += [push_int(100), [707], [106], push_int(0),
+                    [306], [107], push_int(100), [303], [307],
+                    [703], [705]]
+        io_body += [[709], [703], [705], [701], [705]]
+        io_body += [[708], [703], [705], [704], [705], [105]]
+        io_body += [push_str("io.txt"), push_int(1), [710],
+                    [703], [705], [402, 0]]
+        io_body += [[401, 0], push_str("native io"), [712],
+                    [703], [705], [105], [402, 0]]
+        io_body += [[401, 0], [620, 1], [402, 1], [404, 1]]
+        io_body += [push_str("io.txt"), push_int(0), [710],
+                    [703], [705], [402, 0]]
+        io_body += [[401, 0], [711], [703], [705], [704], [705],
+                    [105], [402, 0]]
+        io_body += [[401, 0], [713], [703], [705]]
+        io_body += [push_str("io.txt"), push_int(2), [710],
+                    [703], [705], [402, 0]]
+        io_body += [[401, 0], push_str("!"), [712], [703], [705],
+                    [105], [402, 0]]
+        io_body += [[401, 0], [713], [703], [705]]
+        io_body += [push_str("io.txt"), push_int(0), [710],
+                    [703], [705], [402, 0]]
+        io_body += [[401, 0], [711], [703], [705], [704], [705],
+                    [105], [402, 0]]
+        io_body += [[401, 0], [713], [703], [705]]
+        for refused, mode in (("../evil", 1), ("/tmp/x", 1),
+                              (".", 1), ("nope.txt", 0)):
+            io_body += [push_str(refused), push_int(mode), [710],
+                        [703], [705], [713], [703], [705]]
+        io_body += [[505]]
+        io_path = tmp / "io-cover.machina"
+        io_path.write_text(program(io_body, locals_=2, effects=31,
+                                   shapes=[(1, [7])]))
+        sealed = run(["seal", str(io_path)])
+        io_sandbox = tmp / "io-sandbox"
+        io_sandbox.mkdir()
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "31",
+             "--allow-dir", str(io_sandbox), str(io_path)],
+            input="42\nhello io\n", capture_output=True, text=True)
+        check("io coverage interpreter output",
+              sealed.returncode == 0
+              and got.stdout == "true\ntrue\ntrue\n42\ntrue\n"
+                                "hello io\ntrue\ntrue\ntrue\n"
+                                "true\nnative io\ntrue\ntrue\n"
+                                "true\ntrue\ntrue\ntrue\n"
+                                "native io!\ntrue\nfalse\ntrue\n"
+                                "false\ntrue\nfalse\ntrue\n"
+                                "false\ntrue\n"
+              and (io_sandbox / "io.txt").read_text()
+                  == "native io!"
+              and not (tmp / "evil").exists(),
+              got.stdout + got.stderr)
+        # Random bound trap, pinned in the interpreter, and the
+        # R008 message present in native bytes.
+        path = tmp / "random-bound.machina"
+        path.write_text(program(
+            [push_int(0), [707], [701], [705], [505]], effects=9))
+        run(["seal", str(path)])
+        got = run(["run", str(path)])
+        check("random bound trap",
+              got.returncode != 0 and "R008" in got.stderr,
+              got.stderr)
+        # Echo, files, and effects emit for every target.
+        io_binaries = {}
+        for name in ("echo", "files", "effects"):
+            for target, magic in (("linux-arm64", b"\x7fELF"),
+                                  ("macos-arm64", None),
+                                  ("windows-x64", b"MZ")):
+                out = tmp / f"io-{name}-{target}.bin"
+                got = run(["emit-bin", "--target", target,
+                           str(ROOT / "examples"
+                               / f"{name}.machina"), str(out)])
+                data = out.read_bytes() if out.exists() else b""
+                io_binaries[(name, target)] = data
+                ok = got.returncode == 0 and len(data) > 1000
+                if magic is not None:
+                    ok = ok and data[:len(magic)] == magic
+                else:
+                    ok = ok and data[:4] == bytes(
+                        [0xCF, 0xFA, 0xED, 0xFE])
+                check(f"emit-bin io {name} {target}", ok,
+                      got.stderr)
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64"):
+            out = tmp / f"io-cover-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(io_path), str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            io_binaries[("cover", target)] = data
+            check(f"emit-bin io coverage {target}",
+                  got.returncode == 0
+                  and b"R008: RANDOM_INT bound" in data,
+                  got.stderr)
+        # Confinement is in the emitted ARM64 code: the openat
+        # syscall number word, plus read, write, and close.
+        def arm_word(w):
+            return _struct.pack("<I", w)
+        linux_files = io_binaries[("files", "linux-arm64")]
+        mac_files = io_binaries[("files", "macos-arm64")]
+        check("linux files binary walks with openat",
+              arm_word(0xD2800708) in linux_files
+              and arm_word(0xD28007E8) in linux_files
+              and arm_word(0xD2800808) in linux_files
+              and arm_word(0xD2800728) in linux_files)
+        check("macos files binary walks with openat",
+              arm_word(0xD28039F0) in mac_files
+              and arm_word(0xD2800060) in mac_files
+              and arm_word(0xD2800090) in mac_files
+              and arm_word(0xD28000D0) in mac_files)
+        # Windows imports grow only with the features used.
+        def pe_imports(data):
+            pe = _struct.unpack_from("<I", data, 0x3C)[0]
+            opt = pe + 24
+            imp_rva = _struct.unpack_from(
+                "<I", data, opt + 112 + 8)[0]
+            sections = []
+            for i in range(3):
+                s = opt + 240 + i * 40
+                vsize, rva, raw_size, raw_off = \
+                    _struct.unpack_from("<IIII", data, s + 8)
+                sections.append((rva, raw_size, raw_off))
+            def to_off(rva):
+                for base, raw_size, raw_off in sections:
+                    if base <= rva < base + raw_size:
+                        return raw_off + (rva - base)
+                return None
+            def cstr(rva):
+                off = to_off(rva)
+                end = data.index(b"\0", off)
+                return data[off:end].decode()
+            result = {}
+            desc = to_off(imp_rva)
+            while True:
+                ilt, _stamp, _fwd, dll_rva, _iat = \
+                    _struct.unpack_from("<IIIII", data, desc)
+                if ilt == 0 and dll_rva == 0:
+                    break
+                names = []
+                entry = to_off(ilt)
+                while True:
+                    value = _struct.unpack_from(
+                        "<Q", data, entry)[0]
+                    if value == 0:
+                        break
+                    names.append(cstr(value + 2))
+                    entry += 8
+                result[cstr(dll_rva)] = names
+                desc += 20
+            return result
+        hello_exe = tmp / "io-hello-windows.exe"
+        run(["emit-bin", "--target", "windows-x64",
+             str(ROOT / "examples" / "hello.machina"),
+             str(hello_exe)])
+        base_names = ["GetStdHandle", "WriteFile", "ExitProcess",
+                      "VirtualAlloc", "VirtualFree"]
+        check("windows hello imports stay the base five",
+              pe_imports(hello_exe.read_bytes())
+              == {"kernel32.dll": base_names})
+        echo_imports = pe_imports(
+            io_binaries[("echo", "windows-x64")])
+        check("windows echo imports ReadFile only",
+              echo_imports.get("kernel32.dll")
+              == base_names + ["ReadFile"]
+              and "bcrypt.dll" not in echo_imports,
+              str(echo_imports))
+        files_imports = pe_imports(
+            io_binaries[("files", "windows-x64")])
+        check("windows files imports confinement surface",
+              files_imports.get("kernel32.dll")
+              == base_names + ["ReadFile", "CloseHandle",
+                               "CreateFileW",
+                               "GetFinalPathNameByHandleW",
+                               "GetCurrentDirectoryW"]
+              and "bcrypt.dll" not in files_imports,
+              str(files_imports))
+        effects_imports = pe_imports(
+            io_binaries[("effects", "windows-x64")])
+        check("windows effects imports random only",
+              effects_imports.get("kernel32.dll")
+              == base_names
+              and effects_imports.get("bcrypt.dll")
+              == ["BCryptGenRandom"],
+              str(effects_imports))
+        cover_imports = pe_imports(
+            io_binaries[("cover", "windows-x64")])
+        check("windows io coverage imports full surface",
+              cover_imports.get("kernel32.dll")
+              == base_names + ["ReadFile", "CloseHandle",
+                               "CreateFileW",
+                               "GetFinalPathNameByHandleW",
+                               "GetCurrentDirectoryW",
+                               "GetTickCount64"]
+              and cover_imports.get("bcrypt.dll")
+              == ["BCryptGenRandom"],
+              str(cover_imports))
+        # New instruction forms against clang assemblers.
+        if clang:
+            arm_snippet = [
+                "mrs x0, cntvct_el0", "mrs x1, cntfrq_el0",
+                "udiv x2, x0, x1", "msub x3, x2, x1, x0",
+                "mov x0, #-100", "mov x0, #-2",
+                "mov x8, #56", "mov x16, #463",
+                "mov x8, #63", "mov x16, #3",
+                "ldrb w3, [x0, x1]", "strb w3, [x0, x1]",
+                "cmp x3, #10", "and x4, x3, #31",
+                "eor x0, x0, x22",
+            ]
+            asm = tmp / "io-enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(arm_snippet) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "io-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "io-enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            io_words = set()
+            for key in (("cover", "linux-arm64"),
+                        ("cover", "macos-arm64"),
+                        ("effects", "macos-arm64"),
+                        ("files", "linux-arm64"),
+                        ("files", "macos-arm64")):
+                data = io_binaries[key]
+                for i in range(0, len(data) - 3, 4):
+                    io_words.add(_struct.unpack_from(
+                        "<I", data, i)[0])
+            missing = [t for t, w in zip(arm_snippet, words)
+                       if w not in io_words]
+            check("emit-bin io ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(arm_snippet)
+                  and not missing,
+                  f"missing {missing} {got.stderr}")
+            win_forms = [
+                "movzx r8d, word ptr [rax+rcx*2]",
+                "mov word ptr [rcx+rdx*2], r8w",
+                "div rcx", "neg rax", "rdtsc",
+                "mov rcx, -10", "cmp rcx, -1",
+                "mov qword ptr [rsp+40], rax",
+                "mov qword ptr [rsp+48], rax",
+            ]
+            cover_exe = io_binaries[("cover", "windows-x64")]
+            pe = _struct.unpack_from("<I", cover_exe, 0x3C)[0]
+            s = pe + 24 + 240
+            vsize, rva, raw_size, raw_off = \
+                _struct.unpack_from("<IIII", cover_exe, s + 8)
+            cover_text = cover_exe[raw_off:raw_off + vsize]
+            missing = []
+            for form in win_forms:
+                asm = tmp / "io-win-form.s"
+                asm.write_text(".intel_syntax noprefix\n.text\n"
+                               ".globl f\nf:\n " + form + "\n")
+                got = subprocess.run(
+                    [clang, "-target", "x86_64-windows-msvc",
+                     "-c", str(asm),
+                     "-o", str(tmp / "io-win-form.obj")],
+                    capture_output=True, text=True)
+                encoded = b""
+                if got.returncode == 0:
+                    obj = (tmp / "io-win-form.obj").read_bytes()
+                    for i in range(
+                            _struct.unpack_from("<H", obj, 2)[0]):
+                        s2 = 20 + i * 40
+                        if obj[s2:s2 + 5] == b".text":
+                            raw_size2, raw_off2 = \
+                                _struct.unpack_from(
+                                    "<II", obj, s2 + 16)
+                            encoded = obj[raw_off2:
+                                          raw_off2 + raw_size2]
+                if not encoded or encoded not in cover_text:
+                    missing.append(form)
+            check("emit-bin io windows forms match clang",
+                  not missing, f"missing {missing}")
+
         # Bounds and capacity traps, pinned in the interpreter.
         trap_cases = [
             ("array index trap",
@@ -1372,8 +1671,8 @@ def main():
                        str(tmp / "trap-case.bin")])
             check(label + " emits native",
                   got.returncode == 0, got.stderr)
-        # Verify parity: heap, records, and maps pass. Files,
-        # input, and float printing still note by name.
+        # Verify parity: heap, records, maps, files, input, clock,
+        # and random pass. Float printing still notes by name.
         got = run(["verify", str(heap_path)])
         check("verify heap native parity PASS",
               "native parity    PASS" in got.stdout, got.stdout)
@@ -1382,10 +1681,15 @@ def main():
                        str(ROOT / "examples" / f"{name}.machina")])
             check(f"verify {name} native parity PASS",
                   "native parity    PASS" in got.stdout, got.stdout)
+        for name in ("files", "echo", "effects"):
+            got = run(["verify",
+                       str(ROOT / "examples" / f"{name}.machina")])
+            check(f"verify {name} native parity PASS",
+                  "native parity    PASS" in got.stdout, got.stdout)
         got = run(["verify",
-                   str(ROOT / "examples" / "files.machina")])
-        check("verify files note names ops",
-              "FILE_OPEN (710)" in got.stdout, got.stdout)
+                   str(ROOT / "examples" / "types.machina")])
+        check("verify types note names PRINT_FLOAT",
+              "PRINT_FLOAT (702)" in got.stdout, got.stdout)
 
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.
@@ -1394,9 +1698,9 @@ def main():
               and "verify: PASS" in got.stdout
               and "native parity    PASS" in got.stdout, got.stdout)
         got = run(["verify", str(ROOT / "examples" / "echo.machina")])
-        check("verify gate notes interpreter-only native",
-              got.returncode == 0 and "READ_LINE" in got.stdout,
-              got.stdout)
+        check("verify gate echo native parity PASS",
+              got.returncode == 0
+              and "native parity    PASS" in got.stdout, got.stdout)
         bad = tmp / "bad-op.machina"
         bad.write_text("1001 3 1 1 0 0 0 0 0\n"
                        "2001 1 0 0 1 0 1\n207\n2999\n")

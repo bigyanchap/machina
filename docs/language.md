@@ -223,11 +223,11 @@ Each requires its effect declared in the function.
 | 703 | console | `bool ->` | Print `true` or `false`. |
 | 704 | console | `string -> string` | Print string. Borrows: the string stays on the stack. |
 | 705 | console | | Print newline. |
-| 706 | clock | `-> int` | Monotonic clock, milliseconds. |
-| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 3, so demo programs reproduce exactly. |
+| 706 | clock | `-> int` | Monotonic clock, milliseconds. The epoch differs by backend and platform; only differences between readings mean anything. |
+| 707 | random | `int -> int` | Random integer in [0, bound). Bound at or below zero traps R008. The interpreter is deterministic, so demo programs reproduce exactly; native code is seeded by the operating system and differs run to run. |
 | 708 | input | `-> string bool` | Read one line. Bool is false at end of input. |
 | 709 | input | `-> int bool` | Read one line as an int. Bool is false if unparsable. |
-| 710 | file | `string int -> file bool` | Open path, mode 0 read, 1 write, 2 append. Confined to the allow-dir. Bool false on refusal; the file is still linear and must be closed. |
+| 710 | file | `string int -> file bool` | Open path, mode 0 read, 1 write, 2 append. Confined: the interpreter to its allow-dir, native code to the current directory subtree always. Bool false on refusal; the file is still linear and must be closed. |
 | 711 | file | `file -> file string bool` | Read one line. Bool false at end of file. |
 | 712 | file | `file string -> file string bool` | Write a string. Borrows both. |
 | 713 | file | `file -> bool` | Close. Consumes the linear file. |

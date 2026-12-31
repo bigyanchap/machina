@@ -219,33 +219,46 @@ that returns an int exit code.
   every instruction and the file headers itself. Targets:
   linux-arm64 (ELF, the default), macos-arm64 (Mach-O with an
   ad-hoc code signature written by Machina, no codesign tool),
-  and windows-x64 (PE32+ with a hand-written import table:
-  GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
-  VirtualFree from kernel32, plus BCryptGenRandom from
-  bcrypt.dll only when the program hashes map keys). emit-bin
-  supports the core subset plus the heap types: owned strings
-  (push, len, get, concat, push codepoint, int to string,
-  equality, clone, print), int arrays and float arrays (new,
-  get, set, len, push, pop, sort for int arrays), the builder
-  (610-614), records (620-623, nested records and owned fields,
-  deep clone, recursive drop), and maps (630-634, string keys
-  to int values, open addressing, tombstones, growth at 70
-  percent, owned key copies, deep clone). Map hash seed comes
-  from the operating system: getrandom on Linux, getentropy
-  on macOS, BCryptGenRandom on Windows. The allocator is
+  and windows-x64 (PE32+ with a hand-written import table).
+  Windows imports grow only with the features used: the base
+  five kernel32 names GetStdHandle, WriteFile, ExitProcess,
+  VirtualAlloc, and VirtualFree; ReadFile for input;
+  CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
+  GetCurrentDirectoryW for files; GetTickCount64 for the
+  clock; BCryptGenRandom from bcrypt.dll for map seeds and
+  random. emit-bin supports the core subset plus the heap
+  types: owned strings (push, len, get, concat, push
+  codepoint, int to string, equality, clone, print), int
+  arrays and float arrays (new, get, set, len, push, pop,
+  sort for int arrays), the builder (610-614), records
+  (620-623, nested records and owned fields, deep clone,
+  recursive drop), and maps (630-634, string keys to int
+  values, open addressing, tombstones, growth at 70 percent,
+  owned key copies, deep clone). Map hash seed comes from
+  the operating system: getrandom on Linux, getentropy on
+  macOS, BCryptGenRandom on Windows. The allocator is
   emitted code over mmap on Linux and macOS and VirtualAlloc
   on Windows, with the same 10000000 allocation budget as the
   interpreter; failure traps R016, budget traps R011, bounds
   trap R006 and R007, record depth traps R014, map capacity
-  traps R015. Files, input, clock, random, and PRINT_FLOAT
-  (702) are refused by name (E300);
-  float printing stays refused until a formatter matches the
-  interpreter %.15g output exactly. `machina verify` names
-  every interpreter-only instruction in the program. Native
-  run is not yet verified on ARM64, on a Mac, or on Windows;
-  encodings, signature page hashes, PE structure, and imports
-  are verified in the test suite. Emit only for trusted
-  programs, same as emit-asm.
+  traps R015, random bound traps R008. Input (708-709),
+  files (710-713), clock (706), and random (707) are native
+  too. Native files are confined to the current directory
+  subtree always; there is no grant and the program cannot
+  widen it. On Linux and macOS every path component is
+  opened with openat and O_NOFOLLOW, so any symlink in the
+  path is refused. On Windows the parent and any existing
+  final component must resolve inside the current directory
+  by final path before opening. Native random is seeded by
+  the operating system and differs run to run; the
+  interpreter is deterministic. PRINT_FLOAT (702) is refused
+  by name (E300); float printing stays refused until a
+  formatter matches the interpreter %.15g output exactly.
+  `machina verify` names every interpreter-only instruction
+  in the program. Native run is not yet verified on ARM64,
+  on a Mac, or on Windows; encodings, signature page hashes,
+  PE structure, and imports are verified in the test suite.
+  Emit only for trusted programs, same as emit-asm.
 - Running the Windows binary, exact steps on a Windows machine.
   If a step is done, you can skip it. One idea per step:
   1. Get the machina folder onto the Windows machine, with a
@@ -259,12 +272,16 @@ that returns an int exit code.
   prints `5000050000`, contracts prints `84`, squares prints
   `385`, ownership prints `ownedowned` then `24`, array prints
   `150`, records prints `30` then `Bigyan 2026`, maps prints
-  `3`, `2`, then `10`. If Windows refuses to run it, copy the exact message
-  or error code. That message is the verdict this iteration is
-  waiting for. Note: a downloaded .exe can draw a SmartScreen
-  warning because it is unsigned; that warning is about
-  provenance, not about the code. Building it locally avoids
-  the download mark.
+  `3`, `2`, then `10`. Echo reads one line and prints it back.
+  Files creates note.txt in the current folder and prints
+  `written by numbers`. Effects prints one number below 100;
+  native random is seeded by the operating system, so the
+  exact number differs run to run. If Windows refuses to run
+  it, copy the exact message or error code. That message is
+  the verdict this iteration is waiting for. Note: a
+  downloaded .exe can draw a SmartScreen warning because it
+  is unsigned; that warning is about provenance, not about
+  the code. Building it locally avoids the download mark.
 - Running the Mac binary, exact steps on Bigyan's MacBook. If a
   step is done, you can skip it. One idea per step:
   1. Open Terminal.
@@ -279,8 +296,13 @@ that returns an int exit code.
   prints `5000050000`, contracts prints `84`, squares prints
   `385`, ownership prints `ownedowned` then `24`, array prints
   `150`, records prints `30` then `Bigyan 2026`, maps prints
-  `3`, `2`, then `10`. If macOS refuses to run it, copy the exact message.
-  That message is the verdict this iteration is waiting for.
+  `3`, `2`, then `10`. Echo reads one line and prints it back.
+  Files creates note.txt in the current folder and prints
+  `written by numbers`. Effects prints one number below 100;
+  native random is seeded by the operating system, so the
+  exact number differs run to run. If macOS refuses to run
+  it, copy the exact message. That message is the verdict
+  this iteration is waiting for.
 - Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
   ENSURE (812, exit, blames the function) take a bool and trap if
   false. REFINE_RANGE (813) takes lo sign, lo, hi sign, hi operands
@@ -296,8 +318,10 @@ that returns an int exit code.
 - Input and files: READ_LINE (708) and READ_INT (709) return the
   value and an ok bool. FILE_OPEN (710) takes a path string and mode
   int (0 read, 1 write, 2 append) and returns a linear file and an
-  ok bool; paths are confined to the runner's allow-dir, so use
-  relative paths. A file must be closed exactly once with
+  ok bool; paths are confined to the runner's allow-dir in the
+  interpreter and to the current directory subtree in native
+  code, so use relative paths and never a symlink. A file must
+  be closed exactly once with
   FILE_CLOSE (713); never POP or CLONE it. Declare effects 2 and 16;
   the runner grants them only with `--allow-effects`. See
   `examples/echo.machina` and `examples/files.machina`.

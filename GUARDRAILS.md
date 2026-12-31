@@ -50,9 +50,14 @@ stranger test.
   Mac signature page hash is recomputed and checked, and the
   Windows PE headers, imports, and RIP-relative targets are
   parsed back and checked. Heap types are native on all three
-  emit-bin targets since iteration 14, and records and maps
-  since iteration 15; files, input, clock, random, and float
-  printing are still named interpreter-only by verify. Until the binary
+  emit-bin targets since iteration 14, records and maps
+  since iteration 15, and input, files, clock, and random
+  since iteration 16. Float printing is still named
+  interpreter-only by verify. Two differences are documented,
+  never silent: native files are confined to the current
+  directory subtree always, stricter than a wider interpreter
+  grant, and native random is seeded by the operating system
+  where the interpreter is deterministic. Until the binary
   runs on ARM64, on a Mac, and on Windows and matches
   interpreter output, parity is a target with partial proof,
   not a claim.
@@ -99,6 +104,7 @@ the language only.
   programs.
 - The Mac signature is ad-hoc only: no identity, not
   Developer ID, not notarization. The Windows binary is
-  unsigned and imports five kernel32 functions, plus
-  BCryptGenRandom from bcrypt.dll only in map programs, named
-  in SECURITY.md; that import surface is the trust boundary.
+  unsigned and imports kernel32 functions only as the
+  program uses them, plus BCryptGenRandom from bcrypt.dll
+  only in map and random programs, named in SECURITY.md;
+  that import surface is the trust boundary.

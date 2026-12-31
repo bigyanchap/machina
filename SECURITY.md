@@ -87,16 +87,22 @@ source is a security bug, not a cosmetic bug.
   cleanly. Native stays opt-in for trusted programs.
 - **Windows trusts kernel32, by necessity.** Windows has no
   stable raw syscall surface for console output, so the PE
-  binary imports exactly five kernel32 functions:
-  GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
-  VirtualFree. The last two exist only for the heap allocator.
-  A program that hashes map keys also imports
-  BCryptGenRandom from bcrypt.dll, only for the map hash seed.
-  That is added surface, weighed and kept narrow: one function,
-  one 8 byte buffer, system preferred random source, and no
-  bcrypt import at all in programs without maps. The import
-  table is written by Machina, and those names are the whole
-  surface. Every address in
+  binary imports kernel32 functions, and only the ones the
+  program uses. The base surface is five: GetStdHandle,
+  WriteFile, ExitProcess, VirtualAlloc, and VirtualFree. The
+  last two exist only for the heap allocator. Input adds
+  ReadFile. Files add CloseHandle, CreateFileW,
+  GetFinalPathNameByHandleW, and GetCurrentDirectoryW, the
+  last two for confinement checks. The clock adds
+  GetTickCount64. A program that hashes map keys or uses
+  random also imports BCryptGenRandom from bcrypt.dll, for
+  the seed source. That is added surface, weighed and kept
+  narrow: one function, one 8 byte buffer, system preferred
+  random source, and no bcrypt import at all in programs
+  without maps or random. The import table is written by
+  Machina, and those names are the whole surface. The test
+  suite parses the import table back and checks the exact
+  name list per feature. Every address in
   the code is RIP-relative, so the image carries no relocation
   fixups and loads at any base; DYNAMIC_BASE and NX_COMPAT are
   set. One numeric difference is known: converting an
@@ -144,6 +150,54 @@ source is a security bug, not a cosmetic bug.
   closed exactly once, never copied or discarded, including inside
   a record. Input lines are capped at 1 MiB and invalid UTF-8 is
   sanitized, never echoed raw.
+- **Native files are confined to the current directory, always.**
+  A native binary has no runner and no grant, so there is no
+  --allow-dir to honor and no way for the program to widen its
+  own reach: the current directory subtree is the whole file
+  world, on every target. That is the interpreter default, and
+  narrower than any wider grant a person could give the
+  interpreter. On Linux and macOS the walk is component by
+  component with openat and O_NOFOLLOW on every component,
+  directories included, so a symlink anywhere in the path is
+  refused, even one pointing inside the tree. That is stricter
+  than the interpreter, which allows a symlink whose target
+  resolves inside its allow-dir, and it removes the
+  check-then-open race: each directory descriptor pins the
+  next step. Absolute paths, parent components, embedded
+  NULs, empty paths, and a trailing slash are refused. Hard
+  links inside the tree still reach the linked file, exactly
+  as under the interpreter. On Windows there is no openat
+  walk in the plain Win32 surface used here, so the emitted
+  code refuses absolute, drive, device-name, parent, and
+  trailing-dot or trailing-space forms lexically, resolves
+  the parent directory and the current directory to final
+  paths, requires the parent inside, and resolves an existing
+  final component inside too before any truncating open. A
+  race remains between that check and the real open, the same
+  shape as the interpreter race. Final path comparison is
+  ASCII case-insensitive and exact otherwise. A failed open
+  still returns a linear dummy file that must be closed
+  exactly once, on every backend.
+- **Native clock and random differ, stated plainly.** The
+  clock is monotonic milliseconds on every backend, but the
+  epoch differs: the interpreter uses CLOCK_MONOTONIC, Linux
+  native the same syscall, macOS native the ARM counter
+  registers, Windows GetTickCount64 since system start. Only
+  differences between two readings mean anything. Random is
+  deterministic in the interpreter, by design, so demo
+  programs reproduce exactly. Native random is seeded by the
+  operating system on every call: getrandom on Linux,
+  getentropy on macOS, BCryptGenRandom on Windows, with a
+  weaker mixing fallback only if that call fails. Native
+  values therefore differ run to run and from the
+  interpreter. A bound at or below zero traps R008 on every
+  backend. Input lines follow the interpreter exactly:
+  newline and one trailing carriage return stripped, the
+  same 1 MiB cap point, invalid UTF-8 sanitized to the
+  replacement character, ok false only at end of input
+  before any byte. READ_INT parses like the interpreter:
+  leading blanks, optional sign, digits, nothing after,
+  overflow clamped.
 - **Compile-time ownership.** Owned values have exactly one
   owner, proven by the checker before the program runs. No garbage
   collector, no reference counting, no use after move, no leak at
