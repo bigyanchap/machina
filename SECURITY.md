@@ -35,8 +35,8 @@ source is a security bug, not a cosmetic bug.
   traps are explicit instructions, and unsupported operations are
   refused by name. The assembler and linker only translate the
   chosen instructions. Honest limits: the native binary has no
-  instruction budget and no effect grants, deep recursion uses the
-  machine stack, and an emitter bug could corrupt memory where the
+  instruction budget and no effect grants, and an emitter bug
+  could corrupt memory where the
   interpreter would trap cleanly. The interpreter stays the safe
   default for untrusted programs; native is opt-in for trusted
   ones. The toolchain itself is still written in C today.
@@ -109,10 +109,13 @@ source is a security bug, not a cosmetic bug.
   name list per feature. Every address in
   the code is RIP-relative, so the image carries no relocation
   fixups and loads at any base; DYNAMIC_BASE and NX_COMPAT are
-  set. One numeric difference is known: converting an
-  out-of-range float to int gives the x86 indefinite value on
-  Windows, where the interpreter and ARM64 behave differently.
-  That corner is not yet parity. Float printing is not a
+  set. Converting a float to int traps R009 on every backend
+  when the value is NaN, infinite, or outside the int range;
+  differential fuzzing found the native paths once skipped that
+  check. Call depth also traps R004 at 256 frames in native
+  code, the same limit as the interpreter, so deep recursion
+  cannot run the machine stack into a segfault. Float printing
+  is not a
   difference: PRINT_FLOAT uses one exact integer formatter in
   the interpreter, mirrored in emitted ARM64 and x86-64 code,
   so every backend prints byte-identical %.15g text. The
@@ -382,9 +385,14 @@ Stated plainly, so nobody over-trusts it:
   allow-dir with your privileges. The grant is the decision; make
   it deliberately, and point --allow-dir at a narrow directory.
 - **No audit.** Machina has not been independently audited. The test
-  suite includes fuzz mutations and an AddressSanitizer and
-  UndefinedBehaviorSanitizer build (`make test-asan`), which is a
-  floor, not a proof.
+  suite includes a differential fuzz subset, and `make fuzz` runs
+  the big campaign: generated valid programs in the interpreter
+  against linux-x64 native binaries, plus token, byte, and packed
+  mutations through check, run, explain, verify, and every emit
+  target, with an AddressSanitizer subset. That is a floor, not a
+  proof. ARM64 and Windows native code cannot run on the build
+  machine, so those paths get encoding checks against clang and
+  structure checks, not run proof.
 
 ## Reporting
 

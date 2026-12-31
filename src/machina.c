@@ -6194,8 +6194,8 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 a = VPOP(); VPUSH(value_float((double)a.v.i)); break;
             case OP_FLOAT_TO_INT:
                 a = VPOP();
-                if (!isfinite(a.v.f) || a.v.f > 9.223372036854776e18 ||
-                    a.v.f < -9.223372036854776e18) {
+                if (!isfinite(a.v.f) || a.v.f >= 0x1p63 ||
+                    a.v.f < -0x1p63) {
                     fail("R009: float out of int range");
                     goto done;
                 }
@@ -8138,6 +8138,8 @@ static void explain_raw_program(Program *prog) {
 /* ------------------------------------------------------------------ */
 
 static int load_program(const char *path, Tokens *tokens, Program *prog) {
+    memset(tokens, 0, sizeof(*tokens));
+    memset(prog, 0, sizeof(*prog));
     size_t len;
     char *src = read_file(path, &len);
     if (!src) return -1;
@@ -8146,6 +8148,7 @@ static int load_program(const char *path, Tokens *tokens, Program *prog) {
     free(src);
     if (rc != 0) { free_tokens(tokens); return -1; }
     if (parse_program(tokens, prog) != 0) {
+        free_program(prog);
         free_tokens(tokens);
         return -1;
     }
@@ -9162,6 +9165,7 @@ static int emit_asm(Program *prog, const char *out_path,
         "    .globl _main\n    .p2align 2\n_main:\n"
         "    stp x29, x30, [sp, #-16]!\n"
         "    mov x29, sp\n"
+        "    mov x24, #0\n"
         "    bl _fn_%" PRIu64 "\n"
         "    mov x0, #0\n"
         "    ldp x29, x30, [sp], #16\n"
@@ -9225,6 +9229,9 @@ static int emit_asm(Program *prog, const char *out_path,
         frame = (frame + 15) & ~15;
         fprintf(out, "_fn_%" PRIu64 ":\n", fn->id);
         fprintf(out,
+            "    add x24, x24, #1\n"
+            "    cmp x24, #256\n"
+            "    b.hi Lcalldepth\n"
             "    stp x29, x30, [sp, #-16]!\n"
             "    stp x19, x20, [sp, #-16]!\n"
             "    stp x21, x22, [sp, #-16]!\n"
@@ -9464,6 +9471,7 @@ static int emit_asm(Program *prog, const char *out_path,
                         fprintf(out, "    mov x0, #0\n");
                     }
                     fprintf(out,
+                        "    sub x24, x24, #1\n"
                         "    add sp, sp, #%d\n"
                         "    ldp x21, x22, [sp], #16\n"
                         "    ldp x19, x20, [sp], #16\n"
@@ -9536,6 +9544,14 @@ static int emit_asm(Program *prog, const char *out_path,
                         "    sub x9, x20, #1\n"
                         "    ldr x10, [x19, x9, lsl #3]\n"
                         "    fmov d0, x10\n"
+                        "    mov x11, #0x43e0000000000000\n"
+                        "    fmov d1, x11\n"
+                        "    fcmp d0, d1\n"
+                        "    b.hs Lfloatrange\n"
+                        "    mov x11, #0xc3e0000000000000\n"
+                        "    fmov d1, x11\n"
+                        "    fcmp d0, d1\n"
+                        "    b.lo Lfloatrange\n"
                         "    fcvtzs x10, d0\n"
                         "    str x10, [x19, x9, lsl #3]\n");
                     break;
@@ -9622,6 +9638,16 @@ static int emit_asm(Program *prog, const char *out_path,
         "    add x0, x0, Lmsg_refine@PAGEOFF\n"
         "    mov x1, #43\n"
         "    b _machina_trap\n"
+        "Lcalldepth:\n"
+        "    adrp x0, Lmsg_calldepth@PAGE\n"
+        "    add x0, x0, Lmsg_calldepth@PAGEOFF\n"
+        "    mov x1, #36\n"
+        "    b _machina_trap\n"
+        "Lfloatrange:\n"
+        "    adrp x0, Lmsg_floatrange@PAGE\n"
+        "    add x0, x0, Lmsg_floatrange@PAGEOFF\n"
+        "    mov x1, #38\n"
+        "    b _machina_trap\n"
         "    .section __TEXT,__cstring,cstring_literals\n"
         "Ltrue: .asciz \"true\"\n"
         "Lfalse: .asciz \"false\"\n"
@@ -9634,7 +9660,11 @@ static int emit_asm(Program *prog, const char *out_path,
         "Lmsg_ensure: .asciz \"machina: R022: promise failed; the "
         "function broke its contract\\n\"\n"
         "Lmsg_refine: .asciz \"machina: R023: value outside refined "
-        "range\\n\"\n");
+        "range\\n\"\n"
+        "Lmsg_floatrange: .asciz \"machina: R009: float out of int "
+        "range\\n\"\n"
+        "Lmsg_calldepth: .asciz \"machina: R004: call depth above "
+        "256\\n\"\n");
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
@@ -10004,6 +10034,11 @@ static void bin_ldr_d_off(BinCode *c, int dt, int rn, int off) {
 static void bin_fcmp_d_zero(BinCode *c, int dn) {
     bin_word(c, 0x1E602008u | ((uint32_t)dn << 5));
 }
+static void bin_fcmp_d(BinCode *c, int dn, int dm) {
+    /* fcmp dn, dm */
+    bin_word(c, 0x1E602000u | ((uint32_t)dm << 16) |
+             ((uint32_t)dn << 5));
+}
 static void bin_sxtb(BinCode *c, int rd, int rn) {
     /* sxtb rd, wn: BOOL returns as a signed char. */
     bin_word(c, 0x93401C00u | ((uint32_t)rn << 5) | (uint32_t)rd);
@@ -10078,7 +10113,8 @@ enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
        DATA_MSG_ARRAY_INDEX, DATA_MSG_STRING_INDEX,
        DATA_MSG_ALLOC_BUDGET, DATA_MSG_BAD_CP, DATA_MSG_BUILDER_CAP,
        DATA_MSG_ALLOC_FAIL, DATA_MSG_RECORD_DEPTH,
-       DATA_MSG_MAP_CAP, DATA_MSG_RANDOM_BOUND,
+       DATA_MSG_MAP_CAP, DATA_MSG_RANDOM_BOUND, DATA_MSG_FLOAT_RANGE,
+       DATA_MSG_CALL_DEPTH,
        DATA_FIXED_COUNT };
 
 /* Trap stub indexes, in message order from DATA_MSG_OVERFLOW. */
@@ -10086,7 +10122,9 @@ enum { TRAP_OVERFLOW = 0, TRAP_DIVZERO, TRAP_ASSERT, TRAP_REQUIRE,
        TRAP_ENSURE, TRAP_REFINE, TRAP_ARRAY_LEN, TRAP_ARRAY_INDEX,
        TRAP_STRING_INDEX, TRAP_ALLOC_BUDGET, TRAP_BAD_CP,
        TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_RECORD_DEPTH,
-       TRAP_MAP_CAP, TRAP_RANDOM_BOUND, TRAP_COUNT };
+       TRAP_MAP_CAP, TRAP_RANDOM_BOUND, TRAP_FLOAT_RANGE,
+       TRAP_CALL_DEPTH,
+       TRAP_COUNT };
 
 static const char *const bin_messages[] = {
     "true", "false", "\n",
@@ -10106,6 +10144,8 @@ static const char *const bin_messages[] = {
     "machina: R014: record nesting deeper than 256\n",
     "machina: R015: map capacity out of range\n",
     "machina: R008: RANDOM_INT bound must be positive\n",
+    "machina: R009: float out of int range\n",
+    "machina: R004: call depth above 256\n",
 };
 
 
@@ -20494,7 +20534,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_set_label(c, clone_fb);
     x_mov_rr(c, X_R10, X_R8);
     x_shl_imm(c, X_R8, 1);
-    x_alu_rr(c, 0x01, X_R10, X_R8);       /* pixels times 3 */
+    x_alu_rr(c, 0x01, X_R8, X_R10);       /* pixels times 3 */
     x_alu_ri(c, 0, X_R8, 32);
     x_jmp(c, clone_have_size);
     x_set_label(c, clone_slots);
@@ -28360,6 +28400,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     for (size_t i = 0; i < prog->func_count; i++) {
         if (prog->funcs[i].id == prog->entry_id) entry_index = i;
     }
+    x_mov_ri(&c, X_R15, 0);   /* call depth counter */
     if (linux && uses_heap) {
         /* envp = rsp + 8 * (argc + 2), kept across heap init
            on the stack, then stored in the state page for the
@@ -28575,6 +28616,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         int frame = (slots + depth_cap + 4) * 8;
         frame = (frame + 15) & ~15;
         x_set_label(&c, lbl_fn[i]);
+        /* Call depth limit, same 256 frames as the interpreter.
+           r15 counts live Machina frames; helpers preserve it. */
+        x_alu_ri(&c, 0, X_R15, 1);
+        x_alu_ri(&c, 7, X_R15, MAX_CALL_DEPTH);
+        x_jcc(&c, XCC_A, lbl_trap_stub[TRAP_CALL_DEPTH]);
         x_push(&c, X_RBP);
         x_mov_rr(&c, X_RBP, X_RSP);
         x_push(&c, X_RBX);
@@ -28902,6 +28948,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     } else {
                         x_mov_ri(&c, X_RAX, 0);
                     }
+                    x_alu_ri(&c, 5, X_R15, 1);
                     x_alu_ri(&c, 0, X_RSP, frame);
                     x_pop(&c, X_R14);
                     x_pop(&c, X_R13);
@@ -28965,13 +29012,29 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     break;
                 case OP_FLOAT_TO_INT:
                     x_top_val(&c, X_RAX);
-                    /* movq xmm0, rax ; cvttsd2si rax, xmm0.
-                       Out of range gives the x86 indefinite
-                       value; the interpreter and ARM64 differ
-                       there, noted in SECURITY.md. */
+                    /* movq xmm0, rax. Trap R009 unless
+                       -2^63 <= f < 2^63: comisd against each
+                       bound, jae catches f >= 2^63, jp catches
+                       NaN, jb catches f < -2^63. Then
+                       cvttsd2si rax, xmm0. */
                     x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
                     x_byte(&c, 0x0F); x_byte(&c, 0x6E);
                     x_byte(&c, x_modrm(3, 0, X_RAX));
+                    x_mov_ri(&c, X_RAX, 0x43E0000000000000ULL);
+                    x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                    x_byte(&c, x_modrm(3, 1, X_RAX));
+                    x_byte(&c, 0x66); x_byte(&c, 0x0F);
+                    x_byte(&c, 0x2F); x_byte(&c, x_modrm(3, 0, 1));
+                    x_jcc(&c, XCC_AE, lbl_trap_stub[TRAP_FLOAT_RANGE]);
+                    x_jcc(&c, XCC_P, lbl_trap_stub[TRAP_FLOAT_RANGE]);
+                    x_mov_ri(&c, X_RAX, 0xC3E0000000000000ULL);
+                    x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                    x_byte(&c, x_modrm(3, 1, X_RAX));
+                    x_byte(&c, 0x66); x_byte(&c, 0x0F);
+                    x_byte(&c, 0x2F); x_byte(&c, x_modrm(3, 0, 1));
+                    x_jcc(&c, XCC_B, lbl_trap_stub[TRAP_FLOAT_RANGE]);
                     x_byte(&c, 0xF2); x_rex(&c, 1, 0, 0, 0);
                     x_byte(&c, 0x0F); x_byte(&c, 0x2C);
                     x_byte(&c, x_modrm(3, X_RAX, 0));
@@ -30034,6 +30097,7 @@ static int emit_bin(Program *prog, const char *out_path,
         bin_lsl_imm(&c, 9, 9, 3);
         bin_add_reg(&c, 23, 31, 9);
     }
+    bin_movz(&c, 24, 0, 0);   /* call depth counter */
     if (uses_heap) bin_bl(&c, heap[HEAP_INIT]);
     bin_bl(&c, lbl_fn[entry_index]);
     bin_syscall(&c, macos, 93, 1);   /* exit(x0) */
@@ -30150,6 +30214,13 @@ static int emit_bin(Program *prog, const char *out_path,
         int frame = (slots + depth_cap + 4) * 8;
         frame = (frame + 15) & ~15;
         bin_set_label(&c, lbl_fn[i]);
+        /* Call depth limit, same 256 frames as the interpreter.
+           x24 counts live Machina frames; helpers do not count.
+           Found by differential fuzzing: deep recursion once
+           ran native until the machine stack segfaulted. */
+        bin_add_imm(&c, 24, 24, 1);
+        bin_cmp_imm(&c, 24, MAX_CALL_DEPTH);
+        bin_bcond(&c, CC_HI, lbl_trap_stub[TRAP_CALL_DEPTH]);
         bin_stp_pre(&c, 29, 30);
         bin_stp_pre(&c, 19, 20);
         bin_stp_pre(&c, 21, 22);
@@ -30475,6 +30546,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     } else {
                         bin_movz(&c, 0, 0, 0);
                     }
+                    bin_sub_imm(&c, 24, 24, 1);
                     bin_sp_adjust(&c, frame, false);
                     bin_ldp_post(&c, 21, 22);
                     bin_ldp_post(&c, 19, 20);
@@ -30538,6 +30610,17 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 10, 19, 9);
                     bin_word(&c, 0x9E670000u | (10u << 5) | 0u);
+                    /* Trap R009 unless -2^63 <= f < 2^63. fcmp
+                       with NaN sets C, so b.hs catches NaN and
+                       f >= 2^63 together; b.lo catches f < -2^63. */
+                    bin_imm(&c, 11, 0x43E0000000000000ULL);
+                    bin_word(&c, 0x9E670000u | (11u << 5) | 1u);
+                    bin_fcmp_d(&c, 0, 1);
+                    bin_bcond(&c, CC_HS, lbl_trap_stub[TRAP_FLOAT_RANGE]);
+                    bin_imm(&c, 11, 0xC3E0000000000000ULL);
+                    bin_word(&c, 0x9E670000u | (11u << 5) | 1u);
+                    bin_fcmp_d(&c, 0, 1);
+                    bin_bcond(&c, CC_LO, lbl_trap_stub[TRAP_FLOAT_RANGE]);
                     bin_word(&c, 0x9E780000u | (0u << 5) | 10u);
                     bin_str_stack(&c, 10, 19, 9);
                     break;

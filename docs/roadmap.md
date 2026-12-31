@@ -125,6 +125,24 @@ blueprint is in [blueprint.md](blueprint.md).
   argument loads clobbering the height register, which also
   affected the Windows target. Mac, ARM64 Linux, and Windows
   native runs are still unverified on real hardware.
+- Differential fuzzing (iteration 24): tests/fuzz.py generates
+  seeded valid programs across the whole language and runs each
+  in the interpreter and as a linux-x64 native binary, stdout
+  and exit code exact, plus pack roundtrip and explain. Token,
+  byte, and packed mutations go through check, run, explain,
+  verify, and every emit target and must exit cleanly, never
+  crash, never hang, with an AddressSanitizer subset. Resealed
+  mutations that pass the checker get the same differential run.
+  make test carries a fast subset; make fuzz runs 2000 valid
+  programs and 10000 mutations. The first campaign found and
+  fixed four real bugs: verify segfaulted on a file that does
+  not lex, the x64 framebuffer clone copied 2 bytes per pixel
+  instead of 3, float-to-int skipped its range trap in native
+  code, and native call depth had no limit, so deep recursion
+  segfaulted instead of trapping R004 at 256 frames like the
+  interpreter. ARM64 and Windows native code still cannot run
+  on the build machine; those paths keep encoding and structure
+  checks.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from

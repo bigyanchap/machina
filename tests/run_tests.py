@@ -553,21 +553,25 @@ def main():
                         _struct.unpack_from("<I", code, i)[0])
             check(f"emit-bin {name} ELF structure", ok,
                   got.stderr)
-        # Entry word is a branch-link into the code, landing on a
-        # function prologue (stp x29, x30, [sp, #-16]!). Fib is
-        # scalar, so its entry calls the function directly; heap
-        # programs call the allocator init first.
+        # Entry zeroes the call depth counter (movz x24, #0),
+        # then branch-links into the code, landing on the depth
+        # check and then a function prologue (stp x29, x30,
+        # [sp, #-16]!). Fib is scalar, so its entry calls the
+        # function directly; heap programs call the allocator
+        # init first.
         hello_data = (tmp / "fib.bin").read_bytes()
         first = _struct.unpack_from("<I", hello_data, 120)[0]
-        bl_off = first & 0x3FFFFFF
+        bl_word = _struct.unpack_from("<I", hello_data, 124)[0]
+        bl_off = bl_word & 0x3FFFFFF
         if bl_off & 0x2000000:
             bl_off -= 0x4000000
-        target_at = 120 + bl_off * 4
+        target_at = 124 + bl_off * 4 + 12
         target_word = _struct.unpack_from(
             "<I", hello_data, target_at)[0] \
             if 0 <= target_at < len(hello_data) - 3 else 0
         check("emit-bin entry branches to a prologue",
-              (first & 0xFC000000) == 0x94000000
+              first == 0xD2800018
+              and (bl_word & 0xFC000000) == 0x94000000
               and target_word == 0xA9BF7BFD,
               f"first={first:08x} target={target_word:08x}")
         # An ADR in hello must point at the greeting bytes.
@@ -864,10 +868,13 @@ def main():
                     # Entry is a call into .text; every call
                     # through the IAT lands on an import slot.
                     code = win_texts[-1]
-                    ok = ok and code[0] == 0xE8
+                    # Entry zeroes the call depth counter
+                    # (xor r15, r15), then calls into .text.
+                    ok = ok and code[:3] == b"\x4d\x31\xff" \
+                        and code[3] == 0xE8
                     call_disp = _struct.unpack_from(
-                        "<i", code, 1)[0]
-                    ok = ok and 0 <= 5 + call_disp < len(code)
+                        "<i", code, 4)[0]
+                    ok = ok and 0 <= 8 + call_disp < len(code)
                     iat_calls = 0
                     for i in range(len(code) - 5):
                         if code[i] == 0xFF and code[i + 1] == 0x15:
@@ -1721,6 +1728,15 @@ def main():
         got = run(["verify", str(tampered)])
         check("verify gate FAIL on tamper", got.returncode != 0
               and "verify: FAIL" in got.stdout, got.stdout)
+        # Regression (iteration 24 fuzz): verify on a file that
+        # does not even lex must FAIL cleanly, never crash. The
+        # load failure path once freed an uninitialized program.
+        garbage = tmp / "garbage.machina"
+        garbage.write_bytes(b"1001 3 1 1 0 0 0 0 0\n2001 \x12\x00\xff\n")
+        got = run(["verify", str(garbage)])
+        check("verify gate FAIL on garbage, no crash",
+              got.returncode == 1 and "verify: FAIL" in got.stdout,
+              f"rc={got.returncode} {got.stdout!r} {got.stderr!r}")
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"
@@ -2279,7 +2295,7 @@ def main():
               and b"WM_PROTOCOLS" in elf
               and b"WM_DELETE_WINDOW" in elf
               and b"DISPLAY=" in elf
-              and len(elf) == 63488,
+              and len(elf) == 63608,
               got.stdout + got.stderr + f" ph {ph_types} "
               f"len {len(elf)}")
         win_linux2 = tmp / "win-linux2.bin"
@@ -2787,7 +2803,7 @@ def main():
             for i in range(phnum)]
         check("emit-bin audio linux static OSS ELF",
               elf[:4] == b"\x7fELF" and ph_types == [1]
-              and b"/dev/dsp" in elf and len(elf) == 10018,
+              and b"/dev/dsp" in elf and len(elf) == 10138,
               f"ph {ph_types} len {len(elf)}")
         mac = aud_bins["macos-arm64"]
         ncmds, sizeofcmds = _struct.unpack_from("<2I", mac, 16)
@@ -2810,23 +2826,21 @@ def main():
                                 "waveOutReset", "waveOutClose"]}
               and len(aud_bins["windows-x64"]) == 15872,
               str(aud_imports))
+        # Pins updated in iteration 24: R009 and R004 trap stubs
+        # and the call depth check joined every native binary.
         pinned = {
-            ("fib", "linux-arm64"): (1728,
-                "31a422cbbc33c301972d1f6c4b5561959027a220d26ca833e802a0fc844c67e8"),
+            ("fib", "linux-arm64"): (1872,
+                "1ccace8103810d271bed211f7645da907a8fd296834414ede516ff0e84411801"),
             ("fib", "macos-arm64"): (16540,
-                "8311e9aae1888992a72254693bbeecd74b172efa1d87794"
-                "544efcc755df8299d"),
+                "6b7b7846e212b14e2f9f79b14c50b5cff0906314f516cefe3931269cf4f562c2"),
             ("fib", "windows-x64"): (3584,
-                "319b8ee0d14711ec138b80e159511d572b2caf83c3d013"
-                "649a2c6fbe6ffa4900"),
-            ("hello", "linux-arm64"): (6224,
-                "c02eb8f0dd4bdfab7bc14121d2d666805230ae62c228e1882267b02158b1f3ac"),
+                "77437f057288a167bfb9bc14f37719a155163cf2836fe3563585e1c3f286981d"),
+            ("hello", "linux-arm64"): (6336,
+                "2fa20eddcb3ce452f12229419dee2e0edced7f40125e83cc14cfd655f6e54932"),
             ("hello", "macos-arm64"): (16540,
-                "95d3819e3b2958097c27cd141febeafee2eca955054b554"
-                "a64a00f9ba6839850"),
-            ("hello", "windows-x64"): (8192,
-                "c23801ae96549476567616c7d5658657d89a4bfbdf9e689"
-                "35022dba850d87066"),
+                "42a8931a51745682084b353cd290956387ee9c9c8faa06a72fc1a9932272b4df"),
+            ("hello", "windows-x64"): (8704,
+                "63c4caa24a9f1f7693b209b646ed57ac4ae5d2738b95fa9187533a25c19af7bb"),
         }
         for (name, target), (size, digest) in pinned.items():
             out = tmp / f"pin-{name}-{target}.bin"
@@ -3063,10 +3077,10 @@ def main():
         # The formatter is emitted only when PRINT_FLOAT is used:
         # hello and fib keep their exact pre-iteration sizes.
         pinned_sizes = {
-            ("hello", "linux-arm64"): 6224,
+            ("hello", "linux-arm64"): 6336,
             ("hello", "macos-arm64"): 16540,
-            ("hello", "windows-x64"): 8192,
-            ("fib", "linux-arm64"): 1728,
+            ("hello", "windows-x64"): 8704,
+            ("fib", "linux-arm64"): 1872,
             ("fib", "macos-arm64"): 16540,
             ("fib", "windows-x64"): 3584,
         }
@@ -3500,6 +3514,50 @@ def main():
                                       effects=33),
                        effects="33")
 
+            # Regression (iteration 24 fuzz): framebuffer clone
+            # keeps every pixel. The x64 clone size once added
+            # into the wrong register and copied 2 bytes per
+            # pixel instead of 3, truncating the clone.
+            lx_crafted("gfx-clone", program([
+                push_int(7), push_int(23), [901], [105], [402, 0],
+                [401, 0], push_int(5106470), [902], [402, 0],
+                [401, 0], [108], [402, 1], [402, 0],
+                [401, 1], push_int(0), push_int(19), [907],
+                [701], [705], [402, 1],
+                [401, 0], [401, 1], push_int(-6), push_int(0),
+                [911], [402, 1], [402, 0],
+                [401, 0], push_int(0), push_int(19), [907],
+                [701], [705], [402, 0],
+                [404, 1], [404, 0], [505]],
+                locals_=2, effects=33),
+                effects="33")
+            # Regression (iteration 24 fuzz): float-to-int traps
+            # R009 on NaN, infinity, and 2^63 in both backends,
+            # and -2^63 converts to the smallest int.
+            lx_crafted("float-to-int-min", program([
+                [102, 1, 9223372036854775808, 0], [802],
+                [701], [705], [505]]))
+            lx_crafted("trap-float-nan", program([
+                [102, 0, 0, 0], [102, 0, 0, 0], [204], [802],
+                [701], [705], [505]]), trap_code="R009")
+            lx_crafted("trap-float-inf", program([
+                [102, 0, 1, 0], [102, 0, 0, 0], [204], [802],
+                [701], [705], [505]]), trap_code="R009")
+            lx_crafted("trap-float-2pow63", program([
+                [102, 0, 9223372036854775808, 0], [802],
+                [701], [705], [505]]), trap_code="R009")
+
+            # Regression (iteration 24 fuzz): native call depth
+            # traps R004 at 256 frames like the interpreter.
+            # Deep recursion once segfaulted the native binary.
+            lx_crafted("trap-call-depth",
+                "1001 3 1 2 0 0 0 0 0\n"
+                "2001 1 0 0 1 1 5\n"
+                "101 0 1\n503 2 1\n701\n705\n505\n2999\n"
+                "2001 2 1 1 0 1 1 3\n"
+                "101 0 1\n503 2 1\n504\n2999\n",
+                trap_code="R004")
+
             # Traps: nonzero exit with the same message.
             lx_crafted("trap-overflow", program([
                 push_int(9223372036854775807), push_int(1),
@@ -3548,6 +3606,20 @@ def main():
                     crashes += 1
         check("fuzz mutations never crash", crashes == 0,
               f"{crashes} crashes in 300 mutants")
+
+        # Differential fuzz subset (iteration 24): generated valid
+        # programs, interpreter against linux-x64 native, plus
+        # token, byte, and packed mutations. The big campaign is
+        # make fuzz; this seeded subset keeps the gate fast.
+        fuzz_result = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "fuzz.py"),
+             "--valid", "60", "--mutations", "300", "--jobs", "4",
+             "--bin", str(BIN),
+             "--fail-dir", str(tmp / "fuzz-failures")],
+            capture_output=True, text=True, timeout=300)
+        check("differential fuzz subset",
+              fuzz_result.returncode == 0,
+              fuzz_result.stdout[-500:] + fuzz_result.stderr[-500:])
 
         # 100 generated demo programs, outputs verified against Python.
         generated_ok = 0

@@ -30,6 +30,26 @@ the workflow.
    broken seal included. For exact review, the old opcode
    disassembly is `./machina explain --raw program.machina`.
 
+## Testing compiler changes
+
+If you change the compiler, interpreter, or an emitter, run:
+
+```text
+make test
+make test-asan
+make fuzz
+```
+
+`make test` includes a fast seeded differential fuzz subset.
+`make fuzz` runs the big campaign: 2000 generated valid programs
+in the interpreter against linux-x64 native binaries, stdout and
+exit code exact, plus 10000 token, byte, and packed mutations
+that must exit cleanly and never crash, with an AddressSanitizer
+subset. Override with `make fuzz FUZZ_ARGS="--seed 123 --valid
+100 --mutations 500"`. A mismatch saves the failing program and
+its seed; minimize it, fix the root cause, and add a regression
+test to the suite.
+
 If you change even one number after sealing, the seal no longer
 matches and the checker rejects the program with error E100. Seal
 again after every change. That is the authenticity mechanism: the

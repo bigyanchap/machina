@@ -21,7 +21,17 @@ machina-asan: src/machina.c
 test-asan: machina-asan
 	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py
 
+# Differential fuzz campaign: generated valid programs run in the
+# interpreter and as linux-x64 native binaries, plus token, byte,
+# and packed mutations that must never crash the tool. Override
+# counts with FUZZ_ARGS, for example:
+#   make fuzz FUZZ_ARGS="--valid 100 --mutations 500"
+FUZZ_ARGS ?= --valid 2000 --mutations 10000
+fuzz: machina machina-asan
+	python3 tests/fuzz.py $(FUZZ_ARGS) --jobs 4 \
+		--asan-bin $(CURDIR)/machina-asan
+
 clean:
 	rm -f machina machina-asan
 
-.PHONY: test test-asan clean
+.PHONY: test test-asan fuzz clean

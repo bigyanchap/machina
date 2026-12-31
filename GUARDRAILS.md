@@ -88,6 +88,14 @@ stranger test.
   dictionary, writes a working sealed program. Iteration 9 passed
   on the first attempt: sum of squares, printed 385. Its
   confusion list fixed the docs, which is the point.
+- **Fuzz gate.** Compiler changes run `make fuzz`: generated
+  valid programs must match the interpreter byte for byte as
+  linux-x64 native binaries, and token, byte, and packed
+  mutations must exit cleanly through check, run, explain,
+  verify, and every emit target, never crash, never hang. Every
+  bug the fuzzer finds gets a minimized regression test in the
+  suite before the fix counts as done. `make test` carries a
+  fast seeded subset so the gate runs every time.
 - **Release gate.** No version ships unless the full test suite,
   the demo programs, and verify on every example pass together.
 
