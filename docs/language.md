@@ -325,7 +325,7 @@ floods; see [../SECURITY.md](../SECURITY.md).
 
 Before version 1.0 of the tool, the dictionary may still break, and
 each break takes a new language version number in the header and is
-recorded in ITERATIONS.md. Version 2 broke version 1 for ownership, and version 3 added the
+recorded by the maintainer. Version 2 broke version 1 for ownership, and version 3 added the
 shape count to the header for records. From 1.0,
 a number that means something keeps that meaning in every later
 version, so sealed programs stay valid.

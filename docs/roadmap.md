@@ -149,8 +149,7 @@ blueprint is in [blueprint.md](blueprint.md).
 ## The 100 iterations
 
 Each iteration is one turn of the loop: check the language, write demo
-programs, look at the output, adjust again. Iterations are recorded in
-[../ITERATIONS.md](../ITERATIONS.md) as they happen, honestly counted.
+programs, look at the output, adjust again. Iterations are counted honestly as they happen.
 Generated demo batches verify authenticity; they are not counted as
 design iterations.
 

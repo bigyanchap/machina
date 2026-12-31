@@ -204,8 +204,7 @@ desktop app, made using Machina.
 
 Machina is built by iteration: check the language, check the code's
 authenticity by writing demo programs, look at the output, adjust
-again, at least 100 times. The log is in
-[ITERATIONS.md](ITERATIONS.md).
+again, at least 100 times.
 
 ## Layout
 
@@ -213,4 +212,3 @@ again, at least 100 times. The log is in
 - `examples/`: demo programs in Machina numbers
 - `docs/`: documentation. Humans read this README; agents learn here
 - `tests/`: the test suite, `make test`
-- `ITERATIONS.md`: the iteration log

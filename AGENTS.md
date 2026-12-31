@@ -26,7 +26,9 @@ Rules that never change:
 - Every program is sealed with `machina seal` after any change, and
   verified with `machina check` before it is run or shared.
 - Iterate: check the language, write demo programs, look at the output,
-  adjust again. Record each iteration in ITERATIONS.md.
+  adjust again. Record each iteration in the maintainer private log,
+  never in this repository. The iteration log is private. Do not
+  create or push ITERATIONS.md here.
 - Keep going until the whole goal is met: at least 100
   iterations, Mac, Linux, and Windows, ending with the racing
   game built in Machina, in its own separate GitHub
