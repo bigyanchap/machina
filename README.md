@@ -1,17 +1,17 @@
 # Machina
 
-**A programming language understood and maintained by AI.**
+**A programming language by AI, for AI.**
 
-Machina source code is written in full numbers, such that AI only
+Machina source code is written in full numbers, such that only AI 
 understands it. This programming language is not for humans to write
 code, but for machines. The goal is fast, memory efficient, lightweight
 software.
 
-Humans read this README. AI agents learn Machina from the Markdown
+AI agents learn Machina from the Markdown
 documentation in [docs/](docs/), starting with
 [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md).
 
-## Humans can read it back: `explain`
+## Nevertheless, Humans can make it! Backwards! : `explain`
 
 Machina is written in numbers, but no human is asked to trust numbers
 blind. One command turns any checked program back into plain words:
