@@ -42,7 +42,7 @@ Studied how Blood is made from its own repository: the verdict loop,
 incremental checking over a content-addressed store, ownership
 without lifetimes, effects and failures in signatures, built-in
 property testing and model checking, agent-tested syntax, and an
-honest security policy. Full study in docs/blood-study.md, including
+honest security policy. Full study kept in private notes, including
 where numbers genuinely help Machina be lighter than Blood and where
 they do not. Decimal text is not small; the packed form is the size
 win. Agent token cost must be measured, not assumed.
@@ -81,7 +81,7 @@ Blood was revisited first, as ordered: the performance guide and
 runtime defaults this time. Measure first with interleaved old and
 new runs, budgets on steps and allocations, replace scans with a
 map, avoid hidden clones, small values in one allocation. The
-revisit is recorded in docs/blood-study.md.
+revisit is recorded in private notes.
 
 Ownership landed, and reference counting is gone:
 
@@ -124,7 +124,7 @@ the lightness budget.
 Blood's language reference was revisited first: build text in place
 with push, no plus on strings, a growable Bytes buffer for hot
 loops, structs with fields declared once, copy versus affine
-declared once per type. Recorded in docs/blood-study.md.
+declared once per type.
 
 - String building: STRING_CONCAT (607) consumes both strings,
   STRING_PUSH (608) appends a codepoint, INT_TO_STRING (609), and a
@@ -159,7 +159,7 @@ builder, and records. Recorded here per the lightness budget.
 Blood's services and failures sections were revisited first:
 narrowest capability, failures declared and propagated as values,
 linear types consumed exactly once with file descriptors as the
-example. Recorded in docs/blood-study.md.
+example.
 
 - Input: READ_LINE (708) and READ_INT (709) return the value and an
   ok bool. Lines are capped at 1 MiB, invalid UTF-8 is sanitized to
@@ -191,7 +191,7 @@ per the lightness budget.
 Blood's collections and security guidance were revisited first:
 replace scans with a map, secure hashing for untrusted keys,
 growable buffers with capacity beside length. Recorded in
-docs/blood-study.md.
+private notes.
 
 - Map type (8): string keys to int values, MAP_NEW, PUT, GET,
   REMOVE, LEN (630-634). Open addressing, power-of-two capacity,
@@ -218,7 +218,7 @@ native compilation claims are made.
 Blood's refinement and contract rules were revisited first: where
 traps at the constructor while the checker proves literals,
 requires blames the caller, ensures blames the callee, contracts
-are not a general proof system. Recorded in docs/blood-study.md.
+are not a general proof system.
 
 - Contracts: ASSERT (810), REQUIRE (811), ENSURE (812) take a bool
   and trap with blame in the message. REFINE_RANGE (813) refines an
