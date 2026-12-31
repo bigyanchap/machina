@@ -157,7 +157,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 15,
+          explain_ok == len(example_files) == 16,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -2633,6 +2633,301 @@ def main():
                     listener.close()
                     pathlib.Path(sock_path).unlink(
                         missing_ok=True)
+
+
+        # Audio (iteration 22). Linear type 12, opcodes 920 to
+        # 924, effect 128 explicit grant only. No sound device
+        # is assumed: an invalid rate is a dummy on every
+        # platform, and the demo prints false where no device
+        # opens. Native emit covers all three targets; Linux
+        # speaks OSS only, which verify must name.
+        got = run(["selftest-audio"])
+        check("audio tone generator selftest",
+              got.returncode == 0 and "PASS" in got.stdout,
+              got.stdout + got.stderr)
+        def aud_program(body, effects=129, locals_=0, shapes=()):
+            return program(body, locals_=locals_, effects=effects,
+                           shapes=shapes)
+        # Invalid rate dummy: write 0, space 0, tone false,
+        # close true, on every platform.
+        aud_body = []
+        aud_body += [push_int(100), push_int(2), [920], [703],
+                     [705], [402, 0]]
+        aud_body += [push_int(4), [601], [402, 1]]
+        aud_body += [[401, 0], [401, 1], [921], [701], [705],
+                     [105], [402, 0]]
+        aud_body += [[401, 0], [922], [701], [705], [402, 0]]
+        aud_body += [[401, 0], push_int(440), push_int(100),
+                     push_int(500), [924], [703], [705],
+                     [402, 0]]
+        aud_body += [[401, 0], [923], [703], [705],
+                     [505]]
+        aud_path = tmp / "aud-dummy.machina"
+        aud_path.write_text(aud_program(aud_body, locals_=2))
+        run(["seal", str(aud_path)])
+        got = run(["run", "--allow-effects", "129", str(aud_path)])
+        check("audio dummy behavior",
+              got.returncode == 0
+              and got.stdout == "false\n0\n0\nfalse\ntrue\n",
+              got.stdout + got.stderr)
+        got = run(["run", str(aud_path)])
+        check("audio grant refused without mask",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        # Checker rejections for the linear audio device.
+        open_ok = [push_int(48000), push_int(2), [920], [105]]
+        expect_seal_reject(
+            tmp, "aud-clone",
+            aud_program(open_ok + [[108], [105], [105], [105],
+                                   [505]]), "E229")
+        expect_seal_reject(
+            tmp, "aud-pop",
+            aud_program(open_ok + [[105], [105], [505]]), "E228")
+        expect_seal_reject(
+            tmp, "aud-held",
+            aud_program(open_ok + [[402, 0], [505]],
+                        locals_=1), "E212")
+        expect_seal_reject(
+            tmp, "aud-double-close",
+            aud_program(open_ok + [[402, 0], [401, 0], [923],
+                                   [105], [401, 0], [923], [105],
+                                   [105], [505]], locals_=1),
+            "E214")
+        expect_seal_reject(
+            tmp, "aud-open-type",
+            aud_program([push_int(48000), [103, 1], [920], [105],
+                         [105], [505]]), "E265")
+        expect_seal_reject(
+            tmp, "aud-write-type",
+            aud_program(open_ok + [push_int(1), [921], [105],
+                                   [105], [105], [505]]), "E266")
+        expect_seal_reject(
+            tmp, "aud-space-type",
+            aud_program([push_int(1), [922], [105], [105],
+                         [505]]), "E267")
+        expect_seal_reject(
+            tmp, "aud-close-type",
+            aud_program([push_int(1), [923], [105], [505]]),
+            "E268")
+        expect_seal_reject(
+            tmp, "aud-tone-type",
+            aud_program(open_ok + [push_int(440), push_int(100),
+                                   [103, 1], [924], [105],
+                                   [105], [505]]), "E269")
+        expect_seal_reject(
+            tmp, "aud-needs-audio-effect",
+            aud_program(open_ok + [[923], [105], [105], [505]],
+                        effects=1), "E120")
+        expect_seal_reject(
+            tmp, "aud-record-clone",
+            aud_program(open_ok + [[620, 1], [108], [105], [105],
+                                   [105], [505]],
+                        shapes=((1, (12,)),)), "E229")
+        expect_seal_reject(
+            tmp, "aud-record-pop",
+            aud_program(open_ok + [[620, 1], [105], [105],
+                                   [505]],
+                        shapes=((1, (12,)),)), "E228")
+        # Demo: verify parity plus the honest Linux OSS note,
+        # explain in words, headless false on Linux, emit-asm
+        # refuses by name.
+        aud_demo = ROOT / "examples" / "audio.machina"
+        got = run(["verify", str(aud_demo)])
+        check("verify audio native parity and OSS note",
+              got.returncode == 0 and "verify: PASS" in got.stdout
+              and "native parity    PASS" in got.stdout
+              and "Linux OSS /dev/dsp only" in got.stdout
+              and "ALSA is not" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["explain", str(aud_demo)])
+        check("explain audio in words",
+              got.returncode == 0
+              and "play audio through the one audio device"
+                  in got.stdout
+              and "sine tone" in got.stdout
+              and "close audio device" in got.stdout
+              and "unknown" not in got.stdout,
+              got.stdout[:400] + got.stderr)
+        if sys.platform.startswith("linux"):
+            got = run(["run", "--allow-effects", "129",
+                       str(aud_demo)])
+            check("audio demo headless prints false",
+                  got.returncode == 0 and got.stdout == "false\n",
+                  got.stdout + got.stderr)
+        got = run(["emit-asm", str(aud_demo),
+                   str(tmp / "aud.s")])
+        check("emit-asm audio refused by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "AUDIO_OPEN" in got.stderr, got.stderr)
+        # Native binaries: deterministic, right formats, exact
+        # import and bind surface, pinned sizes. Non-audio
+        # binaries keep their exact old bytes: fib and hello
+        # sizes and hashes are pinned here.
+        import hashlib as _hashlib2
+        aud_bins = {}
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64"):
+            out = tmp / f"aud-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(aud_demo), str(out)])
+            out2 = tmp / f"aud2-{target}.bin"
+            run(["emit-bin", "--target", target,
+                 str(aud_demo), str(out2)])
+            data = out.read_bytes() if out.exists() else b""
+            aud_bins[target] = data
+            check(f"emit-bin audio {target} deterministic",
+                  got.returncode == 0 and data
+                  and data == out2.read_bytes(),
+                  got.stdout + got.stderr)
+        elf = aud_bins["linux-arm64"]
+        phoff = _struct.unpack_from("<Q", elf, 32)[0]
+        phentsize, phnum = _struct.unpack_from("<HH", elf, 54)
+        ph_types = [_struct.unpack_from(
+            "<I", elf, phoff + i * phentsize)[0]
+            for i in range(phnum)]
+        check("emit-bin audio linux static OSS ELF",
+              elf[:4] == b"\x7fELF" and ph_types == [1]
+              and b"/dev/dsp" in elf and len(elf) == 10018,
+              f"ph {ph_types} len {len(elf)}")
+        mac = aud_bins["macos-arm64"]
+        ncmds, sizeofcmds = _struct.unpack_from("<2I", mac, 16)
+        check("emit-bin audio macos bind and strings",
+              ncmds == 10 and sizeofcmds == 680
+              and b"_dlopen" in mac and b"_dlsym" in mac
+              and b"AudioToolbox" in mac
+              and b"AudioQueueNewOutput" in mac
+              and b"AudioQueueEnqueueBuffer" in mac
+              and len(mac) == 33020,
+              f"ncmds {ncmds} len {len(mac)}")
+        aud_imports = pe_imports(aud_bins["windows-x64"])
+        check("emit-bin audio windows imports exact",
+              aud_imports == {
+                  "kernel32.dll": base_names + ["Sleep"],
+                  "winmm.dll": ["waveOutOpen",
+                                "waveOutPrepareHeader",
+                                "waveOutWrite",
+                                "waveOutUnprepareHeader",
+                                "waveOutReset", "waveOutClose"]}
+              and len(aud_bins["windows-x64"]) == 15872,
+              str(aud_imports))
+        pinned = {
+            ("fib", "linux-arm64"): (1728,
+                "31a422cbbc33c301972d1f6c4b5561959027a220d26ca833e802a0fc844c67e8"),
+            ("fib", "macos-arm64"): (16540,
+                "8311e9aae1888992a72254693bbeecd74b172efa1d87794"
+                "544efcc755df8299d"),
+            ("fib", "windows-x64"): (3584,
+                "319b8ee0d14711ec138b80e159511d572b2caf83c3d013"
+                "649a2c6fbe6ffa4900"),
+            ("hello", "linux-arm64"): (6224,
+                "c02eb8f0dd4bdfab7bc14121d2d666805230ae62c228e1882267b02158b1f3ac"),
+            ("hello", "macos-arm64"): (16540,
+                "95d3819e3b2958097c27cd141febeafee2eca955054b554"
+                "a64a00f9ba6839850"),
+            ("hello", "windows-x64"): (8192,
+                "c23801ae96549476567616c7d5658657d89a4bfbdf9e689"
+                "35022dba850d87066"),
+        }
+        for (name, target), (size, digest) in pinned.items():
+            out = tmp / f"pin-{name}-{target}.bin"
+            run(["emit-bin", "--target", target,
+                 str(ROOT / "examples" / f"{name}.machina"),
+                 str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            check(f"non-audio {name} {target} unchanged",
+                  len(data) == size
+                  and _hashlib2.sha256(data).hexdigest() == digest,
+                  f"len {len(data)}")
+        # A record holding audio, dropped through the record,
+        # emits on every target.
+        rec_body = open_ok + [[620, 1], [402, 0], [404, 0],
+                              [505]]
+        rec_path = tmp / "aud-record.machina"
+        rec_path.write_text(aud_program(
+            rec_body, locals_=1, shapes=((1, (12,)),)))
+        run(["seal", str(rec_path)])
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64"):
+            out = tmp / f"aud-record-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(rec_path), str(out)])
+            check(f"emit-bin record holding audio {target}",
+                  got.returncode == 0 and out.exists(),
+                  got.stderr)
+        # New instruction forms against clang: ARM64 signed
+        # halfword load, x64 signed word load and word store.
+        if clang:
+            aud_arm = ["ldrsh x10, [x8, x9]", "strh w10, [x9]",
+                       "strh w10, [x9, #2]"]
+            asm = tmp / "aud-enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(aud_arm) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "aud-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "aud-enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            aud_words = {_struct.unpack_from("<I", elf, i)[0]
+                         for i in range(0, len(elf) - 3, 4)}
+            missing = [t for t, w in zip(aud_arm, words)
+                       if w not in aud_words]
+            check("emit-bin audio ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(aud_arm) and not missing,
+                  f"missing {missing} {got.stderr}")
+            aud_win = ["movsx rax, word ptr [r10 + r8*2]",
+                       "mov word ptr [r9 + r10*2], ax",
+                       "mov word ptr [rsp + 258], r8w"]
+            pe = aud_bins["windows-x64"]
+            pe_off = _struct.unpack_from("<I", pe, 0x3C)[0]
+            s_off = pe_off + 24 + 240
+            vsize, rva, raw_size, raw_off = \
+                _struct.unpack_from("<IIII", pe, s_off + 8)
+            pe_text = pe[raw_off:raw_off + vsize]
+            missing = []
+            for form in aud_win:
+                asm = tmp / "aud-win-form.s"
+                asm.write_text(".intel_syntax noprefix\n.text\n"
+                               ".globl f\nf:\n " + form + "\n")
+                got = subprocess.run(
+                    [clang, "-target", "x86_64-windows-msvc",
+                     "-c", str(asm),
+                     "-o", str(tmp / "aud-win-form.obj")],
+                    capture_output=True, text=True)
+                encoded = b""
+                if got.returncode == 0:
+                    obj = (tmp / "aud-win-form.obj").read_bytes()
+                    for i in range(
+                            _struct.unpack_from("<H", obj, 2)[0]):
+                        s2 = 20 + i * 40
+                        if obj[s2:s2 + 5] == b".text":
+                            raw_size2, raw_off2 = \
+                                _struct.unpack_from(
+                                    "<II", obj, s2 + 16)
+                            encoded = obj[raw_off2:
+                                          raw_off2 + raw_size2]
+                if not encoded or encoded not in pe_text:
+                    missing.append(form)
+            check("emit-bin audio windows forms match clang",
+                  not missing, f"missing {missing}")
 
 
         # New graphics instruction forms against clang.

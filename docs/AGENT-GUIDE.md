@@ -60,7 +60,7 @@ numbers that run are exactly the numbers that were checked.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
 `6` builder, `7` file, `8` map, `9` float array,
-`10` framebuffer, `11` window, and
+`10` framebuffer, `11` window, `12` audio, and
 `100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
@@ -229,7 +229,10 @@ that returns an int exit code.
   clock; BCryptGenRandom from bcrypt.dll for map seeds and
   random; GetModuleHandleW, Sleep, and MultiByteToWideChar
   plus sixteen user32 names and StretchDIBits from gdi32 for
-  window programs only. emit-bin supports the core subset plus the heap
+  window programs only, and Sleep plus six winmm names
+  (waveOutOpen, waveOutPrepareHeader, waveOutWrite,
+  waveOutUnprepareHeader, waveOutReset, waveOutClose) for
+  audio programs only. emit-bin supports the core subset plus the heap
   types: owned strings (push, len, get, concat, push
   codepoint, int to string, equality, clone, print), int
   arrays and float arrays (new, get, set, len, push, pop,
@@ -262,9 +265,17 @@ that returns an int exit code.
   authentication cookie, and gets a dummy when the server
   demands one. A window-using windows-x64 binary imports
   user32 and gdi32 as named above. emit-asm refuses window
-  opcodes by name (E300). A program without window opcodes
-  keeps the exact old layout and import surface on every
-  target. Native files are confined to the current directory
+  opcodes by name (E300). Audio opcodes (920-924) are native
+  on all three targets too. An audio-using Mac binary binds
+  exactly _dlopen and _dlsym and loads AudioToolbox from its
+  fixed system path. An audio-using linux-arm64 binary opens
+  the OSS device /dev/dsp with raw syscalls and stays a
+  static ELF; ALSA is not spoken yet, so a Linux machine
+  with only ALSA gets a dummy device, and verify names that
+  limit. An audio-using windows-x64 binary imports winmm as
+  named above. emit-asm refuses audio opcodes by name
+  (E300). A program without window or audio opcodes keeps
+  the exact old layout and import surface on every target. Native files are confined to the current directory
   subtree always; there is no grant and the program cannot
   widen it. On Linux and macOS every path component is
   opened with openat and O_NOFOLLOW, so any symlink in the
@@ -462,6 +473,74 @@ that returns an int exit code.
   If it prints `false`, or macOS refuses to run it, or it
   crashes, copy the exact output, refusal, or crash message.
   That message is the verdict this iteration is waiting for.
+- Audio: AUDIO_OPEN (920) takes a sample rate and a channel
+  count, rate 8000 to 192000, channels 1 or 2, one device at
+  a time. It returns a linear audio device and an ok bool.
+  The interpreter plays through AudioQueue on macOS, the OSS
+  device /dev/dsp on Linux when present, and waveOut on
+  Windows. ALSA is not spoken yet: a Linux machine with only
+  ALSA gets a dummy device and ok false. Close the dummy
+  too, exactly once. AUDIO_WRITE (921) borrows the device
+  and an int array, queues whole frames of signed 16-bit
+  samples interleaved by channel, clamps each sample, never
+  blocks, and answers frames accepted. AUDIO_SPACE (922)
+  borrows and answers free frames in the queue.
+  AUDIO_TONE (924) borrows the device and queues a generated
+  sine tone, frequency hertz, milliseconds, volume
+  permille, clamped to 20 to 20000 hertz and half the rate,
+  0 to 10000 milliseconds, 0 to 1000 permille, with a fade
+  in and out so it does not click. It waits as the queue
+  drains and answers true only when every frame was queued.
+  AUDIO_CLOSE (923) consumes the device exactly once, waits
+  for queued sound to finish first, and closing a dummy
+  succeeds; never POP or CLONE it, including inside a
+  record. All five need the audio effect (128) declared,
+  and granted in the interpreter; it is not in the default
+  mask. Opening counts one allocation, dummy included.
+  Native emit-bin supports them on all three targets;
+  emit-asm refuses them by name (E300). See
+  `examples/audio.machina`, an engine rev: queued tones
+  sweeping up, then one PCM array write. Exact steps on
+  Bigyan's MacBook. If a step is done, you can skip it. One
+  idea per step:
+  1. Open Terminal.
+  2. Go to the machina folder: `cd path/to/machina`.
+  3. Turn the Mac volume low first. The demo plays sound.
+  4. Build the tool: `make`.
+  5. Run the audio demo:
+     `./machina run --allow-effects 129 examples/audio.machina`
+  6. Expected: it prints `true` and you hear an engine rev,
+     tones sweeping up, then the program exits cleanly.
+  The grant mask 129 is console (1) plus audio (128). If it
+  prints `false`, or prints `true` and stays silent, copy
+  the exact output and any error message. That message is
+  the verdict this iteration is waiting for. On Linux the
+  same command plays only when an OSS device /dev/dsp
+  exists; with no sound device, or only ALSA, it prints
+  `false` and exits cleanly. On Windows, build the
+  interpreter with a Windows C compiler and link user32,
+  gdi32, and winmm, then run
+  `machina run --allow-effects 129 examples/audio.machina`.
+  Expected: `true` and the engine rev. Or emit the native
+  binary with
+  `./machina emit-bin --target windows-x64 examples/audio.machina audio.exe`
+  and run `audio.exe` on Windows. Expected: `true` and the
+  rev. Windows interpreter build and native run are not
+  verified yet; copy any exact error message.
+  Native audio on the Mac, no interpreter. Exact steps. If
+  a step is done, you can skip it. One idea per step:
+  1. Open Terminal.
+  2. Go to the machina folder: `cd path/to/machina`.
+  3. Turn the Mac volume low first.
+  4. Build the tool: `make`.
+  5. Emit the native audio binary:
+     `./machina emit-bin --target macos-arm64 examples/audio.machina audio`
+  6. Make it executable: `chmod +x audio`.
+  7. Run it: `./audio`.
+  8. Expected: it prints `true` and you hear the engine rev,
+     with no interpreter involved, then it exits cleanly.
+  If it prints `false`, stays silent, or macOS refuses to
+  run it, copy the exact output, refusal, or crash message.
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

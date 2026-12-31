@@ -169,7 +169,15 @@ binary binds only dlopen and dlsym from libSystem and loads
 AppKit from its fixed system path, the Linux binary speaks
 X11 over raw syscalls and stays static, and the Windows
 binary imports user32 and gdi32 only for window programs.
-The race
+Audio plays too: one linear device, queued PCM samples and
+generated sine tones with a fade in and out, through
+AudioQueue on macOS, the OSS device /dev/dsp on Linux when
+present, and waveOut on Windows, in the interpreter and in
+native binaries on all three targets. ALSA is not spoken
+yet, so a Linux machine with only ALSA gets a dummy device;
+verify names that limit. The audio example revs like an
+engine, tones sweeping up, and prints true when a device
+opened. The race
 example draws a road and a car and saves race.ppm.
 Native files are confined to the current directory subtree,
 always; the interpreter can be pointed at a narrower folder
@@ -194,7 +202,8 @@ only with the features a program uses: ReadFile for input,
 CloseHandle, CreateFileW, GetFinalPathNameByHandleW, and
 GetCurrentDirectoryW for files, GetTickCount64 for the
 clock, and BCryptGenRandom from bcrypt.dll for map seeds
-and random, and user32 with gdi32 for window programs.
+and random, user32 with gdi32 for window programs, and
+winmm for audio programs.
 Hello is 8192 bytes, much of it PE section
 padding; files is 15360 bytes. Native run is not yet
 verified on ARM64 hardware, a Mac, or Windows; the encodings

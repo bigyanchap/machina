@@ -271,6 +271,47 @@ source is a security bug, not a cosmetic bug.
   A native binary has no runner grant, so the declared
   graphics effect and the explain output are the gate a
   human reads before running it.
+- **Audio is a capability, not a general door.** Sound plays
+  only when the program declares the audio effect (128) and
+  the runner grants it explicitly; it is not in the default
+  mask, and explain says so in plain words before anyone
+  runs the program. One device at a time, rate and channels
+  capped, and the handle is linear: closed exactly once,
+  never copied or discarded, including inside a record.
+  Samples clamp to signed 16-bit, the queue is bounded at
+  eight buffers of 4096 frames on macOS and Windows, tone
+  length and volume clamp, and close waits for queued sound
+  with a bounded wait. A refused open returns a dummy: write
+  and space answer 0, tone answers false, close succeeds,
+  never a crash. Volume is the honest risk: a program can
+  ask for full volume, so start with the system volume low
+  when running an audio program you have not read. On macOS
+  the interpreter loads AudioToolbox with dlopen from its
+  fixed system path and checks every resolved symbol; a
+  missing symbol means a dummy. AudioToolbox code runs in
+  the interpreter process, the same trust as AppKit. On
+  Linux the interpreter opens the OSS device /dev/dsp
+  directly; ALSA is not spoken yet, so a machine with only
+  ALSA gets a dummy, and no other device path is ever
+  opened. On Windows the interpreter calls waveOut from
+  winmm; the build needs winmm with user32 and gdi32. A
+  native macos-arm64 audio binary binds exactly _dlopen and
+  _dlsym, the same binding as a window program, and loads
+  AudioToolbox from the fixed path; audio globals sit after
+  the window globals in the same read-write, never
+  executable __DATA page, and a program without audio or
+  window opcodes binds nothing. A native linux-arm64 audio
+  binary opens /dev/dsp with raw syscalls and stays static.
+  A native windows-x64 audio binary imports six winmm names,
+  waveOutOpen, waveOutPrepareHeader, waveOutWrite,
+  waveOutUnprepareHeader, waveOutReset, and waveOutClose,
+  plus Sleep from kernel32; those imports arrive only for
+  audio programs. emit-asm refuses audio opcodes by name
+  (E300), and verify reports native parity on all three
+  targets with a note naming the Linux OSS limit. A native
+  binary has no runner grant, so the declared audio effect
+  and the explain output are the gate a human reads before
+  running it.
 - **Native clock and random differ, stated plainly.** The
   clock is monotonic milliseconds on every backend, but the
   epoch differs: the interpreter uses CLOCK_MONOTONIC, Linux

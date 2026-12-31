@@ -49,6 +49,7 @@ return becomes the process exit code.
 | 9 | float array | Growable array of floats. |
 | 10 | framebuffer | Owned picture in memory, red green blue bytes per pixel. |
 | 11 | window | Linear window handle. Close exactly once. |
+| 12 | audio | Linear audio device. Close exactly once. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -66,23 +67,24 @@ A function declares what it touches outside itself, as a sum of:
 | 64 | network |
 | 128 | audio |
 
-Console, input, clock, random, file, and graphics have
-instructions. Network and audio are reserved numbers so programs
-written today keep their meaning when those instructions arrive.
-A caller must declare every effect its callees use. A run grants
-console, clock, and random by default; input, file, and graphics
-need an explicit
+Console, input, clock, random, file, graphics, and audio have
+instructions. Network is a reserved number so programs written
+today keep their meaning when those instructions arrive. A
+caller must declare every effect its callees use. A run grants
+console, clock, and random by default; input, file, graphics,
+and audio need an explicit
 `--allow-effects` grant, and file access is confined to the
 `--allow-dir` subtree, default the current directory.
 
 ## Ownership
 
 Strings, arrays, builders, records, files, maps, float arrays,
-framebuffers, and windows are owned types.
-Files and windows are linear: each must be closed exactly once,
-with FILE_CLOSE or GFX_WINDOW_CLOSE, never copied, cloned, or
-discarded, including inside a record. Dropping a window local or
-a record holding one also closes it exactly once. Every owned value has exactly
+framebuffers, windows, and audio devices are owned types.
+Files, windows, and audio devices are linear: each must be
+closed exactly once, with FILE_CLOSE, GFX_WINDOW_CLOSE, or
+AUDIO_CLOSE, never copied, cloned, or discarded, including
+inside a record. Dropping a window or audio local, or a record
+holding one, also closes it exactly once. Every owned value has exactly
 one owner at a time: a stack position, a local slot, or a parameter.
 Ints, floats, and bools are copy types and copy freely.
 
@@ -296,6 +298,50 @@ are the same on every platform: on Linux they come from the
 server keyboard mapping when the server provides one, with a
 fixed evdev keycode table as fallback.
 
+### Audio
+
+One audio device at a time. Samples are signed 16-bit integers,
+interleaved by channel: for stereo, left then right, frame by
+frame. The queue holds eight buffers of 4096 frames on macOS
+and Windows. AUDIO_WRITE never blocks: it queues as many whole
+frames as the queue has room for and answers how many it took.
+AUDIO_TONE queues the whole generated tone, waiting as the
+queue drains, and answers true only when every frame was
+queued. AUDIO_CLOSE waits for queued sound to finish, with a
+bounded wait of about twelve seconds, then releases the device;
+dropping the device does the same. Closing a dummy succeeds.
+Every operation needs the audio effect (128) declared, and the
+interpreter grants it only with an explicit `--allow-effects`
+grant; it is not in the default mask. Opening counts one
+allocation, dummy included, like a window open; write, space,
+tone, and close count none.
+
+The interpreter plays through AudioQueue on macOS, loaded with
+dlopen from the fixed AudioToolbox system path, through the
+OSS device /dev/dsp on Linux when present, and through waveOut
+on Windows. Native emit-bin binaries do the same: the Mac
+binary binds only dlopen and dlsym and loads AudioToolbox, the
+Linux binary opens /dev/dsp with raw syscalls and stays
+static, and the Windows binary imports winmm only for audio
+programs. ALSA is not spoken yet: a Linux machine with only
+ALSA and no OSS device returns a dummy and ok false, and
+verify names that limit. emit-asm refuses audio opcodes by
+name (E300).
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 920 | `int int -> audio bool` | Open the audio device at a sample rate and channel count. Rate 8000 to 192000, channels 1 or 2, one device at a time. A refused rate or channel count, a second device, no device, or a failed open returns a dummy device and ok false; the dummy must still be closed once. |
+| 921 | `audio array -> audio array int` | Queue samples from the array, borrows both. Whole frames only: array length divided by channels, a trailing sample ignored. Each sample clamps to -32768 to 32767. Never blocks; answers frames accepted. Dummy answers 0. |
+| 922 | `audio -> audio int` | Free frames in the queue. Borrows. Dummy answers 0. The exact number is the backend queue room, not a promise across platforms. |
+| 923 | `audio -> bool` | Close, consuming the device exactly once. Waits for queued sound to finish first, bounded. Closing a dummy succeeds. |
+| 924 | `audio int int int -> audio bool` | Queue a generated sine tone: frequency hertz, milliseconds, volume permille. Borrows the device. Frequency clamps to 20 to 20000 and to half the sample rate, length to 0 to 10000 milliseconds, volume to 0 to 1000. The tone fades in and out over the first and last 5 milliseconds, or half the tone when shorter, so it does not click. Stereo duplicates the sample to both channels. True only when every frame was queued; dummy answers false. A zero-length tone on a real device answers true. |
+
+Tone generation is one definition on every backend: a
+256-entry sine table with linear interpolation, a 32-bit
+integer phase accumulator, and the linear envelope above. The
+emitted native helpers mirror it step for step and read the
+same table bytes.
+
 ### Conversion
 
 | Opcode | Stack | Meaning |
@@ -313,6 +359,9 @@ fixed evdev keycode table as fallback.
 - Framebuffer side at most 4096, at most 16777216 pixels
 - Window side 64 to 4096, at most 16777216 pixels, one window
   at a time
+- Audio rate 8000 to 192000, channels 1 or 2, one device at a
+  time, queue eight buffers of 4096 frames on macOS and
+  Windows
 - Default instruction budget 100000000 per run, set with
   `machina run --max-steps N`. A program that exceeds it stops with
   error R001 instead of running forever.

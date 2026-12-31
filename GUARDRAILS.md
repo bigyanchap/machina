@@ -63,7 +63,13 @@ stranger test.
   for the window program on all three targets. A program
   without window opcodes keeps the exact old layout and
   import surface everywhere, proved byte-identical in
-  tests. Float printing reached parity in iteration 20:
+  tests. Audio lands in iteration 22 on all three targets:
+  AudioQueue on macOS through the same dlopen and dlsym
+  binding, OSS /dev/dsp on Linux over raw syscalls, winmm
+  imports only for audio programs on Windows. ALSA is not
+  spoken yet, so verify carries a NOTE naming that limit
+  beside the parity PASS. A program without audio opcodes
+  keeps its exact old bytes, proved in tests. Float printing reached parity in iteration 20:
   one exact integer formatter, mirrored in emitted code,
   byte-identical %.15g text on every backend, and verify
   passes the types example on native parity. Two

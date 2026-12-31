@@ -97,6 +97,20 @@ blueprint is in [blueprint.md](blueprint.md).
   WM_DELETE_WINDOW. Native ARM64 and Windows runs, and the
   Windows interpreter build, are not verified yet. Verify
   reports native parity PASS for the window program.
+- Audio (iteration 22): linear audio device type 12, opcodes
+  920 to 924, effect 128 explicit grant only. Queued PCM
+  write, queue space, generated sine tone with envelope,
+  close that waits for queued sound. Interpreter and native
+  binaries on all three platforms: AudioQueue on macOS
+  through the same dlopen and dlsym binding, OSS /dev/dsp
+  on Linux over raw syscalls with the ELF staying static,
+  waveOut winmm imports only for audio programs on Windows.
+  ALSA is not spoken yet; a Linux machine with only ALSA
+  gets a dummy, and verify names that limit. The demo revs
+  like an engine and prints false headless. No sound device
+  on the build machine, so the dummy path is what is proved
+  here; the Mac hearing verdict is pending. Non-audio
+  binaries keep their exact old bytes.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -120,8 +134,9 @@ blueprint is in [blueprint.md](blueprint.md).
 3. **Window presentation, keyboard, and audio.** The
    framebuffer core landed in iteration 17, windows open on
    macOS, Linux, and Windows in the interpreter and in
-   native binaries since iterations 18, 19, and 21. Next:
-   audio.
+   native binaries since iterations 18, 19, and 21, and
+   audio landed in iteration 22. Next in this area: ALSA on
+   Linux, so a machine with only ALSA stops getting a dummy.
    Network comes later, after graphics and the racing game,
    and never as a general unrestricted socket like Node or
    Go. Network is a locked capability: the program declares

@@ -87,6 +87,7 @@ opcode when it can.
 | E215-E227 | String building, builder, and record operations on wrong types, unknown shape, field type mismatch, or copying an owned field out. |
 | E254-E259 | Graphics operations on wrong types: framebuffer creation, drawing, pixel read, size read, save, and blit. |
 | E260-E264 | Window operations on wrong types: open, present, poll key, close, and sleep. Windows are linear like files: POP or CLONE of a window, or of a record holding one, is E228 or E229, and a window still held at return or halt is E212. |
+| E265-E269 | Audio operations on wrong types: open, write, space, close, and tone. Audio devices are linear like files and windows: POP or CLONE of a device, or of a record holding one, is E228 or E229, and a device still held at return or halt is E212. |
 | E247-E253 | Contract and range operations on wrong types, bad range operands, provably false contract, division by a literal zero, known value outside a refined range. The checker tracks known constants through arithmetic, comparisons, logic, locals, and path merges; a constant survives a merge only if both paths agree. |
 | E234-E246 | Array, map, and float array operations on wrong types. |
 | E228-E233 | Linear file discarded, cloned, or set over; input and file operations on wrong types. File and input operations also need their declared effect (E120) and a run grant (E200). |

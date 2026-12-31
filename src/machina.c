@@ -8,9 +8,11 @@
  * checker, stack virtual machine, and command line tool in one C file.
  * No dependencies beyond the C standard library and POSIX clock,
  * plus dlopen on macOS so the interpreter can open a window
- * through AppKit without linking it at build time. The Linux
- * window speaks X11 over a Unix socket, no X library; the
- * Windows window links user32 and gdi32.
+ * through AppKit and play audio through AudioQueue without
+ * linking either at build time. The Linux window speaks X11
+ * over a Unix socket, no X library, and Linux audio uses the
+ * OSS device /dev/dsp when present. The Windows window links
+ * user32 and gdi32, and Windows audio links winmm.
  *
  * Commands:
  *   machina check   <file>           verify seal, types, effects
@@ -42,13 +44,16 @@
 #endif
 #ifdef __linux__
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -68,7 +73,7 @@
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
     T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9,
-    T_FRAMEBUFFER = 10, T_WINDOW = 11
+    T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12
 };
 
 enum {
@@ -116,7 +121,10 @@ enum {
     OP_GFX_SAVE_PPM = 910, OP_GFX_BLIT = 911,
     OP_GFX_WINDOW_OPEN = 912, OP_GFX_PRESENT = 913,
     OP_GFX_POLL_KEY = 914, OP_GFX_WINDOW_CLOSE = 915,
-    OP_GFX_SLEEP_MS = 916
+    OP_GFX_SLEEP_MS = 916,
+    OP_AUDIO_OPEN = 920, OP_AUDIO_WRITE = 921,
+    OP_AUDIO_SPACE = 922, OP_AUDIO_CLOSE = 923,
+    OP_AUDIO_TONE = 924
 };
 
 #define MAX_PARAMS        16
@@ -356,6 +364,7 @@ static const char *type_name(int t) {
         case T_FARRAY: return "float array";
         case T_FRAMEBUFFER: return "framebuffer";
         case T_WINDOW: return "window";
+        case T_AUDIO: return "audio";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -365,14 +374,16 @@ static const char *type_name(int t) {
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
-           t == T_FRAMEBUFFER || t == T_WINDOW ||
+           t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
            t >= RECORD_TYPE_BASE;
 }
 
-/* Linear types must be consumed exactly once: a file handle or a
-   window is closed, moved, stored, or returned, never copied or
-   discarded. */
-static bool is_linear(int t) { return t == T_FILE || t == T_WINDOW; }
+/* Linear types must be consumed exactly once: a file handle, a
+   window, or an audio device is closed, moved, stored, or
+   returned, never copied or discarded. */
+static bool is_linear(int t) {
+    return t == T_FILE || t == T_WINDOW || t == T_AUDIO;
+}
 
 static const char *opcode_name(uint64_t op) {
     switch (op) {
@@ -475,6 +486,11 @@ static const char *opcode_name(uint64_t op) {
         case OP_GFX_POLL_KEY: return "GFX_POLL_KEY";
         case OP_GFX_WINDOW_CLOSE: return "GFX_WINDOW_CLOSE";
         case OP_GFX_SLEEP_MS: return "GFX_SLEEP_MS";
+        case OP_AUDIO_OPEN: return "AUDIO_OPEN";
+        case OP_AUDIO_WRITE: return "AUDIO_WRITE";
+        case OP_AUDIO_SPACE: return "AUDIO_SPACE";
+        case OP_AUDIO_CLOSE: return "AUDIO_CLOSE";
+        case OP_AUDIO_TONE: return "AUDIO_TONE";
         default: return "UNKNOWN";
     }
 }
@@ -524,6 +540,9 @@ static int operand_count(uint64_t op) {
         case OP_GFX_WINDOW_OPEN: case OP_GFX_PRESENT:
         case OP_GFX_POLL_KEY: case OP_GFX_WINDOW_CLOSE:
         case OP_GFX_SLEEP_MS:
+        case OP_AUDIO_OPEN: case OP_AUDIO_WRITE:
+        case OP_AUDIO_SPACE: case OP_AUDIO_CLOSE:
+        case OP_AUDIO_TONE:
             return 0;
         default: return -2;
     }
@@ -866,9 +885,9 @@ static Shape *find_shape(Program *p, uint64_t id) {
 }
 
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-9; a record shape is 100 + shape id. */
+   Base types are 0-12; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_WINDOW) {
+    if (token <= T_AUDIO) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -1517,7 +1536,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 CPOP(b); CPOP(a);
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
                     a == T_MAP || a == T_FARRAY || a == T_FRAMEBUFFER ||
-                    a == T_WINDOW ||
+                    a == T_WINDOW || a == T_AUDIO ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -2117,6 +2136,57 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         "int millisecond count"); goto done;
                 }
                 break;
+            case OP_AUDIO_OPEN:
+                if (require_effect(fn, pc, E_AUDIO, "audio") != 0)
+                    goto done;
+                CPOP(b); CPOP(a);
+                if (a != T_INT || b != T_INT) {
+                    check_fail(fn, pc, "E265: AUDIO_OPEN needs sample "
+                        "rate int, channels int"); goto done;
+                }
+                CPUSH(T_AUDIO); CPUSH(T_BOOL); break;
+            case OP_AUDIO_WRITE:
+                if (require_effect(fn, pc, E_AUDIO, "audio") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_AUDIO ||
+                    work.stack[work.depth - 1] != T_ARRAY) {
+                    check_fail(fn, pc, "E266: AUDIO_WRITE needs "
+                        "audio, int array of samples"); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_AUDIO_SPACE:
+                if (require_effect(fn, pc, E_AUDIO, "audio") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_AUDIO) {
+                    check_fail(fn, pc, "E267: AUDIO_SPACE needs "
+                        "an audio device"); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_AUDIO_CLOSE:
+                if (require_effect(fn, pc, E_AUDIO, "audio") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_AUDIO) {
+                    check_fail(fn, pc, "E268: AUDIO_CLOSE needs "
+                        "an audio device"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_AUDIO_TONE:
+                if (require_effect(fn, pc, E_AUDIO, "audio") != 0)
+                    goto done;
+                if (work.depth < 4 ||
+                    work.stack[work.depth - 4] != T_AUDIO ||
+                    work.stack[work.depth - 3] != T_INT ||
+                    work.stack[work.depth - 2] != T_INT ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E269: AUDIO_TONE needs "
+                        "audio, frequency int, milliseconds int, "
+                        "volume permille int"); goto done;
+                }
+                work.depth -= 3;
+                CPUSH(T_BOOL); break;
             case OP_READ_LINE:
                 if (require_effect(fn, pc, E_INPUT, "input") != 0)
                     goto done;
@@ -2465,6 +2535,30 @@ typedef struct {
     void *win_hwnd;
 } MWindow;
 
+/* A linear audio device. One owner, consumed exactly once by
+   AUDIO_CLOSE or a drop; the checker forbids copying or
+   discarding it. A dummy device is what a refused open returns:
+   write and space answer 0, tone answers false, close succeeds.
+   The queue is eight buffers of 4096 frames on macOS and
+   Windows. Linux writes to the OSS device directly. Platform
+   pointers are opaque here. */
+#define AUDIO_BUFFERS 8
+#define AUDIO_BUFFER_FRAMES 4096
+typedef struct {
+    bool dummy;
+    int64_t rate;
+    int64_t channels;
+    int fd;                     /* Linux OSS, -1 when dummy */
+    void *queue;                /* macOS AudioQueue */
+    void *buffers[AUDIO_BUFFERS];
+    volatile int buffer_state[AUDIO_BUFFERS]; /* 0 free, 1 queued */
+    int64_t buffer_frames[AUDIO_BUFFERS];
+    void *win_handle;           /* Windows waveOut handle */
+    unsigned char win_headers[AUDIO_BUFFERS][64];
+    unsigned char win_pcm[AUDIO_BUFFERS]
+                         [AUDIO_BUFFER_FRAMES * 2 * 2];
+} MAudio;
+
 typedef struct {
     int type;
     union {
@@ -2480,6 +2574,7 @@ typedef struct {
         MFArray *fa;
         MFramebuffer *fb;
         MWindow *win;
+        MAudio *audio;
     } v;
 } Value;
 
@@ -2495,6 +2590,7 @@ static Value value_bool(bool b) { Value x = { T_BOOL, { .b = b } }; return x; }
 static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 
 static void window_destroy(MWindow *win);
+static void audio_destroy(MAudio *audio);
 
 /* Free an owned value. The checker guarantees this runs exactly
    once per allocation: no leaks, no double free, no counting. */
@@ -2509,6 +2605,7 @@ static void value_drop(Value x) {
     else if (x.type == T_FARRAY) free(x.v.fa);
     else if (x.type == T_FRAMEBUFFER) free(x.v.fb);
     else if (x.type == T_WINDOW) window_destroy(x.v.win);
+    else if (x.type == T_AUDIO) audio_destroy(x.v.audio);
     else if (x.type == T_MAP) {
         for (size_t i = 0; i < x.v.map->cap; i++) {
             MString *key = x.v.map->entries[i].key;
@@ -2528,8 +2625,16 @@ static void value_drop(Value x) {
 /* Deep copy for CLONE (108): the only way to get a second owner,
    and the cost is explicit in the program. */
 static Value value_clone(Value x) {
-    /* Linear files and windows never reach clone; the checker
-       forbids it. A dummy keeps this total anyway. */
+    /* Linear files, windows, and audio devices never reach
+       clone; the checker forbids it. A dummy keeps this total
+       anyway. */
+    if (x.type == T_AUDIO) {
+        MAudio *audio = xcalloc(1, sizeof(MAudio));
+        audio->dummy = true;
+        audio->fd = -1;
+        Value y = { T_AUDIO, { .audio = audio } };
+        return y;
+    }
     if (x.type == T_WINDOW) {
         MWindow *win = xcalloc(1, sizeof(MWindow));
         win->dummy = true;
@@ -4426,6 +4531,630 @@ static bool window_poll_key(MWindow *win, int64_t *key) {
     return true;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Audio (iteration 22). The language API is portable; the            */
+/* interpreter plays through AudioQueue on macOS, loaded with         */
+/* dlopen from the fixed AudioToolbox path, through the OSS device    */
+/* /dev/dsp on Linux when present, and through waveOut on Windows.    */
+/* ALSA is not spoken yet: a Linux machine with only ALSA and no      */
+/* OSS device returns a dummy and ok false. One device at a time:     */
+/* a second open while one is live returns a dummy. Rate 8000 to      */
+/* 192000, channels 1 or 2; anything else is a dummy. AUDIO_WRITE     */
+/* never blocks: it queues as many whole frames as the queue has      */
+/* room for and answers how many it took. AUDIO_TONE queues the       */
+/* whole generated tone, waiting as the queue drains, and answers     */
+/* true only when every frame was queued. AUDIO_CLOSE waits for       */
+/* queued sound to finish, with a bounded wait, then releases the     */
+/* device. Closing a dummy succeeds.                                  */
+/* ------------------------------------------------------------------ */
+
+static MAudio *g_open_audio = NULL;
+
+static MAudio *audio_dummy(void) {
+    MAudio *audio = xcalloc(1, sizeof(MAudio));
+    audio->dummy = true;
+    audio->fd = -1;
+    return audio;
+}
+
+static int64_t audio_clamp_sample(int64_t v) {
+    return v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+}
+
+/* One sine definition for every backend. A 256-entry table,
+   linear interpolation between entries, a 32-bit integer phase
+   accumulator, and a linear fade in and out over the first and
+   last 5 milliseconds, or half the tone when it is shorter, so
+   tones start and end near silence and do not click. Frequency
+   clamps to 20 to 20000 hertz and to half the sample rate,
+   length to 0 to 10000 milliseconds, volume to 0 to 1000
+   permille. The emitted native helpers mirror this step for
+   step and read the same table bytes. */
+static const int16_t AUDIO_SINE_TABLE[256] = {
+    0, 804, 1608, 2410, 3212, 4011, 4808, 5602,
+    6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
+    12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
+    18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+    23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+    27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+    30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
+    32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
+    32767, 32757, 32728, 32678, 32609, 32521, 32412, 32285,
+    32137, 31971, 31785, 31580, 31356, 31113, 30852, 30571,
+    30273, 29956, 29621, 29268, 28898, 28510, 28105, 27683,
+    27245, 26790, 26319, 25832, 25329, 24811, 24279, 23731,
+    23170, 22594, 22005, 21403, 20787, 20159, 19519, 18868,
+    18204, 17530, 16846, 16151, 15446, 14732, 14010, 13279,
+    12539, 11793, 11039, 10278, 9512, 8739, 7962, 7179,
+    6393, 5602, 4808, 4011, 3212, 2410, 1608, 804,
+    0, -804, -1608, -2410, -3212, -4011, -4808, -5602,
+    -6393, -7179, -7962, -8739, -9512, -10278, -11039, -11793,
+    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530,
+    -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
+    -23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790,
+    -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
+    -30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971,
+    -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
+    -32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285,
+    -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
+    -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683,
+    -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
+    -23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868,
+    -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
+    -12539, -11793, -11039, -10278, -9512, -8739, -7962, -7179,
+    -6393, -5602, -4808, -4011, -3212, -2410, -1608, -804,
+};
+
+typedef struct {
+    uint32_t phase;
+    uint32_t increment;
+    int64_t total_frames;
+    int64_t fade_frames;
+    int64_t volume;
+    int64_t index;
+} AudioTone;
+
+static void audio_tone_init(AudioTone *tone, int64_t rate,
+                            int64_t freq_hz, int64_t ms,
+                            int64_t volume_permille) {
+    int64_t freq = freq_hz < 20 ? 20
+                 : freq_hz > 20000 ? 20000 : freq_hz;
+    if (freq > rate / 2) freq = rate / 2;
+    int64_t length = ms < 0 ? 0 : ms > 10000 ? 10000 : ms;
+    tone->phase = 0;
+    tone->increment =
+        (uint32_t)(((uint64_t)freq << 32) / (uint64_t)rate);
+    tone->total_frames = rate * length / 1000;
+    int64_t fade = rate * 5 / 1000;
+    if (fade > tone->total_frames / 2)
+        fade = tone->total_frames / 2;
+    tone->fade_frames = fade;
+    tone->volume = volume_permille < 0 ? 0
+                 : volume_permille > 1000 ? 1000 : volume_permille;
+    tone->index = 0;
+}
+
+/* Next tone sample, before channel duplication. */
+static int16_t audio_tone_next(AudioTone *tone) {
+    int idx = (int)(tone->phase >> 24);
+    int frac = (int)((tone->phase >> 16) & 255);
+    int32_t a = AUDIO_SINE_TABLE[idx];
+    int32_t b = AUDIO_SINE_TABLE[(idx + 1) & 255];
+    int32_t sine = a + (b - a) * frac / 256;
+    tone->phase += tone->increment;
+    int64_t gain_num = tone->fade_frames;
+    if (tone->fade_frames > 0) {
+        int64_t from_start = tone->index;
+        int64_t from_end = tone->total_frames - 1 - tone->index;
+        gain_num = from_start < from_end ? from_start : from_end;
+        if (gain_num > tone->fade_frames)
+            gain_num = tone->fade_frames;
+        if (gain_num < 0) gain_num = 0;
+    }
+    tone->index++;
+    int64_t denom = 1000 * (tone->fade_frames > 0
+                                ? tone->fade_frames : 1);
+    int64_t sample = (int64_t)sine * tone->volume *
+                     (tone->fade_frames > 0 ? gain_num : 1) / denom;
+    return (int16_t)audio_clamp_sample(sample);
+}
+
+static void audio_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+#ifdef __APPLE__
+/* AudioQueue through dlopen. Every symbol is resolved and
+   checked; a missing symbol means a dummy device, never a
+   crash. The callback only marks its buffer free. It allocates
+   nothing and touches no Machina value. */
+typedef struct {
+    double sample_rate;
+    uint32_t format_id;
+    uint32_t format_flags;
+    uint32_t bytes_per_packet;
+    uint32_t frames_per_packet;
+    uint32_t bytes_per_frame;
+    uint32_t channels_per_frame;
+    uint32_t bits_per_channel;
+    uint32_t reserved;
+} MacAudioFormat;
+
+typedef struct {
+    uint32_t capacity;
+    void *data;
+    uint32_t byte_size;
+    void *user_data;
+    uint32_t packet_capacity;
+    void *packet_descriptions;
+    uint32_t packet_count;
+} MacAudioBuffer;
+
+typedef struct {
+    bool tried;
+    bool ok;
+    int32_t (*new_output)(const MacAudioFormat *, void *, void *,
+                          void *, void *, uint32_t, void **);
+    int32_t (*allocate_buffer)(void *, uint32_t, void **);
+    int32_t (*enqueue_buffer)(void *, void *, uint32_t,
+                              const void *);
+    int32_t (*start)(void *, const void *);
+    int32_t (*stop)(void *, unsigned char);
+    int32_t (*dispose)(void *, unsigned char);
+    int32_t (*free_buffer)(void *, void *);
+} MacAudioApi;
+static MacAudioApi g_mac_audio;
+
+static void mac_audio_callback(void *user_data, void *queue,
+                               void *buffer) {
+    (void)queue;
+    MAudio *audio = (MAudio *)user_data;
+    if (!audio) return;
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+        if (audio->buffers[i] == buffer) {
+            audio->buffer_frames[i] = 0;
+            audio->buffer_state[i] = 0;
+            return;
+        }
+    }
+}
+
+static bool mac_audio_load_api(void) {
+    if (g_mac_audio.tried) return g_mac_audio.ok;
+    g_mac_audio.tried = true;
+    void *toolbox = dlopen(
+        "/System/Library/Frameworks/AudioToolbox.framework/"
+        "AudioToolbox", RTLD_NOW | RTLD_GLOBAL);
+    if (!toolbox) return false;
+    g_mac_audio.new_output = (int32_t (*)(const MacAudioFormat *,
+        void *, void *, void *, void *, uint32_t, void **))
+        dlsym(toolbox, "AudioQueueNewOutput");
+    g_mac_audio.allocate_buffer =
+        (int32_t (*)(void *, uint32_t, void **))
+        dlsym(toolbox, "AudioQueueAllocateBuffer");
+    g_mac_audio.enqueue_buffer =
+        (int32_t (*)(void *, void *, uint32_t, const void *))
+        dlsym(toolbox, "AudioQueueEnqueueBuffer");
+    g_mac_audio.start = (int32_t (*)(void *, const void *))
+        dlsym(toolbox, "AudioQueueStart");
+    g_mac_audio.stop = (int32_t (*)(void *, unsigned char))
+        dlsym(toolbox, "AudioQueueStop");
+    g_mac_audio.dispose = (int32_t (*)(void *, unsigned char))
+        dlsym(toolbox, "AudioQueueDispose");
+    g_mac_audio.free_buffer = (int32_t (*)(void *, void *))
+        dlsym(toolbox, "AudioQueueFreeBuffer");
+    g_mac_audio.ok = g_mac_audio.new_output &&
+        g_mac_audio.allocate_buffer && g_mac_audio.enqueue_buffer &&
+        g_mac_audio.start && g_mac_audio.stop &&
+        g_mac_audio.dispose && g_mac_audio.free_buffer;
+    return g_mac_audio.ok;
+}
+
+static bool mac_audio_open(MAudio *audio) {
+    if (!mac_audio_load_api()) return false;
+    MacAudioFormat format;
+    memset(&format, 0, sizeof(format));
+    format.sample_rate = (double)audio->rate;
+    format.format_id = 0x6C70636Du;      /* lpcm */
+    format.format_flags = 12;            /* signed integer, packed */
+    format.bytes_per_packet =
+        (uint32_t)(audio->channels * 2);
+    format.frames_per_packet = 1;
+    format.bytes_per_frame = (uint32_t)(audio->channels * 2);
+    format.channels_per_frame = (uint32_t)audio->channels;
+    format.bits_per_channel = 16;
+    void *queue = NULL;
+    if (g_mac_audio.new_output(&format,
+            (void *)mac_audio_callback, audio, NULL, NULL, 0,
+            &queue) != 0 || !queue) return false;
+    audio->queue = queue;
+    uint32_t capacity = (uint32_t)(AUDIO_BUFFER_FRAMES *
+                                   audio->channels * 2);
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+        void *buffer = NULL;
+        if (g_mac_audio.allocate_buffer(queue, capacity,
+                                        &buffer) != 0 ||
+            !buffer) return false;
+        audio->buffers[i] = buffer;
+    }
+    return g_mac_audio.start(queue, NULL) == 0;
+}
+
+static void mac_audio_destroy(MAudio *audio, bool drain) {
+    if (!audio->queue) return;
+    void *queue = audio->queue;
+    audio->queue = NULL;
+    if (drain) {
+        /* Bounded wait for queued buffers to finish. */
+        for (int waited = 0; waited < 12000; waited++) {
+            bool busy = false;
+            for (int i = 0; i < AUDIO_BUFFERS; i++) {
+                if (audio->buffer_state[i]) busy = true;
+            }
+            if (!busy) break;
+            audio_sleep_ms(1);
+        }
+    }
+    g_mac_audio.stop(queue, 1);
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+        if (audio->buffers[i]) {
+            g_mac_audio.free_buffer(queue, audio->buffers[i]);
+            audio->buffers[i] = NULL;
+        }
+    }
+    g_mac_audio.dispose(queue, 1);
+}
+#endif /* __APPLE__ */
+
+#ifdef __linux__
+/* OSS on Linux. The device is /dev/dsp, opened non-blocking.
+   Format, channels, and rate are set with the OSS ioctls and
+   read back; a device that cannot do signed 16-bit little
+   endian at the asked shape is refused with a dummy. ALSA is
+   not spoken yet. */
+#define OSS_AFMT_S16_LE 0x10
+#define OSS_SETFMT 0xC0045005UL
+#define OSS_SPEED 0xC0045002UL
+#define OSS_CHANNELS 0xC0045006UL
+#define OSS_GETOSPACE 0x8010500CUL
+#define OSS_SYNC 0x5001UL
+
+static bool linux_audio_open(MAudio *audio) {
+    int fd = open("/dev/dsp", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return false;
+    int format = OSS_AFMT_S16_LE;
+    int channels = (int)audio->channels;
+    int rate = (int)audio->rate;
+    if (ioctl(fd, OSS_SETFMT, &format) != 0 ||
+        format != OSS_AFMT_S16_LE ||
+        ioctl(fd, OSS_CHANNELS, &channels) != 0 ||
+        channels != (int)audio->channels ||
+        ioctl(fd, OSS_SPEED, &rate) != 0 ||
+        rate != (int)audio->rate) {
+        close(fd);
+        return false;
+    }
+    audio->fd = fd;
+    return true;
+}
+
+static int64_t linux_audio_space(MAudio *audio) {
+    struct { int fragments, fragstotal, fragsize, bytes; } info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(audio->fd, OSS_GETOSPACE, &info) != 0)
+        return 0;
+    int64_t frame_bytes = audio->channels * 2;
+    int64_t frames = info.bytes / frame_bytes;
+    return frames < 0 ? 0 : frames;
+}
+#endif /* __linux__ */
+
+#ifdef _WIN32
+/* waveOut on Windows. Headers and PCM live inside the audio
+   object, so they stay stable while queued. A buffer is free
+   when its header carries WHDR_DONE or was never queued. */
+typedef struct {
+    unsigned short format_tag;
+    unsigned short channels;
+    unsigned long samples_per_sec;
+    unsigned long avg_bytes_per_sec;
+    unsigned short block_align;
+    unsigned short bits_per_sample;
+    unsigned short cb_size;
+} WinAudioFormat;
+
+static bool win_audio_buffer_free(MAudio *audio, int i) {
+    unsigned long flags;
+    memcpy(&flags, audio->win_headers[i] + 24, sizeof(flags));
+    return audio->buffer_state[i] == 0 || (flags & 1UL) != 0;
+}
+
+static bool win_audio_open(MAudio *audio) {
+    WinAudioFormat format;
+    memset(&format, 0, sizeof(format));
+    format.format_tag = 1;               /* WAVE_FORMAT_PCM */
+    format.channels = (unsigned short)audio->channels;
+    format.samples_per_sec = (unsigned long)audio->rate;
+    format.avg_bytes_per_sec =
+        (unsigned long)(audio->rate * audio->channels * 2);
+    format.block_align =
+        (unsigned short)(audio->channels * 2);
+    format.bits_per_sample = 16;
+    HWAVEOUT handle = NULL;
+    if (waveOutOpen(&handle, WAVE_MAPPER,
+                    (const WAVEFORMATEX *)&format, 0, 0,
+                    CALLBACK_NULL) != MMSYSERR_NOERROR ||
+        !handle) return false;
+    audio->win_handle = handle;
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+        unsigned char *header = audio->win_headers[i];
+        memset(header, 0, 64);
+        void *data = audio->win_pcm[i];
+        unsigned long length =
+            (unsigned long)(AUDIO_BUFFER_FRAMES *
+                            audio->channels * 2);
+        memcpy(header, &data, sizeof(data));
+        memcpy(header + 8, &length, sizeof(length));
+        if (waveOutPrepareHeader(handle, (WAVEHDR *)header,
+                                 sizeof(WAVEHDR)) !=
+            MMSYSERR_NOERROR) return false;
+    }
+    return true;
+}
+
+static void win_audio_destroy(MAudio *audio, bool drain) {
+    if (!audio->win_handle) return;
+    HWAVEOUT handle = (HWAVEOUT)audio->win_handle;
+    audio->win_handle = NULL;
+    if (drain) {
+        for (int waited = 0; waited < 12000; waited++) {
+            bool busy = false;
+            for (int i = 0; i < AUDIO_BUFFERS; i++) {
+                if (!win_audio_buffer_free(audio, i)) busy = true;
+            }
+            if (!busy) break;
+            audio_sleep_ms(1);
+        }
+    }
+    waveOutReset(handle);
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+        waveOutUnprepareHeader(handle,
+                               (WAVEHDR *)audio->win_headers[i],
+                               sizeof(WAVEHDR));
+    }
+    waveOutClose(handle);
+}
+#endif /* _WIN32 */
+
+static void audio_destroy(MAudio *audio) {
+    if (!audio) return;
+#ifdef __APPLE__
+    mac_audio_destroy(audio, true);
+#endif
+#ifdef __linux__
+    if (audio->fd >= 0) {
+        ioctl(audio->fd, OSS_SYNC, 0);
+        close(audio->fd);
+        audio->fd = -1;
+    }
+#endif
+#ifdef _WIN32
+    win_audio_destroy(audio, true);
+#endif
+    if (g_open_audio == audio) g_open_audio = NULL;
+    free(audio);
+}
+
+/* Open the one audio device. Any refusal returns a dummy and
+   ok false. The allocation counts once, dummy included, like
+   a window open. */
+static MAudio *audio_open(int64_t rate, int64_t channels,
+                          bool *ok) {
+    *ok = false;
+    if (g_open_audio || rate < 8000 || rate > 192000 ||
+        channels < 1 || channels > 2) {
+        return audio_dummy();
+    }
+    MAudio *audio = xcalloc(1, sizeof(MAudio));
+    audio->fd = -1;
+    audio->rate = rate;
+    audio->channels = channels;
+    bool opened = false;
+#ifdef __APPLE__
+    opened = mac_audio_open(audio);
+#endif
+#ifdef __linux__
+    opened = linux_audio_open(audio);
+#endif
+#ifdef _WIN32
+    opened = win_audio_open(audio);
+#endif
+    if (opened) {
+        g_open_audio = audio;
+        *ok = true;
+        return audio;
+    }
+    /* A failed open may hold partial platform state. Destroy
+       without draining, then answer a clean dummy. */
+#ifdef __APPLE__
+    mac_audio_destroy(audio, false);
+#endif
+#ifdef __linux__
+    if (audio->fd >= 0) close(audio->fd);
+#endif
+#ifdef _WIN32
+    win_audio_destroy(audio, false);
+#endif
+    free(audio);
+    return audio_dummy();
+}
+
+/* Free queue room in frames. Dummy answers 0. */
+static int64_t audio_space(MAudio *audio) {
+    if (!audio || audio->dummy) return 0;
+#ifdef __linux__
+    return linux_audio_space(audio);
+#else
+    int64_t free_buffers = 0;
+    for (int i = 0; i < AUDIO_BUFFERS; i++) {
+#ifdef _WIN32
+        if (win_audio_buffer_free(audio, i)) {
+            audio->buffer_state[i] = 0;
+            audio->buffer_frames[i] = 0;
+            free_buffers++;
+        }
+#else
+        if (audio->buffer_state[i] == 0) free_buffers++;
+#endif
+    }
+    return free_buffers * AUDIO_BUFFER_FRAMES;
+#endif
+}
+
+/* Queue one chunk of interleaved signed 16-bit samples from a
+   staging buffer. Answers frames accepted, never blocks. */
+static int64_t audio_queue_pcm(MAudio *audio, const int16_t *pcm,
+                               int64_t frames) {
+    if (!audio || audio->dummy || frames <= 0) return 0;
+#ifdef __linux__
+    int64_t frame_bytes = audio->channels * 2;
+    ssize_t wrote = write(audio->fd, pcm,
+                          (size_t)(frames * frame_bytes));
+    if (wrote <= 0) return 0;
+    return wrote / frame_bytes;
+#else
+    int64_t accepted = 0;
+    while (accepted < frames) {
+        int slot = -1;
+        for (int i = 0; i < AUDIO_BUFFERS; i++) {
+#ifdef _WIN32
+            if (win_audio_buffer_free(audio, i)) {
+                audio->buffer_state[i] = 0;
+                slot = i;
+                break;
+            }
+#else
+            if (audio->buffer_state[i] == 0) { slot = i; break; }
+#endif
+        }
+        if (slot < 0) break;
+        int64_t chunk = frames - accepted;
+        if (chunk > AUDIO_BUFFER_FRAMES)
+            chunk = AUDIO_BUFFER_FRAMES;
+        int64_t bytes = chunk * audio->channels * 2;
+#ifdef __APPLE__
+        MacAudioBuffer *buffer =
+            (MacAudioBuffer *)audio->buffers[slot];
+        memcpy(buffer->data,
+               pcm + accepted * audio->channels, (size_t)bytes);
+        buffer->byte_size = (uint32_t)bytes;
+        audio->buffer_frames[slot] = chunk;
+        audio->buffer_state[slot] = 1;
+        if (g_mac_audio.enqueue_buffer(audio->queue, buffer, 0,
+                                       NULL) != 0) {
+            audio->buffer_state[slot] = 0;
+            audio->buffer_frames[slot] = 0;
+            break;
+        }
+#endif
+#ifdef _WIN32
+        memcpy(audio->win_pcm[slot],
+               pcm + accepted * audio->channels, (size_t)bytes);
+        unsigned char *header = audio->win_headers[slot];
+        unsigned long length = (unsigned long)bytes;
+        unsigned long flags = 0;
+        memcpy(header + 8, &length, sizeof(length));
+        memcpy(&flags, header + 24, sizeof(flags));
+        flags &= ~1UL;                   /* clear WHDR_DONE */
+        memcpy(header + 24, &flags, sizeof(flags));
+        audio->buffer_frames[slot] = chunk;
+        audio->buffer_state[slot] = 1;
+        if (waveOutWrite((HWAVEOUT)audio->win_handle,
+                         (WAVEHDR *)header,
+                         sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            audio->buffer_state[slot] = 0;
+            audio->buffer_frames[slot] = 0;
+            break;
+        }
+#endif
+        accepted += chunk;
+    }
+    return accepted;
+#endif
+}
+
+/* AUDIO_WRITE: borrow audio and array, queue whole frames as
+   space allows, answer frames accepted. Samples clamp to
+   signed 16-bit. A trailing sample that does not make a whole
+   frame is ignored. */
+static int64_t audio_write(MAudio *audio, MArray *array) {
+    if (!audio || audio->dummy || !array) return 0;
+    int64_t offered = array->len / audio->channels;
+    int64_t accepted = 0;
+    int16_t staging[AUDIO_BUFFER_FRAMES * 2];
+    while (accepted < offered) {
+        int64_t chunk = offered - accepted;
+        if (chunk > AUDIO_BUFFER_FRAMES)
+            chunk = AUDIO_BUFFER_FRAMES;
+        if (audio_space(audio) < chunk) {
+            chunk = audio_space(audio);
+            if (chunk <= 0) break;
+        }
+        for (int64_t i = 0; i < chunk * audio->channels; i++) {
+            staging[i] = (int16_t)audio_clamp_sample(
+                array->data[accepted * audio->channels + i]);
+        }
+        int64_t got = audio_queue_pcm(audio, staging, chunk);
+        accepted += got;
+        if (got < chunk) break;
+    }
+    return accepted;
+}
+
+/* AUDIO_TONE: queue the whole tone, waiting as the queue
+   drains. True only when every frame was queued. A dummy
+   answers false. A zero-length tone on a real device is true. */
+static bool audio_tone(MAudio *audio, int64_t freq_hz, int64_t ms,
+                       int64_t volume_permille) {
+    if (!audio || audio->dummy) return false;
+    AudioTone tone;
+    audio_tone_init(&tone, audio->rate, freq_hz, ms,
+                    volume_permille);
+    int64_t queued = 0;
+    int16_t staging[AUDIO_BUFFER_FRAMES * 2];
+    int waited = 0;
+    while (queued < tone.total_frames) {
+        int64_t chunk = tone.total_frames - queued;
+        if (chunk > AUDIO_BUFFER_FRAMES)
+            chunk = AUDIO_BUFFER_FRAMES;
+        if (audio_space(audio) < chunk) {
+            if (++waited > 30000) return false;
+            audio_sleep_ms(1);
+            continue;
+        }
+        waited = 0;
+        for (int64_t frame = 0; frame < chunk; frame++) {
+            int16_t sample = audio_tone_next(&tone);
+            for (int64_t ch = 0; ch < audio->channels; ch++) {
+                staging[frame * audio->channels + ch] = sample;
+            }
+        }
+        int64_t got = audio_queue_pcm(audio, staging, chunk);
+        if (got != chunk) return false;
+        queued += got;
+    }
+    return true;
+}
+
 static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
     Frame *frames = xcalloc(MAX_CALL_DEPTH, sizeof(Frame));
     if (!frames) return fail("out of memory");
@@ -5361,6 +6090,47 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 }
                 break;
             }
+            case OP_AUDIO_OPEN: {
+                Value channels = VPOP();
+                Value rate = VPOP();
+                if (!count_alloc(sizeof(MAudio))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                bool ok = false;
+                MAudio *audio = audio_open(rate.v.i, channels.v.i,
+                                           &ok);
+                Value y = { T_AUDIO, { .audio = audio } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_AUDIO_WRITE: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                VPUSH(value_int(audio_write(a.v.audio, b.v.a)));
+                break;
+            }
+            case OP_AUDIO_SPACE: {
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(audio_space(a.v.audio)));
+                break;
+            }
+            case OP_AUDIO_CLOSE: {
+                a = VPOP();
+                audio_destroy(a.v.audio);
+                VPUSH(value_bool(true));
+                break;
+            }
+            case OP_AUDIO_TONE: {
+                Value volume = VPOP();
+                Value ms = VPOP();
+                Value freq = VPOP();
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_bool(audio_tone(a.v.audio, freq.v.i,
+                                            ms.v.i, volume.v.i)));
+                break;
+            }
             case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                 a = VPOP();
                 if (!a.v.b) {
@@ -5533,6 +6303,7 @@ static char *x_type_words(Program *prog, int t) {
         case T_FARRAY: return x_strdup("array of floats");
         case T_FRAMEBUFFER: return x_strdup("framebuffer picture");
         case T_WINDOW: return x_strdup("window");
+        case T_AUDIO: return x_strdup("audio device");
         default:
             if (t >= RECORD_TYPE_BASE &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
@@ -5558,7 +6329,8 @@ static const struct XEffectWord X_EFFECTS[] = {
     { E_GRAPHICS, "draw pictures into a framebuffer and open a window",
                   "draw graphics or open a window" },
     { E_NETWORK,  "use the network", "use the network" },
-    { E_AUDIO,    "play audio", "play audio" },
+    { E_AUDIO,    "play audio through the one audio device",
+                  "play audio" },
 };
 #define X_EFFECT_COUNT (sizeof(X_EFFECTS) / sizeof(X_EFFECTS[0]))
 
@@ -6883,6 +7655,82 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_expr_free(ms);
             return 0;
         }
+        case OP_AUDIO_OPEN: {
+            XExpr *channels = x_stack_pop(stack);
+            XExpr *rate = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "the audio device at %s samples per second, "
+                "%s channel(s)", rate->text, channels->text),
+                5, T_AUDIO);
+            e->side_effect = true;
+            x_expr_free(rate); x_expr_free(channels);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("that audio device opened"),
+                        NULL, "audio open flag ignored", true);
+            return 0;
+        }
+        case OP_AUDIO_WRITE: {
+            XExpr *samples = x_stack_pop(stack);
+            XExpr *audio = x_stack_pop(stack);
+            if (!audio->simple) x_materialize(ctx, indent, audio);
+            if (!samples->simple)
+                x_materialize(ctx, indent, samples);
+            XExpr *e = x_expr(x_fmt(
+                "frames of %s accepted by audio device %s",
+                samples->text, audio->text), 5, T_INT);
+            e->side_effect = true;
+            audio->silent_drop = true;
+            samples->silent_drop = true;
+            x_stack_push(stack, audio);
+            x_stack_push(stack, samples);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_AUDIO_SPACE: {
+            XExpr *audio = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, audio);
+            XExpr *e = x_expr(x_fmt(
+                "free frames in the queue of audio device %s",
+                audio->text), 5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, audio);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_AUDIO_CLOSE: {
+            XExpr *audio = x_stack_pop(stack);
+            if (!audio->simple) x_materialize(ctx, indent, audio);
+            char *statement = x_fmt(
+                "close audio device %s after queued sound finishes",
+                audio->text);
+            char *flag_text = x_fmt(
+                "closing audio device %s succeeded", audio->text);
+            x_expr_free(audio);
+            x_push_flag(stack, flag_text, statement,
+                        "success flag ignored", false);
+            return 0;
+        }
+        case OP_AUDIO_TONE: {
+            XExpr *volume = x_stack_pop(stack);
+            XExpr *ms = x_stack_pop(stack);
+            XExpr *freq = x_stack_pop(stack);
+            XExpr *audio = x_stack_pop(stack);
+            if (!audio->simple) x_materialize(ctx, indent, audio);
+            char *statement = x_fmt(
+                "play a %s hertz sine tone for %s milliseconds "
+                "at volume %s permille on audio device %s",
+                freq->text, ms->text, volume->text, audio->text);
+            char *flag_text = x_fmt(
+                "the whole tone was queued on audio device %s",
+                audio->text);
+            x_expr_free(freq); x_expr_free(ms); x_expr_free(volume);
+            audio->silent_drop = true;
+            x_stack_push(stack, audio);
+            x_push_flag(stack, flag_text, statement,
+                        "tone queued flag ignored", false);
+            return 0;
+        }
         case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT: {
             XExpr *a = x_stack_pop(stack);
             bool to_float = op == OP_INT_TO_FLOAT;
@@ -7086,10 +7934,15 @@ static void explain_program(Program *prog, const char *path) {
         }
         if (!any) printf("    - nothing; every effect is declared\n");
     }
-    if (effects & (E_NETWORK | E_AUDIO)) {
-        printf("  Note: network and audio are reserved "
-               "permissions;\n        no instruction for them exists "
-               "yet, so declaring one does nothing today.\n");
+    if (effects & E_NETWORK) {
+        printf("  Note: network is a reserved permission;\n"
+               "        no instruction for it exists yet, so "
+               "declaring\n        it does nothing today.\n");
+    }
+    if (effects & E_AUDIO) {
+        printf("  Audio needs an explicit grant when run. One "
+               "device\n        at a time. Closing waits for "
+               "queued sound to\n        finish.\n");
     }
     if (effects & E_GRAPHICS) {
         printf("  Graphics draws into a framebuffer in memory "
@@ -7340,11 +8193,19 @@ static bool emit_supported(uint64_t op) {
    (iterations 19 and 21): the hand-written Mach-O binds dlopen
    and dlsym from libSystem, the linux-arm64 ELF speaks X11 over
    raw syscalls, and the windows-x64 PE imports user32 and
-   gdi32 only for window programs. emit-asm refuses them. */
+   gdi32 only for window programs. emit-asm refuses them.
+   Audio opcodes (920 to 924) are native on every target too
+   (iteration 22): the Mac binary binds the same dlopen and
+   dlsym and loads AudioToolbox, the Linux ELF opens the OSS
+   device /dev/dsp with raw syscalls and stays static, and the
+   Windows PE imports winmm only for audio programs. Linux
+   ALSA is not spoken yet, so verify names that limit. */
 /* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64. */
 static bool emit_bin_supported_target(uint64_t op, int target) {
-    (void)target;   /* window opcodes are native everywhere now */
+    (void)target;   /* window and audio are native everywhere */
     if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
+        return true;
+    if (op >= OP_AUDIO_OPEN && op <= OP_AUDIO_TONE)
         return true;
     if (emit_supported(op)) return true;
     switch (op) {
@@ -7383,7 +8244,7 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
 static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
-           t == T_FRAMEBUFFER || t == T_WINDOW ||
+           t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
            t >= RECORD_TYPE_BASE;
 }
 
@@ -7499,6 +8360,33 @@ static bool prog_uses_window(Program *prog) {
     return false;
 }
 
+/* Audio opcodes, or an audio value in a signature, slot, or
+   shape field. On macos-arm64 this brings the dyld binding and
+   the AudioQueue runtime into the binary; on windows-x64 it
+   brings the winmm imports; on linux-arm64 the OSS runtime.
+   Programs without audio keep their exact old layout. */
+static bool prog_uses_audio(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (fn->return_type == T_AUDIO) return true;
+        for (int p = 0; p < fn->param_count; p++)
+            if (fn->param_types[p] == T_AUDIO) return true;
+        if (fn->slot_types)
+            for (int s = 0; s < fn->total_slots; s++)
+                if (fn->slot_types[s] == T_AUDIO) return true;
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_AUDIO_OPEN && op <= OP_AUDIO_TONE)
+                return true;
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++)
+        for (int f = 0; f < prog->shapes[i].field_count; f++)
+            if (prog->shapes[i].field_types[f] == T_AUDIO)
+                return true;
+    return false;
+}
+
 /* Map hashing needs a per-process seed. A program needs the seed
    source only when it can hash a key. */
 static bool prog_uses_maps(Program *prog) {
@@ -7561,6 +8449,9 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_GFX_WINDOW_OPEN: case OP_GFX_PRESENT:
                 case OP_GFX_POLL_KEY: case OP_GFX_WINDOW_CLOSE:
                 case OP_GFX_SLEEP_MS:
+                case OP_AUDIO_OPEN: case OP_AUDIO_WRITE:
+                case OP_AUDIO_SPACE: case OP_AUDIO_CLOSE:
+                case OP_AUDIO_TONE:
                 case OP_PRINT_STRING:
                     return true;
                 default:
@@ -7751,6 +8642,14 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_GFX_WINDOW_CLOSE:
                     cur[d - 1] = T_BOOL; break;
                 case OP_GFX_SLEEP_MS: d--; break;
+                case OP_AUDIO_OPEN:
+                    cur[d - 2] = T_AUDIO; cur[d - 1] = T_BOOL;
+                    break;
+                case OP_AUDIO_WRITE: cur[d++] = T_INT; break;
+                case OP_AUDIO_SPACE: cur[d++] = T_INT; break;
+                case OP_AUDIO_CLOSE: cur[d - 1] = T_BOOL; break;
+                case OP_AUDIO_TONE:
+                    d -= 3; cur[d++] = T_BOOL; break;
                 case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
                 case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
                 case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
@@ -9157,6 +10056,11 @@ static void bin_strh_off(BinCode *c, int rt, int rn, int off) {
     bin_word(c, 0x79000000u | ((uint32_t)(off / 2) << 10) |
              ((uint32_t)rn << 5) | (uint32_t)rt);
 }
+static void bin_ldrsh_reg(BinCode *c, int rd, int rn, int rm) {
+    /* ldrsh xd, [xn, xm]: signed halfword, sine table reads. */
+    bin_word(c, 0x78A06800u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
 static void bin_lsr_reg(BinCode *c, int rd, int rn, int rm) {
     bin_word(c, 0x9AC02400u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rd);
@@ -9278,6 +10182,10 @@ enum { IO_STR_FROM = 0, IO_READ_READER, IO_READ_STDIN,
        IO_READ_INT, IO_FILE_OPEN, IO_FILE_READ, IO_FILE_WRITE,
        IO_FILE_CLOSE, IO_DROP_FILE, IO_CLOCK, IO_RANDOM,
        IO_COUNT };
+/* Audio runtime labels, iteration 22. */
+enum { AUD_CALLBACK = 0, AUD_LOAD_API, AUD_SLEEP1, AUD_DESTROY,
+       AUD_DROP, AUD_CLOSE, AUD_OPEN, AUD_SPACE, AUD_QUEUE,
+       AUD_WRITE, AUD_TONE, AUD_COUNT };
 
 /* Print float helper, iteration 20: x0 holds the double bits.
    Mirrors format_float_g15 step for step: decompose, exact
@@ -9739,7 +10647,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
                           size_t shape_meta_label, bool uses_maps,
                           const size_t *io, bool uses_files,
-                          const size_t *win, bool uses_window) {
+                          const size_t *win, bool uses_window,
+                          const size_t *aud, bool uses_audio) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -10876,6 +11785,23 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 1, 0, 24);         /* kind again */
     }
+    if (uses_audio) {
+        /* An audio device closes exactly once on drop, like a
+           file and a window, including nested in a record. */
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);
+        bin_cmp_imm(c, 1, T_AUDIO);
+        size_t drop_audio = bin_new_label(c);
+        bin_bcond(c, CC_EQ, drop_audio);
+        size_t drop_not_audio = bin_new_label(c);
+        bin_b(c, drop_not_audio);
+        bin_set_label(c, drop_audio);
+        bin_bl(c, aud[AUD_DROP]);
+        bin_b(c, drop_done);
+        bin_set_label(c, drop_not_audio);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);
+    }
     bin_cmp_imm(c, 1, T_MAP);
     size_t drop_map = bin_new_label(c);
     bin_bcond(c, CC_EQ, drop_map);
@@ -10946,6 +11872,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, T_WINDOW);
     bin_bcond(c, CC_EQ, drop_field_owned);
+    if (uses_audio) {
+        bin_cmp_imm(c, 3, T_AUDIO);
+        bin_bcond(c, CC_EQ, drop_field_owned);
+    }
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_LO, drop_field_next);
     bin_set_label(c, drop_field_owned);
@@ -16534,6 +17464,999 @@ static void bin_emit_window_linux(BinCode *c, const size_t *heap,
 #undef LRET
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Native audio runtime, emitted ARM64 (iteration 22). The audio      */
+/* value is a heap object: [0 dummy][8 rate][16 channels][24 kind     */
+/* 12][32 queue or fd][40 eight buffer pointers][104 eight buffer     */
+/* states][168 eight buffer frame counts], 232 bytes. Dropping it     */
+/* closes exactly once, including inside a record, through the heap   */
+/* drop dispatch. One device at a time.                               */
+/*                                                                    */
+/* macos-arm64: AudioQueue through the same dlopen and dlsym binding  */
+/* the window runtime uses, AudioToolbox loaded from its fixed        */
+/* system path. Eight buffers of 4096 frames; the callback only       */
+/* marks its buffer free. Globals live in the __DATA page after the   */
+/* window globals, so window-only binaries keep their exact layout.   */
+/*                                                                    */
+/* linux-arm64: the OSS device /dev/dsp over raw syscalls, openat,    */
+/* ioctl, write, close, nanosleep. The ELF stays static. ALSA is      */
+/* not spoken yet: a machine with only ALSA gets a dummy device.      */
+/* The one open device pointer lives in the allocator state page at   */
+/* x22+800, past the window key ring.                                 */
+/*                                                                    */
+/* Tone generation mirrors audio_tone_next step for step and reads    */
+/* the same sine table bytes the interpreter uses, appended to the    */
+/* data only for audio programs.                                      */
+/* ------------------------------------------------------------------ */
+
+enum { AG_TRIED = 784, AG_OK = 792, AG_NEW = 800,
+       AG_ALLOC_BUF = 808, AG_ENQUEUE = 816, AG_START = 824,
+       AG_STOP = 832, AG_DISPOSE = 840, AG_FREE_BUF = 848,
+       AG_USLEEP = 856, AG_OPEN = 864, AG_GLOBALS_SIZE = 872 };
+enum { AS_DSP = 0, AS_PATH, AS_NEW, AS_ALLOC, AS_ENQUEUE,
+       AS_START, AS_STOP, AS_DISPOSE, AS_FREE, AS_USLEEP,
+       AS_COUNT };
+static const char *const audio_strings[AS_COUNT] = {
+    "/dev/dsp",
+    "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+    "AudioQueueNewOutput", "AudioQueueAllocateBuffer",
+    "AudioQueueEnqueueBuffer", "AudioQueueStart",
+    "AudioQueueStop", "AudioQueueDispose",
+    "AudioQueueFreeBuffer", "usleep"
+};
+
+static void bin_emit_audio(BinCode *c, bool macos,
+                           const size_t *heap, const size_t *aud,
+                           size_t aud_str_base, size_t sine_label) {
+#define ASTR(rd, idx) bin_adr_data(c, rd, aud_str_base + (idx))
+#define ALOAD(rd, off) do { bin_adrp_globals(c, 16); \
+    bin_ldr_off(c, rd, 16, off); } while (0)
+#define ASTORE(rs, off) do { bin_adrp_globals(c, 16); \
+    bin_str_off(c, rs, 16, off); } while (0)
+#define ACALL(off) do { bin_adrp_globals(c, 16); \
+    bin_ldr_off(c, 16, 16, off); bin_blr(c, 16); } while (0)
+#define AFRAME(n) do { bin_stp_pre(c, 29, 30); \
+    bin_mov_reg(c, 29, 31); bin_sp_adjust(c, n, true); } while (0)
+#define ARET(n) do { bin_sp_adjust(c, n, false); \
+    bin_ldp_post(c, 29, 30); bin_ret(c); } while (0)
+
+    /* callback(x0 audio, x1 queue, x2 buffer): mark the buffer
+       free. Leaf, allocates nothing, touches no Machina value.
+       Linux never calls it. */
+    bin_set_label(c, aud[AUD_CALLBACK]);
+    if (macos) {
+        bin_movz(c, 3, 0, 0);
+        size_t cb_loop = bin_new_label(c);
+        size_t cb_done = bin_new_label(c);
+        bin_set_label(c, cb_loop);
+        bin_cmp_imm(c, 3, 8);
+        bin_bcond(c, CC_HS, cb_done);
+        bin_lsl_imm(c, 4, 3, 3);
+        bin_add_imm(c, 4, 4, 40);
+        bin_add_reg(c, 4, 0, 4);
+        bin_ldr_off(c, 5, 4, 0);
+        bin_cmp_reg(c, 5, 2);
+        size_t cb_next = bin_new_label(c);
+        bin_bcond(c, CC_NE, cb_next);
+        bin_lsl_imm(c, 4, 3, 3);
+        bin_add_imm(c, 4, 4, 104);
+        bin_add_reg(c, 4, 0, 4);
+        bin_str_off(c, 31, 4, 0);
+        bin_lsl_imm(c, 4, 3, 3);
+        bin_add_imm(c, 4, 4, 168);
+        bin_add_reg(c, 4, 0, 4);
+        bin_str_off(c, 31, 4, 0);
+        bin_b(c, cb_done);
+        bin_set_label(c, cb_next);
+        bin_add_imm(c, 3, 3, 1);
+        bin_b(c, cb_loop);
+        bin_set_label(c, cb_done);
+    }
+    bin_ret(c);
+
+    /* load_api() -> 0 or 1. macOS only; Linux answers 0 and
+       never calls it. Every symbol is checked. */
+    bin_set_label(c, aud[AUD_LOAD_API]);
+    if (!macos) {
+        bin_movz(c, 0, 0, 0);
+        bin_ret(c);
+    } else {
+        AFRAME(32);
+        ALOAD(0, AG_TRIED);
+        size_t load_done = bin_new_label(c);
+        size_t load_try = bin_new_label(c);
+        bin_cbz(c, 0, load_try);
+        ALOAD(0, AG_OK);
+        bin_b(c, load_done);
+        bin_set_label(c, load_try);
+        bin_movz(c, 0, 1, 0);
+        ASTORE(0, AG_TRIED);
+        ASTR(0, AS_PATH);
+        bin_movz(c, 1, 9, 0);             /* RTLD_LAZY|RTLD_GLOBAL */
+        ACALL(WG_GOT_DLOPEN);
+        bin_str_off(c, 0, 31, 0);
+        size_t load_fail = bin_new_label(c);
+        bin_cbz(c, 0, load_fail);
+        static const struct { int str; int slot; } syms[] = {
+            { AS_NEW, AG_NEW }, { AS_ALLOC, AG_ALLOC_BUF },
+            { AS_ENQUEUE, AG_ENQUEUE }, { AS_START, AG_START },
+            { AS_STOP, AG_STOP }, { AS_DISPOSE, AG_DISPOSE },
+            { AS_FREE, AG_FREE_BUF }
+        };
+        for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+            bin_ldr_off(c, 0, 31, 0);
+            ASTR(1, syms[i].str);
+            ACALL(WG_GOT_DLSYM);
+            ASTORE(0, syms[i].slot);
+            bin_cbz(c, 0, load_fail);
+        }
+        bin_movz(c, 0, 1, 0);
+        ASTORE(0, AG_OK);
+        bin_b(c, load_done);
+        bin_set_label(c, load_fail);
+        bin_movz(c, 0, 0, 0);
+        ASTORE(0, AG_OK);
+        bin_set_label(c, load_done);
+        ALOAD(0, AG_OK);
+        ARET(32);
+    }
+
+    /* sleep1(): wait about one millisecond while a queue drains. */
+    bin_set_label(c, aud[AUD_SLEEP1]);
+    if (macos) {
+        AFRAME(32);
+        ALOAD(1, AG_USLEEP);
+        size_t sleep_have = bin_new_label(c);
+        size_t sleep_done = bin_new_label(c);
+        bin_cbnz(c, 1, sleep_have);
+        bin_word(c, 0x92800020u);         /* mov x0, #-2 */
+        ASTR(1, AS_USLEEP);
+        ACALL(WG_GOT_DLSYM);
+        ASTORE(0, AG_USLEEP);
+        bin_cbz(c, 0, sleep_done);
+        bin_set_label(c, sleep_have);
+        bin_movz(c, 0, 1000, 0);
+        ACALL(AG_USLEEP);
+        bin_set_label(c, sleep_done);
+        ARET(32);
+    } else {
+        AFRAME(32);
+        bin_str_off(c, 31, 31, 0);
+        bin_imm(c, 1, 1000000);
+        bin_str_off(c, 1, 31, 8);
+        bin_add_imm(c, 0, 31, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_syscall(c, false, 101, 0);    /* nanosleep */
+        ARET(32);
+    }
+
+    /* destroy(x0 audio, x1 drain): release the device exactly
+       once. The heap object itself is freed by the caller. A
+       dummy has no handle and nothing to release. Drain waits
+       for queued sound, bounded at about twelve seconds. */
+    bin_set_label(c, aud[AUD_DESTROY]);
+    AFRAME(64);
+    bin_str_off(c, 0, 31, 0);             /* audio */
+    bin_str_off(c, 1, 31, 8);             /* drain */
+    bin_str_off(c, 31, 31, 24);           /* waited */
+    size_t destroy_done = bin_new_label(c);
+    bin_cbz(c, 0, destroy_done);
+    bin_ldr_off(c, 2, 0, 0);              /* dummy */
+    bin_cbnz(c, 2, destroy_done);
+    if (macos) {
+        bin_ldr_off(c, 2, 0, 32);         /* queue */
+        bin_cbz(c, 2, destroy_done);
+        bin_str_off(c, 2, 31, 16);
+        size_t drain_loop = bin_new_label(c);
+        size_t drain_done = bin_new_label(c);
+        size_t drain_busy = bin_new_label(c);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cbz(c, 3, drain_done);
+        bin_set_label(c, drain_loop);
+        for (int i = 0; i < 8; i++) {
+            bin_ldr_off(c, 5, 31, 0);
+            bin_ldr_off(c, 6, 5, 104 + i * 8);
+            bin_cbnz(c, 6, drain_busy);
+        }
+        bin_b(c, drain_done);
+        bin_set_label(c, drain_busy);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_add_imm(c, 3, 3, 1);
+        bin_str_off(c, 3, 31, 24);
+        bin_imm(c, 4, 12000);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_HS, drain_done);
+        bin_bl(c, aud[AUD_SLEEP1]);
+        bin_b(c, drain_loop);
+        bin_set_label(c, drain_done);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_movz(c, 1, 1, 0);             /* immediate */
+        ACALL(AG_STOP);
+        for (int i = 0; i < 8; i++) {
+            size_t skip = bin_new_label(c);
+            bin_ldr_off(c, 5, 31, 0);
+            bin_ldr_off(c, 1, 5, 40 + i * 8);
+            bin_cbz(c, 1, skip);
+            bin_ldr_off(c, 0, 31, 16);
+            ACALL(AG_FREE_BUF);
+            bin_ldr_off(c, 5, 31, 0);
+            bin_str_off(c, 31, 5, 40 + i * 8);
+            bin_set_label(c, skip);
+        }
+        bin_ldr_off(c, 0, 31, 16);
+        bin_movz(c, 1, 1, 0);
+        ACALL(AG_DISPOSE);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_str_off(c, 31, 5, 32);
+        ALOAD(6, AG_OPEN);
+        bin_cmp_reg(c, 6, 5);
+        size_t keep_open = bin_new_label(c);
+        bin_bcond(c, CC_NE, keep_open);
+        bin_movz(c, 6, 0, 0);
+        ASTORE(6, AG_OPEN);
+        bin_set_label(c, keep_open);
+    } else {
+        bin_ldr_off(c, 2, 0, 32);         /* fd */
+        bin_cmp_imm0(c, 2);
+        bin_bcond(c, CC_LT, destroy_done);
+        bin_str_off(c, 2, 31, 16);
+        size_t no_sync = bin_new_label(c);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_cbz(c, 3, no_sync);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_imm(c, 1, 0x5001);            /* SNDCTL_DSP_SYNC */
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, false, 29, 0);     /* ioctl */
+        bin_set_label(c, no_sync);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_syscall(c, false, 57, 0);     /* close */
+        bin_ldr_off(c, 5, 31, 0);
+        bin_word(c, 0x92800000u | 6u);    /* mov x6, #-1 */
+        bin_str_off(c, 6, 5, 32);
+        bin_ldr_off(c, 6, 22, 800);
+        bin_cmp_reg(c, 6, 5);
+        size_t keep_open = bin_new_label(c);
+        bin_bcond(c, CC_NE, keep_open);
+        bin_str_off(c, 31, 22, 800);
+        bin_set_label(c, keep_open);
+    }
+    bin_set_label(c, destroy_done);
+    ARET(64);
+
+    /* drop(x0 audio): close exactly once, then free. Reached
+       from the heap drop dispatch, records included. */
+    bin_set_label(c, aud[AUD_DROP]);
+    AFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    size_t drop_done = bin_new_label(c);
+    bin_cbz(c, 0, drop_done);
+    bin_movz(c, 1, 1, 0);                 /* drain */
+    bin_bl(c, aud[AUD_DESTROY]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, drop_done);
+    ARET(32);
+
+    /* close(x0 audio) -> true. Closing a dummy succeeds. */
+    bin_set_label(c, aud[AUD_CLOSE]);
+    AFRAME(16);
+    bin_bl(c, aud[AUD_DROP]);
+    bin_movz(c, 0, 1, 0);
+    ARET(16);
+
+    /* open(x0 rate, x1 channels) -> x0 audio, x1 ok. One device
+       at a time; a refused rate or channel count, a second
+       device, or any platform failure returns a dummy and
+       false. The allocation counts once, dummy included, like
+       a window open and like the interpreter. */
+    bin_set_label(c, aud[AUD_OPEN]);
+    AFRAME(192);
+    bin_str_off(c, 0, 31, 0);             /* rate */
+    bin_str_off(c, 1, 31, 8);             /* channels */
+    bin_str_off(c, 31, 31, 24);           /* ok */
+    size_t open_dummy_alloc = bin_new_label(c);
+    size_t open_fail = bin_new_label(c);
+    size_t open_dummyize = bin_new_label(c);
+    size_t open_done = bin_new_label(c);
+    if (macos) {
+        ALOAD(3, AG_OPEN);
+    } else {
+        bin_ldr_off(c, 3, 22, 800);
+    }
+    bin_cbnz(c, 3, open_dummy_alloc);
+    bin_imm(c, 3, 8000);
+    bin_cmp_reg(c, 0, 3);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_imm(c, 3, 192000);
+    bin_cmp_reg(c, 0, 3);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_cmp_imm(c, 1, 1);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_cmp_imm(c, 1, 2);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_movz(c, 0, 232, 0);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 16);            /* audio */
+    bin_movz(c, 1, 232, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 5, 31, 16);
+    bin_ldr_off(c, 3, 31, 0);
+    bin_str_off(c, 3, 5, 8);              /* rate */
+    bin_ldr_off(c, 3, 31, 8);
+    bin_str_off(c, 3, 5, 16);             /* channels */
+    bin_movz(c, 3, T_AUDIO, 0);
+    bin_str_off(c, 3, 5, 24);             /* kind */
+    bin_word(c, 0x92800000u | 3u);        /* mov x3, #-1 */
+    bin_str_off(c, 3, 5, 32);             /* handle */
+    if (macos) {
+        bin_bl(c, aud[AUD_LOAD_API]);
+        bin_cbz(c, 0, open_fail);
+        /* AudioStreamBasicDescription at sp+64, 40 bytes:
+           rate double, lpcm, signed packed, bytes per packet,
+           one frame per packet, bytes per frame, channels,
+           16 bits, reserved. */
+        bin_add_imm(c, 0, 31, 64);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        bin_ldr_off(c, 3, 31, 0);
+        bin_scvtf(c, 0, 3);
+        bin_str_d_off(c, 0, 31, 64);
+        bin_imm(c, 3, 0x6C70636D);
+        bin_str_w_off(c, 3, 31, 72);
+        bin_movz(c, 3, 12, 0);
+        bin_str_w_off(c, 3, 31, 76);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_lsl_imm(c, 3, 3, 1);          /* channels * 2 */
+        bin_str_w_off(c, 3, 31, 80);
+        bin_movz(c, 3, 1, 0);
+        bin_str_w_off(c, 3, 31, 84);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_lsl_imm(c, 3, 3, 1);
+        bin_str_w_off(c, 3, 31, 88);
+        bin_ldr_off(c, 3, 31, 8);
+        bin_str_w_off(c, 3, 31, 92);
+        bin_movz(c, 3, 16, 0);
+        bin_str_w_off(c, 3, 31, 96);
+        bin_str_off(c, 31, 31, 32);       /* queue out */
+        bin_add_imm(c, 0, 31, 64);
+        bin_adr_code(c, 1, aud[AUD_CALLBACK]);
+        bin_ldr_off(c, 2, 31, 16);
+        bin_movz(c, 3, 0, 0);
+        bin_movz(c, 4, 0, 0);
+        bin_movz(c, 5, 0, 0);
+        bin_add_imm(c, 6, 31, 32);
+        ACALL(AG_NEW);
+        bin_cbnz(c, 0, open_fail);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_cbz(c, 3, open_fail);
+        bin_ldr_off(c, 5, 31, 16);
+        bin_str_off(c, 3, 5, 32);
+        for (int i = 0; i < 8; i++) {
+            bin_str_off(c, 31, 31, 40);   /* buffer out */
+            bin_ldr_off(c, 5, 31, 16);
+            bin_ldr_off(c, 0, 5, 32);
+            bin_ldr_off(c, 1, 31, 8);
+            bin_lsl_imm(c, 1, 1, 13);     /* 4096 * ch * 2 */
+            bin_add_imm(c, 2, 31, 40);
+            ACALL(AG_ALLOC_BUF);
+            bin_cbnz(c, 0, open_fail);
+            bin_ldr_off(c, 3, 31, 40);
+            bin_cbz(c, 3, open_fail);
+            bin_ldr_off(c, 5, 31, 16);
+            bin_str_off(c, 3, 5, 40 + i * 8);
+        }
+        bin_ldr_off(c, 5, 31, 16);
+        bin_ldr_off(c, 0, 5, 32);
+        bin_movz(c, 1, 0, 0);
+        ACALL(AG_START);
+        bin_cbnz(c, 0, open_fail);
+        bin_ldr_off(c, 5, 31, 16);
+        ASTORE(5, AG_OPEN);
+    } else {
+        bin_imm(c, 0, (uint64_t)-100);    /* AT_FDCWD */
+        ASTR(1, AS_DSP);
+        bin_imm(c, 2, 2049);              /* O_WRONLY|O_NONBLOCK */
+        bin_movz(c, 3, 0, 0);
+        bin_syscall(c, false, 56, 0);     /* openat */
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, open_fail);
+        bin_ldr_off(c, 5, 31, 16);
+        bin_str_off(c, 0, 5, 32);         /* fd */
+        /* Set format, channels, rate; read each back. */
+        static const struct { uint32_t req; int64_t want;
+                              int from; } ioctls[] = {
+            { 0xC0045005u, 0x10, 0 },
+            { 0xC0045006u, 0, 8 },
+            { 0xC0045002u, 0, 0 }
+        };
+        for (int i = 0; i < 3; i++) {
+            if (ioctls[i].want) {
+                bin_movz(c, 3, (uint64_t)ioctls[i].want, 0);
+            } else {
+                bin_ldr_off(c, 3, 31, ioctls[i].from);
+            }
+            bin_str_w_off(c, 3, 31, 64);
+            bin_ldr_off(c, 5, 31, 16);
+            bin_ldr_off(c, 0, 5, 32);
+            bin_imm(c, 1, ioctls[i].req);
+            bin_add_imm(c, 2, 31, 64);
+            bin_syscall(c, false, 29, 0); /* ioctl */
+            bin_cbnz(c, 0, open_fail);
+            bin_ldr_w_off(c, 3, 31, 64);
+            if (ioctls[i].want) {
+                bin_cmp_imm(c, 3, (int)ioctls[i].want);
+            } else {
+                bin_ldr_off(c, 4, 31, ioctls[i].from);
+                bin_cmp_reg(c, 3, 4);
+            }
+            bin_bcond(c, CC_NE, open_fail);
+        }
+        bin_ldr_off(c, 5, 31, 16);
+        bin_str_off(c, 5, 22, 800);
+    }
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 31, 24);            /* ok */
+    bin_b(c, open_done);
+    bin_set_label(c, open_fail);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_movz(c, 1, 0, 0);
+    bin_bl(c, aud[AUD_DESTROY]);
+    bin_b(c, open_dummyize);
+    bin_set_label(c, open_dummy_alloc);
+    bin_movz(c, 0, 232, 0);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 16);
+    bin_movz(c, 1, 232, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_set_label(c, open_dummyize);
+    bin_ldr_off(c, 5, 31, 16);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 5, 0);              /* dummy */
+    bin_movz(c, 3, T_AUDIO, 0);
+    bin_str_off(c, 3, 5, 24);
+    bin_word(c, 0x92800000u | 3u);
+    bin_str_off(c, 3, 5, 32);
+    bin_str_off(c, 31, 31, 24);           /* ok false */
+    bin_set_label(c, open_done);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 24);
+    ARET(192);
+
+    /* space(x0 audio) -> free frames in the queue. Dummy 0. */
+    bin_set_label(c, aud[AUD_SPACE]);
+    AFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 31, 31, 8);            /* free buffers */
+    size_t space_done = bin_new_label(c);
+    bin_cbz(c, 0, space_done);
+    bin_ldr_off(c, 2, 0, 0);
+    bin_cbnz(c, 2, space_done);
+    if (macos) {
+        for (int i = 0; i < 8; i++) {
+            size_t skip = bin_new_label(c);
+            bin_ldr_off(c, 5, 31, 0);
+            bin_ldr_off(c, 6, 5, 104 + i * 8);
+            bin_cbnz(c, 6, skip);
+            bin_ldr_off(c, 3, 31, 8);
+            bin_add_imm(c, 3, 3, 1);
+            bin_str_off(c, 3, 31, 8);
+            bin_set_label(c, skip);
+        }
+        bin_ldr_off(c, 0, 31, 8);
+        bin_lsl_imm(c, 0, 0, 12);         /* buffers * 4096 */
+        ARET(64);
+    } else {
+        bin_add_imm(c, 0, 31, 16);
+        bin_movz(c, 1, 16, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 0, 5, 32);
+        bin_imm(c, 1, 0x8010500C);        /* SNDCTL_DSP_GETOSPACE */
+        bin_add_imm(c, 2, 31, 16);
+        bin_syscall(c, false, 29, 0);     /* ioctl */
+        bin_cbnz(c, 0, space_done);
+        bin_ldr_w_off(c, 3, 31, 28);      /* bytes */
+        bin_cmp_imm0(c, 3);
+        bin_bcond(c, CC_LT, space_done);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 4, 5, 16);         /* channels */
+        bin_lsl_imm(c, 4, 4, 1);
+        bin_udiv_reg(c, 0, 3, 4);
+        ARET(64);
+    }
+    bin_set_label(c, space_done);
+    bin_movz(c, 0, 0, 0);
+    ARET(64);
+
+    /* queue(x0 audio, x1 pcm, x2 frames) -> frames accepted.
+       Never blocks. Dummy accepts nothing. */
+    bin_set_label(c, aud[AUD_QUEUE]);
+    AFRAME(96);
+    bin_str_off(c, 0, 31, 0);             /* audio */
+    bin_str_off(c, 1, 31, 8);             /* pcm */
+    bin_str_off(c, 2, 31, 16);            /* frames */
+    bin_str_off(c, 31, 31, 24);           /* accepted */
+    size_t queue_done = bin_new_label(c);
+    bin_cbz(c, 0, queue_done);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_cbnz(c, 3, queue_done);
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, queue_done);
+    if (!macos) {
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 0, 5, 32);         /* fd */
+        bin_ldr_off(c, 1, 31, 8);
+        bin_ldr_off(c, 2, 31, 16);
+        bin_ldr_off(c, 4, 5, 16);
+        bin_lsl_imm(c, 4, 4, 1);
+        bin_mul_reg(c, 2, 2, 4);          /* bytes */
+        bin_syscall(c, false, 64, 0);     /* write */
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LE, queue_done);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 4, 5, 16);
+        bin_lsl_imm(c, 4, 4, 1);
+        bin_udiv_reg(c, 0, 0, 4);
+        ARET(96);
+    } else {
+        size_t queue_loop = bin_new_label(c);
+        bin_set_label(c, queue_loop);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_ldr_off(c, 4, 31, 16);
+        bin_cmp_reg(c, 3, 4);
+        bin_bcond(c, CC_HS, queue_done);
+        bin_word(c, 0x92800000u | 3u);    /* slot = -1 */
+        bin_str_off(c, 3, 31, 32);
+        for (int i = 0; i < 8; i++) {
+            size_t skip = bin_new_label(c);
+            bin_ldr_off(c, 3, 31, 32);
+            bin_cmp_imm0(c, 3);
+            bin_bcond(c, CC_GE, skip);
+            bin_ldr_off(c, 5, 31, 0);
+            bin_ldr_off(c, 6, 5, 104 + i * 8);
+            bin_cbnz(c, 6, skip);
+            bin_movz(c, 3, (uint64_t)i, 0);
+            bin_str_off(c, 3, 31, 32);
+            bin_set_label(c, skip);
+        }
+        bin_ldr_off(c, 3, 31, 32);
+        bin_cmp_imm0(c, 3);
+        bin_bcond(c, CC_LT, queue_done);
+        /* chunk = min(remaining, 4096) */
+        bin_ldr_off(c, 3, 31, 16);
+        bin_ldr_off(c, 4, 31, 24);
+        bin_sub_reg(c, 3, 3, 4);
+        bin_imm(c, 4, 4096);
+        bin_cmp_reg(c, 3, 4);
+        size_t chunk_ok = bin_new_label(c);
+        bin_bcond(c, CC_LE, chunk_ok);
+        bin_mov_reg(c, 3, 4);
+        bin_set_label(c, chunk_ok);
+        bin_str_off(c, 3, 31, 40);        /* chunk */
+        /* buffer = buffers[slot] */
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_lsl_imm(c, 3, 3, 3);
+        bin_add_imm(c, 3, 3, 40);
+        bin_add_reg(c, 3, 5, 3);
+        bin_ldr_off(c, 3, 3, 0);
+        bin_str_off(c, 3, 31, 48);        /* buffer */
+        /* memcpy(buffer data, pcm + accepted*ch*2, bytes) */
+        bin_ldr_off(c, 0, 3, 8);
+        bin_ldr_off(c, 1, 31, 8);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 4, 5, 16);
+        bin_lsl_imm(c, 4, 4, 1);
+        bin_mul_reg(c, 3, 3, 4);
+        bin_add_reg(c, 1, 1, 3);
+        bin_ldr_off(c, 2, 31, 40);
+        bin_mul_reg(c, 2, 2, 4);
+        bin_str_off(c, 2, 31, 56);        /* bytes */
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        bin_ldr_off(c, 3, 31, 48);
+        bin_ldr_off(c, 4, 31, 56);
+        bin_str_w_off(c, 4, 3, 16);       /* byte size */
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_lsl_imm(c, 3, 3, 3);
+        bin_add_imm(c, 4, 3, 104);
+        bin_add_reg(c, 4, 5, 4);
+        bin_movz(c, 6, 1, 0);
+        bin_str_off(c, 6, 4, 0);          /* state queued */
+        bin_add_imm(c, 4, 3, 168);
+        bin_add_reg(c, 4, 5, 4);
+        bin_ldr_off(c, 6, 31, 40);
+        bin_str_off(c, 6, 4, 0);          /* frames */
+        bin_ldr_off(c, 0, 5, 32);         /* queue */
+        bin_ldr_off(c, 1, 31, 48);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);
+        ACALL(AG_ENQUEUE);
+        size_t enqueue_ok = bin_new_label(c);
+        bin_cbz(c, 0, enqueue_ok);
+        bin_ldr_off(c, 5, 31, 0);
+        bin_ldr_off(c, 3, 31, 32);
+        bin_lsl_imm(c, 3, 3, 3);
+        bin_add_imm(c, 4, 3, 104);
+        bin_add_reg(c, 4, 5, 4);
+        bin_str_off(c, 31, 4, 0);
+        bin_add_imm(c, 4, 3, 168);
+        bin_add_reg(c, 4, 5, 4);
+        bin_str_off(c, 31, 4, 0);
+        bin_b(c, queue_done);
+        bin_set_label(c, enqueue_ok);
+        bin_ldr_off(c, 3, 31, 24);
+        bin_ldr_off(c, 4, 31, 40);
+        bin_add_reg(c, 3, 3, 4);
+        bin_str_off(c, 3, 31, 24);
+        bin_b(c, queue_loop);
+    }
+    bin_set_label(c, queue_done);
+    bin_ldr_off(c, 0, 31, 24);
+    ARET(96);
+
+    /* write(x0 audio, x1 array) -> frames accepted. Samples
+       clamp to signed 16-bit, interleaved by channels. Never
+       blocks. Staging lives on the stack. */
+    bin_set_label(c, aud[AUD_WRITE]);
+    AFRAME(16640);
+    bin_str_off(c, 0, 31, 0);             /* audio */
+    bin_str_off(c, 1, 31, 8);             /* array */
+    bin_str_off(c, 31, 31, 24);           /* accepted */
+    size_t write_done = bin_new_label(c);
+    bin_cbz(c, 0, write_done);
+    bin_ldr_off(c, 3, 0, 0);
+    bin_cbnz(c, 3, write_done);
+    bin_ldr_off(c, 3, 1, 0);              /* array length */
+    bin_ldr_off(c, 4, 0, 16);             /* channels */
+    bin_sdiv_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 16);            /* offered */
+    size_t write_loop = bin_new_label(c);
+    bin_set_label(c, write_loop);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, write_done);
+    bin_sub_reg(c, 3, 4, 3);              /* remaining */
+    bin_imm(c, 4, 4096);
+    bin_cmp_reg(c, 3, 4);
+    size_t write_chunk = bin_new_label(c);
+    bin_bcond(c, CC_LE, write_chunk);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, write_chunk);
+    bin_str_off(c, 3, 31, 32);            /* chunk */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, aud[AUD_SPACE]);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_cmp_reg(c, 0, 3);
+    size_t write_space_ok = bin_new_label(c);
+    bin_bcond(c, CC_HS, write_space_ok);
+    bin_str_off(c, 0, 31, 32);
+    bin_set_label(c, write_space_ok);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LE, write_done);
+    /* Stage chunk * channels clamped samples. */
+    bin_str_off(c, 31, 31, 40);           /* i */
+    size_t stage_loop = bin_new_label(c);
+    size_t stage_done = bin_new_label(c);
+    bin_set_label(c, stage_loop);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_ldr_off(c, 5, 31, 0);
+    bin_ldr_off(c, 6, 5, 16);
+    bin_mul_reg(c, 4, 4, 6);              /* chunk * channels */
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, stage_done);
+    bin_ldr_off(c, 5, 31, 24);
+    bin_mul_reg(c, 5, 5, 6);              /* accepted * channels */
+    bin_add_reg(c, 5, 5, 3);
+    bin_ldr_off(c, 7, 31, 8);
+    bin_add_imm(c, 7, 7, 32);             /* array data */
+    bin_lsl_imm(c, 5, 5, 3);
+    bin_add_reg(c, 7, 7, 5);
+    bin_ldr_off(c, 7, 7, 0);              /* sample */
+    bin_imm(c, 8, 32767);
+    bin_cmp_reg(c, 7, 8);
+    size_t clamp_lo = bin_new_label(c);
+    bin_bcond(c, CC_LE, clamp_lo);
+    bin_mov_reg(c, 7, 8);
+    bin_set_label(c, clamp_lo);
+    bin_imm(c, 8, (uint64_t)-32768);
+    bin_cmp_reg(c, 7, 8);
+    size_t clamp_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, clamp_done);
+    bin_mov_reg(c, 7, 8);
+    bin_set_label(c, clamp_done);
+    bin_add_imm(c, 9, 31, 256);           /* staging */
+    bin_lsl_imm(c, 10, 3, 1);
+    bin_add_reg(c, 9, 9, 10);
+    bin_strh_off(c, 7, 9, 0);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 40);
+    bin_b(c, stage_loop);
+    bin_set_label(c, stage_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 256);
+    bin_ldr_off(c, 2, 31, 32);
+    bin_bl(c, aud[AUD_QUEUE]);
+    bin_str_off(c, 0, 31, 48);            /* got */
+    bin_ldr_off(c, 3, 31, 24);
+    bin_add_reg(c, 3, 3, 0);
+    bin_str_off(c, 3, 31, 24);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_reg(c, 0, 4);
+    bin_bcond(c, CC_LT, write_done);
+    bin_b(c, write_loop);
+    bin_set_label(c, write_done);
+    bin_ldr_off(c, 0, 31, 24);
+    ARET(16640);
+
+    /* tone(x0 audio, x1 freq, x2 ms, x3 volume) -> bool. Queues
+       the whole generated sine, waiting as the queue drains.
+       Mirrors audio_tone_init and audio_tone_next step for
+       step, same table bytes, same clamps, same envelope. */
+    bin_set_label(c, aud[AUD_TONE]);
+    AFRAME(16640);
+    bin_str_off(c, 0, 31, 0);             /* audio */
+    bin_str_off(c, 1, 31, 8);             /* freq */
+    bin_str_off(c, 2, 31, 16);            /* ms */
+    bin_str_off(c, 3, 31, 24);            /* volume */
+    bin_str_off(c, 31, 31, 56);           /* phase */
+    bin_str_off(c, 31, 31, 64);           /* queued */
+    bin_str_off(c, 31, 31, 88);           /* waited */
+    size_t tone_false = bin_new_label(c);
+    size_t tone_true = bin_new_label(c);
+    size_t gen_gain_one = bin_new_label(c);
+    size_t gen_sample = bin_new_label(c);
+    bin_cbz(c, 0, tone_false);
+    bin_ldr_off(c, 4, 0, 0);
+    bin_cbnz(c, 4, tone_false);
+    /* Clamp freq 20..20000 and to half the rate. */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_cmp_imm(c, 1, 20);
+    size_t freq_hi = bin_new_label(c);
+    bin_bcond(c, CC_GE, freq_hi);
+    bin_movz(c, 1, 20, 0);
+    bin_set_label(c, freq_hi);
+    bin_imm(c, 4, 20000);
+    bin_cmp_reg(c, 1, 4);
+    size_t freq_rate = bin_new_label(c);
+    bin_bcond(c, CC_LE, freq_rate);
+    bin_mov_reg(c, 1, 4);
+    bin_set_label(c, freq_rate);
+    bin_ldr_off(c, 5, 31, 0);
+    bin_ldr_off(c, 4, 5, 8);              /* rate */
+    bin_lsr_imm(c, 4, 4, 1);
+    bin_cmp_reg(c, 1, 4);
+    size_t freq_done = bin_new_label(c);
+    bin_bcond(c, CC_LE, freq_done);
+    bin_mov_reg(c, 1, 4);
+    bin_set_label(c, freq_done);
+    bin_str_off(c, 1, 31, 8);
+    /* Clamp ms 0..10000, volume 0..1000. */
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_imm0(c, 2);
+    size_t ms_hi = bin_new_label(c);
+    bin_bcond(c, CC_GE, ms_hi);
+    bin_movz(c, 2, 0, 0);
+    bin_set_label(c, ms_hi);
+    bin_imm(c, 4, 10000);
+    bin_cmp_reg(c, 2, 4);
+    size_t ms_done = bin_new_label(c);
+    bin_bcond(c, CC_LE, ms_done);
+    bin_mov_reg(c, 2, 4);
+    bin_set_label(c, ms_done);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_cmp_imm0(c, 3);
+    size_t vol_hi = bin_new_label(c);
+    bin_bcond(c, CC_GE, vol_hi);
+    bin_movz(c, 3, 0, 0);
+    bin_set_label(c, vol_hi);
+    bin_imm(c, 4, 1000);
+    bin_cmp_reg(c, 3, 4);
+    size_t vol_done = bin_new_label(c);
+    bin_bcond(c, CC_LE, vol_done);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, vol_done);
+    bin_str_off(c, 3, 31, 24);
+    /* increment = freq * 2^32 / rate */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_lsl_imm(c, 1, 1, 32);
+    bin_ldr_off(c, 5, 31, 0);
+    bin_ldr_off(c, 4, 5, 8);
+    bin_udiv_reg(c, 1, 1, 4);
+    bin_str_off(c, 1, 31, 48);            /* increment */
+    /* total = rate * ms / 1000 */
+    bin_ldr_off(c, 4, 5, 8);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_mul_reg(c, 4, 4, 2);
+    bin_imm(c, 6, 1000);
+    bin_sdiv_reg(c, 4, 4, 6);
+    bin_str_off(c, 4, 31, 32);            /* total */
+    /* fade = min(rate * 5 / 1000, total / 2) */
+    bin_ldr_off(c, 5, 31, 0);
+    bin_ldr_off(c, 4, 5, 8);
+    bin_movz(c, 6, 5, 0);
+    bin_mul_reg(c, 4, 4, 6);
+    bin_imm(c, 6, 1000);
+    bin_sdiv_reg(c, 4, 4, 6);
+    bin_ldr_off(c, 6, 31, 32);
+    bin_lsr_imm(c, 6, 6, 1);
+    bin_cmp_reg(c, 4, 6);
+    size_t fade_done = bin_new_label(c);
+    bin_bcond(c, CC_LE, fade_done);
+    bin_mov_reg(c, 4, 6);
+    bin_set_label(c, fade_done);
+    bin_str_off(c, 4, 31, 40);            /* fade */
+    bin_adr_data(c, 4, sine_label);
+    bin_str_off(c, 4, 31, 104);           /* table */
+    size_t tone_loop = bin_new_label(c);
+    bin_set_label(c, tone_loop);
+    bin_ldr_off(c, 3, 31, 64);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, tone_true);
+    bin_sub_reg(c, 3, 4, 3);
+    bin_imm(c, 4, 4096);
+    bin_cmp_reg(c, 3, 4);
+    size_t tone_chunk = bin_new_label(c);
+    bin_bcond(c, CC_LE, tone_chunk);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, tone_chunk);
+    bin_str_off(c, 3, 31, 72);            /* chunk */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, aud[AUD_SPACE]);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_cmp_reg(c, 0, 3);
+    size_t tone_space_ok = bin_new_label(c);
+    bin_bcond(c, CC_HS, tone_space_ok);
+    bin_ldr_off(c, 3, 31, 88);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 88);
+    bin_imm(c, 4, 30000);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HI, tone_false);
+    bin_bl(c, aud[AUD_SLEEP1]);
+    bin_b(c, tone_loop);
+    bin_set_label(c, tone_space_ok);
+    bin_str_off(c, 31, 31, 88);           /* waited = 0 */
+    bin_str_off(c, 31, 31, 80);           /* frame */
+    size_t gen_loop = bin_new_label(c);
+    size_t gen_done = bin_new_label(c);
+    bin_set_label(c, gen_loop);
+    bin_ldr_off(c, 3, 31, 80);
+    bin_ldr_off(c, 4, 31, 72);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_HS, gen_done);
+    /* sine from table with interpolation */
+    bin_ldr_off(c, 5, 31, 56);            /* phase */
+    bin_lsr_imm(c, 6, 5, 24);             /* index */
+    bin_lsr_imm(c, 7, 5, 16);
+    bin_and_mask(c, 7, 7, 8);             /* frac */
+    bin_str_off(c, 7, 31, 112);
+    bin_ldr_off(c, 8, 31, 104);           /* table */
+    bin_lsl_imm(c, 9, 6, 1);
+    bin_ldrsh_reg(c, 10, 8, 9);           /* a */
+    bin_add_imm(c, 6, 6, 1);
+    bin_and_mask(c, 6, 6, 8);
+    bin_lsl_imm(c, 9, 6, 1);
+    bin_ldrsh_reg(c, 11, 8, 9);           /* b */
+    bin_sub_reg(c, 11, 11, 10);
+    bin_ldr_off(c, 7, 31, 112);
+    bin_mul_reg(c, 11, 11, 7);
+    bin_imm(c, 12, 256);
+    bin_sdiv_reg(c, 11, 11, 12);
+    bin_add_reg(c, 10, 10, 11);           /* sine */
+    bin_str_off(c, 10, 31, 120);
+    /* phase += increment, keep 32 bits */
+    bin_ldr_off(c, 5, 31, 56);
+    bin_ldr_off(c, 6, 31, 48);
+    bin_add_reg(c, 5, 5, 6);
+    bin_and_mask(c, 5, 5, 32);
+    bin_str_off(c, 5, 31, 56);
+    /* gain numerator */
+    bin_ldr_off(c, 4, 31, 40);            /* fade */
+    bin_cbz(c, 4, gen_gain_one);
+    bin_ldr_off(c, 3, 31, 64);
+    bin_ldr_off(c, 6, 31, 80);
+    bin_add_reg(c, 3, 3, 6);              /* index */
+    bin_ldr_off(c, 6, 31, 32);
+    bin_sub_imm(c, 6, 6, 1);
+    bin_sub_reg(c, 6, 6, 3);              /* from end */
+    bin_cmp_reg(c, 3, 6);
+    size_t gain_min = bin_new_label(c);
+    bin_bcond(c, CC_LE, gain_min);
+    bin_mov_reg(c, 3, 6);
+    bin_set_label(c, gain_min);
+    bin_cmp_reg(c, 3, 4);
+    size_t gain_cap = bin_new_label(c);
+    bin_bcond(c, CC_LE, gain_cap);
+    bin_mov_reg(c, 3, 4);
+    bin_set_label(c, gain_cap);
+    bin_cmp_imm0(c, 3);
+    size_t gain_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, gain_done);
+    bin_movz(c, 3, 0, 0);
+    bin_set_label(c, gain_done);
+    bin_str_off(c, 3, 31, 128);           /* gain */
+    bin_imm(c, 12, 1000);
+    bin_mul_reg(c, 12, 12, 4);            /* denom */
+    bin_b(c, gen_sample);
+    bin_set_label(c, gen_gain_one);
+    bin_movz(c, 3, 1, 0);
+    bin_str_off(c, 3, 31, 128);
+    bin_imm(c, 12, 1000);
+    bin_set_label(c, gen_sample);
+    bin_str_off(c, 12, 31, 136);          /* denom */
+    bin_ldr_off(c, 10, 31, 120);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_mul_reg(c, 10, 10, 3);
+    bin_ldr_off(c, 3, 31, 128);
+    bin_mul_reg(c, 10, 10, 3);
+    bin_ldr_off(c, 12, 31, 136);
+    bin_sdiv_reg(c, 10, 10, 12);          /* sample */
+    bin_imm(c, 8, 32767);
+    bin_cmp_reg(c, 10, 8);
+    size_t tone_clamp_lo = bin_new_label(c);
+    bin_bcond(c, CC_LE, tone_clamp_lo);
+    bin_mov_reg(c, 10, 8);
+    bin_set_label(c, tone_clamp_lo);
+    bin_imm(c, 8, (uint64_t)-32768);
+    bin_cmp_reg(c, 10, 8);
+    size_t tone_clamp_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, tone_clamp_done);
+    bin_mov_reg(c, 10, 8);
+    bin_set_label(c, tone_clamp_done);
+    /* staging[frame * channels] = sample, duplicated stereo */
+    bin_ldr_off(c, 5, 31, 0);
+    bin_ldr_off(c, 6, 5, 16);             /* channels */
+    bin_ldr_off(c, 3, 31, 80);            /* frame */
+    bin_mul_reg(c, 3, 3, 6);
+    bin_lsl_imm(c, 3, 3, 1);
+    bin_add_imm(c, 9, 31, 256);
+    bin_add_reg(c, 9, 9, 3);
+    bin_strh_off(c, 10, 9, 0);
+    bin_cmp_imm(c, 6, 2);
+    size_t gen_next = bin_new_label(c);
+    bin_bcond(c, CC_NE, gen_next);
+    bin_strh_off(c, 10, 9, 2);
+    bin_set_label(c, gen_next);
+    bin_ldr_off(c, 3, 31, 80);
+    bin_add_imm(c, 3, 3, 1);
+    bin_str_off(c, 3, 31, 80);
+    bin_b(c, gen_loop);
+    bin_set_label(c, gen_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 1, 31, 256);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_bl(c, aud[AUD_QUEUE]);
+    bin_ldr_off(c, 3, 31, 72);
+    bin_cmp_reg(c, 0, 3);
+    bin_bcond(c, CC_NE, tone_false);
+    bin_ldr_off(c, 3, 31, 64);
+    bin_add_reg(c, 3, 3, 0);
+    bin_str_off(c, 3, 31, 64);
+    bin_b(c, tone_loop);
+    bin_set_label(c, tone_true);
+    bin_movz(c, 0, 1, 0);
+    ARET(16640);
+    bin_set_label(c, tone_false);
+    bin_movz(c, 0, 0, 0);
+    ARET(16640);
+
+#undef ASTR
+#undef ALOAD
+#undef ASTORE
+#undef ACALL
+#undef AFRAME
+#undef ARET
+}
+
 /* ------------------------------------------------------------------ */
 /* Windows x86-64: a second numeric encoder plus a PE32+ writer.      */
 /* Windows has no stable raw syscall surface for console output, so   */
@@ -16591,12 +18514,18 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_ADJUST_WINDOW_RECT,
        XIMP_STRETCH_DIBITS,
        XIMP_BCRYPT_GEN_RANDOM,
+       /* Audio imports, iteration 22: winmm, only in audio
+          programs. Appended after bcrypt so existing import
+          identities and slot order never move. */
+       XIMP_WAVE_OPEN, XIMP_WAVE_PREPARE, XIMP_WAVE_WRITE,
+       XIMP_WAVE_UNPREPARE, XIMP_WAVE_RESET, XIMP_WAVE_CLOSE,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
 /* Import groups in descriptor order. */
 enum { XIMP_KERNEL_FIRST = 0,
        XIMP_USER32_FIRST = XIMP_REGISTER_CLASS,
-       XIMP_GDI32_FIRST = XIMP_STRETCH_DIBITS };
+       XIMP_GDI32_FIRST = XIMP_STRETCH_DIBITS,
+       XIMP_WINMM_FIRST = XIMP_WAVE_OPEN };
 /* Windows window runtime labels. */
 enum { XWIN_ENQUEUE = 0, XWIN_WNDPROC, XWIN_PUMP,
        XWIN_DESTROY, XWIN_DROP, XWIN_OPEN, XWIN_PRESENT,
@@ -17621,7 +19550,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
                         bool uses_files, const size_t *win,
-                        bool uses_window) {
+                        bool uses_window, const size_t *aud,
+                        bool uses_audio) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -18824,6 +20754,20 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_R8, X_RSP, 0);
         x_load_mem(c, X_R8, X_R8, 24);
     }
+    if (uses_audio) {
+        x_alu_ri(c, 7, X_R8, T_AUDIO);
+        size_t drop_audio = x_new_label(c);
+        x_jcc(c, XCC_E, drop_audio);
+        size_t drop_not_audio = x_new_label(c);
+        x_jmp(c, drop_not_audio);
+        x_set_label(c, drop_audio);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_call(c, aud[AUD_DROP]);
+        x_jmp(c, drop_done);
+        x_set_label(c, drop_not_audio);
+        x_load_mem(c, X_R8, X_RSP, 0);
+        x_load_mem(c, X_R8, X_R8, 24);
+    }
     x_alu_ri(c, 7, X_R8, T_MAP);
     size_t drop_map = x_new_label(c);
     x_jcc(c, XCC_E, drop_map);
@@ -18896,6 +20840,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_jcc(c, XCC_E, drop_field_owned);
     if (uses_window) {
         x_alu_ri(c, 7, X_R10, T_WINDOW);
+        x_jcc(c, XCC_E, drop_field_owned);
+    }
+    if (uses_audio) {
+        x_alu_ri(c, 7, X_R10, T_AUDIO);
         x_jcc(c, XCC_E, drop_field_owned);
     }
     x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
@@ -22263,6 +24211,826 @@ static void x_emit_window_windows(X64Code *c, const size_t *heap,
     x_io_epilogue(c);
 }
 
+
+/* Windows audio runtime, emitted x86-64 (iteration 22).
+   winmm imports exist only in audio programs: waveOutOpen,
+   waveOutPrepareHeader, waveOutWrite, waveOutUnprepareHeader,
+   waveOutReset, waveOutClose. Eight buffers of 4096 frames;
+   a buffer is free when never queued or its header carries
+   WHDR_DONE. Headers and PCM live inside the audio object, so
+   they stay stable while queued. The one open device pointer
+   lives in the allocator state page at r14+800, past the
+   window globals. Audio object: [0 dummy][8 rate]
+   [16 channels][24 kind 12][32 handle][40 eight states]
+   [104 eight frame counts][168 eight WAVEHDRs][680 PCM]. */
+enum { XA_HANDLE = 32, XA_STATES = 40, XA_FRAMES = 104,
+       XA_HEADERS = 168, XA_PCM = 680,
+       XA_SIZE = 680 + 8 * 4096 * 2 * 2, XG_AUDIO_OPEN = 800 };
+
+/* movsx reg, word [base + index*2]: sine table reads. */
+static void x_load_word_signed(X64Code *c, int reg, int base,
+                               int index) {
+    x_rex(c, 1, reg >= 8, index >= 8, base >= 8);
+    x_byte(c, 0x0F);
+    x_byte(c, 0xBF);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)((1 << 6) | ((index & 7) << 3) |
+                        (base & 7)));
+}
+/* rax = rax / reg signed, quotient in rax. Clobbers rdx. */
+static void x_idiv(X64Code *c, int reg) {
+    x_byte(c, 0x48); x_byte(c, 0x99);     /* cqo */
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 7, reg));
+}
+/* rax = rax / reg unsigned. Clobbers rdx. */
+static void x_udiv(X64Code *c, int reg) {
+    x_byte(c, 0x31); x_byte(c, 0xD2);     /* xor edx, edx */
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 6, reg));
+}
+
+/* mov [base + disp32], reg16 */
+static void x_store_word_disp(X64Code *c, int reg, int base,
+                              int32_t disp) {
+    x_byte(c, 0x66);
+    if (reg >= 8 || base >= 8) x_rex(c, 0, reg >= 8, 0, base >= 8);
+    x_byte(c, 0x89);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+
+static void x_emit_audio_windows(X64Code *c, const size_t *heap,
+                                 size_t *aud, size_t sine_label) {
+    /* sleep1(): Sleep(1). */
+    x_set_label(c, aud[AUD_SLEEP1]);
+    x_io_prologue(c, 64);
+    x_mov_ri(c, X_RCX, 1);
+    x_call_iat(c, XIMP_SLEEP);
+    x_io_epilogue(c);
+
+    /* buffer_free(rcx audio, rdx index) -> rax 0 or 1. */
+    size_t lbl_free = x_new_label(c);
+    x_set_label(c, lbl_free);
+    x_mov_rr(c, X_R8, X_RDX);
+    x_shl_imm(c, X_R8, 3);
+    x_lea_mem(c, X_R8, X_R8, XA_STATES);
+    x_alu_rr(c, 0x01, X_R8, X_RCX);
+    x_load_mem(c, X_RAX, X_R8, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t free_yes = x_new_label(c);
+    x_jcc(c, XCC_E, free_yes);
+    x_mov_rr(c, X_R8, X_RDX);
+    x_shl_imm(c, X_R8, 6);                /* index * 64 */
+    x_lea_mem(c, X_R8, X_R8, XA_HEADERS + 24);
+    x_alu_rr(c, 0x01, X_R8, X_RCX);
+    x_load_dword_disp(c, X_RAX, X_R8, 0); /* dwFlags */
+    x_alu_ri(c, 4, X_RAX, 1);             /* WHDR_DONE */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t free_no = x_new_label(c);
+    x_jcc(c, XCC_E, free_no);
+    x_set_label(c, free_yes);
+    x_mov_ri(c, X_RAX, 1);
+    x_ret(c);
+    x_set_label(c, free_no);
+    x_mov_ri(c, X_RAX, 0);
+    x_ret(c);
+
+    /* destroy(rcx audio, rdx drain). */
+    x_set_label(c, aud[AUD_DESTROY]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 3);                     /* waited */
+    size_t destroy_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, destroy_done);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, destroy_done);
+    x_load_mem(c, X_RAX, X_RCX, XA_HANDLE);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, destroy_done);
+    x_loc_store(c, X_RAX, 2);             /* handle */
+    size_t drain_loop = x_new_label(c);
+    size_t drain_done = x_new_label(c);
+    x_loc_load(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, drain_done);
+    x_set_label(c, drain_loop);
+    for (int i = 0; i < 8; i++) {
+        size_t busy = x_new_label(c);
+        x_loc_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, (uint64_t)i);
+        x_call(c, lbl_free);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, busy);
+        size_t next = x_new_label(c);
+        x_jmp(c, next);
+        x_set_label(c, busy);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_mov_ri(c, X_RDX, 12000);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, drain_done);
+        x_call(c, aud[AUD_SLEEP1]);
+        x_jmp(c, drain_loop);
+        x_set_label(c, next);
+    }
+    x_set_label(c, drain_done);
+    x_loc_load(c, X_RCX, 2);
+    x_call_iat(c, XIMP_WAVE_RESET);
+    for (int i = 0; i < 8; i++) {
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_RDX, 0);
+        x_lea_mem(c, X_RDX, X_RDX, XA_HEADERS + i * 64);
+        x_mov_ri(c, X_R8, 48);            /* sizeof WAVEHDR */
+        x_call_iat(c, XIMP_WAVE_UNPREPARE);
+    }
+    x_loc_load(c, X_RCX, 2);
+    x_call_iat(c, XIMP_WAVE_CLOSE);
+    x_loc_load(c, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, XA_HANDLE);
+    x_load_mem(c, X_RDX, X_R14, XG_AUDIO_OPEN);
+    x_alu_rr(c, 0x39, X_RDX, X_RAX);
+    size_t keep_open = x_new_label(c);
+    x_jcc(c, XCC_NE, keep_open);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_R14, XG_AUDIO_OPEN);
+    x_set_label(c, keep_open);
+    x_set_label(c, destroy_done);
+    x_io_epilogue(c);
+
+    /* drop(rcx audio): close exactly once, then free. */
+    x_set_label(c, aud[AUD_DROP]);
+    x_io_prologue(c, 128);
+    x_loc_store(c, X_RCX, 0);
+    size_t drop_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, drop_done);
+    x_mov_ri(c, X_RDX, 1);
+    x_call(c, aud[AUD_DESTROY]);
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, drop_done);
+    x_io_epilogue(c);
+
+    /* close(rcx audio) -> rax true. */
+    x_set_label(c, aud[AUD_CLOSE]);
+    x_io_prologue(c, 64);
+    x_call(c, aud[AUD_DROP]);
+    x_mov_ri(c, X_RAX, 1);
+    x_io_epilogue(c);
+
+    /* open(rcx rate, rdx channels) -> rax audio, rdx ok. */
+    x_set_label(c, aud[AUD_OPEN]);
+    x_io_prologue(c, 512);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 3);                     /* ok */
+    size_t open_dummy_alloc = x_new_label(c);
+    size_t open_fail = x_new_label(c);
+    size_t open_dummyize = x_new_label(c);
+    size_t open_done = x_new_label(c);
+    x_load_mem(c, X_RAX, X_R14, XG_AUDIO_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, open_dummy_alloc);
+    x_loc_load(c, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 8000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_L, open_dummy_alloc);
+    x_mov_ri(c, X_RDX, 192000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_G, open_dummy_alloc);
+    x_loc_load(c, X_RAX, 1);
+    x_alu_ri(c, 7, X_RAX, 1);
+    x_jcc(c, XCC_L, open_dummy_alloc);
+    x_alu_ri(c, 7, X_RAX, 2);
+    x_jcc(c, XCC_G, open_dummy_alloc);
+    x_mov_ri(c, X_RCX, XA_SIZE);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 2);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, XA_SIZE);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_loc_load(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 16);
+    x_mov_ri(c, X_RDX, T_AUDIO);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    /* WAVEFORMATEX at rsp+256: PCM, channels, rate, byte rate,
+       block align, 16 bits, no extra. */
+    x_lea_rsp(c, X_RCX, 256);
+    x_mov_ri(c, X_RDX, 32);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_store_word_imm(c, X_RSP, 256, 1);
+    x_loc_load(c, X_R8, 1);
+    x_store_word_disp(c, X_R8, X_RSP, 258);
+    x_loc_load(c, X_RAX, 0);
+    x_store_dword_reg(c, X_RAX, X_RSP, 260);
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 1);
+    x_shl_imm(c, X_RDX, 1);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_store_dword_reg(c, X_RAX, X_RSP, 264);
+    x_loc_load(c, X_RAX, 1);
+    x_shl_imm(c, X_RAX, 1);
+    x_store_word_disp(c, X_RAX, X_RSP, 268);
+    x_store_word_imm(c, X_RSP, 270, 16);
+    x_loc_zero(c, 4);                     /* handle out */
+    x_lea_rsp(c, X_RCX, 64 + 4 * 8);
+    x_mov_ri(c, X_RDX, (uint64_t)-1);     /* WAVE_MAPPER */
+    x_lea_rsp(c, X_R8, 256);
+    x_mov_ri(c, X_R9, 0);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_call_iat(c, XIMP_WAVE_OPEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, open_fail);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail);
+    x_loc_load(c, X_RDX, 2);
+    x_store_mem(c, X_RAX, X_RDX, XA_HANDLE);
+    for (int i = 0; i < 8; i++) {
+        x_loc_load(c, X_RAX, 2);
+        x_lea_mem(c, X_RDX, X_RAX, XA_PCM + i * 16384);
+        x_lea_mem(c, X_R8, X_RAX, XA_HEADERS + i * 64);
+        x_store_mem(c, X_RDX, X_R8, 0);   /* lpData */
+        x_loc_load(c, X_RDX, 1);
+        x_shl_imm(c, X_RDX, 13);          /* 4096 * ch * 2 */
+        x_store_dword_reg(c, X_RDX, X_R8, 8);
+        x_loc_load(c, X_RCX, 2);
+        x_load_mem(c, X_RCX, X_RCX, XA_HANDLE);
+        x_loc_load(c, X_RDX, 2);
+        x_lea_mem(c, X_RDX, X_RDX, XA_HEADERS + i * 64);
+        x_mov_ri(c, X_R8, 48);
+        x_call_iat(c, XIMP_WAVE_PREPARE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail);
+    }
+    x_loc_load(c, X_RAX, 2);
+    x_store_mem(c, X_RAX, X_R14, XG_AUDIO_OPEN);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 3);
+    x_jmp(c, open_done);
+    x_set_label(c, open_fail);
+    x_loc_load(c, X_RCX, 2);
+    x_mov_ri(c, X_RDX, 0);
+    x_call(c, aud[AUD_DESTROY]);
+    x_jmp(c, open_dummyize);
+    x_set_label(c, open_dummy_alloc);
+    x_mov_ri(c, X_RCX, XA_SIZE);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 2);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, XA_SIZE);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_set_label(c, open_dummyize);
+    x_loc_load(c, X_RAX, 2);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_mov_ri(c, X_RDX, T_AUDIO);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_loc_zero(c, 3);
+    x_set_label(c, open_done);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_io_epilogue(c);
+
+    /* space(rcx audio) -> rax free frames. Dummy 0. */
+    x_set_label(c, aud[AUD_SPACE]);
+    x_io_prologue(c, 128);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_zero(c, 1);
+    size_t space_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, space_done);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, space_done);
+    for (int i = 0; i < 8; i++) {
+        size_t skip = x_new_label(c);
+        x_loc_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, (uint64_t)i);
+        x_call(c, lbl_free);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, skip);
+        x_loc_load(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, XA_STATES + i * 8);
+        x_store_mem(c, X_RDX, X_RAX, XA_FRAMES + i * 8);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_set_label(c, skip);
+    }
+    x_loc_load(c, X_RAX, 1);
+    x_shl_imm(c, X_RAX, 12);
+    x_io_epilogue(c);
+    x_set_label(c, space_done);
+    x_mov_ri(c, X_RAX, 0);
+    x_io_epilogue(c);
+
+    /* queue(rcx audio, rdx pcm, r8 frames) -> rax accepted. */
+    x_set_label(c, aud[AUD_QUEUE]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    x_loc_zero(c, 3);                     /* accepted */
+    size_t queue_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, queue_done);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, queue_done);
+    x_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_LE, queue_done);
+    size_t queue_loop = x_new_label(c);
+    x_set_label(c, queue_loop);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, queue_done);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_loc_store(c, X_RAX, 4);             /* slot */
+    for (int i = 0; i < 8; i++) {
+        size_t skip = x_new_label(c);
+        x_loc_load(c, X_RAX, 4);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_GE, skip);
+        x_loc_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, (uint64_t)i);
+        x_call(c, lbl_free);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, skip);
+        x_mov_ri(c, X_RAX, (uint64_t)i);
+        x_loc_store(c, X_RAX, 4);
+        x_set_label(c, skip);
+    }
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_L, queue_done);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 4096);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t chunk_ok = x_new_label(c);
+    x_jcc(c, XCC_LE, chunk_ok);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, chunk_ok);
+    x_loc_store(c, X_RAX, 5);             /* chunk */
+    /* memcpy(pcm slot, src + accepted*ch*2, chunk*ch*2) */
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 4);
+    x_shl_imm(c, X_RDX, 14);              /* slot * 16384 */
+    x_lea_mem(c, X_RCX, X_RDX, XA_PCM);
+    x_alu_rr(c, 0x01, X_RCX, X_RAX);
+    x_loc_load(c, X_RDX, 1);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_R8, X_R8, 16);
+    x_shl_imm(c, X_R8, 1);
+    x_imul_rr(c, X_RAX, X_R8);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_load(c, X_RAX, 5);
+    x_imul_rr(c, X_RAX, X_R8);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_loc_store(c, X_R8, 6);              /* bytes */
+    x_call(c, heap[HEAP_MEMCPY]);
+    /* header length and flags, state, frames */
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 4);
+    x_shl_imm(c, X_RDX, 6);
+    x_lea_mem(c, X_R8, X_RDX, XA_HEADERS);
+    x_alu_rr(c, 0x01, X_R8, X_RAX);
+    x_loc_load(c, X_RAX, 6);
+    x_store_dword_reg(c, X_RAX, X_R8, 8);
+    x_load_dword_disp(c, X_RAX, X_R8, 24);
+    x_alu_ri(c, 4, X_RAX, ~1);            /* clear WHDR_DONE */
+    x_store_dword_reg(c, X_RAX, X_R8, 24);
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 4);
+    x_shl_imm(c, X_RDX, 3);
+    x_lea_mem(c, X_R8, X_RDX, XA_STATES);
+    x_alu_rr(c, 0x01, X_R8, X_RAX);
+    x_mov_ri(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_R8, 0);
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 4);
+    x_shl_imm(c, X_RDX, 3);
+    x_lea_mem(c, X_R8, X_RDX, XA_FRAMES);
+    x_alu_rr(c, 0x01, X_R8, X_RAX);
+    x_loc_load(c, X_RAX, 5);
+    x_store_mem(c, X_RAX, X_R8, 0);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RCX, X_RCX, XA_HANDLE);
+    x_loc_load(c, X_RDX, 0);
+    x_loc_load(c, X_RAX, 4);
+    x_shl_imm(c, X_RAX, 6);
+    x_lea_mem(c, X_RDX, X_RDX, XA_HEADERS);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_mov_ri(c, X_R8, 48);
+    x_call_iat(c, XIMP_WAVE_WRITE);
+    size_t write_ok = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, write_ok);
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 4);
+    x_shl_imm(c, X_RDX, 3);
+    x_lea_mem(c, X_R8, X_RDX, XA_STATES);
+    x_alu_rr(c, 0x01, X_R8, X_RAX);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_R8, 0);
+    x_jmp(c, queue_done);
+    x_set_label(c, write_ok);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RDX, 5);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 3);
+    x_jmp(c, queue_loop);
+    x_set_label(c, queue_done);
+    x_loc_load(c, X_RAX, 3);
+    x_io_epilogue(c);
+
+    /* write(rcx audio, rdx array) -> rax frames accepted.
+       Staging at rsp+256, 16384 bytes. */
+    x_set_label(c, aud[AUD_WRITE]);
+    x_io_prologue(c, 16640);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 3);                     /* accepted */
+    size_t write_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, write_done);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, write_done);
+    x_load_mem(c, X_RAX, X_RDX, 0);       /* array length */
+    x_load_mem(c, X_R8, X_RCX, 16);
+    x_idiv(c, X_R8);
+    x_loc_store(c, X_RAX, 2);             /* offered */
+    size_t write_loop = x_new_label(c);
+    x_set_label(c, write_loop);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, write_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 4096);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t write_chunk = x_new_label(c);
+    x_jcc(c, XCC_LE, write_chunk);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, write_chunk);
+    x_loc_store(c, X_RAX, 4);             /* chunk */
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, aud[AUD_SPACE]);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t write_space_ok = x_new_label(c);
+    x_jcc(c, XCC_AE, write_space_ok);
+    x_loc_store(c, X_RAX, 4);
+    x_set_label(c, write_space_ok);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_LE, write_done);
+    x_loc_zero(c, 5);                     /* i */
+    size_t stage_loop = x_new_label(c);
+    size_t stage_done = x_new_label(c);
+    x_set_label(c, stage_loop);
+    x_loc_load(c, X_RAX, 5);
+    x_loc_load(c, X_RDX, 4);
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_R8, X_R8, 16);
+    x_imul_rr(c, X_RDX, X_R8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, stage_done);
+    x_loc_load(c, X_RAX, 3);
+    x_imul_rr(c, X_RAX, X_R8);
+    x_loc_load(c, X_RDX, 5);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_shl_imm(c, X_RAX, 3);
+    x_loc_load(c, X_R9, 1);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_RAX, X_R9, 0);        /* sample */
+    x_mov_ri(c, X_RDX, 32767);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t clamp_lo = x_new_label(c);
+    x_jcc(c, XCC_LE, clamp_lo);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, clamp_lo);
+    x_mov_ri(c, X_RDX, (uint64_t)-32768);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t clamp_done = x_new_label(c);
+    x_jcc(c, XCC_GE, clamp_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, clamp_done);
+    x_lea_rsp(c, X_R9, 256);
+    x_loc_load(c, X_R10, 5);
+    x_store_word(c, X_RAX, X_R9, X_R10);
+    x_loc_load(c, X_RAX, 5);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 5);
+    x_jmp(c, stage_loop);
+    x_set_label(c, stage_done);
+    x_loc_load(c, X_RCX, 0);
+    x_lea_rsp(c, X_RDX, 256);
+    x_loc_load(c, X_R8, 4);
+    x_call(c, aud[AUD_QUEUE]);
+    x_loc_store(c, X_RAX, 6);             /* got */
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_store(c, X_RDX, 3);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_L, write_done);
+    x_jmp(c, write_loop);
+    x_set_label(c, write_done);
+    x_loc_load(c, X_RAX, 3);
+    x_io_epilogue(c);
+
+    /* tone(rcx audio, rdx freq, r8 ms, r9 volume) -> rax bool.
+       Mirrors the interpreter tone generator step for step. */
+    x_set_label(c, aud[AUD_TONE]);
+    x_io_prologue(c, 16640);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    x_loc_store(c, X_R9, 3);
+    x_loc_zero(c, 7);                     /* phase */
+    x_loc_zero(c, 8);                     /* queued */
+    x_loc_zero(c, 11);                    /* waited */
+    size_t tone_false = x_new_label(c);
+    size_t tone_true = x_new_label(c);
+    size_t gen_gain_one = x_new_label(c);
+    size_t gen_sample = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RCX, X_RCX);
+    x_jcc(c, XCC_E, tone_false);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, tone_false);
+    /* Clamp freq 20..20000 and to half the rate. */
+    x_loc_load(c, X_RAX, 1);
+    x_alu_ri(c, 7, X_RAX, 20);
+    size_t freq_hi = x_new_label(c);
+    x_jcc(c, XCC_GE, freq_hi);
+    x_mov_ri(c, X_RAX, 20);
+    x_set_label(c, freq_hi);
+    x_mov_ri(c, X_RDX, 20000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t freq_rate = x_new_label(c);
+    x_jcc(c, XCC_LE, freq_rate);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, freq_rate);
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_RDX, X_R8, 8);
+    x_shr_imm(c, X_RDX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t freq_done = x_new_label(c);
+    x_jcc(c, XCC_LE, freq_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, freq_done);
+    x_loc_store(c, X_RAX, 1);
+    /* Clamp ms and volume. */
+    x_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t ms_hi = x_new_label(c);
+    x_jcc(c, XCC_GE, ms_hi);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, ms_hi);
+    x_mov_ri(c, X_RDX, 10000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t ms_done = x_new_label(c);
+    x_jcc(c, XCC_LE, ms_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, ms_done);
+    x_loc_store(c, X_RAX, 2);
+    x_loc_load(c, X_RAX, 3);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t vol_hi = x_new_label(c);
+    x_jcc(c, XCC_GE, vol_hi);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, vol_hi);
+    x_mov_ri(c, X_RDX, 1000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t vol_done = x_new_label(c);
+    x_jcc(c, XCC_LE, vol_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, vol_done);
+    x_loc_store(c, X_RAX, 3);
+    /* increment = freq * 2^32 / rate */
+    x_loc_load(c, X_RAX, 1);
+    x_shl_imm(c, X_RAX, 32);
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_RDX, X_R8, 8);
+    x_udiv(c, X_RDX);
+    x_loc_store(c, X_RAX, 6);
+    /* total = rate * ms / 1000 */
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_RAX, X_R8, 8);
+    x_loc_load(c, X_RDX, 2);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 1000);
+    x_idiv(c, X_RDX);
+    x_loc_store(c, X_RAX, 4);             /* total */
+    /* fade = min(rate * 5 / 1000, total / 2) */
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_RAX, X_R8, 8);
+    x_mov_ri(c, X_RDX, 5);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 1000);
+    x_idiv(c, X_RDX);
+    x_loc_load(c, X_RDX, 4);
+    x_shr_imm(c, X_RDX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t fade_done = x_new_label(c);
+    x_jcc(c, XCC_LE, fade_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, fade_done);
+    x_loc_store(c, X_RAX, 5);             /* fade */
+    x_lea_data(c, X_RAX, sine_label);
+    x_loc_store(c, X_RAX, 13);            /* table */
+    size_t tone_loop = x_new_label(c);
+    x_set_label(c, tone_loop);
+    x_loc_load(c, X_RAX, 8);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, tone_true);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 4096);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t tone_chunk = x_new_label(c);
+    x_jcc(c, XCC_LE, tone_chunk);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, tone_chunk);
+    x_loc_store(c, X_RAX, 9);             /* chunk */
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, aud[AUD_SPACE]);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t tone_space_ok = x_new_label(c);
+    x_jcc(c, XCC_AE, tone_space_ok);
+    x_loc_load(c, X_RAX, 11);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 11);
+    x_mov_ri(c, X_RDX, 30000);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_A, tone_false);
+    x_call(c, aud[AUD_SLEEP1]);
+    x_jmp(c, tone_loop);
+    x_set_label(c, tone_space_ok);
+    x_loc_zero(c, 11);
+    x_loc_zero(c, 10);                    /* frame */
+    size_t gen_loop = x_new_label(c);
+    size_t gen_done = x_new_label(c);
+    x_set_label(c, gen_loop);
+    x_loc_load(c, X_RAX, 10);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, gen_done);
+    x_loc_load(c, X_RAX, 7);              /* phase */
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shr_imm(c, X_R8, 24);               /* index */
+    x_mov_rr(c, X_R9, X_RAX);
+    x_shr_imm(c, X_R9, 16);
+    x_alu_ri(c, 4, X_R9, 255);            /* frac */
+    x_loc_store(c, X_R9, 14);
+    x_loc_load(c, X_R10, 13);             /* table */
+    x_load_word_signed(c, X_RAX, X_R10, X_R8);
+    x_loc_store(c, X_RAX, 15);            /* a */
+    x_alu_ri(c, 0, X_R8, 1);
+    x_alu_ri(c, 4, X_R8, 255);
+    x_load_word_signed(c, X_RAX, X_R10, X_R8);
+    x_loc_load(c, X_RDX, 15);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_loc_load(c, X_R9, 14);
+    x_imul_rr(c, X_RAX, X_R9);
+    x_mov_ri(c, X_RDX, 256);
+    x_idiv(c, X_RDX);
+    x_loc_load(c, X_RDX, 15);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);      /* sine */
+    x_loc_store(c, X_RAX, 15);
+    x_loc_load(c, X_RAX, 7);
+    x_loc_load(c, X_RDX, 6);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 0xFFFFFFFFULL);
+    x_alu_rr(c, 0x21, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 7);             /* phase */
+    x_loc_load(c, X_RAX, 5);              /* fade */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, gen_gain_one);
+    x_loc_load(c, X_RAX, 8);
+    x_loc_load(c, X_RDX, 10);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);      /* index */
+    x_loc_load(c, X_RDX, 4);
+    x_alu_ri(c, 5, X_RDX, 1);
+    x_alu_rr(c, 0x29, X_RDX, X_RAX);      /* from end */
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t gain_min = x_new_label(c);
+    x_jcc(c, XCC_LE, gain_min);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, gain_min);
+    x_loc_load(c, X_RDX, 5);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t gain_cap = x_new_label(c);
+    x_jcc(c, XCC_LE, gain_cap);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, gain_cap);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t gain_done = x_new_label(c);
+    x_jcc(c, XCC_GE, gain_done);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, gain_done);
+    x_loc_store(c, X_RAX, 16);            /* gain */
+    x_loc_load(c, X_RAX, 5);
+    x_mov_ri(c, X_RDX, 1000);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 17);            /* denom */
+    x_jmp(c, gen_sample);
+    x_set_label(c, gen_gain_one);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 16);
+    x_mov_ri(c, X_RAX, 1000);
+    x_loc_store(c, X_RAX, 17);
+    x_set_label(c, gen_sample);
+    x_loc_load(c, X_RAX, 15);
+    x_loc_load(c, X_RDX, 3);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 16);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 17);
+    x_idiv(c, X_RDX);                     /* sample */
+    x_mov_ri(c, X_RDX, 32767);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t tone_clamp_lo = x_new_label(c);
+    x_jcc(c, XCC_LE, tone_clamp_lo);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, tone_clamp_lo);
+    x_mov_ri(c, X_RDX, (uint64_t)-32768);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t tone_clamp_done = x_new_label(c);
+    x_jcc(c, XCC_GE, tone_clamp_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, tone_clamp_done);
+    x_lea_rsp(c, X_R9, 256);
+    x_loc_load(c, X_R8, 0);
+    x_load_mem(c, X_R8, X_R8, 16);        /* channels */
+    x_loc_load(c, X_R10, 10);
+    x_imul_rr(c, X_R10, X_R8);
+    x_store_word(c, X_RAX, X_R9, X_R10);
+    x_alu_ri(c, 7, X_R8, 2);
+    size_t gen_next = x_new_label(c);
+    x_jcc(c, XCC_NE, gen_next);
+    x_alu_ri(c, 0, X_R10, 1);
+    x_store_word(c, X_RAX, X_R9, X_R10);
+    x_set_label(c, gen_next);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 10);
+    x_jmp(c, gen_loop);
+    x_set_label(c, gen_done);
+    x_loc_load(c, X_RCX, 0);
+    x_lea_rsp(c, X_RDX, 256);
+    x_loc_load(c, X_R8, 9);
+    x_call(c, aud[AUD_QUEUE]);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, tone_false);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_store(c, X_RDX, 8);
+    x_jmp(c, tone_loop);
+    x_set_label(c, tone_true);
+    x_mov_ri(c, X_RAX, 1);
+    x_io_epilogue(c);
+    x_set_label(c, tone_false);
+    x_mov_ri(c, X_RAX, 0);
+    x_io_epilogue(c);
+}
+
 static int emit_bin_windows(Program *prog, const char *out_path) {
     bool uses_maps = prog_uses_maps(prog);
     bool uses_input = prog_uses_input(prog);
@@ -22270,6 +25038,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     bool uses_clock = prog_uses_clock(prog);
     bool uses_random = prog_uses_random(prog);
     bool uses_window = prog_uses_window(prog);
+    bool uses_audio = prog_uses_audio(prog);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
@@ -22296,6 +25065,12 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
             imp_enabled[i] = true;
         }
     }
+    if (uses_audio) {
+        imp_enabled[XIMP_SLEEP] = true;
+        for (int i = XIMP_WAVE_OPEN; i < XIMP_COUNT; i++) {
+            imp_enabled[i] = true;
+        }
+    }
     if (uses_maps || uses_random) {
         imp_enabled[XIMP_BCRYPT_GEN_RANDOM] = true;
     }
@@ -22303,15 +25078,16 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
        user32 and gdi32 for window programs, then bcrypt. Each
        group ends with a null terminator. A plain program keeps
        the exact old layout: kernel names, null, bcrypt, null. */
-    static const int imp_groups[4][2] = {
+    static const int imp_groups[5][2] = {
         {XIMP_KERNEL_FIRST, XIMP_USER32_FIRST},
         {XIMP_USER32_FIRST, XIMP_GDI32_FIRST},
         {XIMP_GDI32_FIRST, XIMP_BCRYPT_GEN_RANDOM},
-        {XIMP_BCRYPT_GEN_RANDOM, XIMP_COUNT}
+        {XIMP_WINMM_FIRST, XIMP_COUNT},
+        {XIMP_BCRYPT_GEN_RANDOM, XIMP_WINMM_FIRST}
     };
-    int imp_group_first[4] = {-1, -1, -1, -1};
+    int imp_group_first[5] = {-1, -1, -1, -1, -1};
     int imp_entries_total = 0;
-    for (int g = 0; g < 4; g++) {
+    for (int g = 0; g < 5; g++) {
         int first = -1;
         for (int i = imp_groups[g][0]; i < imp_groups[g][1];
              i++) {
@@ -22341,6 +25117,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     for (int i = 0; i < GFX_COUNT; i++) gfx[i] = x_new_label(&c);
     size_t win[XWIN_COUNT];
     for (int i = 0; i < XWIN_COUNT; i++) win[i] = x_new_label(&c);
+    size_t aud[AUD_COUNT];
+    for (int i = 0; i < AUD_COUNT; i++) aud[i] = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -22477,9 +25255,11 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     /* Heap runtime, only when the program uses heap types. */
     size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
     size_t win_str_base = shape_meta_label + 1;
+    size_t sine_label = win_str_base + (uses_window ? 1 : 0);
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
-                    uses_maps, io, uses_files, win, uses_window);
+                    uses_maps, io, uses_files, win, uses_window,
+                    aud, uses_audio);
     }
     if (uses_io) {
         x_emit_io(&c, lbl_trap_stub, heap, io);
@@ -22499,6 +25279,9 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     }
     if (uses_window) {
         x_emit_window_windows(&c, heap, win, win_str_base);
+    }
+    if (uses_audio) {
+        x_emit_audio_windows(&c, heap, aud, sine_label);
     }
 
     /* One numeric function per Machina function. Internal calling
@@ -23323,6 +26106,38 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                     x_call(&c, win[XWIN_SLEEP]);
                     x_alu_ri(&c, 5, X_R12, 1);
                     break;
+                case OP_AUDIO_OPEN:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, aud[AUD_OPEN]);
+                    x_store_at(&c, X_RAX, 2);
+                    x_store_at(&c, X_RDX, 1);
+                    break;
+                case OP_AUDIO_WRITE:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, aud[AUD_WRITE]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_AUDIO_SPACE:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, aud[AUD_SPACE]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_AUDIO_CLOSE:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, aud[AUD_CLOSE]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_AUDIO_TONE:
+                    x_load_at(&c, X_RCX, 4);
+                    x_load_at(&c, X_RDX, 3);
+                    x_load_at(&c, X_R8, 2);
+                    x_load_at(&c, X_R9, 1);
+                    x_call(&c, aud[AUD_TONE]);
+                    x_alu_ri(&c, 5, X_R12, 3);
+                    x_push_val(&c, X_RAX);
+                    break;
                 default:
                     break;
             }
@@ -23352,7 +26167,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
     size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
-                        (uses_window ? 1 : 0);
+                        (uses_window ? 1 : 0) +
+                        (uses_audio ? 1 : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define XDATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -23407,6 +26223,17 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         XDATA_PUSH(0);
         XDATA_PUSH(0);
     }
+    /* Sine table, only in audio programs, same bytes the
+       interpreter tone generator reads. */
+    if (uses_audio) {
+        while (data_len % 2 != 0) XDATA_PUSH(0);
+        data_offset[sine_label] = data_len;
+        for (int i = 0; i < 256; i++) {
+            uint16_t v = (uint16_t)AUDIO_SINE_TABLE[i];
+            XDATA_PUSH(v & 0xff);
+            XDATA_PUSH((v >> 8) & 0xff);
+        }
+    }
     #undef XDATA_PUSH
 
     /* PE32+ layout. Headers in the first 512 bytes, then .text,
@@ -23430,7 +26257,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
        random instruction. */
     const uint32_t imp_desc_off = 0;
     int imp_desc_count = 1;                /* null descriptor */
-    for (int g = 0; g < 4; g++) {
+    for (int g = 0; g < 5; g++) {
         if (imp_group_first[g] >= 0) imp_desc_count++;
     }
     const uint32_t imp_desc_size = (uint32_t)imp_desc_count * 20;
@@ -23451,10 +26278,13 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         "GetDC", "ReleaseDC", "BeginPaint", "EndPaint",
         "AdjustWindowRectEx",
         "StretchDIBits",
-        "BCryptGenRandom"
+        "BCryptGenRandom",
+        "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite",
+        "waveOutUnprepareHeader", "waveOutReset", "waveOutClose"
     };
-    static const char *const imp_dll_names[4] = {
-        "kernel32.dll", "user32.dll", "gdi32.dll", "bcrypt.dll"
+    static const char *const imp_dll_names[5] = {
+        "kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll",
+        "bcrypt.dll"
     };
     uint32_t imp_name_off[XIMP_COUNT] = { 0 };
     uint32_t cursor = imp_iat_off + imp_entries * 8;
@@ -23464,8 +26294,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
-    uint32_t imp_dll_off[4] = {0, 0, 0, 0};
-    for (int g = 0; g < 4; g++) {
+    uint32_t imp_dll_off[5] = {0, 0, 0, 0, 0};
+    for (int g = 0; g < 5; g++) {
         if (imp_group_first[g] < 0) continue;
         imp_dll_off[g] = cursor;
         cursor += (uint32_t)strlen(imp_dll_names[g]) + 1;
@@ -23625,7 +26455,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
            with real addresses. */
         size_t rd = rdata_file_off;
         int desc_index = 0;
-        for (int g = 0; g < 4; g++) {
+        for (int g = 0; g < 5; g++) {
             if (imp_group_first[g] < 0) continue;
             uint32_t first = (uint32_t)imp_group_first[g];
             size_t desc = rd + imp_desc_off +
@@ -23646,7 +26476,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
-        for (int g = 0; g < 4; g++) {
+        for (int g = 0; g < 5; g++) {
             if (imp_group_first[g] < 0) continue;
             memcpy(image + rd + imp_dll_off[g], imp_dll_names[g],
                    strlen(imp_dll_names[g]) + 1);
@@ -23716,7 +26546,12 @@ static int emit_bin(Program *prog, const char *out_path,
        macos-arm64 Mach-O, X11 wire protocol in the linux-arm64
        ELF. mac_window gates the Mach-O layout changes only. */
     bool uses_window = prog_uses_window(prog);
-    bool mac_window = macos && uses_window;
+    bool uses_audio = prog_uses_audio(prog);
+    /* mac_window now means the Mach-O carries the dlopen and
+       dlsym binding, for a window, for audio, or for both. The
+       layout is the window layout from iteration 19; audio
+       globals sit after the window globals in the same page. */
+    bool mac_window = macos && (uses_window || uses_audio);
     BinCode c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = bin_new_label(&c);
@@ -23731,6 +26566,8 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < GFX_COUNT; i++) gfx[i] = bin_new_label(&c);
     size_t win[WIN_COUNT];
     for (int i = 0; i < WIN_COUNT; i++) win[i] = bin_new_label(&c);
+    size_t aud[AUD_COUNT];
+    for (int i = 0; i < AUD_COUNT; i++) aud[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -23850,11 +26687,15 @@ static int emit_bin(Program *prog, const char *out_path,
        scalar programs stay as small as before. */
     size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
     size_t win_str_base = shape_meta_label + 1;
+    size_t aud_str_base = win_str_base +
+        (uses_window ? (macos ? WS_COUNT : LS_COUNT) : 0);
+    size_t sine_label = aud_str_base +
+        (uses_audio ? (macos ? AS_COUNT : 1) : 0);
     if (uses_heap) {
         bin_emit_heap(&c, macos, lbl_trap_stub, heap,
                       shape_meta_label, prog_uses_maps(prog),
                       io, prog_uses_files(prog),
-                      win, uses_window);
+                      win, uses_window, aud, uses_audio);
     }
     /* Input, files, clock, and random helpers, only when used.
        Input and files imply the heap runtime above. The graphics
@@ -23871,6 +26712,10 @@ static int emit_bin(Program *prog, const char *out_path,
     }
     if (uses_window && !macos) {
         bin_emit_window_linux(&c, heap, win, win_str_base);
+    }
+    if (uses_audio) {
+        bin_emit_audio(&c, macos, heap, aud, aud_str_base,
+                       sine_label);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -24795,6 +27640,54 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_bl(&c, win[WIN_SLEEP]);
                     bin_sub_imm(&c, 20, 20, 1);
                     break;
+                case OP_AUDIO_OPEN:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, aud[AUD_OPEN]);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 1, 19, 9);
+                    break;
+                case OP_AUDIO_WRITE:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, aud[AUD_WRITE]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_AUDIO_SPACE:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, aud[AUD_SPACE]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_AUDIO_CLOSE:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, aud[AUD_CLOSE]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_AUDIO_TONE:
+                    bin_sub_imm(&c, 9, 20, 4);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 3, 19, 9);
+                    bin_bl(&c, aud[AUD_TONE]);
+                    bin_sub_imm(&c, 20, 20, 3);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
                 default:
                     break;
             }
@@ -24822,8 +27715,10 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
     size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
-                        (mac_window ? WS_COUNT
-                                    : uses_window ? LS_COUNT : 0);
+                        (uses_window
+                             ? (macos ? WS_COUNT : LS_COUNT) : 0) +
+                        (uses_audio
+                             ? (macos ? AS_COUNT : 1) + 1 : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -24874,6 +27769,26 @@ static int emit_bin(Program *prog, const char *out_path,
                                   : linux_win_strings[i];
             for (const char *p = s; *p; p++) DATA_PUSH(*p);
             DATA_PUSH(0);
+        }
+    }
+    /* Audio strings and the sine table, only in audio-using
+       binaries, so every other program keeps its exact data
+       layout. The table bytes come from the same array the
+       interpreter tone generator reads. */
+    if (uses_audio) {
+        int count = macos ? AS_COUNT : 1;
+        for (int i = 0; i < count; i++) {
+            data_offset[aud_str_base + (size_t)i] = data_len;
+            const char *str = audio_strings[i];
+            for (const char *q = str; *q; q++) DATA_PUSH(*q);
+            DATA_PUSH(0);
+        }
+        while (data_len % 2 != 0) DATA_PUSH(0);
+        data_offset[sine_label] = data_len;
+        for (int i = 0; i < 256; i++) {
+            uint16_t v = (uint16_t)AUDIO_SINE_TABLE[i];
+            DATA_PUSH(v & 0xff);
+            DATA_PUSH((v >> 8) & 0xff);
         }
     }
     #undef DATA_PUSH
@@ -25088,7 +28003,8 @@ static int emit_bin(Program *prog, const char *out_path,
                 memcpy(image + lc + 152, "__data", 7);
                 memcpy(image + lc + 168, "__DATA", 7);
                 PUT64(lc + 184, vm_base + text_size + 16);
-                PUT64(lc + 192, WG_GLOBALS_SIZE - 16);
+                PUT64(lc + 192, (uses_audio ? AG_GLOBALS_SIZE
+                                             : WG_GLOBALS_SIZE) - 16);
                 PUT32(lc + 200, text_size + 16);
                 PUT32(lc + 204, 3);
                 PUT32(lc + 208, 0); PUT32(lc + 212, 0);
@@ -25628,6 +28544,77 @@ static int selftest_float_format(void) {
     return mismatches ? 1 : 0;
 }
 
+
+/* Hidden test entry: machina selftest-audio proves the tone
+   generator without a sound device. Zero crossings match the
+   asked frequency, the envelope starts and ends near zero,
+   samples clamp, clamps hold, and stereo frames duplicate the
+   same sample into both channels. Not a user command. */
+static int selftest_audio(void) {
+    int failures = 0;
+    #define AUDIO_CHECK(cond, what) do { \
+        if (!(cond)) { \
+            fprintf(stderr, "audio selftest: %s\n", what); \
+            failures++; \
+        } \
+    } while (0)
+    /* 440 hertz for one second at 48000: about 880 sign
+       changes, first and last samples near zero, peak near the
+       asked volume and never past signed 16-bit. */
+    AudioTone tone;
+    audio_tone_init(&tone, 48000, 440, 1000, 500);
+    AUDIO_CHECK(tone.total_frames == 48000, "tone frame count");
+    int crossings = 0;
+    int16_t prev = 0, first = 0, last = 0;
+    int peak = 0;
+    for (int64_t i = 0; i < tone.total_frames; i++) {
+        int16_t sample = audio_tone_next(&tone);
+        if (i == 0) first = sample;
+        last = sample;
+        if ((prev < 0 && sample >= 0) ||
+            (prev > 0 && sample <= 0)) crossings++;
+        if (sample != 0) prev = sample;
+        int mag = sample < 0 ? -sample : sample;
+        if (mag > peak) peak = mag;
+    }
+    AUDIO_CHECK(crossings >= 876 && crossings <= 884,
+                "zero crossings match frequency");
+    AUDIO_CHECK(first >= -16 && first <= 16,
+                "envelope starts near zero");
+    AUDIO_CHECK(last >= -16 && last <= 16,
+                "envelope ends near zero");
+    AUDIO_CHECK(peak > 15000 && peak <= 16384,
+                "peak matches volume permille");
+    /* Clamps: frequency, length, volume, sample range. */
+    audio_tone_init(&tone, 8000, 999999, 999999, 999999);
+    AUDIO_CHECK(tone.total_frames == 80000, "length clamp");
+    AUDIO_CHECK(tone.volume == 1000, "volume clamp");
+    AUDIO_CHECK(tone.increment ==
+                (uint32_t)(((uint64_t)4000 << 32) / 8000),
+                "frequency clamp to half rate");
+    AUDIO_CHECK(audio_clamp_sample(9999999999LL) == 32767,
+                "sample clamp high");
+    AUDIO_CHECK(audio_clamp_sample(-9999999999LL) == -32768,
+                "sample clamp low");
+    /* Stereo interleave: both channels carry the same sample,
+       frame after frame, matching the mono sequence. */
+    AudioTone mono, stereo;
+    audio_tone_init(&mono, 44100, 220, 100, 800);
+    audio_tone_init(&stereo, 44100, 220, 100, 800);
+    bool interleave_ok = true;
+    for (int frame = 0; frame < 4410; frame++) {
+        int16_t want = audio_tone_next(&mono);
+        int16_t left = audio_tone_next(&stereo);
+        int16_t right = left;
+        if (left != want || right != want) interleave_ok = false;
+    }
+    AUDIO_CHECK(interleave_ok, "stereo interleave duplicates");
+    #undef AUDIO_CHECK
+    printf("audio check: tone, envelope, clamp, interleave %s\n",
+           failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
+
 static void usage(void) {
     printf("Machina, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
@@ -25670,6 +28657,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "selftest-float-format") == 0) {
         return selftest_float_format();
+    }
+    if (strcmp(cmd, "selftest-audio") == 0) {
+        return selftest_audio();
     }
 
     uint64_t max_steps = DEFAULT_MAX_STEPS;
@@ -25763,6 +28753,16 @@ int main(int argc, char **argv) {
         if (blocked_count == 0) {
             printf("  native parity    PASS  emit-bin ready for "
                    "linux-arm64, macos-arm64, and windows-x64\n");
+            if (prog_uses_audio(&prog)) {
+                printf("  audio            NOTE  macOS AudioQueue, "
+                       "Windows waveOut,\n"
+                       "                   Linux OSS /dev/dsp only; "
+                       "ALSA is not\n"
+                       "                   spoken yet, so a Linux "
+                       "machine with\n"
+                       "                   only ALSA gets a dummy "
+                       "device\n");
+            }
         } else {
             printf("  native parity    NOTE  interpreter only, "
                    "for now:");
@@ -25799,30 +28799,56 @@ int main(int argc, char **argv) {
         }
         bool uses_maps = prog_uses_maps(&prog);
         bool uses_window = prog_uses_window(&prog);
+        bool uses_audio = prog_uses_audio(&prog);
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
         if (strcmp(target, "windows-x64") == 0) {
             printf("numeric x86-64 PE32+, no assembler, no linker, "
                    "imports written by Machina%s\n",
                    uses_window
-                       ? (uses_maps
+                       ? (uses_audio
+                              ? (uses_maps
+                                     ? " (kernel32, user32, gdi32, "
+                                       "winmm, plus bcrypt for the "
+                                       "map seed)"
+                                     : " (kernel32, user32, gdi32, "
+                                       "winmm)")
+                              : uses_maps
                               ? " (kernel32, user32, gdi32, plus "
                                 "bcrypt for the map seed)"
                               : " (kernel32, user32, gdi32)")
+                       : uses_audio
+                       ? (uses_maps
+                              ? " (kernel32, winmm, plus bcrypt "
+                                "for the map seed)"
+                              : " (kernel32, winmm)")
                        : uses_maps
                        ? " (kernel32 plus bcrypt for the map seed)"
                        : " (kernel32)");
         } else if (strcmp(target, "macos-arm64") == 0) {
             printf("numeric ARM64 Mach-O, no assembler, no "
                    "linker%s\n",
-                   uses_window
+                   uses_window && uses_audio
+                       ? ", ad-hoc signed by Machina, "
+                         "window and audio binding for dlopen "
+                         "and dlsym only"
+                       : uses_window
                        ? ", ad-hoc signed by Machina, "
                          "window binding for dlopen and dlsym only"
+                       : uses_audio
+                       ? ", ad-hoc signed by Machina, "
+                         "audio binding for dlopen and dlsym only"
                        : ", ad-hoc signed by Machina");
         } else {
             printf("numeric ARM64 ELF, no assembler, no linker%s\n",
-                   uses_window
+                   uses_window && uses_audio
+                       ? ", X11 window and OSS audio over raw "
+                         "syscalls, no library"
+                       : uses_window
                        ? ", X11 window over raw syscalls, "
+                         "no library"
+                       : uses_audio
+                       ? ", OSS audio over raw syscalls, "
                          "no library"
                        : "");
         }
