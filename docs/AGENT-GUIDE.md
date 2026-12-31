@@ -18,7 +18,14 @@ the LICENSE file at the repository root.
    seal again. A sealed program carries a SHA-256 seal in its header.
 3. Check it: `./machina check program.machina`
    Verifies the seal, types, stack shape, definite assignment,
-   declared effects, and call contracts.
+   declared effects, and call contracts. Checking is
+   incremental: unchanged functions are reused from an
+   authenticated cache in the user cache directory, a
+   body-only edit rechecks one function, a signature edit
+   rechecks its callers. `--check-stats` shows rechecked and
+   reused counts, `--no-cache` forces a full check. The seal
+   is always verified and a corrupt cache falls back to a
+   full check, so the verdict never depends on the cache.
 4. Run it: `./machina run program.machina`
    Running checks first. A program that fails a check never runs.
 5. Show the human what it does:

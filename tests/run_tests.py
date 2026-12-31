@@ -5920,6 +5920,162 @@ def main():
               len(hello_bin) < len(maps_bin),
               f"hello {len(hello_bin)} maps {len(maps_bin)}")
 
+
+        # Incremental checking (iteration 32): body edits reuse
+        # callers, signature and shape edits recheck dependents,
+        # and a poisoned cache can never pass a bad program.
+        import hashlib as _hashlib
+
+        def seal_tokens(tokens):
+            body = [v for i, v in enumerate(tokens)
+                    if not 5 <= i < 9]
+            h = _hashlib.sha256()
+            h.update(b"machina-v3-seal\0")
+            h.update((len(tokens) - 4).to_bytes(8, "little"))
+            for v in body:
+                h.update(v.to_bytes(8, "little"))
+            digest = h.digest()
+            for i in range(4):
+                tokens[5 + i] = int.from_bytes(
+                    digest[i * 8:(i + 1) * 8], "big")
+            return " ".join(map(str, tokens)) + "\n"
+
+        def multi_program(funcs, shapes=()):
+            tokens = [1001, 3, 1, len(funcs), len(shapes), 0, 0, 0, 0]
+            for shape_id, fields in shapes:
+                tokens += [3001, shape_id, len(fields)] + list(fields)
+            for fid, params, locals_, ret, effects, body in funcs:
+                tokens += [2001, fid, len(params)] + list(params) + \
+                    [locals_, ret, effects, len(body)]
+                for ins in body:
+                    tokens += list(ins)
+                tokens += [2999]
+            return seal_tokens(tokens)
+
+        cache_dir = tmp / "check-cache"
+        helper = (2, (1,), 0, 1, 0,
+                  [[401, 0], push_int(1), [201], [504]])
+        entry = (1, (), 0, 0, 1,
+                 [push_int(41), [503, 2, 1], [701], [705], [505]])
+        cache_prog = tmp / "cache-prog.machina"
+        cache_prog.write_text(multi_program([entry, helper]))
+        first = run(["check", "--cache-dir", str(cache_dir),
+                     "--check-stats", str(cache_prog)])
+        check("cache first check rechecks all",
+              first.returncode == 0
+              and "2 rechecked, 0 reused" in first.stderr,
+              first.stderr)
+        second = run(["check", "--cache-dir", str(cache_dir),
+                      "--check-stats", str(cache_prog)])
+        check("cache second check reuses all",
+              second.returncode == 0
+              and "0 rechecked, 2 reused" in second.stderr
+              and second.stdout == first.stdout,
+              second.stderr)
+        helper2 = (2, (1,), 0, 1, 0,
+                   [[401, 0], push_int(2), [201], [504]])
+        cache_prog.write_text(multi_program([entry, helper2]))
+        edited = run(["check", "--cache-dir", str(cache_dir),
+                      "--check-stats", str(cache_prog)])
+        check("cache body edit reuses caller",
+              edited.returncode == 0
+              and "1 rechecked, 1 reused" in edited.stderr,
+              edited.stderr)
+        got = run(["run", "--cache-dir", str(cache_dir),
+                   str(cache_prog)])
+        check("cache reused program runs same",
+              got.stdout == "43\n", repr(got.stdout))
+        helper3 = (2, (1, 1), 0, 1, 0,
+                   [[401, 0], [401, 1], [201], [504]])
+        cache_prog.write_text(multi_program([entry, helper3]))
+        sig = run(["check", "--cache-dir", str(cache_dir),
+                   "--check-stats", str(cache_prog)])
+        check("cache signature edit rechecks caller and fails",
+              sig.returncode != 0
+              and "0 reused" in sig.stderr,
+              f"rc={sig.returncode} {sig.stderr!r}")
+        no_cache = run(["check", "--no-cache", "--check-stats",
+                        str(cache_prog)])
+        check("cache opt out rechecks all",
+              no_cache.returncode != 0
+              and "reused" in no_cache.stderr
+              and "0 reused" in no_cache.stderr,
+              no_cache.stderr)
+
+        # Shape change invalidates users, not unrelated functions.
+        shape_cache = tmp / "shape-cache"
+        unrelated = (3, (), 0, 1, 0, [push_int(9), [504]])
+        reader = (2, (101,), 0, 1, 0,
+                  [[401, 0], [621, 0], [504]])
+        shape_entry = (1, (), 0, 0, 1,
+                       [push_int(7), [620, 1], [503, 2, 1],
+                        [701], [705], [505]])
+        shape_prog = tmp / "shape-prog.machina"
+        shape_prog.write_text(multi_program(
+            [unrelated, reader, shape_entry], shapes=[(1, (1,))]))
+        run(["check", "--cache-dir", str(shape_cache),
+             str(shape_prog)])
+        shape_prog.write_text(multi_program(
+            [unrelated, reader, shape_entry], shapes=[(1, (2,))]))
+        shaped = run(["check", "--cache-dir", str(shape_cache),
+                      "--check-stats", str(shape_prog)])
+        check("cache shape edit invalidates users only",
+              shaped.returncode != 0
+              and "1 reused" in shaped.stderr,
+              f"rc={shaped.returncode} {shaped.stderr!r}")
+
+        # Poisoned cache: garbage, forged lines, and a transplant
+        # from a good program all fail to pass a bad program.
+        bad_entry = (1, (), 0, 0, 1,
+                     [push_int(1), [104, 1, 65], [201], [105],
+                      [505]])
+        bad_prog = tmp / "bad-prog.machina"
+        bad_prog.write_text(multi_program([bad_entry]))
+        poison_dir = tmp / "poison-cache"
+        poison_dir.mkdir()
+        for shard in range(256):
+            (poison_dir / f"check-cache-{shard:02x}.txt").write_text(
+                "garbage line here\n" + "0" * 64 + " 1 0 - - "
+                + "0" * 64 + "\n")
+        poisoned = run(["check", "--cache-dir", str(poison_dir),
+                        str(bad_prog)])
+        check("cache garbage cannot pass bad program",
+              poisoned.returncode != 0, poisoned.stderr)
+        transplant = run(["check", "--cache-dir", str(cache_dir),
+                          str(bad_prog)])
+        check("cache transplant cannot pass bad program",
+              transplant.returncode != 0, transplant.stderr)
+        good_again = run(["check", "--cache-dir", str(poison_dir),
+                          "--check-stats",
+                          str(ROOT / "examples" / "fib.machina")])
+        check("cache recovers after poison",
+              good_again.returncode == 0, good_again.stderr)
+
+        # Cached verdict equals full verdict on shipped examples,
+        # and the manifest path reuses too.
+        equiv_ok = True
+        for name in ("hello", "fib", "records", "maps", "power",
+                     "threads", "server"):
+            path = ROOT / "examples" / f"{name}.machina"
+            full = run(["check", "--no-cache", str(path)])
+            run(["check", "--cache-dir", str(cache_dir), str(path)])
+            cached = run(["check", "--cache-dir", str(cache_dir),
+                          str(path)])
+            if (full.returncode, full.stdout, full.stderr) != \
+                    (cached.returncode, cached.stdout,
+                     cached.stderr):
+                equiv_ok = False
+        check("cache verdict equals full check on examples",
+              equiv_ok)
+        manifest = ROOT / "examples" / "modules" / "demo.manifest"
+        run(["check", "--cache-dir", str(cache_dir), str(manifest)])
+        linked = run(["check", "--cache-dir", str(cache_dir),
+                      "--check-stats", str(manifest)])
+        check("cache manifest check reuses functions",
+              linked.returncode == 0
+              and "0 reused" not in linked.stderr,
+              linked.stderr)
+
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus
         # token, byte, and packed mutations. The big campaign is

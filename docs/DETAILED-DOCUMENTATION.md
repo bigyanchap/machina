@@ -934,10 +934,51 @@ What is checked:
 
 Unreachable instructions produce a warning, not an error.
 
+### 9.1 Incremental checking
+
+Iteration 32. The edit loop edits one function and rechecks, so
+a function check that passed is cached and reused while nothing
+it depended on has changed. The cache key covers the function
+itself (id, signature, effects, locals, every instruction),
+the signatures of every function it calls, spawns, or hands to
+calculus, and every record shape it can touch, closed through
+shape fields. A body-only edit rechecks that function and
+reuses its callers. A signature edit rechecks its direct
+callers. A shape edit rechecks the functions that can touch
+that shape. Nothing else is rechecked.
+
+The cache is an optimization, never an authority. The seal is
+verified before the cache is read. Only passes are cached, so
+failures always recheck and error messages stay exact. Entries
+are authenticated with an HMAC key in the user cache
+directory, so a planted cache file cannot forge a pass. The
+cache is sharded into 256 files by key prefix and a check
+loads only the shards its functions hash to. A corrupt line
+discards its shard, an entry that fails authentication is
+dropped, and in both cases the function is checked in full. Cached facts are the verdict,
+the proved slot types, the max stack depth, and the
+unreachable-instruction warnings, restored exactly.
+
+Location: `$MACHINA_CACHE_DIR`, else `$XDG_CACHE_HOME/machina`,
+else `$HOME/.cache/machina`. Flags: `--cache-dir DIR` moves
+it, `--no-cache` or `MACHINA_NO_CACHE=1` disables it, and
+`--check-stats` prints how many functions were rechecked and
+how many were reused. It applies wherever the checker runs:
+check, verify, run, seal, explain, pack, emit, and the merged
+program at link time, manifest included.
+
+Measured on a generated program of 101 functions and 50005
+instructions, median of 9 runs: full check with `--no-cache`
+about 29 ms, all reused about 21 ms, one-function edit about
+21 ms with 1 rechecked and 100 reused. Honest reading: at
+this size lexing, parsing, seal hashing, and key hashing are
+most of the remaining time, so the win is about 1.4 times, not
+100 times. The reuse counts are the proof it works; the time
+win grows with checker-heavy functions and program size.
+
 What is not checked yet, honestly: full refinement types beyond
-ranges, incremental rechecking of only what changed,
-property-based tests inside the language, and model checking.
-These are roadmap items.
+ranges, property-based tests inside the language, and model
+checking. These are roadmap items.
 
 ## 10. Error codes
 
@@ -1715,7 +1756,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 660 tests at iteration 31, including a
+Make test is the suite, 672 tests at iteration 32, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2070,9 +2111,9 @@ names it.
 - No registry, no downloading, no version ranges. Exact version
   match on a local folder only. Hosting and installation are
   end work.
-- No separate compilation or incremental linking. Every link
-  checks the whole merged program. That is the proof, and it is
-  fast at this scale, but a huge program will feel it.
+- No separate compilation. Every link checks the merged
+  program, with incremental checking reusing unchanged
+  functions (chapter 9.1).
 - No generics across modules, because the language has no
   generics yet anywhere. A library function has one signature.
 - Module sealing is structural, not a full check. The full

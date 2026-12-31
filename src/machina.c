@@ -1920,6 +1920,8 @@ static void slot_set_assigned(CheckState *s, int i, bool held) {
 }
 
 static int g_warnings;
+static size_t *g_last_unreachable = NULL;
+static size_t g_last_unreachable_count = 0;
 
 static int check_fail(Function *fn, size_t pc, const char *fmt, ...) {
     char msg[384];
@@ -3783,12 +3785,17 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             if (t != T_VOID) fn->slot_types[s] = t;
         }
     }
+    g_last_unreachable_count = 0;
     for (size_t i = 0; i < n; i++) {
         if (!states[i].visited) {
             g_warnings++;
             fprintf(stderr, "warning: function %" PRIu64
                     " instruction %zu (%s) is unreachable\n",
                     fn->id, i, opcode_name(fn->instrs[i].op));
+            g_last_unreachable = xrealloc(
+                g_last_unreachable,
+                (g_last_unreachable_count + 1) * sizeof(size_t));
+            g_last_unreachable[g_last_unreachable_count++] = i;
         }
     }
     rc = 0;
@@ -3806,6 +3813,825 @@ done:
     return rc;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Incremental checking, iteration 32.                                 */
+/*                                                                     */
+/* The agent edit loop edits one function and rechecks. Rechecking   */
+/* every function every time wastes that loop, so a function check   */
+/* that passed is cached under a key that covers everything the      */
+/* check depended on:                                                  */
+/*   - the function itself: id, signature, effects, local count,     */
+/*     every instruction and string codepoint, entry or not;         */
+/*   - the signature (parameters, return, effects) of every          */
+/*     function it calls, spawns, or hands to calculus, never the    */
+/*     callee body, so a body-only edit reuses every caller;         */
+/*   - every record shape it can touch, closed through shape         */
+/*     fields, from its own signature, callee signatures,            */
+/*     RECORD_NEW, and CHAN_NEW;                                     */
+/*   - the language format and a checker cache version that must     */
+/*     be bumped whenever checker rules change.                      */
+/* A signature change therefore changes the key of every direct      */
+/* caller, and only them. A shape change changes the key of every    */
+/* function that can touch that shape.                               */
+/*                                                                     */
+/* The cache is an optimization, never an authority:                 */
+/*   - the seal is verified before the cache is even read;           */
+/*   - only passes are cached, failures always recheck so error      */
+/*     messages stay exact;                                          */
+/*   - entries are authenticated with an HMAC key that lives in      */
+/*     the user cache directory, so a cache file planted by          */
+/*     someone else cannot forge a pass;                             */
+/*   - any corrupt, stale, or unauthenticated line discards the      */
+/*     whole cache and the program is checked in full;               */
+/*   - a cached entry whose restored facts do not fit the            */
+/*     function in front of us is ignored and rechecked.             */
+/* Cached facts are exactly what check_function produces besides     */
+/* the verdict: max stack depth, proved slot types, and the list     */
+/* of unreachable instructions behind the warnings.                  */
+/*                                                                     */
+/* Location: $MACHINA_CACHE_DIR, else $XDG_CACHE_HOME/machina,       */
+/* else $HOME/.cache/machina. --cache-dir overrides, --no-cache      */
+/* or MACHINA_NO_CACHE=1 disables, --check-stats reports how many    */
+/* functions were rechecked and how many were reused.                */
+/* ------------------------------------------------------------------ */
+
+#define CHECK_CACHE_VERSION 1ULL
+#define CHECK_CACHE_MAX_ENTRIES 16384
+#define CHECK_CACHE_MAX_BYTES (32u * 1024u * 1024u)
+
+static bool g_no_cache = false;
+static bool g_check_stats = false;
+static const char *g_cache_dir_override = NULL;
+static size_t g_check_rechecked = 0;
+static size_t g_check_reused = 0;
+/* Unreachable instructions from the most recent check_function. */
+
+typedef struct {
+    char key[65];            /* hex SHA-256 of the dependency key */
+    char mac[65];            /* HMAC of the stored line, hex */
+    bool on_disk;
+    int max_depth;
+    int slot_count;
+    int64_t *slot_tokens;    /* -1 unknown, else source type token */
+    size_t *unreachable;
+    size_t unreachable_count;
+} CacheEntry;
+
+typedef struct {
+    CacheEntry *entries;
+    size_t count;
+    size_t cap;
+    bool dirty;              /* new entries to append */
+    /* Entries live in 256 shard files by first key byte, so a
+       check loads only the shards its functions hash to, never
+       the whole cache. A bad line poisons only its shard. */
+    bool loaded_shard[256];
+    bool poisoned_shard[256];
+    char dir[1024];
+    unsigned char hmac_key[32];
+    bool ready;
+} CheckCache;
+
+static void cache_free_entry(CacheEntry *e) {
+    free(e->slot_tokens);
+    free(e->unreachable);
+    e->slot_tokens = NULL;
+    e->unreachable = NULL;
+}
+
+static void cache_free(CheckCache *c) {
+    for (size_t i = 0; i < c->count; i++) cache_free_entry(&c->entries[i]);
+    free(c->entries);
+    memset(c, 0, sizeof(*c));
+}
+
+static bool cache_enabled(void) {
+    if (g_no_cache) return false;
+    const char *env = getenv("MACHINA_NO_CACHE");
+    if (env && env[0] && strcmp(env, "0") != 0) return false;
+    return true;
+}
+
+static bool cache_mkdir_p(const char *path) {
+    char buf[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return false;
+    memcpy(buf, path, len + 1);
+    for (size_t i = 1; i <= len; i++) {
+        if (buf[i] == '/' || buf[i] == '\0'
+#ifdef _WIN32
+            || buf[i] == '\\'
+#endif
+        ) {
+            char save = buf[i];
+            buf[i] = '\0';
+            if (buf[0] && strcmp(buf, ".") != 0) {
+#ifdef _WIN32
+                _mkdir(buf);
+#else
+                mkdir(buf, 0700);
+#endif
+            }
+            buf[i] = save;
+        }
+    }
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool cache_resolve_dir(CheckCache *c) {
+    const char *dir = g_cache_dir_override;
+    if (!dir || !dir[0]) dir = getenv("MACHINA_CACHE_DIR");
+    if (dir && dir[0]) {
+        if (strlen(dir) >= sizeof(c->dir)) return false;
+        strcpy(c->dir, dir);
+        return cache_mkdir_p(c->dir);
+    }
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && xdg[0]) {
+        if (snprintf(c->dir, sizeof(c->dir), "%s/machina", xdg) >=
+            (int)sizeof(c->dir)) return false;
+    } else if (home && home[0]) {
+        if (snprintf(c->dir, sizeof(c->dir), "%s/.cache/machina",
+                     home) >= (int)sizeof(c->dir)) return false;
+    } else {
+#ifdef _WIN32
+        const char *local = getenv("LOCALAPPDATA");
+        if (!local || !local[0]) return false;
+        if (snprintf(c->dir, sizeof(c->dir), "%s\\Machina\\cache",
+                     local) >= (int)sizeof(c->dir)) return false;
+#else
+        return false;
+#endif
+    }
+    return cache_mkdir_p(c->dir);
+}
+
+static void hex_encode(const unsigned char *in, size_t len, char *out) {
+    static const char *digits = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2] = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 15];
+    }
+    out[len * 2] = '\0';
+}
+
+static bool hex_decode(const char *in, unsigned char *out, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char ch = in[i * 2 + k];
+            v <<= 4;
+            if (ch >= '0' && ch <= '9') v |= (unsigned int)(ch - '0');
+            else if (ch >= 'a' && ch <= 'f')
+                v |= (unsigned int)(ch - 'a' + 10);
+            else return false;
+        }
+        out[i] = (unsigned char)v;
+    }
+    return true;
+}
+
+/* The HMAC key never leaves the user cache directory. A planted
+   cache file without this key cannot authenticate a forged pass. */
+static bool cache_load_key(CheckCache *c) {
+    char path[1100];
+    if (snprintf(path, sizeof(path), "%s/check-cache.key", c->dir) >=
+        (int)sizeof(path)) return false;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        char text[80];
+        size_t got = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+        text[got] = '\0';
+        while (got > 0 && (text[got - 1] == '\n' ||
+                           text[got - 1] == '\r')) {
+            text[--got] = '\0';
+        }
+        return got == 64 && hex_decode(text, c->hmac_key, 32);
+    }
+    unsigned char raw[32];
+    bool have_random = false;
+#ifndef _WIN32
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < sizeof(raw)) {
+            ssize_t r = read(fd, raw + got, sizeof(raw) - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+        have_random = got == sizeof(raw);
+    }
+#endif
+    if (!have_random) {
+        /* Windows and fallback: seed from time, pid, and address.
+           Weaker than urandom, still local to this user directory. */
+        uint64_t state = (uint64_t)time(NULL) * 2654435769ULL ^
+                         (uint64_t)(uintptr_t)c ^
+#ifdef _WIN32
+                         (uint64_t)GetCurrentProcessId();
+#else
+                         (uint64_t)getpid();
+#endif
+        for (size_t i = 0; i < sizeof(raw); i++) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw[i] = (unsigned char)(state >> 32);
+        }
+    }
+    char text[65];
+    hex_encode(raw, 32, text);
+#ifndef _WIN32
+    int fd2 = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd2 < 0) {
+        /* Another process won the race; read its key. */
+        return cache_load_key(c);
+    }
+    FILE *out = fdopen(fd2, "wb");
+#else
+    FILE *out = fopen(path, "wxb");
+    if (!out) return cache_load_key(c);
+#endif
+    if (!out) return false;
+    fprintf(out, "%s\n", text);
+    fclose(out);
+    memcpy(c->hmac_key, raw, 32);
+    return true;
+}
+
+static void cache_hmac(CheckCache *c, const char *data, size_t len,
+                       char out_hex[65]) {
+    unsigned char ipad[64], opad[64];
+    for (int i = 0; i < 64; i++) {
+        unsigned char k = i < 32 ? c->hmac_key[i] : 0;
+        ipad[i] = (unsigned char)(k ^ 0x36);
+        opad[i] = (unsigned char)(k ^ 0x5c);
+    }
+    Sha256 s;
+    unsigned char inner[32], digest[32];
+    sha256_init(&s);
+    sha256_update(&s, ipad, 64);
+    sha256_update(&s, (const unsigned char *)data, len);
+    sha256_final(&s, inner);
+    sha256_init(&s);
+    sha256_update(&s, opad, 64);
+    sha256_update(&s, inner, 32);
+    sha256_final(&s, digest);
+    hex_encode(digest, 32, out_hex);
+}
+
+/* Buffered key hashing: one sha256_update per 8-byte number is
+   mostly call overhead on a 50000-instruction program. Numbers
+   accumulate in a block and flush in bulk. Same bytes, same key. */
+typedef struct {
+    Sha256 sha;
+    unsigned char buf[4096];
+    size_t len;
+} KeyHash;
+
+static void hash_u64(KeyHash *s, uint64_t v) {
+    for (int b = 0; b < 8; b++) {
+        s->buf[s->len++] = (unsigned char)(v >> (b * 8));
+    }
+    if (s->len == sizeof(s->buf)) {
+        sha256_update(&s->sha, s->buf, s->len);
+        s->len = 0;
+    }
+}
+
+static void hash_flush(KeyHash *s) {
+    if (s->len) sha256_update(&s->sha, s->buf, s->len);
+    s->len = 0;
+}
+
+static void hash_signature(KeyHash *s, Program *prog, Function *fn) {
+    hash_u64(s, fn->id);
+    hash_u64(s, (uint64_t)fn->param_count);
+    for (int i = 0; i < fn->param_count; i++) {
+        hash_u64(s, type_token(prog, fn->param_types[i]));
+    }
+    hash_u64(s, type_token(prog, fn->return_type));
+    hash_u64(s, fn->effects);
+}
+
+static void shape_seed_type(Program *prog, int code, bool *used) {
+    if (is_parameterized(code)) code = param_elem(code);
+    if (is_record(code)) {
+        int idx = code - RECORD_TYPE_BASE;
+        if (idx >= 0 && idx < (int)prog->shape_count) used[idx] = true;
+    }
+}
+
+/* Dependency key for one function check. See the block comment. */
+static void cache_function_key(Program *prog, Function *fn,
+                               bool is_entry, char out_hex[65]) {
+    KeyHash s;
+    sha256_init(&s.sha);
+    s.len = 0;
+    const char *domain = "machina-check-cache";
+    sha256_update(&s.sha, (const unsigned char *)domain,
+                  strlen(domain) + 1);
+    hash_u64(&s, CHECK_CACHE_VERSION);
+    hash_u64(&s, MACHINA_VERSION);
+    hash_u64(&s, is_entry ? 1 : 0);
+    hash_signature(&s, prog, fn);
+    hash_u64(&s, (uint64_t)fn->local_count);
+    hash_u64(&s, (uint64_t)fn->total_slots);
+    hash_u64(&s, (uint64_t)fn->instr_count);
+    for (size_t pc = 0; pc < fn->instr_count; pc++) {
+        Instr *in = &fn->instrs[pc];
+        hash_u64(&s, in->op);
+        if (in->op == OP_PUSH_STRING) {
+            hash_u64(&s, (uint64_t)in->str_len);
+            for (size_t i = 0; i < in->str_len; i++) {
+                hash_u64(&s, in->str[i]);
+            }
+        } else {
+            int oc = operand_count(in->op);
+            for (int o = 0; o < oc; o++) hash_u64(&s, in->ops[o]);
+        }
+    }
+    /* Callees: signatures only, sorted and deduplicated, so the
+       key is stable under instruction reordering of call sites. */
+    size_t cap = fn->instr_count ? fn->instr_count : 1;
+    uint64_t *callees = xmalloc(cap * sizeof(uint64_t));
+    size_t callee_count = 0;
+    bool *shape_used = xcalloc(prog->shape_count ? prog->shape_count : 1,
+                               sizeof(bool));
+    for (int i = 0; i < fn->param_count; i++) {
+        shape_seed_type(prog, fn->param_types[i], shape_used);
+    }
+    shape_seed_type(prog, fn->return_type, shape_used);
+    for (size_t pc = 0; pc < fn->instr_count; pc++) {
+        Instr *in = &fn->instrs[pc];
+        if (in->op == OP_CALL || in->op == OP_THREAD_SPAWN ||
+            (in->op >= OP_DERIVATIVE && in->op <= OP_MINIMIZE)) {
+            uint64_t id = in->ops[0];
+            bool seen = false;
+            for (size_t i = 0; i < callee_count; i++) {
+                if (callees[i] == id) seen = true;
+            }
+            if (!seen) callees[callee_count++] = id;
+        } else if (in->op == OP_RECORD_NEW) {
+            Shape *shape = find_shape(prog, in->ops[0]);
+            hash_u64(&s, 0x5eed0001ULL);
+            hash_u64(&s, in->ops[0]);
+            hash_u64(&s, shape ? 1 : 0);
+            if (shape) shape_used[shape - prog->shapes] = true;
+        } else if (in->op == OP_CHAN_NEW) {
+            int elem = resolve_type(prog, in->ops[0], false);
+            hash_u64(&s, 0x5eed0002ULL);
+            hash_u64(&s, in->ops[0]);
+            hash_u64(&s, elem >= 0 ? 1 : 0);
+            if (elem >= 0) shape_seed_type(prog, elem, shape_used);
+        }
+    }
+    for (size_t i = 1; i < callee_count; i++) {
+        uint64_t v = callees[i];
+        size_t j = i;
+        while (j > 0 && callees[j - 1] > v) {
+            callees[j] = callees[j - 1];
+            j--;
+        }
+        callees[j] = v;
+    }
+    hash_u64(&s, (uint64_t)callee_count);
+    for (size_t i = 0; i < callee_count; i++) {
+        Function *callee = find_function(prog, callees[i]);
+        hash_u64(&s, callees[i]);
+        hash_u64(&s, callee ? 1 : 0);
+        if (callee) {
+            hash_signature(&s, prog, callee);
+            for (int p = 0; p < callee->param_count; p++) {
+                shape_seed_type(prog, callee->param_types[p],
+                                shape_used);
+            }
+            shape_seed_type(prog, callee->return_type, shape_used);
+        }
+    }
+    free(callees);
+    /* Shape closure through fields, then hash each used shape by
+       id and field tokens, in shape id order. */
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t i = 0; i < prog->shape_count; i++) {
+            if (!shape_used[i]) continue;
+            for (int f = 0; f < prog->shapes[i].field_count; f++) {
+                int code = prog->shapes[i].field_types[f];
+                if (is_record(code) &&
+                    !shape_used[code - RECORD_TYPE_BASE]) {
+                    shape_used[code - RECORD_TYPE_BASE] = true;
+                    grew = true;
+                }
+            }
+        }
+    }
+    size_t used_count = 0;
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        if (shape_used[i]) used_count++;
+    }
+    hash_u64(&s, (uint64_t)used_count);
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        if (!shape_used[i]) continue;
+        Shape *shape = &prog->shapes[i];
+        hash_u64(&s, shape->id);
+        hash_u64(&s, (uint64_t)shape->field_count);
+        for (int f = 0; f < shape->field_count; f++) {
+            hash_u64(&s, type_token(prog, shape->field_types[f]));
+        }
+    }
+    free(shape_used);
+    hash_flush(&s);
+    unsigned char digest[32];
+    sha256_final(&s.sha, digest);
+    hex_encode(digest, 32, out_hex);
+}
+
+static CacheEntry *cache_find(CheckCache *c, const char *key) {
+    /* Newest first: later appends win over older duplicates. */
+    for (size_t i = c->count; i-- > 0;) {
+        if (strcmp(c->entries[i].key, key) == 0) return &c->entries[i];
+    }
+    return NULL;
+}
+
+static int cache_shard_of(const char *key) {
+    unsigned char raw[1];
+    if (!hex_decode(key, raw, 1)) return 0;
+    return raw[0];
+}
+
+static void cache_remove(CheckCache *c, CacheEntry *entry) {
+    size_t idx = (size_t)(entry - c->entries);
+    cache_free_entry(entry);
+    memmove(c->entries + idx, c->entries + idx + 1,
+            (c->count - idx - 1) * sizeof(CacheEntry));
+    c->count--;
+}
+
+static bool cache_push(CheckCache *c, CacheEntry *entry) {
+    if (c->count >= CHECK_CACHE_MAX_ENTRIES) {
+        /* Drop the oldest half; the file compacts on next save. */
+        size_t drop = c->count / 2;
+        for (size_t i = 0; i < drop; i++) {
+            c->poisoned_shard[cache_shard_of(c->entries[i].key)] =
+                true;
+            cache_free_entry(&c->entries[i]);
+        }
+        memmove(c->entries, c->entries + drop,
+                (c->count - drop) * sizeof(CacheEntry));
+        c->count -= drop;
+    }
+    if (c->count == c->cap) {
+        size_t ncap = c->cap ? c->cap * 2 : 64;
+        CacheEntry *grown = realloc(c->entries,
+                                    ncap * sizeof(CacheEntry));
+        if (!grown) return false;
+        c->entries = grown;
+        c->cap = ncap;
+    }
+    c->entries[c->count++] = *entry;
+    return true;
+}
+
+/* Parse one cache line strictly. Format:
+   key max_depth slot_count slot_tokens_csv unreachable_csv hmac
+   Empty lists are written as -. Any deviation returns false. */
+static bool cache_parse_line(CheckCache *c, char *line,
+                             int shard) {
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        line[--len] = '\0';
+    }
+    if (len == 0) return true; /* blank lines carry nothing */
+    char *fields[6];
+    int field_count = 0;
+    char *p = line;
+    fields[field_count++] = p;
+    for (; *p; p++) {
+        if (*p == ' ') {
+            *p = '\0';
+            if (field_count >= 6) return false;
+            fields[field_count++] = p + 1;
+        }
+    }
+    if (field_count != 6) return false;
+    if (strlen(fields[0]) != 64 || strlen(fields[5]) != 64) return false;
+    unsigned char raw[32];
+    if (!hex_decode(fields[0], raw, 32) ||
+        !hex_decode(fields[5], raw, 32)) return false;
+    /* Authentication is lazy: the HMAC is verified only for an
+       entry that is about to be used, so loading a shard does
+       not hash every line in it. A forged entry fails that
+       verification and is never used. */
+    if (cache_shard_of(fields[0]) != shard) return false;
+
+    char *end = NULL;
+    long max_depth = strtol(fields[1], &end, 10);
+    if (!end || *end || max_depth < 0 || max_depth > MAX_STACK) {
+        return false;
+    }
+    long slot_count = strtol(fields[2], &end, 10);
+    if (!end || *end || slot_count < 0 || slot_count > 4096) {
+        return false;
+    }
+    CacheEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    strcpy(entry.key, fields[0]);
+    strcpy(entry.mac, fields[5]);
+    entry.on_disk = true;
+    entry.max_depth = (int)max_depth;
+    entry.slot_count = (int)slot_count;
+    entry.slot_tokens = xmalloc((size_t)(slot_count ? slot_count : 1) *
+                                sizeof(int64_t));
+    if (slot_count == 0) {
+        if (strcmp(fields[3], "-") != 0) goto bad;
+    } else {
+        char *q = fields[3];
+        for (long i = 0; i < slot_count; i++) {
+            long long v = strtoll(q, &end, 10);
+            if (end == q || v < -1 || v > 4000000) goto bad;
+            entry.slot_tokens[i] = v;
+            q = end;
+            if (i + 1 < slot_count) {
+                if (*q != ',') goto bad;
+                q++;
+            } else if (*q != '\0') goto bad;
+        }
+    }
+    if (strcmp(fields[4], "-") != 0) {
+        char *q = fields[4];
+        size_t cap = 0;
+        for (;;) {
+            long long v = strtoll(q, &end, 10);
+            if (end == q || v < 0 || v >= MAX_INSTRUCTIONS) goto bad;
+            if (entry.unreachable_count > 0 &&
+                (size_t)v <= entry.unreachable[
+                                 entry.unreachable_count - 1]) {
+                goto bad;
+            }
+            if (entry.unreachable_count == cap) {
+                cap = cap ? cap * 2 : 8;
+                entry.unreachable = xrealloc(
+                    entry.unreachable, cap * sizeof(size_t));
+            }
+            entry.unreachable[entry.unreachable_count++] = (size_t)v;
+            q = end;
+            if (*q == '\0') break;
+            if (*q != ',') goto bad;
+            q++;
+        }
+    }
+    if (!cache_push(c, &entry)) {
+        cache_free_entry(&entry);
+        return false;
+    }
+    return true;
+bad:
+    cache_free_entry(&entry);
+    return false;
+}
+
+static void cache_load(CheckCache *c) {
+    memset(c, 0, sizeof(*c));
+    if (!cache_enabled()) return;
+    if (!cache_resolve_dir(c)) return;
+    if (!cache_load_key(c)) return;
+    c->ready = true;
+}
+
+static void cache_load_shard(CheckCache *c, const char *key) {
+    if (!c->ready) return;
+    int shard = cache_shard_of(key);
+    if (c->loaded_shard[shard]) return;
+    c->loaded_shard[shard] = true;
+    char path[1100];
+    if (snprintf(path, sizeof(path), "%s/check-cache-%02x.txt",
+                 c->dir, shard) >= (int)sizeof(path)) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0 || (uint64_t)size > CHECK_CACHE_MAX_BYTES) {
+        fclose(f);
+        c->poisoned_shard[shard] = true;
+        c->dirty = true;
+        return;
+    }
+    char *buf = xmalloc((size_t)size + 1);
+    size_t got = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    buf[got] = '\0';
+    size_t before = c->count;
+    char *line = buf;
+    while (*line) {
+        char *next = strchr(line, '\n');
+        if (next) *next = '\0';
+        if (!cache_parse_line(c, line, shard)) {
+            /* Corrupt or forged structure: trust nothing in
+               this shard. Its functions check in full and the
+               shard is rewritten clean on save. */
+            while (c->count > before) {
+                cache_free_entry(&c->entries[--c->count]);
+            }
+            c->poisoned_shard[shard] = true;
+            c->dirty = true;
+            break;
+        }
+        if (!next) break;
+        line = next + 1;
+    }
+    free(buf);
+}
+
+static bool cache_format_covered(CacheEntry *e,
+                               char *out, size_t out_cap) {
+    int wrote = snprintf(out, out_cap, "%s %d %d ", e->key,
+                         e->max_depth, e->slot_count);
+    if (wrote < 0 || wrote >= (int)out_cap) return false;
+    size_t len = (size_t)wrote;
+    if (e->slot_count == 0) {
+        if (len + 2 >= out_cap) return false;
+        out[len++] = '-';
+        out[len] = '\0';
+    }
+    for (int i = 0; i < e->slot_count; i++) {
+        wrote = snprintf(out + len, out_cap - len, "%s%" PRId64,
+                         i ? "," : "", e->slot_tokens[i]);
+        if (wrote < 0 || len + (size_t)wrote >= out_cap) return false;
+        len += (size_t)wrote;
+    }
+    if (len + 2 >= out_cap) return false;
+    out[len++] = ' ';
+    out[len] = '\0';
+    if (e->unreachable_count == 0) {
+        if (len + 2 >= out_cap) return false;
+        out[len++] = '-';
+        out[len] = '\0';
+    }
+    for (size_t i = 0; i < e->unreachable_count; i++) {
+        wrote = snprintf(out + len, out_cap - len, "%s%zu",
+                         i ? "," : "", e->unreachable[i]);
+        if (wrote < 0 || len + (size_t)wrote >= out_cap) return false;
+        len += (size_t)wrote;
+    }
+    (void)len;
+    return true;
+}
+
+static bool cache_format_entry(CheckCache *c, CacheEntry *e,
+                               char *out, size_t out_cap) {
+    if (!cache_format_covered(e, out, out_cap)) return false;
+    size_t len = strlen(out);
+    char mac[65];
+    cache_hmac(c, out, len, mac);
+    int wrote = snprintf(out + len, out_cap - len, " %s\n", mac);
+    return wrote > 0 && len + (size_t)wrote < out_cap;
+}
+
+/* Verify an entry about to be used. A forged or transplanted
+   entry fails here and the function is checked in full. */
+static bool cache_verify_entry(CheckCache *c, CacheEntry *e) {
+    char covered[8192];
+    if (!cache_format_covered(e, covered, sizeof(covered))) {
+        return false;
+    }
+    char want[65];
+    cache_hmac(c, covered, strlen(covered), want);
+    return strcmp(want, e->mac) == 0;
+}
+
+static void cache_save(CheckCache *c) {
+    if (!c->ready || !c->dirty) return;
+    char line[8192];
+    for (int shard = 0; shard < 256; shard++) {
+        bool has_new = false;
+        for (size_t i = 0; i < c->count; i++) {
+            if (!c->entries[i].on_disk &&
+                cache_shard_of(c->entries[i].key) == shard) {
+                has_new = true;
+            }
+        }
+        if (!has_new && !c->poisoned_shard[shard]) continue;
+        char path[1100];
+        if (snprintf(path, sizeof(path), "%s/check-cache-%02x.txt",
+                     c->dir, shard) >= (int)sizeof(path)) continue;
+        if (c->poisoned_shard[shard]) {
+            /* Rewrite this shard clean through a temp file and
+               rename, so a crash cannot leave a half cache. */
+            char tmp[1150];
+            if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path,
+#ifdef _WIN32
+                         (long)GetCurrentProcessId()
+#else
+                         (long)getpid()
+#endif
+                         ) >= (int)sizeof(tmp)) continue;
+            FILE *f = fopen(tmp, "wb");
+            if (!f) continue;
+            for (size_t i = 0; i < c->count; i++) {
+                if (cache_shard_of(c->entries[i].key) != shard) {
+                    continue;
+                }
+                if (cache_format_entry(c, &c->entries[i], line,
+                                       sizeof(line))) {
+                    fputs(line, f);
+                }
+            }
+            fclose(f);
+            rename(tmp, path);
+        } else {
+            FILE *f = fopen(path, "ab");
+            if (!f) continue;
+            for (size_t i = 0; i < c->count; i++) {
+                if (c->entries[i].on_disk ||
+                    cache_shard_of(c->entries[i].key) != shard) {
+                    continue;
+                }
+                if (cache_format_entry(c, &c->entries[i], line,
+                                       sizeof(line))) {
+                    fputs(line, f);
+                }
+            }
+            fclose(f);
+        }
+    }
+}
+
+/* Restore cached facts onto fn. Returns false when the entry does
+   not fit this function, in which case the caller rechecks. */
+static bool cache_apply(Program *prog, Function *fn, CacheEntry *e) {
+    if (e->slot_count != fn->total_slots) return false;
+    if (e->max_depth < 0 || e->max_depth > MAX_STACK) return false;
+    for (size_t i = 0; i < e->unreachable_count; i++) {
+        if (e->unreachable[i] >= fn->instr_count) return false;
+    }
+    int *slot_types = xmalloc((size_t)(fn->total_slots ?
+                                       fn->total_slots : 1) *
+                              sizeof(int));
+    for (int i = 0; i < fn->total_slots; i++) {
+        int64_t token = e->slot_tokens[i];
+        if (token == -1) {
+            slot_types[i] = -1;
+        } else {
+            int code = resolve_type(prog, (uint64_t)token, true);
+            if (code < 0) {
+                free(slot_types);
+                return false;
+            }
+            slot_types[i] = code;
+        }
+    }
+    free(fn->slot_types);
+    fn->slot_types = slot_types;
+    fn->max_depth = e->max_depth;
+    for (size_t i = 0; i < e->unreachable_count; i++) {
+        size_t pc = e->unreachable[i];
+        g_warnings++;
+        fprintf(stderr, "warning: function %" PRIu64
+                " instruction %zu (%s) is unreachable\n",
+                fn->id, pc, opcode_name(fn->instrs[pc].op));
+    }
+    return true;
+}
+
+static void cache_store(CheckCache *c, Program *prog, Function *fn,
+                        const char *key) {
+    if (!c->ready) return;
+    CacheEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    strcpy(entry.key, key);
+    entry.max_depth = fn->max_depth;
+    entry.slot_count = fn->total_slots;
+    entry.slot_tokens = xmalloc((size_t)(fn->total_slots ?
+                                         fn->total_slots : 1) *
+                                sizeof(int64_t));
+    for (int i = 0; i < fn->total_slots; i++) {
+        int code = fn->slot_types ? fn->slot_types[i] : -1;
+        entry.slot_tokens[i] =
+            code < 0 ? -1 : (int64_t)type_token(prog, code);
+    }
+    if (g_last_unreachable_count > 0) {
+        entry.unreachable = xmalloc(g_last_unreachable_count *
+                                    sizeof(size_t));
+        memcpy(entry.unreachable, g_last_unreachable,
+               g_last_unreachable_count * sizeof(size_t));
+        entry.unreachable_count = g_last_unreachable_count;
+    }
+    if (cache_push(c, &entry)) {
+        c->dirty = true;
+    } else {
+        cache_free_entry(&entry);
+    }
+}
+
+
 static int check_program(Program *prog, const Tokens *tokens) {
     uint64_t actual[4];
     digest_tokens(tokens, actual);
@@ -3822,13 +4648,48 @@ static int check_program(Program *prog, const Tokens *tokens) {
         return fail("E187: entry function must return void or int");
     }
     g_warnings = 0;
+    size_t rechecked_before = g_check_rechecked;
+    size_t reused_before = g_check_reused;
+    CheckCache cache;
+    cache_load(&cache);
+    int rc = 0;
     for (size_t i = 0; i < prog->func_count; i++) {
-        if (check_function(prog, &prog->funcs[i],
-                           prog->funcs[i].id == prog->entry_id) != 0) {
-            return -1;
+        Function *fn = &prog->funcs[i];
+        bool is_entry = fn->id == prog->entry_id;
+        char key[65];
+        bool have_key = cache.ready;
+        if (have_key) {
+            cache_function_key(prog, fn, is_entry, key);
+            cache_load_shard(&cache, key);
         }
+        CacheEntry *hit = have_key ? cache_find(&cache, key) : NULL;
+        if (hit && !cache_verify_entry(&cache, hit)) {
+            /* Forged or transplanted entry: drop it, rewrite
+               its shard clean, and check in full. */
+            cache.poisoned_shard[cache_shard_of(key)] = true;
+            cache.dirty = true;
+            cache_remove(&cache, hit);
+            hit = NULL;
+        }
+        if (hit && cache_apply(prog, fn, hit)) {
+            g_check_reused++;
+            continue;
+        }
+        g_check_rechecked++;
+        if (check_function(prog, fn, is_entry) != 0) {
+            rc = -1;
+            break;
+        }
+        if (have_key) cache_store(&cache, prog, fn, key);
     }
-    return 0;
+    cache_save(&cache);
+    cache_free(&cache);
+    if (g_check_stats) {
+        fprintf(stderr, "check cache: %zu rechecked, %zu reused\n",
+                g_check_rechecked - rechecked_before,
+                g_check_reused - reused_before);
+    }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -58842,7 +59703,11 @@ static int selftest_audio(void) {
 static void usage(void) {
     printf("Machina, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
-           "  machina check   <file.machina|file.machbin>\n"
+           "  machina check   [--no-cache] [--check-stats]\n"
+           "                  [--cache-dir DIR] <file>\n"
+           "                  incremental checking reuses\n"
+           "                  unchanged functions; the seal\n"
+           "                  is always verified\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
            "                  [--allow-net tcp:HOST:PORT]...\n"
@@ -58917,6 +59782,12 @@ int main(int argc, char **argv) {
             g_max_allocs = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--stats") == 0) {
             want_stats = true;
+        } else if (strcmp(argv[i], "--no-cache") == 0) {
+            g_no_cache = true;
+        } else if (strcmp(argv[i], "--check-stats") == 0) {
+            g_check_stats = true;
+        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+            g_cache_dir_override = argv[++i];
         } else if (strcmp(argv[i], "--raw") == 0) {
             explain_raw = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {

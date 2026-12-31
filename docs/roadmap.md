@@ -249,8 +249,12 @@ iteration 28. Concurrency landed in iteration 29.
    under the locked network rule in item 3. A package registry
    and version ranges wait for the hosting end work.
 2. **Stronger checking, continued.** Property tests written in
-   Machina itself, incremental rechecking of only the functions
-   that changed, guard-based refinement on paths.
+   Machina itself and guard-based refinement on paths.
+   Incremental rechecking landed in iteration 32: unchanged
+   functions are reused from an authenticated cache, body
+   edits recheck one function, signature edits recheck direct
+   callers, shape edits recheck shape users, and a corrupt
+   cache falls back to a full check.
 3. **Window presentation, keyboard, and audio.** The
    framebuffer core landed in iteration 17, windows open on
    macOS, Linux, and Windows in the interpreter and in
