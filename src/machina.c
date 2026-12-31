@@ -50,7 +50,8 @@
 
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
-    T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9
+    T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9,
+    T_FRAMEBUFFER = 10
 };
 
 enum {
@@ -91,7 +92,11 @@ enum {
     OP_FARRAY_LEN = 643, OP_FARRAY_PUSH = 644, OP_FARRAY_POP = 645,
     OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802,
     OP_ASSERT = 810, OP_REQUIRE = 811, OP_ENSURE = 812,
-    OP_REFINE_RANGE = 813, OP_CHECK_RANGE = 814
+    OP_REFINE_RANGE = 813, OP_CHECK_RANGE = 814,
+    OP_GFX_NEW = 901, OP_GFX_CLEAR = 902, OP_GFX_SET = 903,
+    OP_GFX_RECT = 904, OP_GFX_LINE = 905, OP_GFX_DISC = 906,
+    OP_GFX_GET = 907, OP_GFX_WIDTH = 908, OP_GFX_HEIGHT = 909,
+    OP_GFX_SAVE_PPM = 910, OP_GFX_BLIT = 911
 };
 
 #define MAX_PARAMS        16
@@ -101,6 +106,8 @@ enum {
 #define MAX_STACK         1024
 #define MAX_CALL_DEPTH    256
 #define MAX_ARRAY_LEN     10000000LL
+#define MAX_FRAMEBUFFER_DIM 4096LL
+#define MAX_FRAMEBUFFER_PIXELS 16777216LL
 #define DEFAULT_MAX_STEPS 100000000ULL
 #define DEFAULT_MAX_ALLOCS 10000000ULL
 #define MAX_FILE_BYTES    (64ULL * 1024 * 1024)
@@ -152,6 +159,7 @@ static const char *type_name(int t) {
         case T_FILE: return "file";
         case T_MAP: return "map";
         case T_FARRAY: return "float array";
+        case T_FRAMEBUFFER: return "framebuffer";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -161,6 +169,7 @@ static const char *type_name(int t) {
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
+           t == T_FRAMEBUFFER ||
            t >= RECORD_TYPE_BASE;
 }
 
@@ -253,6 +262,17 @@ static const char *opcode_name(uint64_t op) {
         case OP_ENSURE: return "ENSURE";
         case OP_REFINE_RANGE: return "REFINE_RANGE";
         case OP_CHECK_RANGE: return "CHECK_RANGE";
+        case OP_GFX_NEW: return "GFX_NEW";
+        case OP_GFX_CLEAR: return "GFX_CLEAR";
+        case OP_GFX_SET: return "GFX_SET";
+        case OP_GFX_RECT: return "GFX_RECT";
+        case OP_GFX_LINE: return "GFX_LINE";
+        case OP_GFX_DISC: return "GFX_DISC";
+        case OP_GFX_GET: return "GFX_GET";
+        case OP_GFX_WIDTH: return "GFX_WIDTH";
+        case OP_GFX_HEIGHT: return "GFX_HEIGHT";
+        case OP_GFX_SAVE_PPM: return "GFX_SAVE_PPM";
+        case OP_GFX_BLIT: return "GFX_BLIT";
         default: return "UNKNOWN";
     }
 }
@@ -295,6 +315,10 @@ static int operand_count(uint64_t op) {
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
         case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT:
+        case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
+        case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
+        case OP_GFX_GET: case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+        case OP_GFX_SAVE_PPM: case OP_GFX_BLIT:
             return 0;
         default: return -2;
     }
@@ -305,7 +329,7 @@ static int operand_count(uint64_t op) {
 static uint64_t nearest_opcode(uint64_t op) {
     uint64_t best = 0;
     uint64_t best_dist = UINT64_MAX;
-    for (uint64_t cand = 100; cand <= 900; cand++) {
+    for (uint64_t cand = 100; cand <= 999; cand++) {
         if (operand_count(cand) == -2) continue;
         uint64_t dist = cand > op ? cand - op : op - cand;
         if (dist < best_dist) { best_dist = dist; best = cand; }
@@ -639,7 +663,7 @@ static Shape *find_shape(Program *p, uint64_t id) {
 /* Source type token to internal type code, or -1 if invalid.
    Base types are 0-9; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_FARRAY) {
+    if (token <= T_FRAMEBUFFER) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -1286,7 +1310,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             case OP_EQ: case OP_NE:
                 CPOP(b); CPOP(a);
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
-                    a == T_MAP || a == T_FARRAY ||
+                    a == T_MAP || a == T_FARRAY || a == T_FRAMEBUFFER ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -1755,6 +1779,87 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         "array"); goto done;
                 }
                 CPUSH(T_FLOAT); CPUSH(T_BOOL); break;
+
+            case OP_GFX_NEW:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                CPOP(b); CPOP(a);
+                if (a != T_INT || b != T_INT) {
+                    check_fail(fn, pc, "E254: GFX_NEW needs width int, "
+                        "height int"); goto done;
+                }
+                CPUSH(T_FRAMEBUFFER); CPUSH(T_BOOL); break;
+            case OP_GFX_CLEAR: case OP_GFX_SET: case OP_GFX_RECT:
+            case OP_GFX_LINE: case OP_GFX_DISC: {
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                int nargs = in->op == OP_GFX_CLEAR ? 1 :
+                            in->op == OP_GFX_SET ? 3 :
+                            in->op == OP_GFX_DISC ? 4 : 5;
+                if (work.depth < nargs + 1 ||
+                    work.stack[work.depth - nargs - 1] !=
+                        T_FRAMEBUFFER) {
+                    check_fail(fn, pc, "E255: %s needs a framebuffer "
+                        "below %d int argument(s)",
+                        opcode_name(in->op), nargs); goto done;
+                }
+                for (int i = 0; i < nargs; i++) {
+                    if (work.stack[work.depth - nargs + i] != T_INT) {
+                        check_fail(fn, pc, "E255: %s needs a "
+                            "framebuffer below %d int argument(s)",
+                            opcode_name(in->op), nargs); goto done;
+                    }
+                }
+                work.depth -= nargs;
+                break;
+            }
+            case OP_GFX_GET:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_FRAMEBUFFER ||
+                    work.stack[work.depth - 2] != T_INT ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E256: GFX_GET needs "
+                        "framebuffer, x int, y int"); goto done;
+                }
+                work.depth -= 2;
+                CPUSH(T_INT); break;
+            case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_FRAMEBUFFER) {
+                    check_fail(fn, pc, "E257: %s needs a framebuffer",
+                        opcode_name(in->op)); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_GFX_SAVE_PPM:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_FRAMEBUFFER ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E258: GFX_SAVE_PPM needs "
+                        "framebuffer, path string"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_GFX_BLIT:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 4 ||
+                    work.stack[work.depth - 4] != T_FRAMEBUFFER ||
+                    work.stack[work.depth - 3] != T_FRAMEBUFFER ||
+                    work.stack[work.depth - 2] != T_INT ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E259: GFX_BLIT needs "
+                        "destination framebuffer, source framebuffer, "
+                        "x int, y int"); goto done;
+                }
+                work.depth -= 2;
+                break;
             case OP_READ_LINE:
                 if (require_effect(fn, pc, E_INPUT, "input") != 0)
                     goto done;
@@ -1800,6 +1905,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     goto done;
                 }
                 CPUSH(T_BOOL); break;
+
             case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                 CPOP(a);
                 if (a != T_BOOL) {
@@ -2054,6 +2160,16 @@ typedef struct {
     FILE *f;            /* NULL when open failed or already closed */
 } MFile;
 
+/* A software framebuffer: packed red, green, blue bytes, row
+   major, top row first. Width or height zero is the dummy a
+   refused GFX_NEW returns; drawing on it does nothing and
+   saving it fails, so a refused size can never corrupt memory. */
+typedef struct {
+    int64_t width;
+    int64_t height;
+    unsigned char pixels[];
+} MFramebuffer;
+
 typedef struct {
     int type;
     union {
@@ -2067,6 +2183,7 @@ typedef struct {
         MFile *file;
         MMap *map;
         MFArray *fa;
+        MFramebuffer *fb;
     } v;
 } Value;
 
@@ -2092,6 +2209,7 @@ static void value_drop(Value x) {
         free(x.v.file);
     }
     else if (x.type == T_FARRAY) free(x.v.fa);
+    else if (x.type == T_FRAMEBUFFER) free(x.v.fb);
     else if (x.type == T_MAP) {
         for (size_t i = 0; i < x.v.map->cap; i++) {
             MString *key = x.v.map->entries[i].key;
@@ -2171,6 +2289,16 @@ static Value value_clone(Value x) {
         bd->cap = x.v.bd->byte_len;
         memcpy(bd->bytes, x.v.bd->bytes, bd->byte_len + 1);
         Value y = { T_BUILDER, { .bd = bd } };
+        return y;
+    }
+    if (x.type == T_FRAMEBUFFER) {
+        size_t bytes = (size_t)x.v.fb->width *
+                       (size_t)x.v.fb->height * 3;
+        MFramebuffer *fb = xmalloc(sizeof(MFramebuffer) + bytes);
+        fb->width = x.v.fb->width;
+        fb->height = x.v.fb->height;
+        memcpy(fb->pixels, x.v.fb->pixels, bytes);
+        Value y = { T_FRAMEBUFFER, { .fb = fb } };
         return y;
     }
     /* Record: deep copy, field by field. */
@@ -2479,6 +2607,80 @@ static bool count_alloc(uint64_t bytes) {
     return g_allocs <= g_max_allocs;
 }
 
+
+/* Graphics: a software framebuffer a racing game can render
+   into. No window yet; frames are saved as PPM through the same
+   file confinement as every other file write. Drawing clips
+   always: hostile coordinates are clamped to a fixed window
+   first, then clipped to the framebuffer, so no coordinate a
+   program supplies can write outside the pixel allocation or
+   make a line or disc loop without bound. Colors are packed
+   0xRRGGBB ints, masked to 24 bits. */
+#define GFX_COORD_MIN (-8192LL)
+#define GFX_COORD_MAX 12288LL
+static int64_t gfx_clamp_coord(int64_t v) {
+    return v < GFX_COORD_MIN ? GFX_COORD_MIN
+         : v > GFX_COORD_MAX ? GFX_COORD_MAX : v;
+}
+static void gfx_put(MFramebuffer *fb, int64_t x, int64_t y,
+                    int64_t color) {
+    if (x < 0 || y < 0 || x >= fb->width || y >= fb->height) return;
+    unsigned char *px = fb->pixels +
+        ((size_t)y * (size_t)fb->width + (size_t)x) * 3;
+    uint32_t c = (uint32_t)color & 0xFFFFFFu;
+    px[0] = (unsigned char)(c >> 16);
+    px[1] = (unsigned char)(c >> 8);
+    px[2] = (unsigned char)c;
+}
+static void gfx_fill_rect(MFramebuffer *fb, int64_t x, int64_t y,
+                          int64_t w, int64_t h, int64_t color) {
+    if (w <= 0 || h <= 0) return;
+    x = gfx_clamp_coord(x); y = gfx_clamp_coord(y);
+    w = w > 24576 ? 24576 : w;
+    h = h > 24576 ? 24576 : h;
+    int64_t x0 = x < 0 ? 0 : x;
+    int64_t y0 = y < 0 ? 0 : y;
+    int64_t x1 = x + w > fb->width ? fb->width : x + w;
+    int64_t y1 = y + h > fb->height ? fb->height : y + h;
+    for (int64_t yy = y0; yy < y1; yy++)
+        for (int64_t xx = x0; xx < x1; xx++)
+            gfx_put(fb, xx, yy, color);
+}
+static void gfx_line(MFramebuffer *fb, int64_t x0, int64_t y0,
+                     int64_t x1, int64_t y1, int64_t color) {
+    x0 = gfx_clamp_coord(x0); y0 = gfx_clamp_coord(y0);
+    x1 = gfx_clamp_coord(x1); y1 = gfx_clamp_coord(y1);
+    int64_t dx = x1 >= x0 ? x1 - x0 : x0 - x1;
+    int64_t sx = x0 < x1 ? 1 : -1;
+    int64_t dy = y1 >= y0 ? y0 - y1 : y1 - y0;
+    int64_t sy = y0 < y1 ? 1 : -1;
+    int64_t err = dx + dy;
+    for (;;) {
+        gfx_put(fb, x0, y0, color);
+        if (x0 == x1 && y0 == y1) break;
+        int64_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+static void gfx_disc(MFramebuffer *fb, int64_t cx, int64_t cy,
+                     int64_t r, int64_t color) {
+    if (r < 0) return;
+    cx = gfx_clamp_coord(cx); cy = gfx_clamp_coord(cy);
+    if (r > 8192) r = 8192;
+    int64_t x0 = cx - r < 0 ? 0 : cx - r;
+    int64_t y0 = cy - r < 0 ? 0 : cy - r;
+    int64_t x1 = cx + r >= fb->width ? fb->width - 1 : cx + r;
+    int64_t y1 = cy + r >= fb->height ? fb->height - 1 : cy + r;
+    for (int64_t yy = y0; yy <= y1; yy++) {
+        for (int64_t xx = x0; xx <= x1; xx++) {
+            int64_t ddx = xx - cx, ddy = yy - cy;
+            if (ddx * ddx + ddy * ddy <= r * r)
+                gfx_put(fb, xx, yy, color);
+        }
+    }
+}
+
 static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
     Frame *frames = xcalloc(MAX_CALL_DEPTH, sizeof(Frame));
     if (!frames) return fail("out of memory");
@@ -2543,6 +2745,10 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 a = frame->stack[frame->depth - 1];
                 if (!count_alloc(a.type == T_STRING
                         ? sizeof(MString) + a.v.s->byte_len + 1
+                        : a.type == T_FRAMEBUFFER
+                        ? sizeof(MFramebuffer) +
+                          (size_t)a.v.fb->width *
+                          (size_t)a.v.fb->height * 3
                         : sizeof(MArray) +
                           (size_t)a.v.a->len * sizeof(int64_t))) {
                     fail("R011: allocation budget of %" PRIu64
@@ -3217,6 +3423,141 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 VPUSH(value_bool(ok));
                 break;
             }
+            case OP_GFX_NEW: {
+                b = VPOP(); a = VPOP();
+                bool ok = a.v.i >= 1 && b.v.i >= 1 &&
+                    a.v.i <= MAX_FRAMEBUFFER_DIM &&
+                    b.v.i <= MAX_FRAMEBUFFER_DIM &&
+                    a.v.i * b.v.i <= MAX_FRAMEBUFFER_PIXELS;
+                int64_t w = ok ? a.v.i : 0;
+                int64_t h = ok ? b.v.i : 0;
+                size_t bytes = (size_t)w * (size_t)h * 3;
+                if (!count_alloc(sizeof(MFramebuffer) + bytes)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MFramebuffer *fb = xcalloc(1,
+                    sizeof(MFramebuffer) + bytes);
+                fb->width = w;
+                fb->height = h;
+                Value y = { T_FRAMEBUFFER, { .fb = fb } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_GFX_CLEAR: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                gfx_fill_rect(a.v.fb, 0, 0, a.v.fb->width,
+                              a.v.fb->height, b.v.i);
+                break;
+            }
+            case OP_GFX_SET: {
+                c = VPOP(); b = VPOP();
+                Value x = VPOP();
+                a = frame->stack[frame->depth - 1];
+                gfx_put(a.v.fb, x.v.i, b.v.i, c.v.i);
+                break;
+            }
+            case OP_GFX_RECT: {
+                Value color = VPOP(); Value hh = VPOP();
+                Value ww = VPOP(); b = VPOP(); c = VPOP();
+                a = frame->stack[frame->depth - 1];
+                gfx_fill_rect(a.v.fb, c.v.i, b.v.i, ww.v.i, hh.v.i,
+                              color.v.i);
+                break;
+            }
+            case OP_GFX_LINE: {
+                Value color = VPOP(); Value y1 = VPOP();
+                Value x1 = VPOP(); b = VPOP(); c = VPOP();
+                a = frame->stack[frame->depth - 1];
+                gfx_line(a.v.fb, c.v.i, b.v.i, x1.v.i, y1.v.i,
+                         color.v.i);
+                break;
+            }
+            case OP_GFX_DISC: {
+                Value color = VPOP(); Value rr = VPOP();
+                b = VPOP(); c = VPOP();
+                a = frame->stack[frame->depth - 1];
+                gfx_disc(a.v.fb, c.v.i, b.v.i, rr.v.i, color.v.i);
+                break;
+            }
+            case OP_GFX_GET: {
+                b = VPOP(); c = VPOP();
+                a = frame->stack[frame->depth - 1];
+                int64_t value = -1;
+                if (c.v.i >= 0 && b.v.i >= 0 &&
+                    c.v.i < a.v.fb->width &&
+                    b.v.i < a.v.fb->height) {
+                    unsigned char *px = a.v.fb->pixels +
+                        ((size_t)b.v.i * (size_t)a.v.fb->width +
+                         (size_t)c.v.i) * 3;
+                    value = ((int64_t)px[0] << 16) |
+                            ((int64_t)px[1] << 8) | px[2];
+                }
+                VPUSH(value_int(value));
+                break;
+            }
+            case OP_GFX_WIDTH:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(a.v.fb->width));
+                break;
+            case OP_GFX_HEIGHT:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(a.v.fb->height));
+                break;
+            case OP_GFX_SAVE_PPM: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool ok = false;
+                if (a.v.fb->width > 0 && a.v.fb->height > 0) {
+                    FILE *f = confined_open(b.v.s, 1);
+                    if (f) {
+                        char header[64];
+                        int hn = snprintf(header, sizeof(header),
+                            "P6\n%" PRId64 " %" PRId64 "\n255\n",
+                            a.v.fb->width, a.v.fb->height);
+                        size_t bytes = (size_t)a.v.fb->width *
+                                       (size_t)a.v.fb->height * 3;
+                        ok = hn > 0 &&
+                            fwrite(header, 1, (size_t)hn, f) ==
+                                (size_t)hn &&
+                            fwrite(a.v.fb->pixels, 1, bytes, f) ==
+                                bytes;
+                        if (fclose(f) != 0) ok = false;
+                    }
+                }
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_GFX_BLIT: {
+                b = VPOP(); c = VPOP();
+                Value src = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                int64_t dx = gfx_clamp_coord(c.v.i);
+                int64_t dy = gfx_clamp_coord(b.v.i);
+                for (int64_t yy = 0; yy < src.v.fb->height; yy++) {
+                    int64_t ty = dy + yy;
+                    if (ty < 0 || ty >= a.v.fb->height) continue;
+                    for (int64_t xx = 0; xx < src.v.fb->width;
+                         xx++) {
+                        int64_t tx = dx + xx;
+                        if (tx < 0 || tx >= a.v.fb->width)
+                            continue;
+                        unsigned char *sp = src.v.fb->pixels +
+                            ((size_t)yy *
+                             (size_t)src.v.fb->width +
+                             (size_t)xx) * 3;
+                        unsigned char *dp = a.v.fb->pixels +
+                            ((size_t)ty *
+                             (size_t)a.v.fb->width +
+                             (size_t)tx) * 3;
+                        dp[0] = sp[0]; dp[1] = sp[1];
+                        dp[2] = sp[2];
+                    }
+                }
+                break;
+            }
             case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                 a = VPOP();
                 if (!a.v.b) {
@@ -3382,6 +3723,7 @@ static char *x_type_words(Program *prog, int t) {
         case T_FILE: return x_strdup("file handle");
         case T_MAP: return x_strdup("map from string to integer");
         case T_FARRAY: return x_strdup("array of floats");
+        case T_FRAMEBUFFER: return x_strdup("framebuffer picture");
         default:
             if (t >= RECORD_TYPE_BASE &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
@@ -3404,7 +3746,7 @@ static const struct XEffectWord X_EFFECTS[] = {
     { E_RANDOM,   "use randomness", "use randomness" },
     { E_FILE,     "read and write files inside the allowed folder only",
                   "touch files" },
-    { E_GRAPHICS, "draw graphics", "draw graphics" },
+    { E_GRAPHICS, "draw pictures into a framebuffer", "draw graphics" },
     { E_NETWORK,  "use the network", "use the network" },
     { E_AUDIO,    "play audio", "play audio" },
 };
@@ -4566,6 +4908,106 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
                         "success flag ignored", false);
             return 0;
         }
+
+        case OP_GFX_NEW: {
+            XExpr *h = x_stack_pop(stack);
+            XExpr *w = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("a new framebuffer picture "
+                                    "%s by %s pixels",
+                                    w->text, h->text),
+                              5, T_FRAMEBUFFER);
+            e->side_effect = true;
+            x_expr_free(w); x_expr_free(h);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("that framebuffer size was allowed"),
+                        NULL, "size flag ignored", true);
+            return 0;
+        }
+        case OP_GFX_CLEAR: case OP_GFX_SET: case OP_GFX_RECT:
+        case OP_GFX_LINE: case OP_GFX_DISC: {
+            int nargs = op == OP_GFX_CLEAR ? 1 :
+                        op == OP_GFX_SET ? 3 :
+                        op == OP_GFX_DISC ? 4 : 5;
+            XExpr *args[5];
+            for (int i = nargs - 1; i >= 0; i--)
+                args[i] = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            const char *what = op == OP_GFX_CLEAR ? "clear" :
+                               op == OP_GFX_SET ? "set pixel" :
+                               op == OP_GFX_RECT ? "fill rectangle" :
+                               op == OP_GFX_LINE ? "draw line" :
+                                                   "fill disc";
+            char *joined = x_strdup(args[0]->text);
+            for (int i = 1; i < nargs; i++) {
+                char *next = x_fmt("%s, %s", joined, args[i]->text);
+                free(joined);
+                joined = next;
+            }
+            x_line(ctx, indent, "%s on %s (%s)", what, owner->text,
+                   joined);
+            free(joined);
+            for (int i = 0; i < nargs; i++) x_expr_free(args[i]);
+            owner->silent_drop = true;
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_GFX_GET: {
+            XExpr *y = x_stack_pop(stack);
+            XExpr *x = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("pixel color of %s at (%s, %s)",
+                                    owner->text, x->text, y->text),
+                              5, T_INT);
+            e->side_effect = true;
+            x_expr_free(x); x_expr_free(y);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_GFX_WIDTH: case OP_GFX_HEIGHT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("%s of %s",
+                op == OP_GFX_WIDTH ? "width" : "height",
+                owner->text), 5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_GFX_SAVE_PPM: {
+            XExpr *path = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("save picture %s as PPM file %s",
+                                    owner->text, path->text);
+            char *flag_text = x_fmt("saving %s to %s succeeded",
+                                    owner->text, path->text);
+            path->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, path);
+            x_push_flag(stack, flag_text, statement,
+                        "success flag ignored", false);
+            return 0;
+        }
+        case OP_GFX_BLIT: {
+            XExpr *y = x_stack_pop(stack);
+            XExpr *x = x_stack_pop(stack);
+            XExpr *src = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "copy picture %s onto %s at (%s, %s)",
+                   src->text, owner->text, x->text, y->text);
+            x_expr_free(x); x_expr_free(y);
+            src->silent_drop = true;
+            owner->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, src);
+            return 0;
+        }
         case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT: {
             XExpr *a = x_stack_pop(stack);
             bool to_float = op == OP_INT_TO_FLOAT;
@@ -4769,10 +5211,16 @@ static void explain_program(Program *prog, const char *path) {
         }
         if (!any) printf("    - nothing; every effect is declared\n");
     }
-    if (effects & (E_GRAPHICS | E_NETWORK | E_AUDIO)) {
-        printf("  Note: graphics, network, and audio are reserved "
+    if (effects & (E_NETWORK | E_AUDIO)) {
+        printf("  Note: network and audio are reserved "
                "permissions;\n        no instruction for them exists "
                "yet, so declaring one does nothing today.\n");
+    }
+    if (effects & E_GRAPHICS) {
+        printf("  Graphics draws into a framebuffer in memory. "
+               "No window\n        opens yet; saving a picture "
+               "needs the file effect too\n        and stays "
+               "inside the allowed folder.\n");
     }
     if (effects & E_FILE) {
         printf("  Files need an explicit grant when run, and stay "
@@ -5032,6 +5480,10 @@ static bool emit_bin_supported(uint64_t op) {
         case OP_READ_LINE: case OP_READ_INT:
         case OP_FILE_OPEN: case OP_FILE_READ_LINE:
         case OP_FILE_WRITE_STRING: case OP_FILE_CLOSE:
+        case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
+        case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
+        case OP_GFX_GET: case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+        case OP_GFX_SAVE_PPM: case OP_GFX_BLIT:
             return true;
         default:
             return false;
@@ -5044,7 +5496,7 @@ static bool emit_bin_supported(uint64_t op) {
 static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
-           t >= RECORD_TYPE_BASE;
+           t == T_FRAMEBUFFER || t >= RECORD_TYPE_BASE;
 }
 
 /* Which host services a program needs natively. Imports and
@@ -5073,9 +5525,35 @@ static bool prog_uses_random(Program *prog) {
 /* Files: any file instruction, or a file value crossing a
    boundary or sitting in a record, because dropping it must
    close the handle. */
+static bool prog_uses_gfx(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (fn->return_type == T_FRAMEBUFFER) return true;
+        for (int p = 0; p < fn->param_count; p++) {
+            if (fn->param_types[p] == T_FRAMEBUFFER) return true;
+        }
+        if (fn->slot_types) {
+            for (int s = 0; s < fn->total_slots; s++) {
+                if (fn->slot_types[s] == T_FRAMEBUFFER) return true;
+            }
+        }
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_GFX_NEW && op <= OP_GFX_BLIT) return true;
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        for (int f = 0; f < prog->shapes[i].field_count; f++) {
+            if (prog->shapes[i].field_types[f] == T_FRAMEBUFFER)
+                return true;
+        }
+    }
+    return false;
+}
 static bool prog_uses_files(Program *prog) {
     if (prog_uses_op(prog, OP_FILE_OPEN, OP_FILE_READ_LINE,
-                     OP_FILE_WRITE_STRING, OP_FILE_CLOSE))
+                     OP_FILE_WRITE_STRING, OP_FILE_CLOSE) ||
+        prog_uses_op(prog, OP_GFX_SAVE_PPM, 0, 0, 0))
         return true;
     for (size_t i = 0; i < prog->shape_count; i++) {
         for (int f = 0; f < prog->shapes[i].field_count; f++) {
@@ -5098,6 +5576,8 @@ static bool prog_uses_files(Program *prog) {
     return false;
 }
 static bool prog_uses_io(Program *prog) {
+    /* Graphics alone needs no host service; saving a picture
+       counts as file use above, which brings the IO runtime. */
     return prog_uses_input(prog) || prog_uses_files(prog) ||
            prog_uses_clock(prog) || prog_uses_random(prog);
 }
@@ -5156,6 +5636,11 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_READ_LINE: case OP_READ_INT:
                 case OP_FILE_OPEN: case OP_FILE_READ_LINE:
                 case OP_FILE_WRITE_STRING: case OP_FILE_CLOSE:
+                case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
+                case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
+                case OP_GFX_GET: case OP_GFX_WIDTH:
+                case OP_GFX_HEIGHT: case OP_GFX_SAVE_PPM:
+                case OP_GFX_BLIT:
                 case OP_PRINT_STRING:
                     return true;
                 default:
@@ -5322,6 +5807,19 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     }
                     break;
                 }
+                case OP_GFX_NEW:
+                    cur[d - 2] = T_FRAMEBUFFER; cur[d - 1] = T_BOOL;
+                    break;
+                case OP_GFX_CLEAR: d -= 1; break;
+                case OP_GFX_SET: d -= 3; break;
+                case OP_GFX_RECT: case OP_GFX_LINE: d -= 5; break;
+                case OP_GFX_DISC: d -= 4; break;
+                case OP_GFX_GET:
+                    d -= 2; cur[d++] = T_INT; break;
+                case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+                    cur[d++] = T_INT; break;
+                case OP_GFX_SAVE_PPM: cur[d++] = T_BOOL; break;
+                case OP_GFX_BLIT: d -= 2; break;
                 case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
                 case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
                 case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
@@ -6128,6 +6626,10 @@ static void bin_str_off(BinCode *c, int rt, int rn, int off) {
 }
 static void bin_strb_off(BinCode *c, int rt, int rn, int off) {
     bin_word(c, 0x39000000u | ((uint32_t)off << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_ldrb_off(BinCode *c, int rt, int rn, int off) {
+    bin_word(c, 0x39400000u | ((uint32_t)off << 10) |
              ((uint32_t)rn << 5) | (uint32_t)rt);
 }
 static void bin_ldrb_reg(BinCode *c, int rt, int rn, int rm) {
@@ -7041,7 +7543,15 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bcond(c, CC_EQ, clone_slots);
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_HS, clone_slots);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    size_t clone_fb = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_fb);
     bin_add_imm(c, 2, 2, 33);             /* text plus terminator */
+    bin_b(c, clone_have_size);
+    bin_set_label(c, clone_fb);
+    bin_movz(c, 4, 3, 0);
+    bin_mul_reg(c, 2, 2, 4);
+    bin_add_imm(c, 2, 2, 32);
     bin_b(c, clone_have_size);
     bin_set_label(c, clone_slots);
     bin_lsl_imm(c, 2, 2, 3);
@@ -7077,9 +7587,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     size_t clone_record = bin_new_label(c);
     bin_bcond(c, CC_HS, clone_record);
+    size_t clone_done = bin_new_label(c);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, clone_done);      /* width stays in cap */
     bin_ldr_off(c, 1, 0, 0);
     bin_str_off(c, 1, 0, 8);              /* cap = len */
-    size_t clone_done = bin_new_label(c);
     bin_b(c, clone_done);
     bin_set_label(c, clone_map);
     bin_ldr_off(c, 1, 0, 0);              /* live count */
@@ -7147,6 +7659,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, T_MAP);
     bin_bcond(c, CC_EQ, clone_field_owned);
     bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, clone_field_owned);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
     bin_bcond(c, CC_EQ, clone_field_owned);
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_LO, clone_field_next);
@@ -7470,6 +7984,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, T_MAP);
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_LO, drop_field_next);
@@ -8912,6 +9428,689 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ret(c);
 }
 
+/* Native graphics runtime, written in emitted instructions.
+   Framebuffer layout reuses the heap header: [pixels][width]
+   [height][kind 10], then red, green, blue bytes per pixel.
+   Drawing clips exactly like the interpreter: coordinates
+   clamp to a fixed window first, then clip to the framebuffer,
+   so hostile coordinates cannot write outside the allocation
+   or loop without bound. Saving a PPM goes through the same
+   confined file open as FILE_OPEN, so native saves stay inside
+   the current directory subtree. No window yet. */
+enum { GFX_NEW = 0, GFX_PUT, GFX_CLEAR, GFX_RECT, GFX_LINE,
+       GFX_DISC, GFX_GET, GFX_SAVE, GFX_BLIT, GFX_COUNT };
+
+static void bin_gfx_clamp(BinCode *c, int reg) {
+    size_t ok_lo = bin_new_label(c);
+    size_t ok_hi = bin_new_label(c);
+    bin_imm(c, 15, (uint64_t)GFX_COORD_MIN);
+    bin_cmp_reg(c, reg, 15);
+    bin_bcond(c, CC_GE, ok_lo);
+    bin_mov_reg(c, reg, 15);
+    bin_set_label(c, ok_lo);
+    bin_imm(c, 15, (uint64_t)GFX_COORD_MAX);
+    bin_cmp_reg(c, reg, 15);
+    bin_bcond(c, CC_LE, ok_hi);
+    bin_mov_reg(c, reg, 15);
+    bin_set_label(c, ok_hi);
+}
+
+static void bin_emit_gfx(BinCode *c, bool macos,
+                         const size_t *heap, const size_t *io,
+                         size_t *gfx) {
+    /* new(x0 width, x1 height) -> x0 framebuffer, x1 ok.
+       Refused sizes return a zero dummy, like the interpreter. */
+    bin_set_label(c, gfx[GFX_NEW]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 31, 31, 16);           /* ok */
+    size_t new_dummy = bin_new_label(c);
+    size_t new_alloc = bin_new_label(c);
+    bin_cmp_imm(c, 0, 1);
+    bin_bcond(c, CC_LT, new_dummy);
+    bin_cmp_imm(c, 1, 1);
+    bin_bcond(c, CC_LT, new_dummy);
+    bin_imm(c, 2, MAX_FRAMEBUFFER_DIM);
+    bin_cmp_reg(c, 0, 2);
+    bin_bcond(c, CC_GT, new_dummy);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_GT, new_dummy);
+    bin_mul_reg(c, 3, 0, 1);
+    bin_imm(c, 2, MAX_FRAMEBUFFER_PIXELS);
+    bin_cmp_reg(c, 3, 2);
+    bin_bcond(c, CC_GT, new_dummy);
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 31, 16);
+    bin_b(c, new_alloc);
+    bin_set_label(c, new_dummy);
+    bin_str_off(c, 31, 31, 0);
+    bin_str_off(c, 31, 31, 8);
+    bin_set_label(c, new_alloc);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_mul_reg(c, 2, 0, 1);
+    bin_str_off(c, 2, 31, 24);            /* pixels */
+    bin_movz(c, 3, 3, 0);
+    bin_mul_reg(c, 0, 2, 3);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 32);            /* size */
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 40);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 1, 0, 0);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_str_off(c, 1, 0, 8);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_str_off(c, 1, 0, 16);
+    bin_movz(c, 1, T_FRAMEBUFFER, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* put(x0 fb, x1 x, x2 y, x3 color): clipped pixel write. */
+    bin_set_label(c, gfx[GFX_PUT]);
+    size_t put_done = bin_new_label(c);
+    bin_cmp_imm0(c, 1);
+    bin_bcond(c, CC_LT, put_done);
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LT, put_done);
+    bin_ldr_off(c, 4, 0, 8);              /* width */
+    bin_cmp_reg(c, 1, 4);
+    bin_bcond(c, CC_GE, put_done);
+    bin_ldr_off(c, 5, 0, 16);             /* height */
+    bin_cmp_reg(c, 2, 5);
+    bin_bcond(c, CC_GE, put_done);
+    bin_mul_reg(c, 6, 2, 4);
+    bin_add_reg(c, 6, 6, 1);
+    bin_movz(c, 7, 3, 0);
+    bin_mul_reg(c, 6, 6, 7);
+    bin_add_imm(c, 6, 6, 32);
+    bin_add_reg(c, 6, 0, 6);              /* pixel pointer */
+    bin_lsr_imm(c, 7, 3, 16);
+    bin_strb_off(c, 7, 6, 0);
+    bin_lsr_imm(c, 7, 3, 8);
+    bin_strb_off(c, 7, 6, 1);
+    bin_strb_off(c, 3, 6, 2);
+    bin_set_label(c, put_done);
+    bin_ret(c);
+
+    /* clear(x0 fb, x1 color) */
+    bin_set_label(c, gfx[GFX_CLEAR]);
+    bin_ldr_off(c, 2, 0, 0);              /* pixels */
+    bin_add_imm(c, 3, 0, 32);
+    bin_movz(c, 4, 0, 0);
+    size_t clear_loop = bin_new_label(c);
+    size_t clear_done = bin_new_label(c);
+    bin_set_label(c, clear_loop);
+    bin_cmp_reg(c, 4, 2);
+    bin_bcond(c, CC_HS, clear_done);
+    bin_lsr_imm(c, 5, 1, 16);
+    bin_strb_off(c, 5, 3, 0);
+    bin_lsr_imm(c, 5, 1, 8);
+    bin_strb_off(c, 5, 3, 1);
+    bin_strb_off(c, 1, 3, 2);
+    bin_add_imm(c, 3, 3, 3);
+    bin_add_imm(c, 4, 4, 1);
+    bin_b(c, clear_loop);
+    bin_set_label(c, clear_done);
+    bin_ret(c);
+
+    /* rect(x0 fb, x1 x, x2 y, x3 w, x4 h, x5 color) */
+    bin_set_label(c, gfx[GFX_RECT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 128);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_str_off(c, 3, 31, 24);
+    bin_str_off(c, 4, 31, 32);
+    bin_str_off(c, 5, 31, 40);
+    size_t rect_done = bin_new_label(c);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LE, rect_done);
+    bin_cmp_imm0(c, 4);
+    bin_bcond(c, CC_LE, rect_done);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_gfx_clamp(c, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_gfx_clamp(c, 2);
+    bin_str_off(c, 2, 31, 16);
+    /* w and h cap at 24576, like the interpreter. */
+    bin_ldr_off(c, 3, 31, 24);
+    bin_imm(c, 15, 24576);
+    bin_cmp_reg(c, 3, 15);
+    size_t rect_w_ok = bin_new_label(c);
+    bin_bcond(c, CC_LE, rect_w_ok);
+    bin_mov_reg(c, 3, 15);
+    bin_str_off(c, 3, 31, 24);
+    bin_set_label(c, rect_w_ok);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_reg(c, 4, 15);
+    size_t rect_h_ok = bin_new_label(c);
+    bin_bcond(c, CC_LE, rect_h_ok);
+    bin_mov_reg(c, 4, 15);
+    bin_str_off(c, 4, 31, 32);
+    bin_set_label(c, rect_h_ok);
+    /* x0 = max(x,0) at 48, y0 at 56, x1 at 64, y1 at 72 */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_cmp_imm0(c, 1);
+    size_t rect_x0 = bin_new_label(c);
+    bin_bcond(c, CC_GE, rect_x0);
+    bin_movz(c, 1, 0, 0);
+    bin_set_label(c, rect_x0);
+    bin_str_off(c, 1, 31, 48);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_cmp_imm0(c, 2);
+    size_t rect_y0 = bin_new_label(c);
+    bin_bcond(c, CC_GE, rect_y0);
+    bin_movz(c, 2, 0, 0);
+    bin_set_label(c, rect_y0);
+    bin_str_off(c, 2, 31, 56);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_add_reg(c, 1, 1, 3);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, 8);
+    bin_cmp_reg(c, 1, 4);
+    size_t rect_x1 = bin_new_label(c);
+    bin_bcond(c, CC_LE, rect_x1);
+    bin_mov_reg(c, 1, 4);
+    bin_set_label(c, rect_x1);
+    bin_str_off(c, 1, 31, 64);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_add_reg(c, 2, 2, 4);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 16);
+    bin_cmp_reg(c, 2, 5);
+    size_t rect_y1 = bin_new_label(c);
+    bin_bcond(c, CC_LE, rect_y1);
+    bin_mov_reg(c, 2, 5);
+    bin_set_label(c, rect_y1);
+    bin_str_off(c, 2, 31, 72);
+    bin_ldr_off(c, 2, 31, 56);
+    bin_str_off(c, 2, 31, 80);            /* yy */
+    size_t rect_y_loop = bin_new_label(c);
+    size_t rect_x_loop = bin_new_label(c);
+    bin_set_label(c, rect_y_loop);
+    bin_ldr_off(c, 2, 31, 80);
+    bin_ldr_off(c, 5, 31, 72);
+    bin_cmp_reg(c, 2, 5);
+    bin_bcond(c, CC_GE, rect_done);
+    bin_ldr_off(c, 1, 31, 48);
+    bin_str_off(c, 1, 31, 88);            /* xx */
+    bin_set_label(c, rect_x_loop);
+    bin_ldr_off(c, 1, 31, 88);
+    bin_ldr_off(c, 4, 31, 64);
+    bin_cmp_reg(c, 1, 4);
+    size_t rect_x_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, rect_x_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 31, 80);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_bl(c, gfx[GFX_PUT]);
+    bin_ldr_off(c, 1, 31, 88);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 88);
+    bin_b(c, rect_x_loop);
+    bin_set_label(c, rect_x_done);
+    bin_ldr_off(c, 2, 31, 80);
+    bin_add_imm(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 80);
+    bin_b(c, rect_y_loop);
+    bin_set_label(c, rect_done);
+    bin_add_imm(c, 31, 31, 128);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* line(x0 fb, x1 x0, x2 y0, x3 x1, x4 y1, x5 color):
+       Bresenham, same integer steps as the interpreter. */
+    bin_set_label(c, gfx[GFX_LINE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 128);
+    bin_str_off(c, 0, 31, 0);
+    bin_gfx_clamp(c, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_gfx_clamp(c, 2);
+    bin_str_off(c, 2, 31, 16);
+    bin_gfx_clamp(c, 3);
+    bin_str_off(c, 3, 31, 24);
+    bin_gfx_clamp(c, 4);
+    bin_str_off(c, 4, 31, 32);
+    bin_str_off(c, 5, 31, 40);
+    /* dx = abs(x1-x0) at 48, sx at 56, dy = -abs(y1-y0) at 64,
+       sy at 72, err at 80 */
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 8);
+    bin_sub_reg(c, 3, 1, 2);
+    bin_cmp_imm0(c, 3);
+    size_t line_dx = bin_new_label(c);
+    bin_bcond(c, CC_GE, line_dx);
+    bin_word(c, 0xCB0003E0u | (3u << 16) | 3u);
+    bin_set_label(c, line_dx);
+    bin_str_off(c, 3, 31, 48);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_cmp_reg(c, 1, 2);
+    bin_movz(c, 3, 1, 0);
+    size_t line_sx = bin_new_label(c);
+    bin_bcond(c, CC_LT, line_sx);
+    bin_word(c, 0x92800000u | 3u);
+    bin_set_label(c, line_sx);
+    bin_str_off(c, 3, 31, 56);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_sub_reg(c, 3, 1, 2);
+    bin_cmp_imm0(c, 3);
+    size_t line_dy = bin_new_label(c);
+    bin_bcond(c, CC_GE, line_dy);
+    bin_word(c, 0xCB0003E0u | (3u << 16) | 3u);
+    bin_set_label(c, line_dy);
+    bin_word(c, 0xCB0003E0u | (3u << 16) | 3u);
+    bin_str_off(c, 3, 31, 64);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 31, 32);
+    bin_cmp_reg(c, 1, 2);
+    bin_movz(c, 3, 1, 0);
+    size_t line_sy = bin_new_label(c);
+    bin_bcond(c, CC_LT, line_sy);
+    bin_word(c, 0x92800000u | 3u);
+    bin_set_label(c, line_sy);
+    bin_str_off(c, 3, 31, 72);
+    bin_ldr_off(c, 3, 31, 48);
+    bin_ldr_off(c, 4, 31, 64);
+    bin_add_reg(c, 3, 3, 4);
+    bin_str_off(c, 3, 31, 80);
+    size_t line_loop = bin_new_label(c);
+    size_t line_done = bin_new_label(c);
+    bin_set_label(c, line_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 31, 40);
+    bin_bl(c, gfx[GFX_PUT]);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_cmp_reg(c, 1, 3);
+    size_t line_step = bin_new_label(c);
+    bin_bcond(c, CC_NE, line_step);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_cmp_reg(c, 2, 4);
+    bin_bcond(c, CC_EQ, line_done);
+    bin_set_label(c, line_step);
+    bin_ldr_off(c, 5, 31, 80);
+    bin_lsl_imm(c, 5, 5, 1);              /* e2 */
+    bin_str_off(c, 5, 31, 88);
+    bin_ldr_off(c, 4, 31, 64);
+    bin_cmp_reg(c, 5, 4);
+    size_t line_no_x = bin_new_label(c);
+    bin_bcond(c, CC_LT, line_no_x);
+    bin_ldr_off(c, 6, 31, 80);
+    bin_add_reg(c, 6, 6, 4);
+    bin_str_off(c, 6, 31, 80);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 56);
+    bin_add_reg(c, 1, 1, 3);
+    bin_str_off(c, 1, 31, 8);
+    bin_set_label(c, line_no_x);
+    bin_ldr_off(c, 5, 31, 88);
+    bin_ldr_off(c, 3, 31, 48);
+    bin_cmp_reg(c, 5, 3);
+    bin_bcond(c, CC_GT, line_loop);
+    bin_ldr_off(c, 6, 31, 80);
+    bin_add_reg(c, 6, 6, 3);
+    bin_str_off(c, 6, 31, 80);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_ldr_off(c, 4, 31, 72);
+    bin_add_reg(c, 2, 2, 4);
+    bin_str_off(c, 2, 31, 16);
+    bin_b(c, line_loop);
+    bin_set_label(c, line_done);
+    bin_add_imm(c, 31, 31, 128);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* disc(x0 fb, x1 cx, x2 cy, x3 r, x4 color) */
+    bin_set_label(c, gfx[GFX_DISC]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 128);
+    bin_str_off(c, 0, 31, 0);
+    bin_gfx_clamp(c, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_gfx_clamp(c, 2);
+    bin_str_off(c, 2, 31, 16);
+    bin_str_off(c, 3, 31, 24);
+    bin_str_off(c, 4, 31, 32);
+    size_t disc_done = bin_new_label(c);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LT, disc_done);
+    bin_imm(c, 15, 8192);
+    bin_cmp_reg(c, 3, 15);
+    size_t disc_r_ok = bin_new_label(c);
+    bin_bcond(c, CC_LE, disc_r_ok);
+    bin_mov_reg(c, 3, 15);
+    bin_str_off(c, 3, 31, 24);
+    bin_set_label(c, disc_r_ok);
+    /* x0 at 40, y0 48, x1 56, y1 64, yy 72, xx 80 */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 31, 24);
+    bin_sub_reg(c, 1, 1, 3);
+    bin_cmp_imm0(c, 1);
+    size_t disc_x0 = bin_new_label(c);
+    bin_bcond(c, CC_GE, disc_x0);
+    bin_movz(c, 1, 0, 0);
+    bin_set_label(c, disc_x0);
+    bin_str_off(c, 1, 31, 40);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_sub_reg(c, 2, 2, 3);
+    bin_cmp_imm0(c, 2);
+    size_t disc_y0 = bin_new_label(c);
+    bin_bcond(c, CC_GE, disc_y0);
+    bin_movz(c, 2, 0, 0);
+    bin_set_label(c, disc_y0);
+    bin_str_off(c, 2, 31, 48);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_reg(c, 1, 1, 3);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 4, 0, 8);
+    bin_sub_imm(c, 4, 4, 1);
+    bin_cmp_reg(c, 1, 4);
+    size_t disc_x1 = bin_new_label(c);
+    bin_bcond(c, CC_LE, disc_x1);
+    bin_mov_reg(c, 1, 4);
+    bin_set_label(c, disc_x1);
+    bin_str_off(c, 1, 31, 56);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_add_reg(c, 2, 2, 3);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 16);
+    bin_sub_imm(c, 5, 5, 1);
+    bin_cmp_reg(c, 2, 5);
+    size_t disc_y1 = bin_new_label(c);
+    bin_bcond(c, CC_LE, disc_y1);
+    bin_mov_reg(c, 2, 5);
+    bin_set_label(c, disc_y1);
+    bin_str_off(c, 2, 31, 64);
+    bin_ldr_off(c, 2, 31, 48);
+    bin_str_off(c, 2, 31, 72);
+    size_t disc_y_loop = bin_new_label(c);
+    size_t disc_x_loop = bin_new_label(c);
+    bin_set_label(c, disc_y_loop);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_ldr_off(c, 5, 31, 64);
+    bin_cmp_reg(c, 2, 5);
+    bin_bcond(c, CC_GT, disc_done);
+    bin_ldr_off(c, 1, 31, 40);
+    bin_str_off(c, 1, 31, 80);
+    bin_set_label(c, disc_x_loop);
+    bin_ldr_off(c, 1, 31, 80);
+    bin_ldr_off(c, 4, 31, 56);
+    bin_cmp_reg(c, 1, 4);
+    size_t disc_x_done = bin_new_label(c);
+    bin_bcond(c, CC_GT, disc_x_done);
+    bin_ldr_off(c, 3, 31, 8);
+    bin_sub_reg(c, 3, 1, 3);
+    bin_mul_reg(c, 3, 3, 3);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_ldr_off(c, 5, 31, 16);
+    bin_sub_reg(c, 5, 2, 5);
+    bin_mul_reg(c, 5, 5, 5);
+    bin_add_reg(c, 3, 3, 5);
+    bin_ldr_off(c, 6, 31, 24);
+    bin_mul_reg(c, 6, 6, 6);
+    bin_cmp_reg(c, 3, 6);
+    size_t disc_next = bin_new_label(c);
+    bin_bcond(c, CC_GT, disc_next);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 80);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_ldr_off(c, 3, 31, 32);
+    bin_bl(c, gfx[GFX_PUT]);
+    bin_set_label(c, disc_next);
+    bin_ldr_off(c, 1, 31, 80);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 80);
+    bin_b(c, disc_x_loop);
+    bin_set_label(c, disc_x_done);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_add_imm(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 72);
+    bin_b(c, disc_y_loop);
+    bin_set_label(c, disc_done);
+    bin_add_imm(c, 31, 31, 128);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* get(x0 fb, x1 x, x2 y) -> color or -1 outside */
+    bin_set_label(c, gfx[GFX_GET]);
+    size_t get_out = bin_new_label(c);
+    bin_cmp_imm0(c, 1);
+    bin_bcond(c, CC_LT, get_out);
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LT, get_out);
+    bin_ldr_off(c, 4, 0, 8);
+    bin_cmp_reg(c, 1, 4);
+    bin_bcond(c, CC_GE, get_out);
+    bin_ldr_off(c, 5, 0, 16);
+    bin_cmp_reg(c, 2, 5);
+    bin_bcond(c, CC_GE, get_out);
+    bin_mul_reg(c, 6, 2, 4);
+    bin_add_reg(c, 6, 6, 1);
+    bin_movz(c, 7, 3, 0);
+    bin_mul_reg(c, 6, 6, 7);
+    bin_add_imm(c, 6, 6, 32);
+    bin_add_reg(c, 6, 0, 6);
+    bin_ldrb_off(c, 0, 6, 0);
+    bin_lsl_imm(c, 0, 0, 16);
+    bin_ldrb_off(c, 7, 6, 1);
+    bin_lsl_imm(c, 7, 7, 8);
+    bin_orr_reg(c, 0, 0, 7);
+    bin_ldrb_off(c, 7, 6, 2);
+    bin_orr_reg(c, 0, 0, 7);
+    bin_ret(c);
+    bin_set_label(c, get_out);
+    bin_word(c, 0x92800000u | 0u);        /* mov x0, #-1 */
+    bin_ret(c);
+
+    /* blit(x0 dst, x1 src, x2 dx, x3 dy): borrow source. */
+    bin_set_label(c, gfx[GFX_BLIT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_gfx_clamp(c, 2);
+    bin_str_off(c, 2, 31, 16);
+    bin_gfx_clamp(c, 3);
+    bin_str_off(c, 3, 31, 24);
+    bin_str_off(c, 31, 31, 32);           /* yy */
+    size_t blit_y = bin_new_label(c);
+    size_t blit_x = bin_new_label(c);
+    size_t blit_done = bin_new_label(c);
+    bin_set_label(c, blit_y);
+    bin_ldr_off(c, 2, 31, 32);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 16);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_GE, blit_done);
+    bin_str_off(c, 31, 31, 40);           /* xx */
+    bin_set_label(c, blit_x);
+    bin_ldr_off(c, 4, 31, 40);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 8);
+    bin_cmp_reg(c, 4, 3);
+    size_t blit_x_done = bin_new_label(c);
+    bin_bcond(c, CC_GE, blit_x_done);
+    /* color from source pixel */
+    bin_ldr_off(c, 2, 31, 32);
+    bin_mul_reg(c, 5, 2, 3);
+    bin_add_reg(c, 5, 5, 4);
+    bin_movz(c, 6, 3, 0);
+    bin_mul_reg(c, 5, 5, 6);
+    bin_add_imm(c, 5, 5, 32);
+    bin_add_reg(c, 5, 1, 5);
+    bin_ldrb_off(c, 6, 5, 0);
+    bin_lsl_imm(c, 6, 6, 16);
+    bin_ldrb_off(c, 7, 5, 1);
+    bin_lsl_imm(c, 7, 7, 8);
+    bin_orr_reg(c, 6, 6, 7);
+    bin_ldrb_off(c, 7, 5, 2);
+    bin_orr_reg(c, 3, 6, 7);             /* color */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 4, 31, 40);
+    bin_add_reg(c, 1, 1, 4);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_ldr_off(c, 4, 31, 32);
+    bin_add_reg(c, 2, 2, 4);
+    bin_bl(c, gfx[GFX_PUT]);
+    bin_ldr_off(c, 4, 31, 40);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 40);
+    bin_b(c, blit_x);
+    bin_set_label(c, blit_x_done);
+    bin_ldr_off(c, 2, 31, 32);
+    bin_add_imm(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 32);
+    bin_b(c, blit_y);
+    bin_set_label(c, blit_done);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+
+    /* save(x0 fb, x1 path string) -> ok. Opens through the
+       confined file open, writes the PPM header and pixels,
+       closes exactly once. Dummy framebuffers fail. */
+    bin_set_label(c, gfx[GFX_SAVE]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 192);
+    bin_str_off(c, 0, 31, 0);             /* fb */
+    bin_str_off(c, 1, 31, 8);             /* path */
+    bin_str_off(c, 31, 31, 16);           /* ok */
+    bin_ldr_off(c, 2, 0, 8);
+    size_t save_done = bin_new_label(c);
+    bin_cbz(c, 2, save_done);
+    bin_mov_reg(c, 0, 1);
+    bin_movz(c, 1, 1, 0);                 /* write mode */
+    bin_bl(c, io[IO_FILE_OPEN]);
+    bin_str_off(c, 0, 31, 24);            /* file */
+    size_t save_close = bin_new_label(c);
+    bin_cbz(c, 1, save_close);
+    /* header at sp+96: P6\n<w> <h>\n255\n */
+    bin_add_imm(c, 2, 31, 96);
+    bin_movz(c, 3, 'P', 0);
+    bin_strb_off(c, 3, 2, 0);
+    bin_movz(c, 3, '6', 0);
+    bin_strb_off(c, 3, 2, 1);
+    bin_movz(c, 3, 10, 0);
+    bin_strb_off(c, 3, 2, 2);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 8);
+    bin_add_imm(c, 1, 31, 99);
+    bin_bl(c, heap[HEAP_INT_FORMAT]);
+    bin_add_imm(c, 2, 31, 99);
+    bin_add_reg(c, 2, 2, 0);
+    bin_movz(c, 3, 32, 0);
+    bin_strb_off(c, 3, 2, 0);
+    bin_add_imm(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 32);            /* cursor */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 16);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_bl(c, heap[HEAP_INT_FORMAT]);
+    bin_ldr_off(c, 2, 31, 32);
+    bin_add_reg(c, 2, 2, 0);
+    bin_movz(c, 3, 10, 0);
+    bin_strb_off(c, 3, 2, 0);
+    bin_movz(c, 3, '2', 0);
+    bin_strb_off(c, 3, 2, 1);
+    bin_movz(c, 3, '5', 0);
+    bin_strb_off(c, 3, 2, 2);
+    bin_strb_off(c, 3, 2, 3);
+    bin_movz(c, 3, 10, 0);
+    bin_strb_off(c, 3, 2, 4);
+    bin_add_imm(c, 2, 2, 5);
+    bin_add_imm(c, 3, 31, 96);
+    bin_sub_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 40);            /* header length */
+    /* write header, then pixels: locals 48 buf, 56 len, 64 off */
+    bin_add_imm(c, 2, 31, 96);
+    bin_str_off(c, 2, 31, 48);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_str_off(c, 2, 31, 56);
+    bin_movz(c, 2, 0, 0);
+    bin_str_off(c, 2, 31, 64);            /* phase */
+    size_t save_write = bin_new_label(c);
+    size_t save_next = bin_new_label(c);
+    size_t save_fail = bin_new_label(c);
+    bin_set_label(c, save_write);
+    bin_str_off(c, 31, 31, 72);           /* offset */
+    size_t save_loop = bin_new_label(c);
+    bin_set_label(c, save_loop);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_ldr_off(c, 3, 31, 56);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_HS, save_next);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 0, 0, 0);              /* fd */
+    bin_ldr_off(c, 1, 31, 48);
+    bin_add_reg(c, 1, 1, 2);
+    bin_sub_reg(c, 2, 3, 2);
+    bin_syscall(c, macos, 64, 4);         /* write */
+    bin_syscall_eintr(c, macos, save_loop);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LE, save_fail);
+    bin_ldr_off(c, 2, 31, 72);
+    bin_add_reg(c, 2, 2, 0);
+    bin_str_off(c, 2, 31, 72);
+    bin_b(c, save_loop);
+    bin_set_label(c, save_next);
+    bin_ldr_off(c, 2, 31, 64);
+    size_t save_ok = bin_new_label(c);
+    bin_cbnz(c, 2, save_ok);
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 31, 64);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 2, 0, 32);
+    bin_str_off(c, 2, 31, 48);
+    bin_ldr_off(c, 2, 0, 0);
+    bin_movz(c, 3, 3, 0);
+    bin_mul_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 56);
+    bin_b(c, save_write);
+    bin_set_label(c, save_ok);
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 31, 16);
+    bin_b(c, save_close);
+    bin_set_label(c, save_fail);
+    bin_set_label(c, save_close);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, io[IO_FILE_CLOSE]);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_and_reg(c, 0, 0, 2);
+    bin_str_off(c, 0, 31, 16);
+    bin_set_label(c, save_done);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_add_imm(c, 31, 31, 192);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+}
+
+
 /* ------------------------------------------------------------------ */
 /* Windows x86-64: a second numeric encoder plus a PE32+ writer.      */
 /* Windows has no stable raw syscall surface for console output, so   */
@@ -10106,7 +11305,16 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_jcc(c, XCC_E, clone_slots);
     x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
     x_jcc(c, XCC_AE, clone_slots);
+    x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
+    size_t clone_fb = x_new_label(c);
+    x_jcc(c, XCC_E, clone_fb);
     x_alu_ri(c, 0, X_R8, 33);             /* text plus terminator */
+    x_jmp(c, clone_have_size);
+    x_set_label(c, clone_fb);
+    x_mov_rr(c, X_R10, X_R8);
+    x_shl_imm(c, X_R8, 1);
+    x_alu_rr(c, 0x01, X_R10, X_R8);       /* pixels times 3 */
+    x_alu_ri(c, 0, X_R8, 32);
     x_jmp(c, clone_have_size);
     x_set_label(c, clone_slots);
     x_shl_imm(c, X_R8, 3);
@@ -10143,9 +11351,11 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
     size_t clone_record = x_new_label(c);
     x_jcc(c, XCC_AE, clone_record);
+    size_t clone_done = x_new_label(c);
+    x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, clone_done);          /* width stays in cap */
     x_load_mem(c, X_RDX, X_RAX, 0);
     x_store_mem(c, X_RDX, X_RAX, 8);      /* cap = len */
-    size_t clone_done = x_new_label(c);
     x_jmp(c, clone_done);
     x_set_label(c, clone_map);
     x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
@@ -10216,6 +11426,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R11, T_MAP);
     x_jcc(c, XCC_E, clone_field_owned);
     x_alu_ri(c, 7, X_R11, T_FARRAY);
+    x_jcc(c, XCC_E, clone_field_owned);
+    x_alu_ri(c, 7, X_R11, T_FRAMEBUFFER);
     x_jcc(c, XCC_E, clone_field_owned);
     x_alu_ri(c, 7, X_R11, RECORD_TYPE_BASE);
     x_jcc(c, XCC_B, clone_field_next);
@@ -10548,6 +11760,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R10, T_MAP);
     x_jcc(c, XCC_E, drop_field_owned);
     x_alu_ri(c, 7, X_R10, T_FARRAY);
+    x_jcc(c, XCC_E, drop_field_owned);
+    x_alu_ri(c, 7, X_R10, T_FRAMEBUFFER);
     x_jcc(c, XCC_E, drop_field_owned);
     x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
     x_jcc(c, XCC_B, drop_field_next);
@@ -12410,6 +13624,691 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_io_epilogue(c);
 }
 
+/* Native graphics runtime for Windows, same framebuffer layout
+   and clipping rules as the ARM64 helper and the interpreter.
+   Saving goes through the confined file open, so native saves
+   stay inside the current directory subtree. No window yet,
+   and no new imports: WriteFile is already a base import. */
+static void x_gfx_clamp(X64Code *c, int reg) {
+    size_t ok_lo = x_new_label(c);
+    size_t ok_hi = x_new_label(c);
+    x_alu_ri(c, 7, reg, GFX_COORD_MIN);
+    x_jcc(c, XCC_GE, ok_lo);
+    x_mov_ri(c, reg, (uint64_t)GFX_COORD_MIN);
+    x_set_label(c, ok_lo);
+    x_alu_ri(c, 7, reg, GFX_COORD_MAX);
+    x_jcc(c, XCC_LE, ok_hi);
+    x_mov_ri(c, reg, GFX_COORD_MAX);
+    x_set_label(c, ok_hi);
+}
+static void x_gfx_neg(X64Code *c, int reg) {
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 3, reg));
+}
+static void x_load_byte_disp(X64Code *c, int reg, int base,
+                             int32_t disp) {
+    if (reg >= 8 || base >= 8) x_rex(c, 0, reg >= 8, 0, base >= 8);
+    x_byte(c, 0x0F);
+    x_byte(c, 0xB6);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+
+static void x_emit_gfx(X64Code *c, const size_t *heap,
+                       const size_t *io, size_t *gfx) {
+    /* new(rcx width, rdx height) -> rax framebuffer, rdx ok */
+    x_set_label(c, gfx[GFX_NEW]);
+    x_io_prologue(c, 128);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 2);                     /* ok */
+    size_t new_dummy = x_new_label(c);
+    size_t new_alloc = x_new_label(c);
+    x_alu_ri(c, 7, X_RCX, 1);
+    x_jcc(c, XCC_L, new_dummy);
+    x_alu_ri(c, 7, X_RDX, 1);
+    x_jcc(c, XCC_L, new_dummy);
+    x_alu_ri(c, 7, X_RCX, MAX_FRAMEBUFFER_DIM);
+    x_jcc(c, XCC_G, new_dummy);
+    x_alu_ri(c, 7, X_RDX, MAX_FRAMEBUFFER_DIM);
+    x_jcc(c, XCC_G, new_dummy);
+    x_mov_rr(c, X_RAX, X_RCX);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_alu_ri(c, 7, X_RAX, MAX_FRAMEBUFFER_PIXELS);
+    x_jcc(c, XCC_G, new_dummy);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, new_alloc);
+    x_set_label(c, new_dummy);
+    x_loc_zero(c, 0);
+    x_loc_zero(c, 1);
+    x_set_label(c, new_alloc);
+    x_loc_load(c, X_RAX, 0);
+    x_loc_load(c, X_RDX, 1);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 3);             /* pixels */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RAX, 3);
+    x_imul_rr(c, X_RCX, X_RAX);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_loc_store(c, X_RCX, 4);             /* size */
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 5);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_loc_load(c, X_RDX, 4);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_loc_load(c, X_RAX, 5);
+    x_loc_load(c, X_RDX, 3);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_loc_load(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_loc_load(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 16);
+    x_mov_ri(c, X_RDX, T_FRAMEBUFFER);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_loc_load(c, X_RDX, 2);
+    x_io_epilogue(c);
+
+    /* put(rcx fb, rdx x, r8 y, r9 color): clipped */
+    x_set_label(c, gfx[GFX_PUT]);
+    size_t put_done = x_new_label(c);
+    x_alu_ri(c, 7, X_RDX, 0);
+    x_jcc(c, XCC_L, put_done);
+    x_alu_ri(c, 7, X_R8, 0);
+    x_jcc(c, XCC_L, put_done);
+    x_load_mem(c, X_R10, X_RCX, 8);
+    x_alu_rr(c, 0x39, X_RDX, X_R10);
+    x_jcc(c, XCC_GE, put_done);
+    x_load_mem(c, X_R11, X_RCX, 16);
+    x_alu_rr(c, 0x39, X_R8, X_R11);
+    x_jcc(c, XCC_GE, put_done);
+    x_mov_rr(c, X_RAX, X_R8);
+    x_imul_rr(c, X_RAX, X_R10);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_mov_ri(c, X_R10, 3);
+    x_imul_rr(c, X_RAX, X_R10);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RCX);      /* pixel pointer */
+    x_mov_rr(c, X_R10, X_R9);
+    x_shr_imm(c, X_R10, 16);
+    x_store_byte_imm(c, X_RAX, 0, X_R10);
+    x_mov_rr(c, X_R10, X_R9);
+    x_shr_imm(c, X_R10, 8);
+    x_store_byte_imm(c, X_RAX, 1, X_R10);
+    x_store_byte_imm(c, X_RAX, 2, X_R9);
+    x_set_label(c, put_done);
+    x_ret(c);
+
+    /* clear(rcx fb, rdx color) */
+    x_set_label(c, gfx[GFX_CLEAR]);
+    x_load_mem(c, X_R8, X_RCX, 0);
+    x_lea_mem(c, X_R9, X_RCX, 32);
+    x_mov_ri(c, X_R10, 0);
+    size_t clear_loop = x_new_label(c);
+    size_t clear_done = x_new_label(c);
+    x_set_label(c, clear_loop);
+    x_alu_rr(c, 0x39, X_R10, X_R8);
+    x_jcc(c, XCC_AE, clear_done);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_shr_imm(c, X_RAX, 16);
+    x_store_byte_imm(c, X_R9, 0, X_RAX);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_shr_imm(c, X_RAX, 8);
+    x_store_byte_imm(c, X_R9, 1, X_RAX);
+    x_store_byte_imm(c, X_R9, 2, X_RDX);
+    x_alu_ri(c, 0, X_R9, 3);
+    x_alu_ri(c, 0, X_R10, 1);
+    x_jmp(c, clear_loop);
+    x_set_label(c, clear_done);
+    x_ret(c);
+
+    /* rect(rcx fb, rdx x, r8 y, r9 w, r10 h, r11 color) */
+    x_set_label(c, gfx[GFX_RECT]);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    x_loc_store(c, X_R9, 3);
+    x_loc_store(c, X_R10, 4);
+    x_loc_store(c, X_R11, 5);
+    size_t rect_done = x_new_label(c);
+    x_alu_ri(c, 7, X_R9, 0);
+    x_jcc(c, XCC_LE, rect_done);
+    x_alu_ri(c, 7, X_R10, 0);
+    x_jcc(c, XCC_LE, rect_done);
+    x_loc_load(c, X_RAX, 1);
+    x_gfx_clamp(c, X_RAX);
+    x_loc_store(c, X_RAX, 1);
+    x_loc_load(c, X_RAX, 2);
+    x_gfx_clamp(c, X_RAX);
+    x_loc_store(c, X_RAX, 2);
+    x_loc_load(c, X_RAX, 3);
+    x_alu_ri(c, 7, X_RAX, 24576);
+    size_t rect_w_ok = x_new_label(c);
+    x_jcc(c, XCC_LE, rect_w_ok);
+    x_mov_ri(c, X_RAX, 24576);
+    x_loc_store(c, X_RAX, 3);
+    x_set_label(c, rect_w_ok);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 7, X_RAX, 24576);
+    size_t rect_h_ok = x_new_label(c);
+    x_jcc(c, XCC_LE, rect_h_ok);
+    x_mov_ri(c, X_RAX, 24576);
+    x_loc_store(c, X_RAX, 4);
+    x_set_label(c, rect_h_ok);
+    /* x0 6, y0 7, x1 8, y1 9, yy 10, xx 11 */
+    x_loc_load(c, X_RAX, 1);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t rect_x0 = x_new_label(c);
+    x_jcc(c, XCC_GE, rect_x0);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, rect_x0);
+    x_loc_store(c, X_RAX, 6);
+    x_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t rect_y0 = x_new_label(c);
+    x_jcc(c, XCC_GE, rect_y0);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, rect_y0);
+    x_loc_store(c, X_RAX, 7);
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t rect_x1 = x_new_label(c);
+    x_jcc(c, XCC_LE, rect_x1);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, rect_x1);
+    x_loc_store(c, X_RAX, 8);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 16);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t rect_y1 = x_new_label(c);
+    x_jcc(c, XCC_LE, rect_y1);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, rect_y1);
+    x_loc_store(c, X_RAX, 9);
+    x_loc_load(c, X_RAX, 7);
+    x_loc_store(c, X_RAX, 10);
+    size_t rect_y_loop = x_new_label(c);
+    size_t rect_x_loop = x_new_label(c);
+    x_set_label(c, rect_y_loop);
+    x_loc_load(c, X_RAX, 10);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_GE, rect_done);
+    x_loc_load(c, X_RAX, 6);
+    x_loc_store(c, X_RAX, 11);
+    x_set_label(c, rect_x_loop);
+    x_loc_load(c, X_RAX, 11);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t rect_x_done = x_new_label(c);
+    x_jcc(c, XCC_GE, rect_x_done);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_RDX, 11);
+    x_loc_load(c, X_R8, 10);
+    x_loc_load(c, X_R9, 5);
+    x_call(c, gfx[GFX_PUT]);
+    x_loc_load(c, X_RAX, 11);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 11);
+    x_jmp(c, rect_x_loop);
+    x_set_label(c, rect_x_done);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 10);
+    x_jmp(c, rect_y_loop);
+    x_set_label(c, rect_done);
+    x_io_epilogue(c);
+
+    /* line(rcx fb, rdx x0, r8 y0, r9 x1, r10 y1, r11 color) */
+    x_set_label(c, gfx[GFX_LINE]);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    x_gfx_clamp(c, X_RDX);
+    x_loc_store(c, X_RDX, 1);
+    x_gfx_clamp(c, X_R8);
+    x_loc_store(c, X_R8, 2);
+    x_gfx_clamp(c, X_R9);
+    x_loc_store(c, X_R9, 3);
+    x_gfx_clamp(c, X_R10);
+    x_loc_store(c, X_R10, 4);
+    x_loc_store(c, X_R11, 5);
+    /* dx 6, sx 7, dy 8, sy 9, err 10, e2 11 */
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RDX, 1);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t line_dx = x_new_label(c);
+    x_jcc(c, XCC_GE, line_dx);
+    x_gfx_neg(c, X_RAX);
+    x_set_label(c, line_dx);
+    x_loc_store(c, X_RAX, 6);
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_mov_ri(c, X_RAX, 1);
+    size_t line_sx = x_new_label(c);
+    x_jcc(c, XCC_L, line_sx);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_set_label(c, line_sx);
+    x_loc_store(c, X_RAX, 7);
+    x_loc_load(c, X_RAX, 4);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t line_dy = x_new_label(c);
+    x_jcc(c, XCC_GE, line_dy);
+    x_gfx_neg(c, X_RAX);
+    x_set_label(c, line_dy);
+    x_gfx_neg(c, X_RAX);
+    x_loc_store(c, X_RAX, 8);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_mov_ri(c, X_RAX, 1);
+    size_t line_sy = x_new_label(c);
+    x_jcc(c, XCC_L, line_sy);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_set_label(c, line_sy);
+    x_loc_store(c, X_RAX, 9);
+    x_loc_load(c, X_RAX, 6);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 10);
+    size_t line_loop = x_new_label(c);
+    size_t line_done = x_new_label(c);
+    x_set_label(c, line_loop);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_RDX, 1);
+    x_loc_load(c, X_R8, 2);
+    x_loc_load(c, X_R9, 5);
+    x_call(c, gfx[GFX_PUT]);
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t line_step = x_new_label(c);
+    x_jcc(c, XCC_NE, line_step);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_E, line_done);
+    x_set_label(c, line_step);
+    x_loc_load(c, X_RAX, 10);
+    x_shl_imm(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 11);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t line_no_x = x_new_label(c);
+    x_jcc(c, XCC_L, line_no_x);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 10);
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 7);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 1);
+    x_set_label(c, line_no_x);
+    x_loc_load(c, X_RAX, 11);
+    x_loc_load(c, X_RDX, 6);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_G, line_loop);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 10);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, line_loop);
+    x_set_label(c, line_done);
+    x_io_epilogue(c);
+
+    /* disc(rcx fb, rdx cx, r8 cy, r9 r, r10 color) */
+    x_set_label(c, gfx[GFX_DISC]);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    x_gfx_clamp(c, X_RDX);
+    x_loc_store(c, X_RDX, 1);
+    x_gfx_clamp(c, X_R8);
+    x_loc_store(c, X_R8, 2);
+    x_loc_store(c, X_R9, 3);
+    x_loc_store(c, X_R10, 4);
+    size_t disc_done = x_new_label(c);
+    x_alu_ri(c, 7, X_R9, 0);
+    x_jcc(c, XCC_L, disc_done);
+    x_alu_ri(c, 7, X_R9, 8192);
+    size_t disc_r_ok = x_new_label(c);
+    x_jcc(c, XCC_LE, disc_r_ok);
+    x_mov_ri(c, X_RAX, 8192);
+    x_loc_store(c, X_RAX, 3);
+    x_set_label(c, disc_r_ok);
+    /* x0 5, y0 6, x1 7, y1 8, yy 9, xx 10 */
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t disc_x0 = x_new_label(c);
+    x_jcc(c, XCC_GE, disc_x0);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, disc_x0);
+    x_loc_store(c, X_RAX, 5);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    size_t disc_y0 = x_new_label(c);
+    x_jcc(c, XCC_GE, disc_y0);
+    x_mov_ri(c, X_RAX, 0);
+    x_set_label(c, disc_y0);
+    x_loc_store(c, X_RAX, 6);
+    x_loc_load(c, X_RAX, 1);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 8);
+    x_alu_ri(c, 5, X_RDX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t disc_x1 = x_new_label(c);
+    x_jcc(c, XCC_LE, disc_x1);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, disc_x1);
+    x_loc_store(c, X_RAX, 7);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 16);
+    x_alu_ri(c, 5, X_RDX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t disc_y1 = x_new_label(c);
+    x_jcc(c, XCC_LE, disc_y1);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_set_label(c, disc_y1);
+    x_loc_store(c, X_RAX, 8);
+    x_loc_load(c, X_RAX, 6);
+    x_loc_store(c, X_RAX, 9);
+    size_t disc_y_loop = x_new_label(c);
+    size_t disc_x_loop = x_new_label(c);
+    x_set_label(c, disc_y_loop);
+    x_loc_load(c, X_RAX, 9);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_G, disc_done);
+    x_loc_load(c, X_RAX, 5);
+    x_loc_store(c, X_RAX, 10);
+    x_set_label(c, disc_x_loop);
+    x_loc_load(c, X_RAX, 10);
+    x_loc_load(c, X_RDX, 7);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t disc_x_done = x_new_label(c);
+    x_jcc(c, XCC_G, disc_x_done);
+    x_loc_load(c, X_RDX, 1);
+    x_alu_rr(c, 0x29, X_RAX, X_RDX);
+    x_imul_rr(c, X_RAX, X_RAX);
+    x_loc_load(c, X_R8, 9);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x29, X_R8, X_RDX);
+    x_imul_rr(c, X_R8, X_R8);
+    x_alu_rr(c, 0x01, X_RAX, X_R8);
+    x_loc_load(c, X_RDX, 3);
+    x_imul_rr(c, X_RDX, X_RDX);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t disc_next = x_new_label(c);
+    x_jcc(c, XCC_G, disc_next);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_RDX, 10);
+    x_loc_load(c, X_R8, 9);
+    x_loc_load(c, X_R9, 4);
+    x_call(c, gfx[GFX_PUT]);
+    x_set_label(c, disc_next);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 10);
+    x_jmp(c, disc_x_loop);
+    x_set_label(c, disc_x_done);
+    x_loc_load(c, X_RAX, 9);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 9);
+    x_jmp(c, disc_y_loop);
+    x_set_label(c, disc_done);
+    x_io_epilogue(c);
+
+    /* get(rcx fb, rdx x, r8 y) -> color or -1 */
+    x_set_label(c, gfx[GFX_GET]);
+    size_t get_out = x_new_label(c);
+    x_alu_ri(c, 7, X_RDX, 0);
+    x_jcc(c, XCC_L, get_out);
+    x_alu_ri(c, 7, X_R8, 0);
+    x_jcc(c, XCC_L, get_out);
+    x_load_mem(c, X_R10, X_RCX, 8);
+    x_alu_rr(c, 0x39, X_RDX, X_R10);
+    x_jcc(c, XCC_GE, get_out);
+    x_load_mem(c, X_R11, X_RCX, 16);
+    x_alu_rr(c, 0x39, X_R8, X_R11);
+    x_jcc(c, XCC_GE, get_out);
+    x_mov_rr(c, X_RAX, X_R8);
+    x_imul_rr(c, X_RAX, X_R10);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_mov_ri(c, X_R10, 3);
+    x_imul_rr(c, X_RAX, X_R10);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RCX);
+    x_load_byte_disp(c, X_R10, X_RAX, 0);
+    x_shl_imm(c, X_R10, 16);
+    x_load_byte_disp(c, X_R11, X_RAX, 1);
+    x_shl_imm(c, X_R11, 8);
+    x_alu_rr(c, 0x09, X_R10, X_R11);
+    x_load_byte_disp(c, X_R11, X_RAX, 2);
+    x_alu_rr(c, 0x09, X_R10, X_R11);
+    x_mov_rr(c, X_RAX, X_R10);
+    x_ret(c);
+    x_set_label(c, get_out);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_ret(c);
+
+    /* blit(rcx dst, rdx src, r8 dx, r9 dy): borrow source */
+    x_set_label(c, gfx[GFX_BLIT]);
+    x_io_prologue(c, 128);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_gfx_clamp(c, X_R8);
+    x_loc_store(c, X_R8, 2);
+    x_gfx_clamp(c, X_R9);
+    x_loc_store(c, X_R9, 3);
+    x_loc_zero(c, 4);                     /* yy */
+    size_t blit_y = x_new_label(c);
+    size_t blit_x = x_new_label(c);
+    size_t blit_done = x_new_label(c);
+    x_set_label(c, blit_y);
+    x_loc_load(c, X_RAX, 4);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 16);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_GE, blit_done);
+    x_loc_zero(c, 5);                     /* xx */
+    x_set_label(c, blit_x);
+    x_loc_load(c, X_RAX, 5);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t blit_x_done = x_new_label(c);
+    x_jcc(c, XCC_GE, blit_x_done);
+    x_loc_load(c, X_RAX, 4);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 5);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_mov_ri(c, X_RDX, 3);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_lea_mem(c, X_RAX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RAX, X_RCX);
+    x_load_byte_disp(c, X_R8, X_RAX, 0);
+    x_shl_imm(c, X_R8, 16);
+    x_load_byte_disp(c, X_R9, X_RAX, 1);
+    x_shl_imm(c, X_R9, 8);
+    x_alu_rr(c, 0x09, X_R8, X_R9);
+    x_load_byte_disp(c, X_R9, X_RAX, 2);
+    x_alu_rr(c, 0x09, X_R8, X_R9);       /* color in r8 */
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_RDX, 2);
+    x_loc_load(c, X_RAX, 5);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_R9, 4);
+    x_alu_rr(c, 0x01, X_RAX, X_R9);
+    x_mov_rr(c, X_R9, X_R8);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_call(c, gfx[GFX_PUT]);
+    x_loc_load(c, X_RAX, 5);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 5);
+    x_jmp(c, blit_x);
+    x_set_label(c, blit_x_done);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 4);
+    x_jmp(c, blit_y);
+    x_set_label(c, blit_done);
+    x_io_epilogue(c);
+
+    /* save(rcx fb, rdx path string) -> ok. Confined open,
+       PPM header and pixels through WriteFile, close once.
+       Header buffer at rsp+192. */
+    x_set_label(c, gfx[GFX_SAVE]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 2);                     /* ok */
+    x_load_mem(c, X_RAX, X_RCX, 8);
+    size_t save_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, save_done);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_mov_ri(c, X_RDX, 1);
+    x_call(c, io[IO_FILE_OPEN]);
+    x_loc_store(c, X_RAX, 3);             /* file */
+    size_t save_close = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, save_close);
+    x_lea_mem(c, X_RAX, X_RSP, 192);
+    x_mov_ri(c, X_RDX, 'P');
+    x_store_byte_imm(c, X_RAX, 0, X_RDX);
+    x_mov_ri(c, X_RDX, '6');
+    x_store_byte_imm(c, X_RAX, 1, X_RDX);
+    x_mov_ri(c, X_RDX, 10);
+    x_store_byte_imm(c, X_RAX, 2, X_RDX);
+    x_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, 8);
+    x_lea_mem(c, X_RDX, X_RSP, 195);
+    x_call(c, heap[HEAP_INT_FORMAT]);
+    x_lea_mem(c, X_RDX, X_RSP, 195);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_mov_ri(c, X_RAX, 32);
+    x_store_byte_imm(c, X_RDX, 0, X_RAX);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_loc_store(c, X_RDX, 4);             /* cursor */
+    x_loc_load(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, 16);
+    x_loc_load(c, X_RDX, 4);
+    x_call(c, heap[HEAP_INT_FORMAT]);
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_mov_ri(c, X_RAX, 10);
+    x_store_byte_imm(c, X_RDX, 0, X_RAX);
+    x_mov_ri(c, X_RAX, '2');
+    x_store_byte_imm(c, X_RDX, 1, X_RAX);
+    x_mov_ri(c, X_RAX, '5');
+    x_store_byte_imm(c, X_RDX, 2, X_RAX);
+    x_store_byte_imm(c, X_RDX, 3, X_RAX);
+    x_mov_ri(c, X_RAX, 10);
+    x_store_byte_imm(c, X_RDX, 4, X_RAX);
+    x_alu_ri(c, 0, X_RDX, 5);
+    x_lea_mem(c, X_RAX, X_RSP, 192);
+    x_alu_rr(c, 0x29, X_RDX, X_RAX);
+    x_loc_store(c, X_RDX, 5);             /* header length */
+    x_lea_mem(c, X_RAX, X_RSP, 192);
+    x_loc_store(c, X_RAX, 6);             /* buf */
+    x_loc_load(c, X_RAX, 5);
+    x_loc_store(c, X_RAX, 7);             /* len */
+    x_loc_zero(c, 8);                     /* phase */
+    size_t save_write = x_new_label(c);
+    size_t save_next = x_new_label(c);
+    size_t save_fail = x_new_label(c);
+    x_set_label(c, save_write);
+    x_loc_zero(c, 9);                     /* offset */
+    size_t save_loop = x_new_label(c);
+    x_set_label(c, save_loop);
+    x_loc_load(c, X_RAX, 9);
+    x_loc_load(c, X_RDX, 7);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, save_next);
+    x_loc_load(c, X_RAX, 3);
+    x_load_mem(c, X_RCX, X_RAX, 0);       /* handle */
+    x_loc_load(c, X_RDX, 6);
+    x_loc_load(c, X_RAX, 9);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_load(c, X_R8, 7);
+    x_alu_rr(c, 0x29, X_R8, X_RAX);
+    x_lea_mem(c, X_R9, X_RSP, 64 + 10 * 8);
+    x_loc_zero(c, 10);                    /* nwritten */
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 32);
+    x_call_iat(c, XIMP_WRITE_FILE);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, save_fail);
+    x_loc_load(c, X_RAX, 10);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, save_fail);
+    x_loc_load(c, X_RDX, 9);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_loc_store(c, X_RDX, 9);
+    x_jmp(c, save_loop);
+    x_set_label(c, save_next);
+    x_loc_load(c, X_RAX, 8);
+    size_t save_ok = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, save_ok);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 8);
+    x_loc_load(c, X_RAX, 0);
+    x_lea_mem(c, X_RDX, X_RAX, 32);
+    x_loc_store(c, X_RDX, 6);
+    x_load_mem(c, X_RAX, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 3);
+    x_imul_rr(c, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 7);
+    x_jmp(c, save_write);
+    x_set_label(c, save_ok);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, save_close);
+    x_set_label(c, save_fail);
+    x_set_label(c, save_close);
+    x_loc_load(c, X_RCX, 3);
+    x_call(c, io[IO_FILE_CLOSE]);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x21, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 2);
+    x_set_label(c, save_done);
+    x_loc_load(c, X_RAX, 2);
+    x_io_epilogue(c);
+}
+
+
 static int emit_bin_windows(Program *prog, const char *out_path) {
     bool uses_maps = prog_uses_maps(prog);
     bool uses_input = prog_uses_input(prog);
@@ -12459,6 +14358,8 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     for (int i = 0; i < HEAP_COUNT; i++) heap[i] = x_new_label(&c);
     size_t io[IO_COUNT];
     for (int i = 0; i < IO_COUNT; i++) io[i] = x_new_label(&c);
+    size_t gfx[GFX_COUNT];
+    for (int i = 0; i < GFX_COUNT; i++) gfx[i] = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -12594,6 +14495,9 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     }
     if (uses_io) {
         x_emit_io(&c, lbl_trap_stub, heap, io);
+    }
+    if (prog_uses_gfx(prog)) {
+        x_emit_gfx(&c, heap, io, gfx);
     }
 
     /* One numeric function per Machina function. Internal calling
@@ -13332,6 +15236,56 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                     x_call(&c, io[IO_FILE_CLOSE]);
                     x_store_top(&c, X_RAX);
                     break;
+
+                case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
+                case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
+                case OP_GFX_GET: case OP_GFX_SAVE_PPM:
+                case OP_GFX_BLIT: {
+                    static const int gfx_arg_regs[6] = {
+                        X_RCX, X_RDX, X_R8, X_R9, X_R10, X_R11
+                    };
+                    int nargs = in->op == OP_GFX_NEW ||
+                                in->op == OP_GFX_CLEAR ||
+                                in->op == OP_GFX_SAVE_PPM ? 2 :
+                                in->op == OP_GFX_GET ? 3 :
+                                in->op == OP_GFX_SET ||
+                                in->op == OP_GFX_BLIT ? 4 :
+                                in->op == OP_GFX_DISC ? 5 : 6;
+                    for (int k = 0; k < nargs; k++) {
+                        x_load_at(&c, gfx_arg_regs[k], nargs - k);
+                    }
+                    x_call(&c, gfx[in->op == OP_GFX_NEW ? GFX_NEW :
+                                   in->op == OP_GFX_CLEAR ? GFX_CLEAR :
+                                   in->op == OP_GFX_SET ? GFX_PUT :
+                                   in->op == OP_GFX_RECT ? GFX_RECT :
+                                   in->op == OP_GFX_LINE ? GFX_LINE :
+                                   in->op == OP_GFX_DISC ? GFX_DISC :
+                                   in->op == OP_GFX_GET ? GFX_GET :
+                                   in->op == OP_GFX_SAVE_PPM ? GFX_SAVE :
+                                   GFX_BLIT]);
+                    if (in->op == OP_GFX_NEW) {
+                        x_store_at(&c, X_RAX, 2);
+                        x_store_at(&c, X_RDX, 1);
+                    } else if (in->op == OP_GFX_GET) {
+                        x_store_at(&c, X_RAX, 2);
+                        x_alu_ri(&c, 5, X_R12, 1);
+                    } else if (in->op == OP_GFX_SAVE_PPM) {
+                        x_push_val(&c, X_RAX);
+                    } else {
+                        int drop = in->op == OP_GFX_CLEAR ? 1 :
+                                   in->op == OP_GFX_BLIT ? 2 :
+                                   in->op == OP_GFX_SET ? 3 :
+                                   in->op == OP_GFX_DISC ? 4 : 5;
+                        x_alu_ri(&c, 5, X_R12, drop);
+                    }
+                    break;
+                }
+                case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX,
+                               in->op == OP_GFX_WIDTH ? 8 : 16);
+                    x_push_val(&c, X_RAX);
+                    break;
                 default:
                     break;
             }
@@ -13701,6 +15655,8 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < HEAP_COUNT; i++) heap[i] = bin_new_label(&c);
     size_t io[IO_COUNT];
     for (int i = 0; i < IO_COUNT; i++) io[i] = bin_new_label(&c);
+    size_t gfx[GFX_COUNT];
+    for (int i = 0; i < GFX_COUNT; i++) gfx[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -13814,6 +15770,9 @@ static int emit_bin(Program *prog, const char *out_path,
        Input and files imply the heap runtime above. */
     if (prog_uses_io(prog)) {
         bin_emit_io(&c, macos, lbl_trap_stub, heap, io);
+    }
+    if (prog_uses_gfx(prog)) {
+        bin_emit_gfx(&c, macos, heap, io, gfx);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -14632,6 +16591,60 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_bl(&c, io[IO_FILE_CLOSE]);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
+                    break;
+
+                case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
+                case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
+                case OP_GFX_GET: case OP_GFX_SAVE_PPM:
+                case OP_GFX_BLIT: {
+                    int nargs = in->op == OP_GFX_NEW ||
+                                in->op == OP_GFX_CLEAR ||
+                                in->op == OP_GFX_SAVE_PPM ? 2 :
+                                in->op == OP_GFX_GET ? 3 :
+                                in->op == OP_GFX_SET ||
+                                in->op == OP_GFX_BLIT ? 4 :
+                                in->op == OP_GFX_DISC ? 5 : 6;
+                    for (int k = 0; k < nargs; k++) {
+                        bin_sub_imm(&c, 9, 20, nargs - k);
+                        bin_ldr_stack(&c, k, 19, 9);
+                    }
+                    bin_bl(&c, gfx[in->op == OP_GFX_NEW ? GFX_NEW :
+                                   in->op == OP_GFX_CLEAR ? GFX_CLEAR :
+                                   in->op == OP_GFX_SET ? GFX_PUT :
+                                   in->op == OP_GFX_RECT ? GFX_RECT :
+                                   in->op == OP_GFX_LINE ? GFX_LINE :
+                                   in->op == OP_GFX_DISC ? GFX_DISC :
+                                   in->op == OP_GFX_GET ? GFX_GET :
+                                   in->op == OP_GFX_SAVE_PPM ? GFX_SAVE :
+                                   GFX_BLIT]);
+                    if (in->op == OP_GFX_NEW) {
+                        bin_sub_imm(&c, 9, 20, 2);
+                        bin_str_stack(&c, 0, 19, 9);
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_str_stack(&c, 1, 19, 9);
+                    } else if (in->op == OP_GFX_GET) {
+                        bin_sub_imm(&c, 9, 20, 2);
+                        bin_str_stack(&c, 0, 19, 9);
+                        bin_sub_imm(&c, 20, 20, 1);
+                    } else if (in->op == OP_GFX_SAVE_PPM) {
+                        bin_str_stack(&c, 0, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    } else {
+                        int drop = in->op == OP_GFX_CLEAR ? 1 :
+                                   in->op == OP_GFX_BLIT ? 2 :
+                                   in->op == OP_GFX_SET ? 3 :
+                                   in->op == OP_GFX_DISC ? 4 : 5;
+                        bin_sub_imm(&c, 20, 20, drop);
+                    }
+                    break;
+                }
+                case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_ldr_off(&c, 0, 0,
+                                in->op == OP_GFX_WIDTH ? 8 : 16);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
                     break;
                 default:
                     break;

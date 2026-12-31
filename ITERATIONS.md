@@ -831,3 +831,81 @@ Verification:
 - Tests grew from 174 to 198, passing under
   AddressSanitizer and UndefinedBehaviorSanitizer. Not
   pushed.
+
+## Iteration 17: graphics framebuffer, the racing game door
+
+- A real software framebuffer a racing game can render into,
+  in the interpreter and native on all three emit-bin
+  targets. Honest scope: no operating system window yet.
+  Raw numeric binaries link no libraries, so window
+  presentation is a later iteration per platform. Frames
+  are observable and testable today by saving them as PPM
+  images through the existing file confinement.
+- New owned type 10, framebuffer, with the same ownership
+  discipline as every heap type: one owner, moves, explicit
+  CLONE deep copy, drop frees exactly once, borrow reads
+  leave the owner. It can live in records; clone and drop
+  walk it there. Checker errors E254 to E259 continue the
+  sequence. Allocation counting matches the other heap
+  types: creation and clone count one allocation each,
+  drawing counts none.
+- New opcodes 901 to 911: GFX_NEW, GFX_CLEAR, GFX_SET,
+  GFX_RECT, GFX_LINE (Bresenham), GFX_DISC, GFX_GET,
+  GFX_WIDTH, GFX_HEIGHT, GFX_SAVE_PPM, and GFX_BLIT.
+  Colors are packed ints, 0xRRGGBB, masked to 24 bits.
+  Each side is 1 to 4096, at most 16777216 pixels. A
+  refused size returns a zero dummy and ok false, the same
+  shape as a refused file open; drawing on it does
+  nothing, reading gives -1, saving fails.
+- Drawing clips always, on every backend: coordinates
+  clamp to a fixed window first, then clip to the
+  framebuffer, so hostile coordinates cannot write
+  outside the picture or make a line or disc loop without
+  bound. The test suite draws with coordinates at plus and
+  minus a trillion and checks pixels exactly.
+- The graphics effect (32) must be declared. The
+  interpreter grants it only explicitly; it is not in the
+  default mask. GFX_SAVE_PPM also needs the file effect
+  (16) declared, because it writes a file, and it obeys
+  the same confinement as FILE_OPEN: the interpreter
+  allow-dir, and the current directory subtree always in
+  native code. Native code has no runner grant, and the
+  framebuffer itself touches no operating system except
+  when saving. No new Windows imports: saving reuses the
+  file imports, and WriteFile is already a base import.
+- Demo: examples/race.machina, sealed, 2361 instructions
+  in 15 functions. A sunset desert highway in a 960 by 540
+  framebuffer: gradient sky with stars, clouds, and sun
+  glow, layered mountains with snow caps, a town
+  silhouette with lit windows, a perspective road with
+  asphalt speckle, red and white rumble strips, dashed
+  lane markings, skid marks, guardrails, street lamps,
+  road signs, and cacti. The car is a sleek lime wedge
+  supercar seen from behind: low and wide, angular
+  haunches with gradient shading, glass canopy, vented
+  engine cover, rear wing on struts, glowing Y-shaped
+  taillights, mesh panel, diffuser with fins, twin
+  exhausts, wide tires with rim detail, mirrors, ground
+  shadow, and reflection streaks. Loops and helper
+  functions do the gradients, perspective, and repeated
+  shapes. Saved as race.ppm, printing true. Verify
+  reports native parity PASS. Explain names the graphics
+  and file effects in plain words. Run it with
+  --allow-effects 49 and open race.ppm.
+- Native sizes for the race demo: Linux 62056 bytes, Mac
+  65788 bytes, Windows 80384 bytes. The graphics and IO
+  runtimes are emitted
+  whole when used; splitting runtimes by feature stays on
+  the roadmap.
+- Tests grew from 198 to 219, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer:
+  pixel-exact drawing, hostile clipping, clone
+  independence, blit, PPM header and bytes, save
+  confinement refusal, grant refusal, checker rejections,
+  the race demo drawn and saved, emission for all three
+  targets, and new instruction forms checked against
+  clang assemblers.
+- Honest limit: no native binary has run on real hardware
+  yet, and no window opens yet. The picture was rendered
+  by the interpreter and checked pixel by pixel in tests.
+  Not pushed.

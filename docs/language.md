@@ -47,6 +47,7 @@ return becomes the process exit code.
 | 7 | file | Linear file handle. Close exactly once. |
 | 8 | map | String keys to int values. Open addressing, keyed hash. |
 | 9 | float array | Growable array of floats. |
+| 10 | framebuffer | Owned picture in memory, red green blue bytes per pixel. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -64,17 +65,19 @@ A function declares what it touches outside itself, as a sum of:
 | 64 | network |
 | 128 | audio |
 
-Console, input, clock, random, and file have instructions. Graphics,
-network, and audio are reserved numbers so programs written today
-keep their meaning when those instructions arrive. A caller must
-declare every effect its callees use. A run grants console, clock,
-and random by default; input and file need an explicit
+Console, input, clock, random, file, and graphics have
+instructions. Network and audio are reserved numbers so programs
+written today keep their meaning when those instructions arrive.
+A caller must declare every effect its callees use. A run grants
+console, clock, and random by default; input, file, and graphics
+need an explicit
 `--allow-effects` grant, and file access is confined to the
 `--allow-dir` subtree, default the current directory.
 
 ## Ownership
 
-Strings, arrays, builders, records, files, maps, and float arrays are owned types.
+Strings, arrays, builders, records, files, maps, float arrays, and
+framebuffers are owned types.
 Files are linear: a file must be closed exactly once with
 FILE_CLOSE, never copied, cloned, or discarded, including inside
 a record. Every owned value has exactly
@@ -232,6 +235,37 @@ Each requires its effect declared in the function.
 | 712 | file | `file string -> file string bool` | Write a string. Borrows both. |
 | 713 | file | `file -> bool` | Close. Consumes the linear file. |
 
+### Graphics
+
+A framebuffer is a picture in memory. No window opens yet; window
+presentation is a later iteration per platform. Frames are
+observable by saving them as PPM images. Colors are packed ints,
+0xRRGGBB, masked to 24 bits. Drawing clips always: coordinates
+clamp to a fixed window first, then clip to the framebuffer, so
+hostile coordinates cannot write outside the picture or loop
+without bound. Every operation needs the graphics effect (32)
+declared. Saving also needs the file effect (16), because it
+writes a file, and it obeys the same confinement as FILE_OPEN:
+the interpreter allow-dir, and the current directory subtree in
+native code. The interpreter grants graphics only with an
+explicit `--allow-effects` grant; it is not in the default mask.
+Native code has no runner grant, and the framebuffer itself
+touches no operating system except when saving.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 901 | `int int -> framebuffer bool` | New framebuffer, width then height. Each side 1 to 4096, at most 16777216 pixels. A refused size returns a zero dummy and ok false; drawing on it does nothing, reading gives -1, saving fails. Pixels start black. |
+| 902 | `framebuffer int -> framebuffer` | Clear to a color. |
+| 903 | `framebuffer int int int -> framebuffer` | Set pixel at x, y to a color. Clipped. |
+| 904 | `framebuffer int int int int int -> framebuffer` | Fill rectangle x, y, width, height, color. Clipped; width or height at or below zero draws nothing. |
+| 905 | `framebuffer int int int int int -> framebuffer` | Line x0, y0, x1, y1, color, Bresenham. Clipped. |
+| 906 | `framebuffer int int int int -> framebuffer` | Filled disc, center x, y, radius, color. Radius below zero draws nothing; radius zero draws the center pixel. Clipped. |
+| 907 | `framebuffer int int -> framebuffer int` | Pixel color at x, y, or -1 outside. Borrows. |
+| 908 | `framebuffer -> framebuffer int` | Width. Borrows. |
+| 909 | `framebuffer -> framebuffer int` | Height. Borrows. |
+| 910 | `framebuffer string -> framebuffer string bool` | Save as binary PPM (P6) at path. Borrows both. Needs graphics and file effects. Bool false on refusal, including a dummy framebuffer. |
+| 911 | `framebuffer framebuffer int int -> framebuffer framebuffer` | Copy the source picture onto the destination at x, y. Borrows the source. Clipped. |
+
 ### Conversion
 
 | Opcode | Stack | Meaning |
@@ -246,6 +280,7 @@ Each requires its effect declared in the function.
 - 16 parameters per function, 256 slots per function
 - 100000 instructions per function, stack depth 1024, call depth 256
 - Array length at most 10000000
+- Framebuffer side at most 4096, at most 16777216 pixels
 - Default instruction budget 100000000 per run, set with
   `machina run --max-steps N`. A program that exceeds it stops with
   error R001 instead of running forever.

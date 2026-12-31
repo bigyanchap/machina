@@ -81,15 +81,26 @@ blueprint is in [blueprint.md](blueprint.md).
 2. **Stronger checking, continued.** Property tests written in
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.
-3. **Graphics and audio.** The reserved effects the racing game
-   needs, behind the same declared-effects discipline.
+3. **Window presentation, keyboard, and audio.** The
+   framebuffer core landed in iteration 17. Next: present
+   frames in a real window per platform, keyboard input
+   behind its own declared effect discipline, then audio.
+   Network comes later, after graphics and the racing game,
+   and never as a general unrestricted socket like Node or
+   Go. Network is a locked capability: the program declares
+   the network effect (64), the runner grants only an
+   approved host, port, and protocol, explain shows the
+   permission in plain words before running, and time,
+   response size, and connection count get limits. A program
+   without that grant cannot use the network at all.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
    (iteration 11), and Windows PE32+ (iteration 13) directly,
    heap types compile on all three (iteration 14), records
    and maps compile on all three (iteration 15), and input,
    files, clock, and random compile on all three
-   (iteration 16). Next: run all three on real hardware and
+   (iteration 16), and the graphics framebuffer compiles on
+   all three (iteration 17). Next: run all three on real hardware and
    prove parity with the interpreter, then float printing
    with exact formatting parity. Split the heap
    runtime by feature so a string program does not carry map
@@ -97,8 +108,10 @@ blueprint is in [blueprint.md](blueprint.md).
    memory efficient, lightweight becomes a measurement: binary size,
    memory use, and speed against Python, Rust, and other modern
    languages on the same demo programs.
-5. **Graphics, audio, and the racing game.** The reserved graphics and
-   audio effects get instructions. Final proof: a beautiful car
+5. **Window, audio, and the racing game.** Graphics draws
+   into a framebuffer and saves PPM frames today. A real
+   window, keyboard input, and audio instructions come
+   next. Final proof: a beautiful car
    racing game as a Mac desktop app, written in Machina numbers,
    in its own separate GitHub repository, never in this repo,
    sealed, checked, and shipped.

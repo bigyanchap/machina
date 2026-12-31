@@ -59,7 +59,8 @@ numbers that run are exactly the numbers that were checked.
   because it keeps programs diffable.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
-`6` builder, `7` file, `8` map, `9` float array, and
+`6` builder, `7` file, `8` map, `9` float array,
+`10` framebuffer, and
 `100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
@@ -242,8 +243,11 @@ that returns an int exit code.
   interpreter; failure traps R016, budget traps R011, bounds
   trap R006 and R007, record depth traps R014, map capacity
   traps R015, random bound traps R008. Input (708-709),
-  files (710-713), clock (706), and random (707) are native
-  too. Native files are confined to the current directory
+  files (710-713), clock (706), random (707), and graphics
+  (901-911) are native too. The framebuffer touches no
+  operating system except saving a PPM, which goes through
+  the same confined file open, so native saves stay inside
+  the current directory subtree. No window opens yet. Native files are confined to the current directory
   subtree always; there is no grant and the program cannot
   widen it. On Linux and macOS every path component is
   opened with openat and O_NOFOLLOW, so any symlink in the
@@ -325,6 +329,37 @@ that returns an int exit code.
   FILE_CLOSE (713); never POP or CLONE it. Declare effects 2 and 16;
   the runner grants them only with `--allow-effects`. See
   `examples/echo.machina` and `examples/files.machina`.
+- Graphics: GFX_NEW (901) takes width and height and returns a
+  framebuffer and an ok bool. Each side is 1 to 4096, at most
+  16777216 pixels; a refused size returns a zero dummy and ok
+  false. Colors are packed ints, 0xRRGGBB, masked to 24 bits.
+  GFX_CLEAR (902), GFX_SET (903), GFX_RECT (904), GFX_LINE (905,
+  Bresenham), and GFX_DISC (906) draw and clip always; hostile
+  coordinates are clamped, then clipped, and never write
+  outside the picture. GFX_GET (907) borrows and answers the
+  pixel color or -1 outside. GFX_WIDTH (908) and GFX_HEIGHT
+  (909) borrow. GFX_BLIT (911) copies a source framebuffer onto
+  the destination and borrows the source. GFX_SAVE_PPM (910)
+  borrows the framebuffer and the path string, writes a binary
+  PPM image, and needs both the graphics effect (32) and the
+  file effect (16) declared, because it writes a file through
+  the same confinement as FILE_OPEN. The runner grants
+  graphics only with `--allow-effects`; it is not in the
+  default mask. No window opens yet; saving the frame is how
+  a picture is seen. See `examples/race.machina`. Exact steps
+  to draw the race picture. If a step is done, you can skip it:
+  1. Build the tool: `make`.
+  2. Run the demo:
+     `./machina run --allow-effects 49 examples/race.machina`
+  3. Expected output: `true`.
+  4. Open `race.ppm` in the current folder with an image
+     viewer. It is a 960 by 540 picture: a sunset desert
+     highway with mountains, a town silhouette, guardrails,
+     lamps, and signs, and a sleek lime wedge supercar seen
+     from behind, with a rear wing, glowing Y-shaped
+     taillights, a diffuser, and twin exhausts.
+  The grant mask 49 is console (1) plus file (16) plus
+  graphics (32).
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

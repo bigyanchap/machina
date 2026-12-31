@@ -156,7 +156,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 13,
+          explain_ok == len(example_files) == 14,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -1758,6 +1758,245 @@ def main():
         got = run(["run", "--allow-effects", "31",
                    str(tmp / "needsfile.machina")])
         check("granted effect runs", got.returncode == 0, got.stderr)
+
+
+        # Graphics framebuffer (iteration 17). Pixel-exact
+        # interpreter checks, hostile clipping, clone and blit,
+        # PPM bytes, save confinement, grant refusal, checker
+        # rejections, and native emission for every target.
+        # Native run stays unverified here, as everywhere.
+        def gfx_program(body, effects=49, locals_=0):
+            return program(body, locals_=locals_, effects=effects)
+        gfx_body = []
+        gfx_body += [push_int(8), push_int(6), [901], [703], [705]]
+        gfx_body += [push_int(0x102030), [902]]
+        gfx_body += [push_int(1), push_int(1), push_int(0xFF0000),
+                     [903]]
+        gfx_body += [push_int(-2), push_int(-2), push_int(5),
+                     push_int(4), push_int(0x00FF00), [904]]
+        gfx_body += [push_int(0), push_int(5), push_int(7),
+                     push_int(0), push_int(0x0000FF), [905]]
+        gfx_body += [push_int(6), push_int(4), push_int(2),
+                     push_int(0xFFFF00), [906]]
+        # Hostile coordinates clip, never corrupt or hang.
+        gfx_body += [push_int(10**12), push_int(-(10**12)),
+                     push_int(10**12), push_int(10**12),
+                     push_int(0xABCDEF), [904]]
+        gfx_body += [push_int(-(10**12)), push_int(0),
+                     push_int(10**12), push_int(0),
+                     push_int(0x123456), [905]]
+        gfx_body += [[908], [701], [705], [909], [701], [705]]
+        for gx, gy in ((0, 0), (6, 4), (-1, 0), (8, 0)):
+            gfx_body += [push_int(gx), push_int(gy), [907],
+                         [701], [705]]
+        # Clone is independent: clearing it leaves the original.
+        gfx_body += [[108], push_int(0xFFFFFF), [902],
+                     push_int(6), push_int(4), [907], [701], [705],
+                     [105],
+                     push_int(6), push_int(4), [907], [701], [705]]
+        # Blit a small red sprite onto the corner.
+        gfx_body += [push_int(2), push_int(2), [901], [105],
+                     push_int(0xFF0000), [902],
+                     push_int(0), push_int(4), [911], [105],
+                     push_int(0), push_int(5), [907], [701], [705],
+                     push_int(1), push_int(4), [907], [701], [705]]
+        gfx_body += [push_str("gfx.ppm"), [910], [703], [705],
+                     [105]]
+        gfx_body += [push_str("../evil.ppm"), [910], [703], [705],
+                     [105]]
+        gfx_body += [[105], [505]]
+        gfx_path = tmp / "gfx-cover.machina"
+        gfx_path.write_text(gfx_program(gfx_body))
+        sealed = run(["seal", str(gfx_path)])
+        gfx_sandbox = tmp / "gfx-sandbox"
+        gfx_sandbox.mkdir()
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "49",
+             "--allow-dir", str(gfx_sandbox), str(gfx_path)],
+            capture_output=True, text=True)
+        ppm = (gfx_sandbox / "gfx.ppm").read_bytes() \
+            if (gfx_sandbox / "gfx.ppm").exists() else b""
+        check("graphics coverage interpreter output",
+              sealed.returncode == 0
+              and got.stdout == "true\n8\n6\n1193046\n16776960\n"
+                                "-1\n-1\n16777215\n16776960\n"
+                                "16711680\n16711680\n"
+                                "true\nfalse\n"
+              and ppm[:11] == b"P6\n8 6\n255\n"
+              and len(ppm) == 11 + 8 * 6 * 3
+              and ppm[11:14] == bytes([0x12, 0x34, 0x56])
+              and not (tmp / "evil.ppm").exists(),
+              got.stdout + got.stderr)
+        got = run(["run", str(gfx_path)])
+        check("graphics grant refused without mask",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        # Refused size: dummy framebuffer, ok false, save false.
+        dummy_body = [push_int(0), push_int(10), [901], [703],
+                      [705], [908], [701], [705],
+                      push_str("dummy.ppm"), [910], [703], [705],
+                      [105], [105], [505]]
+        dummy_path = tmp / "gfx-dummy.machina"
+        dummy_path.write_text(gfx_program(dummy_body))
+        run(["seal", str(dummy_path)])
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "49",
+             "--allow-dir", str(gfx_sandbox), str(dummy_path)],
+            capture_output=True, text=True)
+        check("graphics refused size dummy",
+              got.stdout == "false\n0\nfalse\n"
+              and not (gfx_sandbox / "dummy.ppm").exists(),
+              got.stdout + got.stderr)
+        # Checker rejections for the owned framebuffer.
+        expect_seal_reject(
+            tmp, "gfx-dup",
+            gfx_program([push_int(2), push_int(2), [901], [105],
+                         [106], [105], [105], [505]]), "E210")
+        expect_seal_reject(
+            tmp, "gfx-held",
+            gfx_program([push_int(2), push_int(2), [901], [105],
+                         [402, 0], [505]], locals_=1), "E212")
+        expect_seal_reject(
+            tmp, "gfx-double-use",
+            gfx_program([push_int(2), push_int(2), [901], [105],
+                         [402, 0], [401, 0], [105], [401, 0],
+                         [105], [505]], locals_=1), "E214")
+        expect_seal_reject(
+            tmp, "gfx-new-type",
+            gfx_program([[103, 1], push_int(2), [901], [105],
+                         [105], [505]]), "E254")
+        expect_seal_reject(
+            tmp, "gfx-save-needs-file-effect",
+            gfx_program([push_int(2), push_int(2), [901], [105],
+                         push_str("x.ppm"), [910], [105], [105],
+                         [105], [505]], effects=33), "E120")
+        expect_seal_reject(
+            tmp, "gfx-needs-graphics-effect",
+            gfx_program([push_int(2), push_int(2), [901], [105],
+                         [105], [505]], effects=17), "E120")
+        # Race example and crafted graphics emit for all targets,
+        # verify PASS, and explain names graphics in words.
+        for name, source in (("race", ROOT / "examples"
+                              / "race.machina"),
+                             ("gfx-cover", gfx_path)):
+            got = run(["verify", str(source)])
+            check(f"verify {name} native parity PASS",
+                  got.returncode == 0
+                  and "native parity    PASS" in got.stdout,
+                  got.stdout + got.stderr)
+            for target, magic in (("linux-arm64", b"\x7fELF"),
+                                  ("macos-arm64", None),
+                                  ("windows-x64", b"MZ")):
+                out = tmp / f"gfx-{name}-{target}.bin"
+                got = run(["emit-bin", "--target", target,
+                           str(source), str(out)])
+                data = out.read_bytes() if out.exists() else b""
+                ok = got.returncode == 0 and len(data) > 1000
+                if magic is not None:
+                    ok = ok and data[:len(magic)] == magic
+                else:
+                    ok = ok and data[:4] == bytes(
+                        [0xCF, 0xFA, 0xED, 0xFE])
+                check(f"emit-bin graphics {name} {target}", ok,
+                      got.stderr)
+        got = run(["explain", str(ROOT / "examples"
+                                  / "race.machina")])
+        check("explain race names graphics",
+              got.returncode == 0
+              and "draw pictures into a framebuffer" in got.stdout
+              and "unknown" not in got.stdout, got.stdout[:400])
+        race_sandbox = tmp / "race-sandbox"
+        race_sandbox.mkdir()
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "49",
+             "--allow-dir", str(race_sandbox),
+             str(ROOT / "examples" / "race.machina")],
+            capture_output=True, text=True)
+        race_ppm = race_sandbox / "race.ppm"
+        check("race example draws and saves",
+              got.stdout == "true\n" and race_ppm.exists()
+              and race_ppm.stat().st_size
+                  == len(b"P6\n960 540\n255\n") + 960 * 540 * 3,
+              got.stdout + got.stderr)
+
+
+        # New graphics instruction forms against clang.
+        if clang:
+            gfx_arm = ["ldrb w0, [x6]", "ldrb w7, [x6, #1]",
+                       "neg x3, x3", "mov x0, #-1",
+                       "strb w3, [x6, #2]"]
+            asm = tmp / "gfx-enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(gfx_arm) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "gfx-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "gfx-enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            race_linux = (tmp / "gfx-race-linux-arm64.bin") \
+                .read_bytes()
+            race_words = {_struct.unpack_from("<I", race_linux, i)[0]
+                          for i in range(0, len(race_linux) - 3, 4)}
+            missing = [t for t, w in zip(gfx_arm, words)
+                       if w not in race_words]
+            check("emit-bin graphics ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(gfx_arm) and not missing,
+                  f"missing {missing} {got.stderr}")
+            gfx_win = ["movzx r11d, byte ptr [rax+2]",
+                       "movzx r11d, byte ptr [rax+1]",
+                       "neg rax", "cmp rdx, -8192",
+                       "cmp rdx, 12288"]
+            race_exe = (tmp / "gfx-race-windows-x64.bin").read_bytes()
+            pe = _struct.unpack_from("<I", race_exe, 0x3C)[0]
+            s_off = pe + 24 + 240
+            vsize, rva, raw_size, raw_off = \
+                _struct.unpack_from("<IIII", race_exe, s_off + 8)
+            race_text = race_exe[raw_off:raw_off + vsize]
+            missing = []
+            for form in gfx_win:
+                asm = tmp / "gfx-win-form.s"
+                asm.write_text(".intel_syntax noprefix\n.text\n"
+                               ".globl f\nf:\n " + form + "\n")
+                got = subprocess.run(
+                    [clang, "-target", "x86_64-windows-msvc",
+                     "-c", str(asm),
+                     "-o", str(tmp / "gfx-win-form.obj")],
+                    capture_output=True, text=True)
+                encoded = b""
+                if got.returncode == 0:
+                    obj = (tmp / "gfx-win-form.obj").read_bytes()
+                    for i in range(
+                            _struct.unpack_from("<H", obj, 2)[0]):
+                        s2 = 20 + i * 40
+                        if obj[s2:s2 + 5] == b".text":
+                            raw_size2, raw_off2 = \
+                                _struct.unpack_from(
+                                    "<II", obj, s2 + 16)
+                            encoded = obj[raw_off2:
+                                          raw_off2 + raw_size2]
+                if not encoded or encoded not in race_text:
+                    missing.append(form)
+            check("emit-bin graphics windows forms match clang",
+                  not missing, f"missing {missing}")
 
         # Fuzz: mutated programs must never crash the tool. Any exit
         # code 0, 1 or 2 is fine; a signal is a security bug.

@@ -51,8 +51,10 @@ stranger test.
   Windows PE headers, imports, and RIP-relative targets are
   parsed back and checked. Heap types are native on all three
   emit-bin targets since iteration 14, records and maps
-  since iteration 15, and input, files, clock, and random
-  since iteration 16. Float printing is still named
+  since iteration 15, input, files, clock, and random
+  since iteration 16, and the graphics framebuffer since
+  iteration 17. No window opens yet; frames are saved as
+  PPM images through the same file confinement. Float printing is still named
   interpreter-only by verify. Two differences are documented,
   never silent: native files are confined to the current
   directory subtree always, stricter than a wider interpreter

@@ -178,6 +178,24 @@ source is a security bug, not a cosmetic bug.
   ASCII case-insensitive and exact otherwise. A failed open
   still returns a linear dummy file that must be closed
   exactly once, on every backend.
+- **Graphics is a framebuffer, not a window.** Drawing writes
+  only inside one owned allocation. Coordinates clamp to a
+  fixed window, then clip to the framebuffer, on every
+  backend, so hostile coordinates cannot write outside the
+  picture or make a line or disc loop without bound. Sizes
+  are capped: each side at most 4096, at most 16777216
+  pixels; a refused size returns a zero dummy and ok false,
+  and saving a dummy fails. The graphics effect (32) must be
+  declared, and the interpreter grants it only explicitly;
+  it is not in the default mask. Saving a PPM also needs
+  the file effect (16) declared and goes through the same
+  confined open as FILE_OPEN: the interpreter allow-dir,
+  and the current directory subtree always in native code.
+  A native binary has no runner grant, so the declared
+  effects are the whole gate there, and the framebuffer
+  itself touches no operating system except when saving.
+  No window opens yet, and no new Windows imports arrive
+  with graphics: saving reuses the file imports.
 - **Native clock and random differ, stated plainly.** The
   clock is monotonic milliseconds on every backend, but the
   epoch differs: the interpreter uses CLOCK_MONOTONIC, Linux

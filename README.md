@@ -155,7 +155,11 @@ letters, no assembler, no linker. It also compiles the heap
 types: owned strings, int arrays, float arrays, the string
 builder, records, and maps, with an allocator written in
 emitted instructions and the same allocation budget as the
-interpreter. Input, files, clock, and random compile too.
+interpreter. Input, files, clock, and random compile too. So does the
+graphics framebuffer: programs draw into a picture in
+memory, clipped always, and save it as a PPM image through
+the same file confinement. No window opens yet; the race
+example draws a road and a car and saves race.ppm.
 Native files are confined to the current directory subtree,
 always; the interpreter can be pointed at a narrower folder
 with --allow-dir, and a native binary cannot be widened by
