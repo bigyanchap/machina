@@ -155,6 +155,181 @@ static void *xrealloc(void *ptr, size_t size) {
     return p;
 }
 
+/* Exact float printing, iteration 20. PRINT_FLOAT output is the
+   %.15g form, defined here once so the interpreter and every
+   native backend print byte-identical text. No floating point
+   arithmetic is used: the value is decomposed into sign,
+   mantissa m, and binary exponent e, then the exact decimal
+   expansion is built with integer arithmetic only.
+     e >= 0: value = (m * 2^e), an integer.
+     e <  0: value = (m * 5^-e) * 10^e.
+   The integer is held in base 1000000000 limbs, little-endian,
+   at most 86 of them (the smallest subnormal needs 767 decimal
+   digits), multiplied in chunks of 2^30 or 5^13 so each product
+   fits in 64 bits. The exact digit string is
+   rounded to 15 significant digits, ties to even, which is what
+   the C library %.15g does on this platform, verified with exact
+   halfway values such as 32769/32768 and 32771/32768. Then %g
+   chooses scientific form when the decimal exponent is below -4
+   or at least 15, strips trailing zeros, and writes the exponent
+   with a sign and at least two digits. Zero keeps its sign, and
+   infinities and NaNs print inf, -inf, nan, -nan. The native
+   helpers mirror this function step for step. Returns length. */
+static int format_float_g15(double v, char *out) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    int sign = (int)(bits >> 63);
+    int exp_field = (int)((bits >> 52) & 0x7ff);
+    uint64_t frac = bits & ((1ULL << 52) - 1);
+    int pos = 0;
+    if (sign) out[pos++] = '-';
+    if (exp_field == 0x7ff) {
+        const char *word = frac ? "nan" : "inf";
+        memcpy(out + pos, word, 3);
+        pos += 3;
+        out[pos] = '\0';
+        return pos;
+    }
+    if (exp_field == 0 && frac == 0) {
+        out[pos++] = '0';
+        out[pos] = '\0';
+        return pos;
+    }
+    uint64_t m;
+    int e2;
+    if (exp_field == 0) {
+        m = frac;
+        e2 = -1074;
+    } else {
+        m = frac | (1ULL << 52);
+        e2 = exp_field - 1023 - 52;
+    }
+    /* Exact integer N in base 1000000000 limbs, little-endian. */
+    uint32_t limb[96];
+    int nl = 0;
+    uint64_t t = m;
+    while (t > 0) {
+        limb[nl++] = (uint32_t)(t % 1000000000ULL);
+        t /= 1000000000ULL;
+    }
+    int dec_exp;
+    int steps;
+    uint32_t chunk;
+    uint32_t rest = 1;
+    if (e2 >= 0) {
+        dec_exp = 0;
+        steps = e2 / 30;
+        chunk = 1u << 30;
+        rest = 1u << (e2 % 30);
+    } else {
+        int k = -e2;
+        dec_exp = e2;
+        steps = k / 13;
+        chunk = 1220703125u; /* 5^13 */
+        for (int i = 0; i < k % 13; i++) rest *= 5u;
+    }
+    for (int i = 0; i <= steps; i++) {
+        uint32_t factor = i < steps ? chunk : rest;
+        if (factor == 1) continue;
+        uint64_t carry = 0;
+        for (int j = 0; j < nl; j++) {
+            uint64_t cur = (uint64_t)limb[j] * factor + carry;
+            limb[j] = (uint32_t)(cur % 1000000000ULL);
+            carry = cur / 1000000000ULL;
+        }
+        while (carry) {
+            limb[nl++] = (uint32_t)(carry % 1000000000ULL);
+            carry /= 1000000000ULL;
+        }
+    }
+    /* Significant digits most-significant first: s[0] is the
+       leading digit, value = s[0].s[1]... * 10^exp10. */
+    uint8_t s[800];
+    int nd = 0;
+    {
+        uint32_t top = limb[nl - 1];
+        uint8_t rev[10];
+        int rn = 0;
+        while (top > 0) {
+            rev[rn++] = (uint8_t)(top % 10);
+            top /= 10;
+        }
+        while (rn > 0) s[nd++] = rev[--rn];
+        for (int j = nl - 2; j >= 0; j--) {
+            uint32_t div = 100000000u;
+            while (div > 0) {
+                s[nd++] = (uint8_t)((limb[j] / div) % 10);
+                div /= 10;
+            }
+        }
+    }
+    int exp10 = nd - 1 + dec_exp;
+    int kept = nd < 15 ? nd : 15;
+    if (nd > 15) {
+        int round_digit = s[15];
+        bool sticky = false;
+        for (int i = 16; i < nd; i++) {
+            if (s[i]) sticky = true;
+        }
+        bool up = round_digit > 5 ||
+                  (round_digit == 5 && (sticky || (s[14] & 1)));
+        if (up) {
+            int i = 14;
+            while (i >= 0 && s[i] == 9) {
+                s[i] = 0;
+                i--;
+            }
+            if (i < 0) {
+                s[0] = 1;
+                exp10++;
+            } else {
+                s[i]++;
+            }
+        }
+    }
+    while (kept > 1 && s[kept - 1] == 0) kept--;
+    if (exp10 < -4 || exp10 >= 15) {
+        out[pos++] = (char)('0' + s[0]);
+        if (kept > 1) {
+            out[pos++] = '.';
+            for (int i = 1; i < kept; i++) {
+                out[pos++] = (char)('0' + s[i]);
+            }
+        }
+        out[pos++] = 'e';
+        int ex = exp10;
+        if (ex < 0) {
+            out[pos++] = '-';
+            ex = -ex;
+        } else {
+            out[pos++] = '+';
+        }
+        if (ex >= 100) out[pos++] = (char)('0' + ex / 100);
+        out[pos++] = (char)('0' + (ex / 10) % 10);
+        out[pos++] = (char)('0' + ex % 10);
+    } else if (exp10 >= 0) {
+        int int_digits = exp10 + 1;
+        for (int i = 0; i < int_digits; i++) {
+            out[pos++] = (char)('0' + (i < kept ? s[i] : 0));
+        }
+        if (kept > int_digits) {
+            out[pos++] = '.';
+            for (int i = int_digits; i < kept; i++) {
+                out[pos++] = (char)('0' + s[i]);
+            }
+        }
+    } else {
+        out[pos++] = '0';
+        out[pos++] = '.';
+        for (int i = 0; i < -exp10 - 1; i++) out[pos++] = '0';
+        for (int i = 0; i < kept; i++) {
+            out[pos++] = (char)('0' + s[i]);
+        }
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
 static const char *type_name(int t) {
     switch (t) {
         case T_VOID: return "void";
@@ -4262,8 +4437,13 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
             }
             case OP_PRINT_INT:
                 a = VPOP(); printf("%" PRId64, a.v.i); break;
-            case OP_PRINT_FLOAT:
-                a = VPOP(); printf("%.15g", a.v.f); break;
+            case OP_PRINT_FLOAT: {
+                a = VPOP();
+                char num[64];
+                int len = format_float_g15(a.v.f, num);
+                fwrite(num, 1, (size_t)len, stdout);
+                break;
+            }
             case OP_PRINT_BOOL:
                 a = VPOP(); printf("%s", a.v.b ? "true" : "false"); break;
             case OP_PRINT_STRING: /* borrows: string stays on stack */
@@ -4964,7 +5144,7 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             for (uint64_t k = 0; k < in->ops[2]; k++) val /= 10.0;
             if (in->ops[0]) val = -val;
             char num[64];
-            snprintf(num, sizeof(num), "%.15g", val);
+            format_float_g15(val, num);
             if (!strchr(num, '.') && !strchr(num, 'e')) {
                 strncat(num, ".0", sizeof(num) - strlen(num) - 1);
             }
@@ -6129,7 +6309,10 @@ static void explain_raw_program(Program *prog) {
             } else if (in->op == OP_PUSH_FLOAT) {
                 double val = (double)in->ops[1];
                 for (uint64_t k = 0; k < in->ops[2]; k++) val /= 10.0;
-                printf(" %s%.15g", in->ops[0] ? "-" : "", val);
+                if (in->ops[0]) val = -val;
+                char num[64];
+                format_float_g15(val, num);
+                printf(" %s", num);
             } else {
                 for (int o = 0; o < oc; o++) printf(" %" PRIu64, in->ops[o]);
             }
@@ -6174,7 +6357,7 @@ static bool emit_supported(uint64_t op) {
         case OP_LOAD: case OP_STORE: case OP_DROP_LOCAL:
         case OP_JMP: case OP_JMP_IF_FALSE: case OP_CALL:
         case OP_RETURN: case OP_HALT:
-        case OP_PRINT_INT: case OP_PRINT_BOOL:
+        case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT:
         case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
@@ -6190,10 +6373,10 @@ static bool emit_supported(uint64_t op) {
    compile to native code with an allocator written in emitted
    instructions, on all three targets, and so do input, files,
    clock, and random (iteration 16). emit-asm stays the scalar
-   scaffolding. PRINT_FLOAT remains interpreter-only and is
-   refused by name (E300), because the interpreter prints with
-   %.15g and a native formatter with exact parity is not built
-   yet; a wrong digit would be worse than an honest refusal.
+   scaffolding. PRINT_FLOAT is native on every target since
+   iteration 20: one exact integer formatter, defined in
+   format_float_g15 and mirrored in emitted code, so every
+   backend prints byte-identical %.15g text.
    Window opcodes (912 to 916) are native on macos-arm64 only
    (iteration 19): the hand-written Mach-O binds dlopen and dlsym
    from libSystem and mirrors the interpreter window runtime.
@@ -6266,6 +6449,9 @@ static bool prog_uses_clock(Program *prog) {
 }
 static bool prog_uses_random(Program *prog) {
     return prog_uses_op(prog, OP_RANDOM_INT, 0, 0, 0);
+}
+static bool prog_uses_print_float(Program *prog) {
+    return prog_uses_op(prog, OP_PRINT_FLOAT, 0, 0, 0);
 }
 /* Files: any file instruction, or a file value crossing a
    boundary or sitting in a record, because dropping it must
@@ -6644,6 +6830,448 @@ static void emit_imm(FILE *out, const char *reg, int64_t value) {
     }
 }
 
+/* Print float helper for emit-asm, iteration 20: same algorithm
+   and register plan as the numeric ARM64 helper, written in
+   assembly letters because emit-asm is the scaffolding backend.
+   x0 holds the double bits. Stack layout: out 0..63, digits
+   64..863, limbs 864..1247, reversed top digits 1248..1263. */
+static void emit_asm_print_float(FILE *out) {
+    fprintf(out,
+        "_machina_print_float:\n"
+        "    sub sp, sp, #2048\n"
+        "    mov x11, x0\n"
+        "    lsr x9, x11, #63\n"
+        "    lsr x10, x11, #52\n"
+        "    and x10, x10, #2047\n"
+        "    mov x17, #0\n"
+        "    cmp x9, #0\n"
+        "    b.eq Lpf_nosign\n"
+        "    mov w0, #45\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "Lpf_nosign:\n"
+        "    cmp x10, #2047\n"
+        "    b.ne Lpf_finite\n"
+        "    and x11, x11, #4503599627370495\n"
+        "    cmp x11, #0\n"
+        "    b.eq Lpf_inf\n"
+        "    mov w0, #110\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov w0, #97\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov w0, #110\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    b Lpf_write\n"
+        "Lpf_inf:\n"
+        "    mov w0, #105\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov w0, #110\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov w0, #102\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    b Lpf_write\n"
+        "Lpf_finite:\n"
+        "    and x11, x11, #4503599627370495\n"
+        "    cmp x10, #0\n"
+        "    b.ne Lpf_normal\n"
+        "    cmp x11, #0\n"
+        "    b.ne Lpf_sub\n"
+        "    mov w0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    b Lpf_write\n"
+        "Lpf_sub:\n"
+        "    mov x12, #-1074\n"
+        "    b Lpf_limbs\n"
+        "Lpf_normal:\n"
+        "    mov x0, #4503599627370496\n"
+        "    orr x11, x11, x0\n"
+        "    sub x12, x10, #1075\n"
+        "Lpf_limbs:\n"
+        "    mov x13, #0\n"
+        "Lpf_init_loop:\n"
+        "    cmp x11, #0\n"
+        "    b.eq Lpf_init_done\n"
+        "    ldr x4, =1000000000\n"
+        "    udiv x5, x11, x4\n"
+        "    msub x6, x5, x4, x11\n"
+        "    add x1, sp, #864\n"
+        "    str w6, [x1, x13, lsl #2]\n"
+        "    add x13, x13, #1\n"
+        "    mov x11, x5\n"
+        "    b Lpf_init_loop\n"
+        "Lpf_init_done:\n"
+        "    cmp x12, #0\n"
+        "    b.lt Lpf_neg_e\n"
+        "    mov x4, #30\n"
+        "    sdiv x10, x12, x4\n"
+        "    msub x5, x10, x4, x12\n"
+        "    mov x8, #1\n"
+        "    lsl x8, x8, x5\n"
+        "    mov x11, #1073741824\n"
+        "    mov x12, #0\n"
+        "    b Lpf_mul_init\n"
+        "Lpf_neg_e:\n"
+        "    neg x5, x12\n"
+        "    mov x4, #13\n"
+        "    sdiv x10, x5, x4\n"
+        "    msub x6, x10, x4, x5\n"
+        "    mov x8, #1\n"
+        "Lpf_rest_loop:\n"
+        "    cmp x6, #0\n"
+        "    b.eq Lpf_rest_done\n"
+        "    mov x4, #5\n"
+        "    mul x8, x8, x4\n"
+        "    sub x6, x6, #1\n"
+        "    b Lpf_rest_loop\n"
+        "Lpf_rest_done:\n"
+        "    ldr x11, =1220703125\n"
+        "Lpf_mul_init:\n"
+        "    mov x7, #0\n"
+        "Lpf_outer:\n"
+        "    cmp x7, x10\n"
+        "    b.gt Lpf_mul_done\n"
+        "    cmp x7, x10\n"
+        "    b.eq Lpf_use_rest\n"
+        "    mov x4, x11\n"
+        "    b Lpf_have_factor\n"
+        "Lpf_use_rest:\n"
+        "    mov x4, x8\n"
+        "Lpf_have_factor:\n"
+        "    cmp x4, #1\n"
+        "    b.eq Lpf_outer_next\n"
+        "    ldr x9, =1000000000\n"
+        "    mov x6, #0\n"
+        "    mov x3, #0\n"
+        "Lpf_inner:\n"
+        "    cmp x3, x13\n"
+        "    b.ge Lpf_inner_done\n"
+        "    add x1, sp, #864\n"
+        "    ldr w5, [x1, x3, lsl #2]\n"
+        "    mul x5, x5, x4\n"
+        "    add x5, x5, x6\n"
+        "    udiv x6, x5, x9\n"
+        "    msub x0, x6, x9, x5\n"
+        "    add x1, sp, #864\n"
+        "    str w0, [x1, x3, lsl #2]\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_inner\n"
+        "Lpf_inner_done:\n"
+        "Lpf_carry_loop:\n"
+        "    cmp x6, #0\n"
+        "    b.eq Lpf_outer_next\n"
+        "    udiv x5, x6, x9\n"
+        "    msub x0, x5, x9, x6\n"
+        "    add x1, sp, #864\n"
+        "    str w0, [x1, x13, lsl #2]\n"
+        "    add x13, x13, #1\n"
+        "    mov x6, x5\n"
+        "    b Lpf_carry_loop\n"
+        "Lpf_outer_next:\n"
+        "    add x7, x7, #1\n"
+        "    b Lpf_outer\n"
+        "Lpf_mul_done:\n"
+        "    mov x14, #0\n"
+        "    sub x3, x13, #1\n"
+        "    add x1, sp, #864\n"
+        "    ldr w4, [x1, x3, lsl #2]\n"
+        "    mov x5, #0\n"
+        "Lpf_rev_loop:\n"
+        "    cmp x4, #0\n"
+        "    b.eq Lpf_rev_done\n"
+        "    mov x2, #10\n"
+        "    udiv x6, x4, x2\n"
+        "    msub x0, x6, x2, x4\n"
+        "    add x1, sp, #1248\n"
+        "    strb w0, [x1, x5]\n"
+        "    add x5, x5, #1\n"
+        "    mov x4, x6\n"
+        "    b Lpf_rev_loop\n"
+        "Lpf_rev_done:\n"
+        "Lpf_rev_copy:\n"
+        "    cmp x5, #0\n"
+        "    b.eq Lpf_rev_copy_done\n"
+        "    sub x5, x5, #1\n"
+        "    add x1, sp, #1248\n"
+        "    ldrb w0, [x1, x5]\n"
+        "    add x1, sp, #64\n"
+        "    strb w0, [x1, x14]\n"
+        "    add x14, x14, #1\n"
+        "    b Lpf_rev_copy\n"
+        "Lpf_rev_copy_done:\n"
+        "    sub x7, x13, #2\n"
+        "Lpf_limb_digits:\n"
+        "    cmp x7, #0\n"
+        "    b.lt Lpf_digits_done\n"
+        "    add x1, sp, #864\n"
+        "    ldr w4, [x1, x7, lsl #2]\n"
+        "    ldr x5, =100000000\n"
+        "Lpf_div_loop:\n"
+        "    cmp x5, #0\n"
+        "    b.eq Lpf_div_done\n"
+        "    udiv x6, x4, x5\n"
+        "    mov x2, #10\n"
+        "    udiv x0, x6, x2\n"
+        "    msub x0, x0, x2, x6\n"
+        "    add x1, sp, #64\n"
+        "    strb w0, [x1, x14]\n"
+        "    add x14, x14, #1\n"
+        "    udiv x5, x5, x2\n"
+        "    b Lpf_div_loop\n"
+        "Lpf_div_done:\n"
+        "    sub x7, x7, #1\n"
+        "    b Lpf_limb_digits\n"
+        "Lpf_digits_done:\n"
+        "    sub x15, x14, #1\n"
+        "    add x15, x15, x12\n"
+        "    cmp x14, #15\n"
+        "    b.le Lpf_kept_nd\n"
+        "    mov x16, #15\n"
+        "    b Lpf_round_check\n"
+        "Lpf_kept_nd:\n"
+        "    mov x16, x14\n"
+        "Lpf_round_check:\n"
+        "    cmp x14, #15\n"
+        "    b.le Lpf_strip\n"
+        "    mov x3, #15\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w4, [x1, x3]\n"
+        "    mov x5, #0\n"
+        "    mov x3, #16\n"
+        "Lpf_sticky_loop:\n"
+        "    cmp x3, x14\n"
+        "    b.ge Lpf_sticky_done\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    cmp x0, #0\n"
+        "    b.eq Lpf_sticky_next\n"
+        "    mov x5, #1\n"
+        "Lpf_sticky_next:\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_sticky_loop\n"
+        "Lpf_sticky_done:\n"
+        "    cmp x4, #5\n"
+        "    b.gt Lpf_up\n"
+        "    b.lt Lpf_strip\n"
+        "    cmp x5, #0\n"
+        "    b.ne Lpf_up\n"
+        "    mov x3, #14\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    and x0, x0, #1\n"
+        "    cmp x0, #0\n"
+        "    b.eq Lpf_strip\n"
+        "Lpf_up:\n"
+        "    mov x3, #14\n"
+        "Lpf_inc_loop:\n"
+        "    cmp x3, #0\n"
+        "    b.lt Lpf_inc_over\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    cmp x0, #9\n"
+        "    b.ne Lpf_inc_digit\n"
+        "    mov w0, #0\n"
+        "    add x1, sp, #64\n"
+        "    strb w0, [x1, x3]\n"
+        "    sub x3, x3, #1\n"
+        "    b Lpf_inc_loop\n"
+        "Lpf_inc_digit:\n"
+        "    add x0, x0, #1\n"
+        "    add x1, sp, #64\n"
+        "    strb w0, [x1, x3]\n"
+        "    b Lpf_strip\n"
+        "Lpf_inc_over:\n"
+        "    mov x3, #0\n"
+        "    mov w0, #1\n"
+        "    add x1, sp, #64\n"
+        "    strb w0, [x1, x3]\n"
+        "    add x15, x15, #1\n"
+        "Lpf_strip:\n"
+        "    cmp x16, #1\n"
+        "    b.le Lpf_format\n"
+        "    sub x3, x16, #1\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    cmp x0, #0\n"
+        "    b.ne Lpf_format\n"
+        "    sub x16, x16, #1\n"
+        "    b Lpf_strip\n"
+        "Lpf_format:\n"
+        "    add x0, x15, #4\n"
+        "    cmp x0, #0\n"
+        "    b.lt Lpf_sci\n"
+        "    cmp x15, #15\n"
+        "    b.ge Lpf_sci\n"
+        "    cmp x15, #0\n"
+        "    b.ge Lpf_fixed_int\n"
+        "    b Lpf_fixed_frac\n"
+        "Lpf_sci:\n"
+        "    mov x3, #0\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    cmp x16, #1\n"
+        "    b.le Lpf_sci_exp\n"
+        "    mov w0, #46\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov x3, #1\n"
+        "Lpf_sci_loop:\n"
+        "    cmp x3, x16\n"
+        "    b.ge Lpf_sci_exp\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_sci_loop\n"
+        "Lpf_sci_exp:\n"
+        "    mov w0, #101\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov x4, x15\n"
+        "    cmp x4, #0\n"
+        "    b.ge Lpf_sci_plus\n"
+        "    mov w0, #45\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    neg x4, x4\n"
+        "    b Lpf_sci_digits\n"
+        "Lpf_sci_plus:\n"
+        "    mov w0, #43\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "Lpf_sci_digits:\n"
+        "    cmp x4, #100\n"
+        "    b.lt Lpf_sci_two\n"
+        "    mov x2, #100\n"
+        "    udiv x0, x4, x2\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "Lpf_sci_two:\n"
+        "    mov x2, #10\n"
+        "    udiv x6, x4, x2\n"
+        "    udiv x0, x6, x2\n"
+        "    msub x0, x0, x2, x6\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    udiv x6, x4, x2\n"
+        "    msub x0, x6, x2, x4\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    b Lpf_write\n"
+        "Lpf_fixed_int:\n"
+        "    add x4, x15, #1\n"
+        "    mov x3, #0\n"
+        "Lpf_fi_loop:\n"
+        "    cmp x3, x4\n"
+        "    b.ge Lpf_fi_frac\n"
+        "    cmp x3, x16\n"
+        "    b.lt Lpf_fi_digit\n"
+        "    mov w0, #48\n"
+        "    b Lpf_fi_next\n"
+        "Lpf_fi_digit:\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    add x0, x0, #48\n"
+        "Lpf_fi_next:\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_fi_loop\n"
+        "Lpf_fi_frac:\n"
+        "    cmp x16, x4\n"
+        "    b.le Lpf_write\n"
+        "    mov w0, #46\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov x3, x4\n"
+        "Lpf_fi_frac_loop:\n"
+        "    cmp x3, x16\n"
+        "    b.ge Lpf_write\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_fi_frac_loop\n"
+        "Lpf_fixed_frac:\n"
+        "    mov w0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    mov w0, #46\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    neg x4, x15\n"
+        "    sub x4, x4, #1\n"
+        "    mov x3, #0\n"
+        "Lpf_ff_zero_loop:\n"
+        "    cmp x3, x4\n"
+        "    b.ge Lpf_ff_digits\n"
+        "    mov w0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_ff_zero_loop\n"
+        "Lpf_ff_digits:\n"
+        "    mov x3, #0\n"
+        "Lpf_ff_loop:\n"
+        "    cmp x3, x16\n"
+        "    b.ge Lpf_write\n"
+        "    add x1, sp, #64\n"
+        "    ldrb w0, [x1, x3]\n"
+        "    add x0, x0, #48\n"
+        "    add x1, sp, x17\n"
+        "    strb w0, [x1]\n"
+        "    add x17, x17, #1\n"
+        "    add x3, x3, #1\n"
+        "    b Lpf_ff_loop\n"
+        "Lpf_write:\n"
+        "    mov x2, x17\n"
+        "    mov x1, sp\n"
+        "    mov x0, #1\n"
+        "    mov x16, #4\n"
+        "    svc #0x80\n"
+        "    add sp, sp, #2048\n"
+        "    ret\n\n");
+}
+
 static int emit_asm(Program *prog, const char *out_path,
                     const char *target) {
     bool linux = strcmp(target, "linux-arm64") == 0;
@@ -6729,6 +7357,7 @@ static int emit_asm(Program *prog, const char *out_path,
         "    svc #0x80\n"
         "    add sp, sp, #48\n"
         "    ret\n\n");
+    if (prog_uses_print_float(prog)) emit_asm_print_float(out);
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
         int slots = fn->total_slots;
@@ -6993,6 +7622,12 @@ static int emit_asm(Program *prog, const char *out_path,
                         "    sub x20, x20, #1\n"
                         "    ldr x0, [x19, x20, lsl #3]\n"
                         "    bl _machina_print_int\n");
+                    break;
+                case OP_PRINT_FLOAT:
+                    fprintf(out,
+                        "    sub x20, x20, #1\n"
+                        "    ldr x0, [x19, x20, lsl #3]\n"
+                        "    bl _machina_print_float\n");
                     break;
                 case OP_PRINT_BOOL:
                     fprintf(out,
@@ -7522,6 +8157,30 @@ static void bin_sdiv_reg(BinCode *c, int rd, int rn, int rm) {
     bin_word(c, 0x9AC00C00u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rd);
 }
+static void bin_udiv_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9AC00800u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_msub_reg(BinCode *c, int rd, int rn, int rm, int ra) {
+    /* msub rd, rn, rm, ra: rd = ra - rn * rm */
+    bin_word(c, 0x9B008000u | ((uint32_t)rm << 16) |
+             ((uint32_t)ra << 10) | ((uint32_t)rn << 5) |
+             (uint32_t)rd);
+}
+static void bin_lsl_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9AC02000u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_neg_reg(BinCode *c, int rd, int rn) {
+    bin_word(c, 0xCB0003E0u | ((uint32_t)rn << 16) | (uint32_t)rd);
+}
+static void bin_ldr_w_reg(BinCode *c, int rt, int rn) {
+    /* ldr wt, [xn], zero-extended */
+    bin_word(c, 0xB9400000u | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_str_w_reg(BinCode *c, int rt, int rn) {
+    bin_word(c, 0xB9000000u | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
 
 /* Condition codes. */
 enum { CC_EQ = 0, CC_NE = 1, CC_HS = 2, CC_LO = 3, CC_VS = 6,
@@ -7632,6 +8291,462 @@ enum { IO_STR_FROM = 0, IO_READ_READER, IO_READ_STDIN,
        IO_READ_INT, IO_FILE_OPEN, IO_FILE_READ, IO_FILE_WRITE,
        IO_FILE_CLOSE, IO_DROP_FILE, IO_CLOCK, IO_RANDOM,
        IO_COUNT };
+
+/* Print float helper, iteration 20: x0 holds the double bits.
+   Mirrors format_float_g15 step for step: decompose, exact
+   integer in base 1000000000 limbs on the stack, round to 15
+   significant digits ties to even, %g layout, one write syscall.
+   No allocation, so the allocation budget does not move. Only
+   caller-saved registers x0 to x17 are used; x19 to x22 and the
+   value stack survive. Stack layout: out 0..63, digits s
+   64..863, limbs 864..1247, reversed top digits 1248..1263.
+   Registers: x9 sign, x10 exponent field then steps, x11
+   mantissa then chunk, x12 binary exponent then decimal
+   exponent, x13 limb count, x14 digit count, x15 decimal
+   exponent of the leading digit, x16 kept digits, x17 output
+   length, x7 outer counter, x8 rest factor. */
+static void pf_append(BinCode *c, int ch) {
+    bin_add_imm(c, 1, 31, 0);
+    bin_add_reg(c, 1, 1, 17);
+    bin_strb_off(c, ch, 1, 0);
+    bin_add_imm(c, 17, 17, 1);
+}
+static void pf_append_imm(BinCode *c, int ch) {
+    bin_movz(c, 0, (uint64_t)ch, 0);
+    pf_append(c, 0);
+}
+static void pf_load_s(BinCode *c, int rd, int index) {
+    bin_add_imm(c, 1, 31, 64);
+    bin_ldrb_reg(c, rd, 1, index);
+}
+static void pf_store_s(BinCode *c, int ch, int index) {
+    bin_add_imm(c, 1, 31, 64);
+    bin_strb_reg(c, ch, 1, index);
+}
+static void pf_load_limb(BinCode *c, int rd, int index) {
+    bin_add_imm(c, 1, 31, 864);
+    bin_lsl_imm(c, 2, index, 2);
+    bin_add_reg(c, 1, 1, 2);
+    bin_ldr_w_reg(c, rd, 1);
+}
+static void pf_store_limb(BinCode *c, int val, int index) {
+    bin_add_imm(c, 1, 31, 864);
+    bin_lsl_imm(c, 2, index, 2);
+    bin_add_reg(c, 1, 1, 2);
+    bin_str_w_reg(c, val, 1);
+}
+
+static void bin_emit_print_float(BinCode *c, bool macos,
+                                 size_t label) {
+    bin_set_label(c, label);
+    size_t l_nosign = bin_new_label(c);
+    size_t l_finite = bin_new_label(c);
+    size_t l_inf = bin_new_label(c);
+    size_t l_write = bin_new_label(c);
+    size_t l_normal = bin_new_label(c);
+    size_t l_sub = bin_new_label(c);
+    size_t l_limbs = bin_new_label(c);
+    size_t l_init_loop = bin_new_label(c);
+    size_t l_init_done = bin_new_label(c);
+    size_t l_neg_e = bin_new_label(c);
+    size_t l_rest_loop = bin_new_label(c);
+    size_t l_rest_done = bin_new_label(c);
+    size_t l_mul_init = bin_new_label(c);
+    size_t l_outer = bin_new_label(c);
+    size_t l_use_rest = bin_new_label(c);
+    size_t l_have_factor = bin_new_label(c);
+    size_t l_inner = bin_new_label(c);
+    size_t l_inner_done = bin_new_label(c);
+    size_t l_carry_loop = bin_new_label(c);
+    size_t l_outer_next = bin_new_label(c);
+    size_t l_mul_done = bin_new_label(c);
+    size_t l_rev_loop = bin_new_label(c);
+    size_t l_rev_done = bin_new_label(c);
+    size_t l_rev_copy = bin_new_label(c);
+    size_t l_rev_copy_done = bin_new_label(c);
+    size_t l_limb_digits = bin_new_label(c);
+    size_t l_div_loop = bin_new_label(c);
+    size_t l_div_done = bin_new_label(c);
+    size_t l_digits_done = bin_new_label(c);
+    size_t l_kept_nd = bin_new_label(c);
+    size_t l_round_check = bin_new_label(c);
+    size_t l_sticky_loop = bin_new_label(c);
+    size_t l_sticky_done = bin_new_label(c);
+    size_t l_sticky_next = bin_new_label(c);
+    size_t l_up = bin_new_label(c);
+    size_t l_inc_loop = bin_new_label(c);
+    size_t l_inc_digit = bin_new_label(c);
+    size_t l_inc_over = bin_new_label(c);
+    size_t l_strip = bin_new_label(c);
+    size_t l_format = bin_new_label(c);
+    size_t l_sci = bin_new_label(c);
+    size_t l_sci_loop = bin_new_label(c);
+    size_t l_sci_exp = bin_new_label(c);
+    size_t l_sci_plus = bin_new_label(c);
+    size_t l_sci_digits = bin_new_label(c);
+    size_t l_sci_two = bin_new_label(c);
+    size_t l_fixed_int = bin_new_label(c);
+    size_t l_fi_loop = bin_new_label(c);
+    size_t l_fi_digit = bin_new_label(c);
+    size_t l_fi_next = bin_new_label(c);
+    size_t l_fi_frac = bin_new_label(c);
+    size_t l_fi_frac_loop = bin_new_label(c);
+    size_t l_fixed_frac = bin_new_label(c);
+    size_t l_ff_zero_loop = bin_new_label(c);
+    size_t l_ff_digits = bin_new_label(c);
+    size_t l_ff_loop = bin_new_label(c);
+
+    bin_sp_adjust(c, 2048, true);
+    bin_mov_reg(c, 11, 0);              /* bits */
+    bin_lsr_imm(c, 9, 11, 63);         /* sign */
+    bin_lsr_imm(c, 10, 11, 52);
+    bin_and_mask(c, 10, 10, 11);       /* exponent field */
+    bin_movz(c, 17, 0, 0);              /* pos */
+    bin_cmp_imm0(c, 9);
+    bin_bcond(c, CC_EQ, l_nosign);
+    pf_append_imm(c, '-');
+    bin_set_label(c, l_nosign);
+    bin_cmp_imm(c, 10, 2047);
+    bin_bcond(c, CC_NE, l_finite);
+    bin_and_mask(c, 11, 11, 52);
+    bin_cmp_imm0(c, 11);
+    bin_bcond(c, CC_EQ, l_inf);
+    pf_append_imm(c, 'n');
+    pf_append_imm(c, 'a');
+    pf_append_imm(c, 'n');
+    bin_b(c, l_write);
+    bin_set_label(c, l_inf);
+    pf_append_imm(c, 'i');
+    pf_append_imm(c, 'n');
+    pf_append_imm(c, 'f');
+    bin_b(c, l_write);
+    bin_set_label(c, l_finite);
+    bin_and_mask(c, 11, 11, 52);       /* frac */
+    bin_cmp_imm0(c, 10);
+    bin_bcond(c, CC_NE, l_normal);
+    bin_cmp_imm0(c, 11);
+    bin_bcond(c, CC_NE, l_sub);
+    pf_append_imm(c, '0');
+    bin_b(c, l_write);
+    bin_set_label(c, l_sub);
+    bin_imm(c, 12, (uint64_t)-1074);   /* e2 */
+    bin_b(c, l_limbs);
+    bin_set_label(c, l_normal);
+    bin_imm(c, 0, 1ULL << 52);
+    bin_orr_reg(c, 11, 11, 0);         /* m */
+    bin_sub_imm(c, 12, 10, 1075);      /* e2 */
+    bin_set_label(c, l_limbs);
+    bin_movz(c, 13, 0, 0);              /* nl */
+    bin_set_label(c, l_init_loop);
+    bin_cmp_imm0(c, 11);
+    bin_bcond(c, CC_EQ, l_init_done);
+    bin_imm(c, 4, 1000000000ULL);
+    bin_udiv_reg(c, 5, 11, 4);
+    bin_msub_reg(c, 6, 5, 4, 11);
+    pf_store_limb(c, 6, 13);
+    bin_add_imm(c, 13, 13, 1);
+    bin_mov_reg(c, 11, 5);
+    bin_b(c, l_init_loop);
+    bin_set_label(c, l_init_done);
+    bin_cmp_imm0(c, 12);
+    bin_bcond(c, CC_LT, l_neg_e);
+    /* e2 >= 0: steps = e2 / 30, chunk 2^30, rest 2^(e2 % 30) */
+    bin_movz(c, 4, 30, 0);
+    bin_sdiv_reg(c, 10, 12, 4);        /* steps */
+    bin_msub_reg(c, 5, 10, 4, 12);     /* e2 % 30 */
+    bin_movz(c, 8, 1, 0);
+    bin_lsl_reg(c, 8, 8, 5);           /* rest */
+    bin_imm(c, 11, 1ULL << 30);        /* chunk */
+    bin_movz(c, 12, 0, 0);              /* dec_exp */
+    bin_b(c, l_mul_init);
+    bin_set_label(c, l_neg_e);
+    /* e2 < 0: k = -e2, steps = k / 13, chunk 5^13, rest 5^(k%13),
+       dec_exp stays e2 in x12. */
+    bin_neg_reg(c, 5, 12);              /* k */
+    bin_movz(c, 4, 13, 0);
+    bin_sdiv_reg(c, 10, 5, 4);         /* steps */
+    bin_msub_reg(c, 6, 10, 4, 5);      /* k % 13 */
+    bin_movz(c, 8, 1, 0);               /* rest */
+    bin_set_label(c, l_rest_loop);
+    bin_cmp_imm0(c, 6);
+    bin_bcond(c, CC_EQ, l_rest_done);
+    bin_movz(c, 4, 5, 0);
+    bin_mul_reg(c, 8, 8, 4);
+    bin_sub_imm(c, 6, 6, 1);
+    bin_b(c, l_rest_loop);
+    bin_set_label(c, l_rest_done);
+    bin_imm(c, 11, 1220703125ULL);     /* chunk 5^13 */
+    bin_set_label(c, l_mul_init);
+    bin_movz(c, 7, 0, 0);               /* i */
+    bin_set_label(c, l_outer);
+    bin_cmp_reg(c, 7, 10);
+    bin_bcond(c, CC_GT, l_mul_done);
+    bin_cmp_reg(c, 7, 10);
+    bin_bcond(c, CC_EQ, l_use_rest);
+    bin_mov_reg(c, 4, 11);              /* factor = chunk */
+    bin_b(c, l_have_factor);
+    bin_set_label(c, l_use_rest);
+    bin_mov_reg(c, 4, 8);               /* factor = rest */
+    bin_set_label(c, l_have_factor);
+    bin_cmp_imm(c, 4, 1);
+    bin_bcond(c, CC_EQ, l_outer_next);
+    bin_imm(c, 9, 1000000000ULL);      /* divisor, sign is done */
+    bin_movz(c, 6, 0, 0);               /* carry */
+    bin_movz(c, 3, 0, 0);               /* j */
+    bin_set_label(c, l_inner);
+    bin_cmp_reg(c, 3, 13);
+    bin_bcond(c, CC_GE, l_inner_done);
+    pf_load_limb(c, 5, 3);
+    bin_mul_reg(c, 5, 5, 4);
+    bin_add_reg(c, 5, 5, 6);
+    bin_udiv_reg(c, 6, 5, 9);          /* carry */
+    bin_msub_reg(c, 0, 6, 9, 5);       /* remainder */
+    pf_store_limb(c, 0, 3);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_inner);
+    bin_set_label(c, l_inner_done);
+    bin_set_label(c, l_carry_loop);
+    bin_cmp_imm0(c, 6);
+    bin_bcond(c, CC_EQ, l_outer_next);
+    bin_udiv_reg(c, 5, 6, 9);
+    bin_msub_reg(c, 0, 5, 9, 6);
+    pf_store_limb(c, 0, 13);
+    bin_add_imm(c, 13, 13, 1);
+    bin_mov_reg(c, 6, 5);
+    bin_b(c, l_carry_loop);
+    bin_set_label(c, l_outer_next);
+    bin_add_imm(c, 7, 7, 1);
+    bin_b(c, l_outer);
+    bin_set_label(c, l_mul_done);
+    /* Digits: top limb without leading zeros, then 9 per limb. */
+    bin_movz(c, 14, 0, 0);              /* nd */
+    bin_sub_imm(c, 3, 13, 1);
+    pf_load_limb(c, 4, 3);              /* top */
+    bin_movz(c, 5, 0, 0);               /* rev count */
+    bin_set_label(c, l_rev_loop);
+    bin_cmp_imm0(c, 4);
+    bin_bcond(c, CC_EQ, l_rev_done);
+    bin_movz(c, 2, 10, 0);
+    bin_udiv_reg(c, 6, 4, 2);
+    bin_msub_reg(c, 0, 6, 2, 4);
+    bin_add_imm(c, 1, 31, 1248);
+    bin_strb_reg(c, 0, 1, 5);
+    bin_add_imm(c, 5, 5, 1);
+    bin_mov_reg(c, 4, 6);
+    bin_b(c, l_rev_loop);
+    bin_set_label(c, l_rev_done);
+    bin_set_label(c, l_rev_copy);
+    bin_cmp_imm0(c, 5);
+    bin_bcond(c, CC_EQ, l_rev_copy_done);
+    bin_sub_imm(c, 5, 5, 1);
+    bin_add_imm(c, 1, 31, 1248);
+    bin_ldrb_reg(c, 0, 1, 5);
+    pf_store_s(c, 0, 14);
+    bin_add_imm(c, 14, 14, 1);
+    bin_b(c, l_rev_copy);
+    bin_set_label(c, l_rev_copy_done);
+    bin_sub_imm(c, 7, 13, 2);           /* j = nl - 2 */
+    bin_set_label(c, l_limb_digits);
+    bin_cmp_imm0(c, 7);
+    bin_bcond(c, CC_LT, l_digits_done);
+    pf_load_limb(c, 4, 7);
+    bin_imm(c, 5, 100000000ULL);       /* div */
+    bin_set_label(c, l_div_loop);
+    bin_cmp_imm0(c, 5);
+    bin_bcond(c, CC_EQ, l_div_done);
+    bin_udiv_reg(c, 6, 4, 5);          /* limb / div */
+    bin_movz(c, 2, 10, 0);
+    bin_udiv_reg(c, 0, 6, 2);
+    bin_msub_reg(c, 0, 0, 2, 6);       /* digit */
+    pf_store_s(c, 0, 14);
+    bin_add_imm(c, 14, 14, 1);
+    bin_udiv_reg(c, 5, 5, 2);          /* div /= 10 */
+    bin_b(c, l_div_loop);
+    bin_set_label(c, l_div_done);
+    bin_sub_imm(c, 7, 7, 1);
+    bin_b(c, l_limb_digits);
+    bin_set_label(c, l_digits_done);
+    bin_sub_imm(c, 15, 14, 1);
+    bin_add_reg(c, 15, 15, 12);        /* exp10 */
+    bin_cmp_imm(c, 14, 15);
+    bin_bcond(c, CC_LE, l_kept_nd);
+    bin_movz(c, 16, 15, 0);             /* kept */
+    bin_b(c, l_round_check);
+    bin_set_label(c, l_kept_nd);
+    bin_mov_reg(c, 16, 14);
+    bin_set_label(c, l_round_check);
+    bin_cmp_imm(c, 14, 15);
+    bin_bcond(c, CC_LE, l_strip);
+    bin_movz(c, 3, 15, 0);
+    pf_load_s(c, 4, 3);                 /* round digit */
+    bin_movz(c, 5, 0, 0);               /* sticky */
+    bin_movz(c, 3, 16, 0);              /* i */
+    bin_set_label(c, l_sticky_loop);
+    bin_cmp_reg(c, 3, 14);
+    bin_bcond(c, CC_GE, l_sticky_done);
+    pf_load_s(c, 0, 3);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_EQ, l_sticky_next);
+    bin_movz(c, 5, 1, 0);
+    bin_set_label(c, l_sticky_next);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_sticky_loop);
+    bin_set_label(c, l_sticky_done);
+    bin_cmp_imm(c, 4, 5);
+    bin_bcond(c, CC_GT, l_up);
+    bin_bcond(c, CC_LT, l_strip);
+    bin_cmp_imm0(c, 5);
+    bin_bcond(c, CC_NE, l_up);
+    bin_movz(c, 3, 14, 0);
+    pf_load_s(c, 0, 3);
+    bin_and_mask(c, 0, 0, 1);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_EQ, l_strip);
+    bin_set_label(c, l_up);
+    bin_movz(c, 3, 14, 0);              /* i */
+    bin_set_label(c, l_inc_loop);
+    bin_cmp_imm0(c, 3);
+    bin_bcond(c, CC_LT, l_inc_over);
+    pf_load_s(c, 0, 3);
+    bin_cmp_imm(c, 0, 9);
+    bin_bcond(c, CC_NE, l_inc_digit);
+    bin_movz(c, 0, 0, 0);
+    pf_store_s(c, 0, 3);
+    bin_sub_imm(c, 3, 3, 1);
+    bin_b(c, l_inc_loop);
+    bin_set_label(c, l_inc_digit);
+    bin_add_imm(c, 0, 0, 1);
+    pf_store_s(c, 0, 3);
+    bin_b(c, l_strip);
+    bin_set_label(c, l_inc_over);
+    bin_movz(c, 3, 0, 0);
+    bin_movz(c, 0, 1, 0);
+    pf_store_s(c, 0, 3);
+    bin_add_imm(c, 15, 15, 1);         /* exp10++ */
+    bin_set_label(c, l_strip);
+    bin_cmp_imm(c, 16, 1);
+    bin_bcond(c, CC_LE, l_format);
+    bin_sub_imm(c, 3, 16, 1);
+    pf_load_s(c, 0, 3);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_NE, l_format);
+    bin_sub_imm(c, 16, 16, 1);
+    bin_b(c, l_strip);
+    bin_set_label(c, l_format);
+    bin_add_imm(c, 0, 15, 4);
+    bin_cmp_imm0(c, 0);
+    bin_bcond(c, CC_LT, l_sci);
+    bin_cmp_imm(c, 15, 15);
+    bin_bcond(c, CC_GE, l_sci);
+    bin_cmp_imm0(c, 15);
+    bin_bcond(c, CC_GE, l_fixed_int);
+    bin_b(c, l_fixed_frac);
+    bin_set_label(c, l_sci);
+    bin_movz(c, 3, 0, 0);
+    pf_load_s(c, 0, 3);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_cmp_imm(c, 16, 1);
+    bin_bcond(c, CC_LE, l_sci_exp);
+    pf_append_imm(c, '.');
+    bin_movz(c, 3, 1, 0);               /* i */
+    bin_set_label(c, l_sci_loop);
+    bin_cmp_reg(c, 3, 16);
+    bin_bcond(c, CC_GE, l_sci_exp);
+    pf_load_s(c, 0, 3);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_sci_loop);
+    bin_set_label(c, l_sci_exp);
+    pf_append_imm(c, 'e');
+    bin_mov_reg(c, 4, 15);              /* ex */
+    bin_cmp_imm0(c, 4);
+    bin_bcond(c, CC_GE, l_sci_plus);
+    pf_append_imm(c, '-');
+    bin_neg_reg(c, 4, 4);
+    bin_b(c, l_sci_digits);
+    bin_set_label(c, l_sci_plus);
+    pf_append_imm(c, '+');
+    bin_set_label(c, l_sci_digits);
+    bin_cmp_imm(c, 4, 100);
+    bin_bcond(c, CC_LT, l_sci_two);
+    bin_movz(c, 2, 100, 0);
+    bin_udiv_reg(c, 0, 4, 2);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_set_label(c, l_sci_two);
+    bin_movz(c, 2, 10, 0);
+    bin_udiv_reg(c, 6, 4, 2);
+    bin_udiv_reg(c, 0, 6, 2);
+    bin_msub_reg(c, 0, 0, 2, 6);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_udiv_reg(c, 6, 4, 2);
+    bin_msub_reg(c, 0, 6, 2, 4);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_b(c, l_write);
+    bin_set_label(c, l_fixed_int);
+    bin_add_imm(c, 4, 15, 1);          /* int_digits */
+    bin_movz(c, 3, 0, 0);               /* i */
+    bin_set_label(c, l_fi_loop);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_GE, l_fi_frac);
+    bin_cmp_reg(c, 3, 16);
+    bin_bcond(c, CC_LT, l_fi_digit);
+    bin_movz(c, 0, 48, 0);
+    bin_b(c, l_fi_next);
+    bin_set_label(c, l_fi_digit);
+    pf_load_s(c, 0, 3);
+    bin_add_imm(c, 0, 0, 48);
+    bin_set_label(c, l_fi_next);
+    pf_append(c, 0);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_fi_loop);
+    bin_set_label(c, l_fi_frac);
+    bin_cmp_reg(c, 16, 4);
+    bin_bcond(c, CC_LE, l_write);
+    pf_append_imm(c, '.');
+    bin_mov_reg(c, 3, 4);               /* i = int_digits */
+    bin_set_label(c, l_fi_frac_loop);
+    bin_cmp_reg(c, 3, 16);
+    bin_bcond(c, CC_GE, l_write);
+    pf_load_s(c, 0, 3);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_fi_frac_loop);
+    bin_set_label(c, l_fixed_frac);
+    pf_append_imm(c, '0');
+    pf_append_imm(c, '.');
+    bin_neg_reg(c, 4, 15);
+    bin_sub_imm(c, 4, 4, 1);           /* leading zeros */
+    bin_movz(c, 3, 0, 0);
+    bin_set_label(c, l_ff_zero_loop);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_GE, l_ff_digits);
+    pf_append_imm(c, '0');
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_ff_zero_loop);
+    bin_set_label(c, l_ff_digits);
+    bin_movz(c, 3, 0, 0);
+    bin_set_label(c, l_ff_loop);
+    bin_cmp_reg(c, 3, 16);
+    bin_bcond(c, CC_GE, l_write);
+    pf_load_s(c, 0, 3);
+    bin_add_imm(c, 0, 0, 48);
+    pf_append(c, 0);
+    bin_add_imm(c, 3, 3, 1);
+    bin_b(c, l_ff_loop);
+    bin_set_label(c, l_write);
+    bin_add_imm(c, 1, 31, 0);          /* buffer */
+    bin_mov_reg(c, 2, 17);              /* length */
+    bin_movz(c, 0, 1, 0);
+    bin_syscall(c, macos, 64, 4);       /* write(1, buf, len) */
+    bin_sp_adjust(c, 2048, false);
+    bin_ret(c);
+}
 
 static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
@@ -12388,6 +13503,24 @@ static void x_store_byte_imm(X64Code *c, int base, int32_t disp,
     if (mod == 1) x_byte(c, (uint8_t)disp);
     else x_u32(c, (uint32_t)disp);
 }
+/* mov reg32, [base + index*4] zero-extended / mov [base +
+   index*4], reg32: base 1000000000 limbs for float printing. */
+static void x_load_limb_at(X64Code *c, int reg, int base, int index) {
+    if (reg >= 8 || index >= 8 || base >= 8) {
+        x_rex(c, 0, reg >= 8, index >= 8, base >= 8);
+    }
+    x_byte(c, 0x8B);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)((2 << 6) | ((index & 7) << 3) | (base & 7)));
+}
+static void x_store_limb_at(X64Code *c, int reg, int base, int index) {
+    if (reg >= 8 || index >= 8 || base >= 8) {
+        x_rex(c, 0, reg >= 8, index >= 8, base >= 8);
+    }
+    x_byte(c, 0x89);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)((2 << 6) | ((index & 7) << 3) | (base & 7)));
+}
 static void x_shl_imm(X64Code *c, int reg, int shift) {
     x_rex(c, 1, 0, 0, reg >= 8);
     x_byte(c, 0xC1);
@@ -12450,6 +13583,580 @@ static void x_exit_with(X64Code *c, int reg) {
    state is pointed to by r14. Chunks come from VirtualAlloc;
    blocks above 512 KiB are allocated directly and released with
    VirtualFree, marked by the low bit of the block size. */
+/* Print float helper, iteration 20: rax holds the double bits.
+   Mirrors format_float_g15 step for step, like the ARM64 helper:
+   decompose, exact integer in base 1000000000 limbs on the
+   stack, round to 15 significant digits ties to even, %g layout,
+   write through the write helper. No allocation, so the
+   allocation budget does not move. rbx, r12, r13, r14 are
+   untouched; r15 holds the output length and is saved and
+   restored here. Stack layout: out 0..63, digits s 64..863,
+   limbs 864..1247, reversed top digits 1248..1263, variable
+   slots from 1408. Registers: r8 sign, r9 exponent field then
+   outer counter, r10 decimal exponent, r11 limb count. */
+#define XF_ND 1408
+#define XF_EXP10 1416
+#define XF_KEPT 1424
+#define XF_STEPS 1432
+#define XF_CHUNK 1440
+#define XF_REST 1448
+#define XF_M 1456
+#define XF_FACTOR 1464
+#define XF_CARRY 1472
+#define XF_LIMBVAL 1480
+#define XF_DIV 1488
+#define XF_RD 1496
+
+static void xf_append(X64Code *c) {
+    /* Character in rax, length in r15. Clobbers rsi. */
+    x_lea_rsp(c, X_RSI, 0);
+    x_store_byte(c, X_RAX, X_RSI, X_R15);
+    x_alu_ri(c, 0, X_R15, 1);
+}
+static void xf_append_imm(X64Code *c, int ch) {
+    x_mov_ri(c, X_RAX, (uint64_t)ch);
+    xf_append(c);
+}
+static void xf_load_s(X64Code *c, int index) {
+    x_lea_rsp(c, X_RSI, 64);
+    x_load_byte(c, X_RAX, X_RSI, index);
+}
+static void xf_store_s(X64Code *c, int index) {
+    x_lea_rsp(c, X_RSI, 64);
+    x_store_byte(c, X_RAX, X_RSI, index);
+}
+static void xf_load_limb(X64Code *c, int index) {
+    x_lea_rsp(c, X_RSI, 864);
+    x_load_limb_at(c, X_RAX, X_RSI, index);
+}
+static void xf_store_limb(X64Code *c, int index) {
+    x_lea_rsp(c, X_RSI, 864);
+    x_store_limb_at(c, X_RAX, X_RSI, index);
+}
+static void xf_div(X64Code *c, int reg) {
+    /* Unsigned divide rax by reg: quotient rax, remainder rdx. */
+    x_byte(c, 0x31); x_byte(c, 0xD2);  /* xor edx, edx */
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 6, reg));
+}
+static void xf_idiv(X64Code *c, int reg) {
+    x_byte(c, 0x48); x_byte(c, 0x99);  /* cqo */
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 7, reg));
+}
+static void xf_neg(X64Code *c, int reg) {
+    x_rex(c, 1, 0, 0, reg >= 8);
+    x_byte(c, 0xF7);
+    x_byte(c, x_modrm(3, 3, reg));
+}
+static void xf_load_slot(X64Code *c, int reg, int off) {
+    x_load_mem(c, reg, X_RSP, off);
+}
+static void xf_store_slot(X64Code *c, int reg, int off) {
+    x_store_mem(c, reg, X_RSP, off);
+}
+
+static void x_emit_print_float(X64Code *c, size_t label,
+                               size_t lbl_write) {
+    x_set_label(c, label);
+    size_t l_nosign = x_new_label(c);
+    size_t l_finite = x_new_label(c);
+    size_t l_inf = x_new_label(c);
+    size_t l_write = x_new_label(c);
+    size_t l_normal = x_new_label(c);
+    size_t l_sub = x_new_label(c);
+    size_t l_limbs = x_new_label(c);
+    size_t l_init_loop = x_new_label(c);
+    size_t l_init_done = x_new_label(c);
+    size_t l_neg_e = x_new_label(c);
+    size_t l_rest_loop = x_new_label(c);
+    size_t l_rest_done = x_new_label(c);
+    size_t l_mul_init = x_new_label(c);
+    size_t l_outer = x_new_label(c);
+    size_t l_use_rest = x_new_label(c);
+    size_t l_have_factor = x_new_label(c);
+    size_t l_inner = x_new_label(c);
+    size_t l_inner_done = x_new_label(c);
+    size_t l_carry_loop = x_new_label(c);
+    size_t l_outer_next = x_new_label(c);
+    size_t l_mul_done = x_new_label(c);
+    size_t l_rev_loop = x_new_label(c);
+    size_t l_rev_done = x_new_label(c);
+    size_t l_rev_copy = x_new_label(c);
+    size_t l_rev_copy_done = x_new_label(c);
+    size_t l_limb_digits = x_new_label(c);
+    size_t l_div_loop = x_new_label(c);
+    size_t l_div_done = x_new_label(c);
+    size_t l_digits_done = x_new_label(c);
+    size_t l_kept_nd = x_new_label(c);
+    size_t l_kept_store = x_new_label(c);
+    size_t l_sticky_loop = x_new_label(c);
+    size_t l_sticky_done = x_new_label(c);
+    size_t l_sticky_next = x_new_label(c);
+    size_t l_up = x_new_label(c);
+    size_t l_inc_loop = x_new_label(c);
+    size_t l_inc_digit = x_new_label(c);
+    size_t l_inc_over = x_new_label(c);
+    size_t l_strip = x_new_label(c);
+    size_t l_format = x_new_label(c);
+    size_t l_sci = x_new_label(c);
+    size_t l_sci_loop = x_new_label(c);
+    size_t l_sci_exp = x_new_label(c);
+    size_t l_sci_plus = x_new_label(c);
+    size_t l_sci_digits = x_new_label(c);
+    size_t l_sci_two = x_new_label(c);
+    size_t l_fixed_int = x_new_label(c);
+    size_t l_fi_loop = x_new_label(c);
+    size_t l_fi_digit = x_new_label(c);
+    size_t l_fi_next = x_new_label(c);
+    size_t l_fi_frac = x_new_label(c);
+    size_t l_fi_frac_loop = x_new_label(c);
+    size_t l_fixed_frac = x_new_label(c);
+    size_t l_ff_zero_loop = x_new_label(c);
+    size_t l_ff_digits = x_new_label(c);
+    size_t l_ff_loop = x_new_label(c);
+
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_push(c, X_R15);
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);                    /* and rsp, -16 */
+    x_alu_ri(c, 5, X_RSP, 2048);
+    x_mov_ri(c, X_R15, 0);              /* pos */
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shr_imm(c, X_R8, 63);             /* sign */
+    x_mov_rr(c, X_R9, X_RAX);
+    x_shr_imm(c, X_R9, 52);
+    x_alu_ri(c, 4, X_R9, 2047);         /* exponent field */
+    x_mov_ri(c, X_RCX, (1ULL << 52) - 1);
+    x_alu_rr(c, 0x21, X_RAX, X_RCX);    /* frac */
+    xf_store_slot(c, X_RAX, XF_M);
+    x_alu_ri(c, 7, X_R8, 0);
+    x_jcc(c, XCC_E, l_nosign);
+    xf_append_imm(c, '-');
+    x_set_label(c, l_nosign);
+    x_alu_ri(c, 7, X_R9, 2047);
+    x_jcc(c, XCC_NE, l_finite);
+    xf_load_slot(c, X_RAX, XF_M);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_inf);
+    xf_append_imm(c, 'n');
+    xf_append_imm(c, 'a');
+    xf_append_imm(c, 'n');
+    x_jmp(c, l_write);
+    x_set_label(c, l_inf);
+    xf_append_imm(c, 'i');
+    xf_append_imm(c, 'n');
+    xf_append_imm(c, 'f');
+    x_jmp(c, l_write);
+    x_set_label(c, l_finite);
+    x_alu_ri(c, 7, X_R9, 0);
+    x_jcc(c, XCC_NE, l_normal);
+    xf_load_slot(c, X_RAX, XF_M);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_NE, l_sub);
+    xf_append_imm(c, '0');
+    x_jmp(c, l_write);
+    x_set_label(c, l_sub);
+    x_mov_ri(c, X_R10, (uint64_t)-1074);
+    x_jmp(c, l_limbs);
+    x_set_label(c, l_normal);
+    xf_load_slot(c, X_RAX, XF_M);
+    x_mov_ri(c, X_RCX, 1ULL << 52);
+    x_alu_rr(c, 0x09, X_RAX, X_RCX);    /* m */
+    xf_store_slot(c, X_RAX, XF_M);
+    x_mov_rr(c, X_R10, X_R9);
+    x_alu_ri(c, 5, X_R10, 1075);        /* e2 */
+    x_set_label(c, l_limbs);
+    x_mov_ri(c, X_R11, 0);              /* nl */
+    x_set_label(c, l_init_loop);
+    xf_load_slot(c, X_RAX, XF_M);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_init_done);
+    x_mov_ri(c, X_RCX, 1000000000ULL);
+    xf_div(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_M);
+    x_mov_rr(c, X_RAX, X_RDX);
+    xf_store_limb(c, X_R11);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, l_init_loop);
+    x_set_label(c, l_init_done);
+    x_alu_ri(c, 7, X_R10, 0);
+    x_jcc(c, XCC_L, l_neg_e);
+    x_mov_rr(c, X_RAX, X_R10);
+    x_mov_ri(c, X_RCX, 30);
+    xf_idiv(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_STEPS);
+    x_mov_ri(c, X_RAX, 1);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_rex(c, 1, 0, 0, 0);
+    x_byte(c, 0xD3);
+    x_byte(c, x_modrm(3, 4, X_RAX));    /* shl rax, cl */
+    xf_store_slot(c, X_RAX, XF_REST);
+    x_mov_ri(c, X_RAX, 1ULL << 30);
+    xf_store_slot(c, X_RAX, XF_CHUNK);
+    x_mov_ri(c, X_R10, 0);              /* dec_exp */
+    x_jmp(c, l_mul_init);
+    x_set_label(c, l_neg_e);
+    x_mov_rr(c, X_RAX, X_R10);
+    xf_neg(c, X_RAX);                   /* k */
+    x_mov_ri(c, X_RCX, 13);
+    xf_idiv(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_STEPS);
+    x_mov_rr(c, X_RCX, X_RDX);          /* k % 13 */
+    x_mov_ri(c, X_RAX, 1);              /* rest */
+    x_set_label(c, l_rest_loop);
+    x_alu_ri(c, 7, X_RCX, 0);
+    x_jcc(c, XCC_E, l_rest_done);
+    x_mov_ri(c, X_RSI, 5);
+    x_imul_rr(c, X_RAX, X_RSI);
+    x_alu_ri(c, 5, X_RCX, 1);
+    x_jmp(c, l_rest_loop);
+    x_set_label(c, l_rest_done);
+    xf_store_slot(c, X_RAX, XF_REST);
+    x_mov_ri(c, X_RAX, 1220703125ULL);
+    xf_store_slot(c, X_RAX, XF_CHUNK);
+    x_set_label(c, l_mul_init);
+    x_mov_ri(c, X_R9, 0);               /* i */
+    x_set_label(c, l_outer);
+    xf_load_slot(c, X_RAX, XF_STEPS);
+    x_alu_rr(c, 0x39, X_R9, X_RAX);
+    x_jcc(c, XCC_G, l_mul_done);
+    x_alu_rr(c, 0x39, X_R9, X_RAX);
+    x_jcc(c, XCC_E, l_use_rest);
+    xf_load_slot(c, X_RAX, XF_CHUNK);
+    x_jmp(c, l_have_factor);
+    x_set_label(c, l_use_rest);
+    xf_load_slot(c, X_RAX, XF_REST);
+    x_set_label(c, l_have_factor);
+    x_alu_ri(c, 7, X_RAX, 1);
+    x_jcc(c, XCC_E, l_outer_next);
+    xf_store_slot(c, X_RAX, XF_FACTOR);
+    x_mov_ri(c, X_RAX, 0);
+    xf_store_slot(c, X_RAX, XF_CARRY);
+    x_mov_ri(c, X_RDI, 0);              /* j */
+    x_set_label(c, l_inner);
+    x_alu_rr(c, 0x39, X_RDI, X_R11);
+    x_jcc(c, XCC_GE, l_inner_done);
+    xf_load_limb(c, X_RDI);
+    xf_load_slot(c, X_RSI, XF_FACTOR);
+    x_imul_rr(c, X_RAX, X_RSI);
+    xf_load_slot(c, X_RSI, XF_CARRY);
+    x_alu_rr(c, 0x01, X_RAX, X_RSI);
+    x_mov_ri(c, X_RCX, 1000000000ULL);
+    xf_div(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_CARRY);
+    x_mov_rr(c, X_RAX, X_RDX);
+    xf_store_limb(c, X_RDI);
+    x_alu_ri(c, 0, X_RDI, 1);
+    x_jmp(c, l_inner);
+    x_set_label(c, l_inner_done);
+    x_set_label(c, l_carry_loop);
+    xf_load_slot(c, X_RAX, XF_CARRY);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_outer_next);
+    x_mov_ri(c, X_RCX, 1000000000ULL);
+    xf_div(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_CARRY);
+    x_mov_rr(c, X_RAX, X_RDX);
+    xf_store_limb(c, X_R11);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, l_carry_loop);
+    x_set_label(c, l_outer_next);
+    x_alu_ri(c, 0, X_R9, 1);
+    x_jmp(c, l_outer);
+    x_set_label(c, l_mul_done);
+    x_mov_ri(c, X_RAX, 0);
+    xf_store_slot(c, X_RAX, XF_ND);
+    x_mov_rr(c, X_RCX, X_R11);
+    x_alu_ri(c, 5, X_RCX, 1);
+    xf_load_limb(c, X_RCX);
+    x_mov_rr(c, X_RDI, X_RAX);          /* top */
+    x_mov_ri(c, X_RCX, 0);              /* rev count */
+    x_set_label(c, l_rev_loop);
+    x_alu_ri(c, 7, X_RDI, 0);
+    x_jcc(c, XCC_E, l_rev_done);
+    x_mov_rr(c, X_RAX, X_RDI);
+    x_mov_ri(c, X_RSI, 10);
+    xf_div(c, X_RSI);
+    x_mov_rr(c, X_RDI, X_RAX);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_lea_rsp(c, X_RSI, 1248);
+    x_store_byte(c, X_RAX, X_RSI, X_RCX);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_rev_loop);
+    x_set_label(c, l_rev_done);
+    x_set_label(c, l_rev_copy);
+    x_alu_ri(c, 7, X_RCX, 0);
+    x_jcc(c, XCC_E, l_rev_copy_done);
+    x_alu_ri(c, 5, X_RCX, 1);
+    x_lea_rsp(c, X_RSI, 1248);
+    x_load_byte(c, X_RAX, X_RSI, X_RCX);
+    xf_load_slot(c, X_RDI, XF_ND);
+    xf_store_s(c, X_RDI);
+    x_alu_ri(c, 0, X_RDI, 1);
+    xf_store_slot(c, X_RDI, XF_ND);
+    x_jmp(c, l_rev_copy);
+    x_set_label(c, l_rev_copy_done);
+    x_mov_rr(c, X_R9, X_R11);
+    x_alu_ri(c, 5, X_R9, 2);            /* j = nl - 2 */
+    x_set_label(c, l_limb_digits);
+    x_alu_ri(c, 7, X_R9, 0);
+    x_jcc(c, XCC_L, l_digits_done);
+    xf_load_limb(c, X_R9);
+    xf_store_slot(c, X_RAX, XF_LIMBVAL);
+    x_mov_ri(c, X_RAX, 100000000ULL);
+    xf_store_slot(c, X_RAX, XF_DIV);
+    x_set_label(c, l_div_loop);
+    xf_load_slot(c, X_RAX, XF_DIV);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_div_done);
+    xf_load_slot(c, X_RAX, XF_LIMBVAL);
+    xf_load_slot(c, X_RCX, XF_DIV);
+    xf_div(c, X_RCX);                   /* limb / div */
+    x_mov_ri(c, X_RCX, 10);
+    xf_div(c, X_RCX);
+    x_mov_rr(c, X_RAX, X_RDX);          /* digit */
+    xf_load_slot(c, X_RDI, XF_ND);
+    xf_store_s(c, X_RDI);
+    x_alu_ri(c, 0, X_RDI, 1);
+    xf_store_slot(c, X_RDI, XF_ND);
+    xf_load_slot(c, X_RAX, XF_DIV);
+    x_mov_ri(c, X_RCX, 10);
+    xf_div(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_DIV);
+    x_jmp(c, l_div_loop);
+    x_set_label(c, l_div_done);
+    x_alu_ri(c, 5, X_R9, 1);
+    x_jmp(c, l_limb_digits);
+    x_set_label(c, l_digits_done);
+    xf_load_slot(c, X_RAX, XF_ND);
+    x_alu_ri(c, 5, X_RAX, 1);
+    x_alu_rr(c, 0x01, X_RAX, X_R10);
+    xf_store_slot(c, X_RAX, XF_EXP10);
+    xf_load_slot(c, X_RAX, XF_ND);
+    x_alu_ri(c, 7, X_RAX, 15);
+    x_jcc(c, XCC_LE, l_kept_nd);
+    x_mov_ri(c, X_RAX, 15);
+    x_jmp(c, l_kept_store);
+    x_set_label(c, l_kept_nd);
+    xf_load_slot(c, X_RAX, XF_ND);
+    x_set_label(c, l_kept_store);
+    xf_store_slot(c, X_RAX, XF_KEPT);
+    xf_load_slot(c, X_RAX, XF_ND);
+    x_alu_ri(c, 7, X_RAX, 15);
+    x_jcc(c, XCC_LE, l_strip);
+    x_mov_ri(c, X_RCX, 15);
+    xf_load_s(c, X_RCX);
+    xf_store_slot(c, X_RAX, XF_RD);
+    x_mov_ri(c, X_RDI, 0);              /* sticky */
+    x_mov_ri(c, X_RCX, 16);             /* i */
+    x_set_label(c, l_sticky_loop);
+    xf_load_slot(c, X_RAX, XF_ND);
+    x_alu_rr(c, 0x39, X_RCX, X_RAX);
+    x_jcc(c, XCC_GE, l_sticky_done);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_sticky_next);
+    x_mov_ri(c, X_RDI, 1);
+    x_set_label(c, l_sticky_next);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_sticky_loop);
+    x_set_label(c, l_sticky_done);
+    xf_load_slot(c, X_RAX, XF_RD);
+    x_alu_ri(c, 7, X_RAX, 5);
+    x_jcc(c, XCC_G, l_up);
+    x_jcc(c, XCC_L, l_strip);
+    x_alu_ri(c, 7, X_RDI, 0);
+    x_jcc(c, XCC_NE, l_up);
+    x_mov_ri(c, X_RCX, 14);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 4, X_RAX, 1);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_E, l_strip);
+    x_set_label(c, l_up);
+    x_mov_ri(c, X_RCX, 14);             /* i */
+    x_set_label(c, l_inc_loop);
+    x_alu_ri(c, 7, X_RCX, 0);
+    x_jcc(c, XCC_L, l_inc_over);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 7, X_RAX, 9);
+    x_jcc(c, XCC_NE, l_inc_digit);
+    x_mov_ri(c, X_RAX, 0);
+    xf_store_s(c, X_RCX);
+    x_alu_ri(c, 5, X_RCX, 1);
+    x_jmp(c, l_inc_loop);
+    x_set_label(c, l_inc_digit);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xf_store_s(c, X_RCX);
+    x_jmp(c, l_strip);
+    x_set_label(c, l_inc_over);
+    x_mov_ri(c, X_RCX, 0);
+    x_mov_ri(c, X_RAX, 1);
+    xf_store_s(c, X_RCX);
+    xf_load_slot(c, X_RAX, XF_EXP10);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xf_store_slot(c, X_RAX, XF_EXP10);
+    x_set_label(c, l_strip);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_ri(c, 7, X_RAX, 1);
+    x_jcc(c, XCC_LE, l_format);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_alu_ri(c, 5, X_RCX, 1);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_NE, l_format);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xf_store_slot(c, X_RAX, XF_KEPT);
+    x_jmp(c, l_strip);
+    x_set_label(c, l_format);
+    xf_load_slot(c, X_RAX, XF_EXP10);
+    x_alu_ri(c, 0, X_RAX, 4);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_L, l_sci);
+    xf_load_slot(c, X_RAX, XF_EXP10);
+    x_alu_ri(c, 7, X_RAX, 15);
+    x_jcc(c, XCC_GE, l_sci);
+    x_alu_ri(c, 7, X_RAX, 0);
+    x_jcc(c, XCC_GE, l_fixed_int);
+    x_jmp(c, l_fixed_frac);
+    x_set_label(c, l_sci);
+    x_mov_ri(c, X_RCX, 0);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_ri(c, 7, X_RAX, 1);
+    x_jcc(c, XCC_LE, l_sci_exp);
+    xf_append_imm(c, '.');
+    x_mov_ri(c, X_RCX, 1);              /* i */
+    x_set_label(c, l_sci_loop);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_rr(c, 0x39, X_RCX, X_RAX);
+    x_jcc(c, XCC_GE, l_sci_exp);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_sci_loop);
+    x_set_label(c, l_sci_exp);
+    xf_append_imm(c, 'e');
+    xf_load_slot(c, X_RDI, XF_EXP10);   /* ex */
+    x_alu_ri(c, 7, X_RDI, 0);
+    x_jcc(c, XCC_GE, l_sci_plus);
+    xf_append_imm(c, '-');
+    xf_neg(c, X_RDI);
+    x_jmp(c, l_sci_digits);
+    x_set_label(c, l_sci_plus);
+    xf_append_imm(c, '+');
+    x_set_label(c, l_sci_digits);
+    x_alu_ri(c, 7, X_RDI, 100);
+    x_jcc(c, XCC_L, l_sci_two);
+    x_mov_rr(c, X_RAX, X_RDI);
+    x_mov_ri(c, X_RCX, 100);
+    xf_div(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_set_label(c, l_sci_two);
+    x_mov_rr(c, X_RAX, X_RDI);
+    x_mov_ri(c, X_RCX, 10);
+    xf_div(c, X_RCX);
+    x_mov_ri(c, X_RCX, 10);
+    xf_div(c, X_RCX);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_mov_rr(c, X_RAX, X_RDI);
+    x_mov_ri(c, X_RCX, 10);
+    xf_div(c, X_RCX);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_jmp(c, l_write);
+    x_set_label(c, l_fixed_int);
+    xf_load_slot(c, X_RDI, XF_EXP10);
+    x_alu_ri(c, 0, X_RDI, 1);           /* int_digits */
+    x_mov_ri(c, X_RCX, 0);              /* i */
+    x_set_label(c, l_fi_loop);
+    x_alu_rr(c, 0x39, X_RCX, X_RDI);
+    x_jcc(c, XCC_GE, l_fi_frac);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_rr(c, 0x39, X_RCX, X_RAX);
+    x_jcc(c, XCC_L, l_fi_digit);
+    x_mov_ri(c, X_RAX, 48);
+    x_jmp(c, l_fi_next);
+    x_set_label(c, l_fi_digit);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    x_set_label(c, l_fi_next);
+    xf_append(c);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_fi_loop);
+    x_set_label(c, l_fi_frac);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_rr(c, 0x39, X_RAX, X_RDI);
+    x_jcc(c, XCC_LE, l_write);
+    xf_append_imm(c, '.');
+    x_mov_rr(c, X_RCX, X_RDI);          /* i = int_digits */
+    x_set_label(c, l_fi_frac_loop);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_rr(c, 0x39, X_RCX, X_RAX);
+    x_jcc(c, XCC_GE, l_write);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_fi_frac_loop);
+    x_set_label(c, l_fixed_frac);
+    xf_append_imm(c, '0');
+    xf_append_imm(c, '.');
+    xf_load_slot(c, X_RDI, XF_EXP10);
+    xf_neg(c, X_RDI);
+    x_alu_ri(c, 5, X_RDI, 1);           /* leading zeros */
+    x_mov_ri(c, X_RCX, 0);
+    x_set_label(c, l_ff_zero_loop);
+    x_alu_rr(c, 0x39, X_RCX, X_RDI);
+    x_jcc(c, XCC_GE, l_ff_digits);
+    xf_append_imm(c, '0');
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_ff_zero_loop);
+    x_set_label(c, l_ff_digits);
+    x_mov_ri(c, X_RCX, 0);
+    x_set_label(c, l_ff_loop);
+    xf_load_slot(c, X_RAX, XF_KEPT);
+    x_alu_rr(c, 0x39, X_RCX, X_RAX);
+    x_jcc(c, XCC_GE, l_write);
+    xf_load_s(c, X_RCX);
+    x_alu_ri(c, 0, X_RAX, 48);
+    xf_append(c);
+    x_alu_ri(c, 0, X_RCX, 1);
+    x_jmp(c, l_ff_loop);
+    x_set_label(c, l_write);
+    x_lea_rsp(c, X_RCX, 0);
+    x_mov_rr(c, X_RDX, X_R15);
+    x_call(c, lbl_write);
+    x_lea_mem(c, X_RSP, X_RBP, -8);
+    x_pop(c, X_R15);
+    x_pop(c, X_RBP);
+    x_ret(c);
+}
+
+#undef XF_ND
+#undef XF_EXP10
+#undef XF_KEPT
+#undef XF_STEPS
+#undef XF_CHUNK
+#undef XF_REST
+#undef XF_M
+#undef XF_FACTOR
+#undef XF_CARRY
+#undef XF_LIMBVAL
+#undef XF_DIV
+#undef XF_RD
+
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
@@ -16299,6 +18006,7 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     size_t lbl_write = x_new_label(&c);
     size_t lbl_write_to = x_new_label(&c);
     size_t lbl_print_int = x_new_label(&c);
+    size_t lbl_print_float = x_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = x_new_label(&c);
     size_t heap[HEAP_COUNT];
@@ -16433,6 +18141,12 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
     x_mov_rr(&c, X_RSP, X_RBP);
     x_pop(&c, X_RBP);
     x_ret(&c);
+
+    /* Print float helper, only when PRINT_FLOAT is used, so
+       programs without it keep their exact size and shape. */
+    if (prog_uses_print_float(prog)) {
+        x_emit_print_float(&c, lbl_print_float, lbl_write);
+    }
 
     /* Heap runtime, only when the program uses heap types. */
     size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
@@ -16804,6 +18518,10 @@ static int emit_bin_windows(Program *prog, const char *out_path) {
                 case OP_PRINT_INT:
                     x_pop_val(&c, X_RAX);
                     x_call(&c, lbl_print_int);
+                    break;
+                case OP_PRINT_FLOAT:
+                    x_pop_val(&c, X_RAX);
+                    x_call(&c, lbl_print_float);
                     break;
                 case OP_PRINT_BOOL: {
                     size_t is_false = x_new_label(&c);
@@ -17602,6 +19320,7 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t lbl_trap = bin_new_label(&c);
     size_t lbl_write = bin_new_label(&c);
     size_t lbl_print_int = bin_new_label(&c);
+    size_t lbl_print_float = bin_new_label(&c);
     size_t heap[HEAP_COUNT];
     for (int i = 0; i < HEAP_COUNT; i++) heap[i] = bin_new_label(&c);
     size_t io[IO_COUNT];
@@ -17710,6 +19429,12 @@ static int emit_bin(Program *prog, const char *out_path,
     bin_syscall(&c, macos, 64, 4);   /* write(1, buf, len) */
     bin_add_imm(&c, 31, 31, 48);
     bin_ret(&c);
+
+    /* Print float helper, only when PRINT_FLOAT is used, so
+       programs without it keep their exact size and shape. */
+    if (prog_uses_print_float(prog)) {
+        bin_emit_print_float(&c, macos, lbl_print_float);
+    }
 
     /* Heap runtime, only when the program uses heap types, so
        scalar programs stay as small as before. */
@@ -18084,6 +19809,11 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 20, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 20);
                     bin_bl(&c, lbl_print_int);
+                    break;
+                case OP_PRINT_FLOAT:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 20);
+                    bin_bl(&c, lbl_print_float);
                     break;
                 case OP_PRINT_BOOL: {
                     size_t is_false = bin_new_label(&c);
@@ -19385,6 +21115,104 @@ static int cmd_seal(const char *path) {
     return 0;
 }
 
+/* Hidden test entry: machina selftest-float-format compares the
+   exact formatter against the C library %.15g over crafted edge
+   values, exact rounding ties, powers, subnormals, arithmetic
+   results, and 250000 random bit patterns. It exists so the test
+   suite can prove the algorithm; it is not a user command. */
+static int selftest_float_format(void) {
+    uint64_t compared = 0;
+    uint64_t mismatches = 0;
+    /* Compare one value; record the first mismatch in detail. */
+    #define FLOAT_CHECK(value) do { \
+        double v_ = (value); \
+        char mine[64], ref[64]; \
+        format_float_g15(v_, mine); \
+        snprintf(ref, sizeof(ref), "%.15g", v_); \
+        compared++; \
+        if (strcmp(mine, ref) != 0) { \
+            if (mismatches == 0) { \
+                uint64_t b_; \
+                memcpy(&b_, &v_, 8); \
+                fprintf(stderr, "float format mismatch: bits %" \
+                        PRIu64 " mine %s ref %s\n", b_, mine, ref); \
+            } \
+            mismatches++; \
+        } \
+    } while (0)
+    static const uint64_t crafted_bits[] = {
+        0x0000000000000000ULL, 0x8000000000000000ULL,
+        0x7ff0000000000000ULL, 0xfff0000000000000ULL,
+        0x7ff8000000000000ULL, 0xfff8000000000000ULL,
+        0x7ff8000000000001ULL, 0xfff8000000000001ULL,
+        0x7ff0000000000001ULL, 0xfff0000000000001ULL,
+        0x0000000000000001ULL, 0x8000000000000001ULL,
+        0x000fffffffffffffULL, 0x0010000000000000ULL,
+        0x7fefffffffffffffULL, 0xffefffffffffffffULL,
+        0x3ff0000000000000ULL, 0xbff0000000000000ULL,
+        0x3fefffffffffffffULL, 0x4000000000000000ULL
+    };
+    for (size_t i = 0; i < sizeof(crafted_bits) / sizeof(uint64_t);
+         i++) {
+        double v;
+        uint64_t b = crafted_bits[i];
+        memcpy(&v, &b, 8);
+        FLOAT_CHECK(v);
+    }
+    static const double crafted[] = {
+        0.1, 0.2, 0.3, 1.0 / 3.0, 2.0 / 3.0, 3.141592653589793,
+        2.718281828459045, 1e14, 1e15, 1e16, 999999999999999.0,
+        9999999999999999.0, 123456789012345.0, 1234567890123456.0,
+        0.0001, 0.00001, 0.000123456789012345678, 2.5e-5,
+        1.000000000000005, 123.456e100, 123.456e-100,
+        32769.0 / 32768.0, 32771.0 / 32768.0,
+        -32769.0 / 32768.0, -32771.0 / 32768.0,
+        1e308, 1e-308, 5e-324, 2.2250738585072014e-308,
+        9007199254740992.0, 4503599627370496.5,
+        0.5, 0.25, 0.125, 1024.0, 1048576.0
+    };
+    for (size_t i = 0; i < sizeof(crafted) / sizeof(double); i++) {
+        FLOAT_CHECK(crafted[i]);
+        FLOAT_CHECK(-crafted[i]);
+    }
+    for (int e = -1074; e <= 1023; e++) {
+        FLOAT_CHECK(ldexp(1.0, e));
+        FLOAT_CHECK(ldexp(1.5, e));
+        FLOAT_CHECK(ldexp(1.9999999999999998, e));
+    }
+    for (int e = -323; e <= 308; e++) {
+        double p = pow(10.0, (double)e);
+        FLOAT_CHECK(p);
+        FLOAT_CHECK(p * 9.99999999999999);
+        FLOAT_CHECK(p * 1.23456789012345);
+    }
+    for (uint64_t k = 1; k <= 100000; k++) {
+        uint64_t b = k;
+        double v;
+        memcpy(&v, &b, 8);
+        FLOAT_CHECK(v);
+    }
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 250000; i++) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        uint64_t b = state * 0x2545f4914f6cdd1dULL;
+        double v;
+        memcpy(&v, &b, 8);
+        FLOAT_CHECK(v);
+        /* Arithmetic result from the same random stream. */
+        double a = (double)(int64_t)(b >> 11) / 9007199254740992.0;
+        double c = (double)(int64_t)(b & 0xfffff) + 1.0;
+        FLOAT_CHECK(a * c);
+        FLOAT_CHECK(a / c);
+    }
+    #undef FLOAT_CHECK
+    printf("float format check: %" PRIu64 " compared, %" PRIu64
+           " mismatches\n", compared, mismatches);
+    return mismatches ? 1 : 0;
+}
+
 static void usage(void) {
     printf("Machina, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
@@ -19424,6 +21252,9 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
         usage();
         return 0;
+    }
+    if (strcmp(cmd, "selftest-float-format") == 0) {
+        return selftest_float_format();
     }
 
     uint64_t max_steps = DEFAULT_MAX_STEPS;

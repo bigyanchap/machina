@@ -60,7 +60,6 @@ blueprint is in [blueprint.md](blueprint.md).
   component walk with O_NOFOLLOW on Linux and macOS, final
   path checks on Windows. Native random is seeded by the
   operating system; the interpreter stays deterministic.
-  Float printing remains interpreter only, refused by name.
 - Graphics framebuffer (iteration 17): owned framebuffer,
   clipped drawing, PPM save through file confinement, native
   on all three emit-bin targets. The race demo draws a sleek
@@ -78,6 +77,13 @@ blueprint is in [blueprint.md](blueprint.md).
   window opcodes still refuse by name. Structure, bind
   stream, and signature hashes verified in tests; run
   verdict pending Bigyan's MacBook.
+- Float printing parity (iteration 20): PRINT_FLOAT compiles
+  on all three emit-bin targets and in emit-asm. One exact
+  integer formatter in the interpreter, mirrored in emitted
+  ARM64 and x86-64 code, prints byte-identical %.15g text
+  for every double. The types example verifies native
+  parity PASS. The formatter is emitted only when
+  PRINT_FLOAT is used.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -121,10 +127,11 @@ blueprint is in [blueprint.md](blueprint.md).
    (iteration 16), the graphics framebuffer compiles on
    all three (iteration 17), and window opcodes compile
    native on macos-arm64 only (iteration 19), refused by
-   name on linux-arm64 and windows-x64. Next: Linux and
-   Windows window binding, run all three on real hardware and
-   prove parity with the interpreter, then float printing
-   with exact formatting parity. Split the heap
+   name on linux-arm64 and windows-x64, and float printing
+   compiles on all three with exact %.15g parity
+   (iteration 20). Next: Linux and Windows window binding,
+   and run all three on real hardware to prove parity with
+   the interpreter. Split the heap
    runtime by feature so a string program does not carry map
    and record helpers. This is where fast,
    memory efficient, lightweight becomes a measurement: binary size,

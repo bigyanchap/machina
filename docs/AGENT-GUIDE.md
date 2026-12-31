@@ -263,9 +263,12 @@ that returns an int exit code.
   final component must resolve inside the current directory
   by final path before opening. Native random is seeded by
   the operating system and differs run to run; the
-  interpreter is deterministic. PRINT_FLOAT (702) is refused
-  by name (E300); float printing stays refused until a
-  formatter matches the interpreter %.15g output exactly.
+  interpreter is deterministic. PRINT_FLOAT (702) is native
+  on all three targets since iteration 20, and in emit-asm:
+  one exact integer formatter, mirrored in emitted code,
+  prints byte-identical %.15g text everywhere. The formatter
+  is emitted only when PRINT_FLOAT is used, uses a fixed
+  stack buffer, and counts no allocation.
   `machina verify` names every interpreter-only instruction
   in the program. Native run is not yet verified on ARM64,
   on a Mac, or on Windows; encodings, signature page hashes,

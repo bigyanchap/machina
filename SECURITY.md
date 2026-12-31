@@ -108,7 +108,12 @@ source is a security bug, not a cosmetic bug.
   set. One numeric difference is known: converting an
   out-of-range float to int gives the x86 indefinite value on
   Windows, where the interpreter and ARM64 behave differently.
-  That corner is not yet parity.
+  That corner is not yet parity. Float printing is not a
+  difference: PRINT_FLOAT uses one exact integer formatter in
+  the interpreter, mirrored in emitted ARM64 and x86-64 code,
+  so every backend prints byte-identical %.15g text. The
+  native formatter uses a fixed stack buffer, allocates
+  nothing, and is emitted only when PRINT_FLOAT is used.
 - **The Mac signature is ad-hoc, and Machina writes it.** Apple
   Silicon refuses to run an unsigned binary, so emit-bin for
   macos-arm64 embeds a code signature superblob with a

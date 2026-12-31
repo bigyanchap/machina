@@ -1066,3 +1066,66 @@ Verification:
   verdict waits on Bigyan's MacBook: exact steps are in
   docs/AGENT-GUIDE.md. Linux and Windows window binding is
   next. Not pushed.
+
+## Iteration 20: float printing parity
+
+PRINT_FLOAT (702) was the last interpreter-only operation
+outside the window opcodes. It now compiles on linux-arm64,
+macos-arm64, and windows-x64, and in emit-asm, with output
+byte-identical to the interpreter for every double. The types
+example verifies native parity PASS.
+
+- One exact algorithm, defined once in the interpreter as
+  format_float_g15, replacing printf %.15g there. No floating
+  point arithmetic: decompose sign, mantissa m, binary
+  exponent e. For e at least 0 the exact integer is m times
+  2^e. For e below 0 it is m times 5^-e, scaled by 10^e. The
+  integer is held in base 1000000000 limbs, at most 86,
+  multiplied in chunks of 2^30 or 5^13 so each product fits
+  in 64 bits. The exact digit string, up to 767 digits for
+  the smallest subnormal, is rounded to 15 significant
+  digits. Then %g layout: scientific when the decimal
+  exponent is below -4 or at least 15, trailing zeros
+  stripped, exponent with a sign and at least two digits.
+  Zero keeps its sign; infinities and NaNs print inf, -inf,
+  nan, -nan.
+- Rounding ties go to even. Evidence: 32769/32768 is exactly
+  1.000030517578125, a halfway case at the 15th digit with
+  an even kept digit, and the C library prints
+  1.00003051757812. 32771/32768 is exactly
+  1.000091552734375, halfway with an odd kept digit, and it
+  prints 1.00009155273438. The formatter matches both, and
+  the crafted interpreter test pins both outputs.
+- Proof of the algorithm: a hidden selftest entry compares
+  the formatter against the C library %.15g over crafted
+  edges, exact ties, powers of two and ten, 100000
+  subnormals, arithmetic results, and 250000 random bit
+  patterns: 858282 compared, 0 mismatches. The test suite
+  runs it every time.
+- Native helpers mirror the C function step for step in
+  emitted ARM64 and x86-64 code, with the same stack layout:
+  output, digits, limbs, reversed top digits, in a fixed
+  2048 byte stack frame. No allocation, so the allocation
+  budget does not move. The helper is emitted only when
+  PRINT_FLOAT is used. emit-asm carries the same helper in
+  assembly letters and assembles for macOS and Linux ARM64.
+- Sizes: types was refused before; now linux-arm64 8120
+  bytes, macos-arm64 16540 bytes (one signed page, as
+  before), windows-x64 10752 bytes. Hello and fib, which do
+  not print floats, keep their exact sizes on all three
+  targets, pinned in tests: hello 6224, 16540, 8192; fib
+  1728, 16540, 3584.
+- Tests grew from 254 to 264, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer: the
+  selftest comparison, crafted float printing in the
+  interpreter, types emitting on all three targets, verify
+  types native parity PASS, pinned hello and fib sizes,
+  emit-asm helper present only with PRINT_FLOAT and
+  assembling on both ARM64 targets, and new ARM64 and
+  x86-64 instruction forms checked verbatim against clang's
+  assemblers.
+- Honest limit: no native binary has run on ARM64, on a
+  Mac, or on Windows yet. The algorithm is proved against
+  the C library, and the emitted helpers mirror it with
+  encodings checked against clang, but that is not run
+  proof on real hardware. Not pushed.

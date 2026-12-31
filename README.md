@@ -172,9 +172,9 @@ always; the interpreter can be pointed at a narrower folder
 with --allow-dir, and a native binary cannot be widened by
 the program. Native random is seeded by the operating
 system, where the interpreter is deterministic so demos
-reproduce. Float printing still runs in the interpreter
-only and is refused by name, until a native formatter
-matches the interpreter output exactly.
+reproduce. Float printing compiles too, with exact parity:
+one integer-only formatter, mirrored in emitted code, so
+every backend prints byte-identical %.15g text.
 For Linux it writes ELF; the hello program is a 6168 byte
 executable, most of it the heap runtime its string needs, and
 fib, which needs no heap, is 1728 bytes. Echo is 9456 bytes,

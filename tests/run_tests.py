@@ -717,9 +717,11 @@ def main():
                   f"missing {missing} {got.stderr}")
         got = run(["emit-bin", str(ROOT / "examples" / "types.machina"),
                    str(tmp / "types.bin")])
-        check("emit-bin refuses unsupported by name",
-              got.returncode != 0 and "E300" in got.stderr
-              and "PRINT_FLOAT" in got.stderr, got.stderr)
+        types_data = (tmp / "types.bin").read_bytes() \
+            if (tmp / "types.bin").exists() else b""
+        check("emit-bin types with PRINT_FLOAT",
+              got.returncode == 0 and types_data[:4] == b"\x7fELF",
+              got.stderr)
         # PE32+ for Windows x64, written by Machina: hand-written
         # headers, sections, and a kernel32 import table. Native
         # run is not verified here (no Windows, no wine); what is
@@ -1334,14 +1336,16 @@ def main():
                     and b"bcrypt.dll" in data
             check(f"emit-bin nested record map {target}", ok,
                   got.stderr)
-        # What stays interpreter only is refused by name.
-        for name, opname in (("types", "PRINT_FLOAT"),):
-            got = run(["emit-bin",
-                       str(ROOT / "examples" / f"{name}.machina"),
-                       str(tmp / f"{name}-refused.bin")])
-            check(f"emit-bin refuses {name} by name",
-                  got.returncode != 0 and "E300" in got.stderr
-                  and opname in got.stderr, got.stderr)
+        # Types, with PRINT_FLOAT, emits on every target now
+        # (iteration 20). Window opcodes are the remaining
+        # per-target refusal, covered in the window section.
+        for target in ("linux-arm64", "macos-arm64", "windows-x64"):
+            out = tmp / f"types-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(ROOT / "examples" / "types.machina"),
+                       str(out)])
+            check(f"emit-bin types {target}",
+                  got.returncode == 0 and out.exists(), got.stderr)
         # Native input, files, clock, and random (iteration 16).
         # A crafted program covers every host instruction, a
         # record holding a file dropped by DROP_LOCAL, append
@@ -1672,7 +1676,7 @@ def main():
             check(label + " emits native",
                   got.returncode == 0, got.stderr)
         # Verify parity: heap, records, maps, files, input, clock,
-        # and random pass. Float printing still notes by name.
+        # random, and float printing all pass.
         got = run(["verify", str(heap_path)])
         check("verify heap native parity PASS",
               "native parity    PASS" in got.stdout, got.stdout)
@@ -1688,8 +1692,8 @@ def main():
                   "native parity    PASS" in got.stdout, got.stdout)
         got = run(["verify",
                    str(ROOT / "examples" / "types.machina")])
-        check("verify types note names PRINT_FLOAT",
-              "PRINT_FLOAT (702)" in got.stdout, got.stdout)
+        check("verify types native parity PASS",
+              "native parity    PASS" in got.stdout, got.stdout)
 
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.
@@ -2431,6 +2435,197 @@ def main():
                 if not encoded or encoded not in race_text:
                     missing.append(form)
             check("emit-bin graphics windows forms match clang",
+                  not missing, f"missing {missing}")
+
+        # Float printing parity (iteration 20). The exact integer
+        # formatter is compared against the C library %.15g over
+        # crafted edges, exact ties, powers, subnormals, arithmetic
+        # results, and 250000 random bit patterns, inside the tool
+        # itself. Native helpers mirror it; native run stays
+        # unverified here, so emission, format structure, pinned
+        # sizes for programs without PRINT_FLOAT, and instruction
+        # forms against clang are what this suite proves.
+        got = run(["selftest-float-format"])
+        compared = 0
+        if " compared, " in got.stdout:
+            compared = int(got.stdout.split(" compared, ")[0]
+                           .rsplit(" ", 1)[1])
+        check("float formatter matches %.15g exactly",
+              got.returncode == 0 and compared >= 800000
+              and "0 mismatches" in got.stdout,
+              got.stdout + got.stderr)
+        float_body = []
+        float_body += [[102, 0, 1, 0], [102, 0, 3, 0], [204],
+                       [702], [705]]
+        float_body += [push_int(32769), [801], push_int(32768),
+                       [801], [204], [702], [705]]
+        float_body += [push_int(32771), [801], push_int(32768),
+                       [801], [204], [702], [705]]
+        float_body += [[102, 0, 1, 0], [102, 0, 0, 0], [204],
+                       [702], [705]]
+        float_body += [[102, 1, 1, 0], [102, 0, 0, 0], [204],
+                       [702], [705]]
+        float_body += [[102, 0, 0, 0], [102, 0, 0, 0], [204],
+                       [702], [705]]
+        float_body += [[102, 1, 0, 0], [702], [705]]
+        float_body += [push_int(1000000000000000), [801],
+                       [702], [705]]
+        float_body += [push_int(999999999999999), [801],
+                       [702], [705]]
+        float_body += [[102, 0, 1, 5], [702], [705]]
+        float_body += [[102, 0, 1, 4], [702], [705]]
+        float_body += [[505]]
+        _, got = seal_and_run(tmp, "float printing",
+                              program(float_body))
+        # 0/0 yields a NaN whose sign bit is platform arithmetic,
+        # not formatting; both spellings are the exact %.15g form
+        # of the bits produced.
+        check("float printing crafted values",
+              got is not None and got.stdout.replace("-nan", "nan") ==
+              "0.333333333333333\n"
+              "1.00003051757812\n"
+              "1.00009155273438\n"
+              "inf\n-inf\nnan\n-0\n"
+              "1e+15\n999999999999999\n"
+              "1e-05\n0.0001\n",
+              got.stdout if got else "no run")
+        # The formatter is emitted only when PRINT_FLOAT is used:
+        # hello and fib keep their exact pre-iteration sizes.
+        pinned_sizes = {
+            ("hello", "linux-arm64"): 6224,
+            ("hello", "macos-arm64"): 16540,
+            ("hello", "windows-x64"): 8192,
+            ("fib", "linux-arm64"): 1728,
+            ("fib", "macos-arm64"): 16540,
+            ("fib", "windows-x64"): 3584,
+        }
+        sizes_ok = True
+        for (name, target), want in pinned_sizes.items():
+            out = tmp / f"pinned-{name}-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out)])
+            if got.returncode != 0 or not out.exists() \
+                    or out.stat().st_size != want:
+                sizes_ok = False
+        check("no PRINT_FLOAT, no formatter, sizes pinned",
+              sizes_ok)
+        # emit-asm carries the same helper in assembly letters,
+        # only when PRINT_FLOAT is used, and assembles for both
+        # ARM64 targets.
+        pf_path = tmp / "print-float.machina"
+        pf_path.write_text(program([
+            [102, 0, 35, 1], [102, 0, 20, 1], [203],
+            [702], [705], [505]]))
+        run(["seal", str(pf_path)])
+        for target, clang_target in (
+                ("macos-arm64", "arm64-apple-darwin"),
+                ("linux-arm64", "aarch64-linux-gnu")):
+            asm_path = tmp / f"print-float-{target}.s"
+            got = run(["emit-asm", "--target", target,
+                       str(pf_path), str(asm_path)])
+            text = asm_path.read_text() if asm_path.exists() else ""
+            ok = got.returncode == 0 \
+                and "_machina_print_float:" in text
+            if ok and clang:
+                got = subprocess.run(
+                    [clang, "-target", clang_target, "-c",
+                     str(asm_path), "-o",
+                     str(tmp / f"print-float-{target}.o")],
+                    capture_output=True, text=True)
+                ok = got.returncode == 0
+            check(f"emit-asm print float {target}", ok, got.stderr)
+        check("emit-asm fib has no float helper",
+              "_machina_print_float" not in asm_text)
+        # New instruction forms against clang, verbatim in the
+        # emitted types binaries.
+        if clang:
+            pf_arm = ["udiv x5, x11, x4", "msub x6, x5, x4, x11",
+                      "lsl x8, x8, x5", "neg x5, x12",
+                      "ldr w5, [x1]", "str w6, [x1]",
+                      "ldrb w4, [x1, x3]", "strb w0, [x1, x14]",
+                      "and x10, x10, #2047", "lsr x9, x11, #63",
+                      "sub sp, sp, #2048", "add sp, sp, #2048",
+                      "cmp x10, #2047", "sdiv x10, x12, x4",
+                      "add x1, sp, #864", "lsl x2, x3, #2"]
+            asm = tmp / "pf-enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(pf_arm) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "pf-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "pf-enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            types_linux = (tmp / "types-linux-arm64.bin") \
+                .read_bytes()
+            types_words = {
+                _struct.unpack_from("<I", types_linux, i)[0]
+                for i in range(0, len(types_linux) - 3, 4)}
+            missing = [t for t, w in zip(pf_arm, words)
+                       if w not in types_words]
+            check("emit-bin print float ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(pf_arm) and not missing,
+                  f"missing {missing} {got.stderr}")
+            pf_win = ["div rcx", "idiv rcx", "neg rax",
+                      "shl rax, cl",
+                      "mov eax, dword ptr [rsi + rcx*4]",
+                      "mov dword ptr [rsi + r11*4], eax",
+                      "movzx eax, byte ptr [rsi + rcx]",
+                      "mov byte ptr [rsi + r15], al",
+                      "push r15", "pop r15",
+                      "lea rsp, [rbp - 8]",
+                      "mov rax, qword ptr [rsp + 1408]",
+                      "mov qword ptr [rsp + 1408], rax"]
+            types_exe = (tmp / "types-windows-x64.bin").read_bytes()
+            pe = _struct.unpack_from("<I", types_exe, 0x3C)[0]
+            s_off = pe + 24 + 240
+            vsize, rva, raw_size, raw_off = \
+                _struct.unpack_from("<IIII", types_exe, s_off + 8)
+            types_text = types_exe[raw_off:raw_off + vsize]
+            missing = []
+            for form in pf_win:
+                asm = tmp / "pf-win-form.s"
+                asm.write_text(".intel_syntax noprefix\n.text\n"
+                               ".globl f\nf:\n " + form + "\n")
+                got = subprocess.run(
+                    [clang, "-target", "x86_64-windows-msvc",
+                     "-c", str(asm),
+                     "-o", str(tmp / "pf-win-form.obj")],
+                    capture_output=True, text=True)
+                encoded = b""
+                if got.returncode == 0:
+                    obj = (tmp / "pf-win-form.obj").read_bytes()
+                    for i in range(
+                            _struct.unpack_from("<H", obj, 2)[0]):
+                        s2 = 20 + i * 40
+                        if obj[s2:s2 + 5] == b".text":
+                            raw_size2, raw_off2 = \
+                                _struct.unpack_from(
+                                    "<II", obj, s2 + 16)
+                            encoded = obj[raw_off2:
+                                          raw_off2 + raw_size2]
+                if not encoded or encoded not in types_text:
+                    missing.append(form)
+            check("emit-bin print float windows forms match clang",
                   not missing, f"missing {missing}")
 
         # Fuzz: mutated programs must never crash the tool. Any exit

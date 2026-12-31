@@ -224,7 +224,7 @@ Each requires its effect declared in the function.
 | Opcode | Effect | Stack | Meaning |
 |---|---|---|---|
 | 701 | console | `int ->` | Print integer. |
-| 702 | console | `float ->` | Print float. |
+| 702 | console | `float ->` | Print float in the %.15g form: 15 significant digits, rounded ties to even, trailing zeros stripped, scientific form when the decimal exponent is below -4 or at least 15, exponent written with a sign and at least two digits. Zero keeps its sign. Infinities print `inf` and `-inf`, NaNs print `nan` and `-nan`. Every backend prints byte-identical text. |
 | 703 | console | `bool ->` | Print `true` or `false`. |
 | 704 | console | `string -> string` | Print string. Borrows: the string stays on the stack. |
 | 705 | console | | Print newline. |

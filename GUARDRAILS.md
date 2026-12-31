@@ -59,8 +59,11 @@ stranger test.
   from libSystem. Verify names window opcodes native on
   macos-arm64 only and interpreter-only on linux-arm64 and
   windows-x64, where emit refuses them by name, never
-  faked. Float printing is still named
-  interpreter-only by verify. Two differences are documented,
+  faked. Float printing reached parity in iteration 20:
+  one exact integer formatter, mirrored in emitted code,
+  byte-identical %.15g text on every backend, and verify
+  passes the types example on native parity. Two
+  differences are documented,
   never silent: native files are confined to the current
   directory subtree always, stricter than a wider interpreter
   grant, and native random is seeded by the operating system
