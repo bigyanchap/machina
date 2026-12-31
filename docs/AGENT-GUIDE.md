@@ -141,6 +141,14 @@ This program is `examples/fib.machina`. It prints `6765`.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Input and files: READ_LINE (708) and READ_INT (709) return the
+  value and an ok bool. FILE_OPEN (710) takes a path string and mode
+  int (0 read, 1 write, 2 append) and returns a linear file and an
+  ok bool; paths are confined to the runner's allow-dir, so use
+  relative paths. A file must be closed exactly once with
+  FILE_CLOSE (713); never POP or CLONE it. Declare effects 2 and 16;
+  the runner grants them only with `--allow-effects`. See
+  `examples/echo.machina` and `examples/files.machina`.
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

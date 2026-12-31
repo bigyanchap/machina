@@ -85,6 +85,7 @@ opcode when it can.
 | E190-E198 | Array, string, print, random, or conversion on wrong types. |
 | E210-E214 | Ownership: DUP of an owned value, CLONE of a copy type, owned local still held at return or halt, ownership disagreement between paths, use after move or drop. |
 | E215-E227 | String building, builder, and record operations on wrong types, unknown shape, field type mismatch, or copying an owned field out. |
+| E228-E233 | Linear file discarded, cloned, or set over; input and file operations on wrong types. File and input operations also need their declared effect (E120) and a run grant (E200). |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |

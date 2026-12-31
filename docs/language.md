@@ -44,6 +44,7 @@ return becomes the process exit code.
 | 4 | string | Unicode codepoints, stored as UTF-8. |
 | 5 | array | Fixed-length array of ints, zero-filled at creation. |
 | 6 | builder | Growable string builder with reused capacity. |
+| 7 | file | Linear file handle. Close exactly once. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -61,14 +62,20 @@ A function declares what it touches outside itself, as a sum of:
 | 64 | network |
 | 128 | audio |
 
-In version 3, console, clock, and random have instructions. The other
-effects are reserved numbers so programs written today keep their
-meaning when those instructions arrive. A caller must declare every
-effect its callees use.
+Console, input, clock, random, and file have instructions. Graphics,
+network, and audio are reserved numbers so programs written today
+keep their meaning when those instructions arrive. A caller must
+declare every effect its callees use. A run grants console, clock,
+and random by default; input and file need an explicit
+`--allow-effects` grant, and file access is confined to the
+`--allow-dir` subtree, default the current directory.
 
 ## Ownership
 
-Strings, arrays, builders, and records are owned types. Every owned value has exactly
+Strings, arrays, builders, records, and files are owned types.
+Files are linear: a file must be closed exactly once with
+FILE_CLOSE, never copied, cloned, or discarded, including inside
+a record. Every owned value has exactly
 one owner at a time: a stack position, a local slot, or a parameter.
 Ints, floats, and bools are copy types and copy freely.
 
@@ -197,6 +204,12 @@ Each requires its effect declared in the function.
 | 705 | console | | Print newline. |
 | 706 | clock | `-> int` | Monotonic clock, milliseconds. |
 | 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 3, so demo programs reproduce exactly. |
+| 708 | input | `-> string bool` | Read one line. Bool is false at end of input. |
+| 709 | input | `-> int bool` | Read one line as an int. Bool is false if unparsable. |
+| 710 | file | `string int -> file bool` | Open path, mode 0 read, 1 write, 2 append. Confined to the allow-dir. Bool false on refusal; the file is still linear and must be closed. |
+| 711 | file | `file -> file string bool` | Read one line. Bool false at end of file. |
+| 712 | file | `file string -> file string bool` | Write a string. Borrows both. |
+| 713 | file | `file -> bool` | Close. Consumes the linear file. |
 
 ### Conversion
 

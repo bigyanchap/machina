@@ -153,3 +153,35 @@ declared once per type. Recorded in docs/blood-study.md.
 
 Toolchain binary is now about 67 KB, up from 55 KB, for shapes,
 builder, and records. Recorded here per the lightness budget.
+
+## Iteration 5: 2026-12-31, input and files behind effect grants
+
+Blood's services and failures sections were revisited first:
+narrowest capability, failures declared and propagated as values,
+linear types consumed exactly once with file descriptors as the
+example. Recorded in docs/blood-study.md.
+
+- Input: READ_LINE (708) and READ_INT (709) return the value and an
+  ok bool. Lines are capped at 1 MiB, invalid UTF-8 is sanitized to
+  the replacement character, never echoed raw.
+- Files: a linear file type (7). FILE_OPEN (710) takes a path and
+  mode (0 read, 1 write, 2 append) and returns the file and an ok
+  bool; FILE_READ_LINE (711), FILE_WRITE_STRING (712), FILE_CLOSE
+  (713) consumes the file exactly once. The checker forbids POP,
+  CLONE, and record-set over a file, including a file inside a
+  record, and a held file at halt is a leak error.
+- Confinement: granting the file effect reaches only the
+  --allow-dir subtree, default the current directory. Absolute
+  paths, parent components, embedded NULs, and symlink escapes are
+  refused, verified by test including a symlink pointing outside.
+  The check-then-open race with another local process is recorded
+  as a known limit in SECURITY.md.
+- Input and file effects are not granted by default: a run needs
+  --allow-effects with bits 2 and 16, on top of the function
+  declaring them. New demos: examples/echo.machina and
+  examples/files.machina. Tests grew to 74, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer. Language stays
+  version 3; the new numbers are additions, tool is 0.4.
+
+Toolchain binary is now about 71 KB, up from 67 KB. Recorded here
+per the lightness budget.

@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.3
+## Done: version 0.4
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -16,6 +16,9 @@ blueprint is in [blueprint.md](blueprint.md).
 - Stack virtual machine in one dependency-free C file
 - Ints, floats, bools, strings, int arrays, functions, recursion
 - Console, clock, and random host effects
+- Records with numbered fields and a string builder (iteration 4)
+- Input and confined files behind effect grants, linear file
+  handles (iteration 5)
 - Demo programs and a test suite with 100 generated, verified demos
 - Human README, agent documentation in Markdown
 - Compile-time ownership for strings and arrays: moves, explicit
@@ -28,11 +31,11 @@ blueprint is in [blueprint.md](blueprint.md).
 1. **Richer data, continued.** Float arrays, maps, string slicing
    and search. Records and the string builder landed in iteration 4.
 2. **Stronger checking.** Refinement types (a value with a range),
-   linear resource types for files and tasks, contracts on functions,
+   linear resource types for tasks, contracts on functions,
    property tests written in Machina itself, incremental rechecking
    of only the functions that changed.
-3. **Input and files.** The reserved input and file effects get
-   instructions, behind the same declared-effects discipline.
+3. **Graphics and audio.** The reserved effects the racing game
+   needs, behind the same declared-effects discipline.
 4. **Native compilation.** Compile checked Machina to native code for
    the Mac first. This is where fast, memory efficient, lightweight
    stops being a direction and becomes a measurement: binary size,

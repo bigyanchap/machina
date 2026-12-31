@@ -17,12 +17,21 @@ source is a security bug, not a cosmetic bug.
   run grants console, clock, and random by default. Stronger effects
   run only with an explicit `--allow-effects` grant from the person
   running the program.
-- **Compile-time ownership.** Strings and arrays have exactly one
+- **Files are confined.** Granting the file effect reaches only the
+  `--allow-dir` subtree, default the current directory. Absolute
+  paths, parent components, embedded NULs, and symlink escapes are
+  refused; the parent directory and any existing file are resolved
+  inside the root before opening. A race between check and open by
+  another local process is a known limit. File handles are linear:
+  closed exactly once, never copied or discarded, including inside
+  a record. Input lines are capped at 1 MiB and invalid UTF-8 is
+  sanitized, never echoed raw.
+- **Compile-time ownership.** Owned values have exactly one
   owner, proven by the checker before the program runs. No garbage
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.3 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.4 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and
@@ -48,18 +57,19 @@ Stated plainly, so nobody over-trusts it:
   that were checked; it does not prove who wrote them. Author
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
-- **Ownership covers strings, arrays, builders, and records.**
-  Record nesting is capped at depth 256 so drop and clone recursion
-  cannot overflow the stack. When maps or file handles arrive, they
-  must enter as owned or linear types under the same checker, or the
-  guarantee weakens.
+- **Ownership covers strings, arrays, builders, records, and
+  files.** Record nesting is capped at depth 256 so drop and clone
+  recursion cannot overflow the stack. When maps or network handles
+  arrive, they must enter as owned or linear types under the same
+  checker, or the guarantee weakens.
 - **The checker is young.** It verifies types, stack shape, definite
-  assignment, effects, and call contracts. It does not yet verify
-  ownership, refinement ranges, or program logic. A checked program
+  assignment, effects, ownership, and call contracts. It does not
+  yet verify refinement ranges or program logic. A checked program
   can still compute the wrong answer.
-- **Granted effects are trusted.** Granting file or network access
-  gives the program that access with your privileges. The grant is
-  the decision; make it deliberately.
+- **Granted effects are trusted within their confinement.**
+  Granting file access gives the program read and write inside the
+  allow-dir with your privileges. The grant is the decision; make
+  it deliberately, and point --allow-dir at a narrow directory.
 - **No audit.** Machina has not been independently audited. The test
   suite includes fuzz mutations and an AddressSanitizer and
   UndefinedBehaviorSanitizer build (`make test-asan`), which is a

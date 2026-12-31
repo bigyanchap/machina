@@ -219,3 +219,23 @@ mechanisms were applied in numeric form:
   Machina record reads borrow and copy only copy fields; taking an
   owned field out requires splitting the record, so the move is
   visible in the numbers.
+
+## Revisit, iteration 5: services and failures
+
+Blood's services and failures sections were revisited for input and
+files. Three mechanisms were applied in numeric form:
+
+- **Narrowest capability.** Blood functions name services in needs,
+  provide supplies the layer, and the guidance is to prefer the
+  narrowest service a function actually uses. Machina effects are
+  already declared per function; the runner grant now also narrows
+  files to one directory subtree, so granting effect 16 is not
+  granting the filesystem.
+- **Failures are values.** Blood declares failures in a fails row
+  and propagates them explicitly. Machina host operations return an
+  ok bool beside the value, so end of input, an unparsable int, and
+  a refused path are handled in the program, not crashes.
+- **Linear resources.** Blood linear types are consumed exactly
+  once, file descriptors named as the example. A Machina file is
+  linear: closed exactly once, never copied, cloned, or discarded,
+  including inside a record.

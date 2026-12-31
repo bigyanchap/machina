@@ -267,6 +267,68 @@ def main():
               and int(got.stderr.split("steps, ")[1].split(" ")[0]) < 1100,
               got.stderr)
 
+        # Input and files behind effect grants.
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "3",
+             str(ROOT / "examples" / "echo.machina")],
+            input="hello machina\n", capture_output=True, text=True)
+        check("echo example with input grant",
+              got.stdout == "hello machina\n", got.stdout + got.stderr)
+        got = subprocess.run(
+            [str(BIN), "run", str(ROOT / "examples" / "echo.machina")],
+            input="hello\n", capture_output=True, text=True)
+        check("input refused without grant",
+              got.returncode != 0 and "E200" in got.stderr, got.stderr)
+        sandbox = tmp / "sandbox"
+        sandbox.mkdir()
+        got = run(["run", "--allow-effects", "17", "--allow-dir",
+                   str(sandbox), str(ROOT / "examples" / "files.machina")])
+        check("files example roundtrip",
+              got.stdout == "written by numbers\n"
+              and (sandbox / "note.txt").read_text()
+              == "written by numbers", got.stdout + got.stderr)
+        got = run(["run", str(ROOT / "examples" / "files.machina")])
+        check("files refused without grant",
+              got.returncode != 0 and "E200" in got.stderr, got.stderr)
+
+        def file_program(path_cps):
+            return program([
+                [104, len(path_cps)] + path_cps, push_int(1), [710],
+                [703], [705], [713], [105], [505]], effects=17)
+
+        path = tmp / "escape.machina"
+        path.write_text(file_program([46, 46, 47, 101, 118, 105, 108]))
+        run(["seal", str(path)])
+        got = run(["run", "--allow-effects", "17", "--allow-dir",
+                   str(sandbox), str(path)])
+        check("path escape refused", got.stdout == "false\n"
+              and not (tmp / "evil").exists(), got.stdout + got.stderr)
+        path.write_text(file_program([47, 116, 109, 112, 47, 120]))
+        run(["seal", str(path)])
+        got = run(["run", "--allow-effects", "17", "--allow-dir",
+                   str(sandbox), str(path)])
+        check("absolute path refused", got.stdout == "false\n",
+              got.stdout + got.stderr)
+        expect_seal_reject(tmp, "pop linear file", program([
+            [104, 1, 120], push_int(1), [710], [105], [105], [505]],
+            effects=17), "E228")
+        expect_seal_reject(tmp, "clone linear file", program([
+            [104, 1, 120], push_int(1), [710], [105], [108],
+            [713], [105], [713], [105], [505]], effects=17), "E229")
+        expect_seal_reject(tmp, "file op without declared effect",
+                           program([[104, 1, 120], push_int(1), [710],
+                                    [105], [713], [105], [505]],
+                                   effects=1), "E120")
+        path = tmp / "readint.machina"
+        path.write_text(program([
+            [709], [703], [705], [701], [705], [505]], effects=3))
+        run(["seal", str(path)])
+        got = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "3", str(path)],
+            input="42\n", capture_output=True, text=True)
+        check("read int", got.stdout == "true\n42\n",
+              got.stdout + got.stderr)
+
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"
         packed = tmp / "fib.machbin"

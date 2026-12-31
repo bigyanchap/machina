@@ -1,5 +1,5 @@
 /*
- * Machina v0.3
+ * Machina v0.4
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <time.h>
 
 /* ------------------------------------------------------------------ */
@@ -46,7 +47,7 @@
 
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
-    T_ARRAY = 5, T_BUILDER = 6
+    T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7
 };
 
 enum {
@@ -71,6 +72,9 @@ enum {
     OP_PRINT_INT = 701, OP_PRINT_FLOAT = 702, OP_PRINT_BOOL = 703,
     OP_PRINT_STRING = 704, OP_PRINT_NEWLINE = 705,
     OP_CLOCK_MS = 706, OP_RANDOM_INT = 707,
+    OP_READ_LINE = 708, OP_READ_INT = 709,
+    OP_FILE_OPEN = 710, OP_FILE_READ_LINE = 711,
+    OP_FILE_WRITE_STRING = 712, OP_FILE_CLOSE = 713,
     OP_STRING_CONCAT = 607, OP_STRING_PUSH = 608, OP_INT_TO_STRING = 609,
     OP_BUILDER_NEW = 610, OP_BUILDER_PUSH_STRING = 611,
     OP_BUILDER_PUSH_INT = 612, OP_BUILDER_PUSH_CP = 613,
@@ -135,6 +139,7 @@ static const char *type_name(int t) {
         case T_STRING: return "string";
         case T_ARRAY: return "array";
         case T_BUILDER: return "builder";
+        case T_FILE: return "file";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -143,8 +148,12 @@ static const char *type_name(int t) {
    Copy types are cheap scalars and copy freely. */
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
-           t >= RECORD_TYPE_BASE;
+           t == T_FILE || t >= RECORD_TYPE_BASE;
 }
+
+/* Linear types must be consumed exactly once: a file handle is
+   closed, moved, stored, or returned, never copied or discarded. */
+static bool is_linear(int t) { return t == T_FILE; }
 
 static const char *opcode_name(uint64_t op) {
     switch (op) {
@@ -192,6 +201,12 @@ static const char *opcode_name(uint64_t op) {
         case OP_PRINT_NEWLINE: return "PRINT_NEWLINE";
         case OP_CLOCK_MS: return "CLOCK_MS";
         case OP_RANDOM_INT: return "RANDOM_INT";
+        case OP_READ_LINE: return "READ_LINE";
+        case OP_READ_INT: return "READ_INT";
+        case OP_FILE_OPEN: return "FILE_OPEN";
+        case OP_FILE_READ_LINE: return "FILE_READ_LINE";
+        case OP_FILE_WRITE_STRING: return "FILE_WRITE_STRING";
+        case OP_FILE_CLOSE: return "FILE_CLOSE";
         case OP_INT_TO_FLOAT: return "INT_TO_FLOAT";
         case OP_STRING_CONCAT: return "STRING_CONCAT";
         case OP_STRING_PUSH: return "STRING_PUSH";
@@ -234,6 +249,9 @@ static int operand_count(uint64_t op) {
         case OP_BUILDER_NEW: case OP_BUILDER_PUSH_STRING:
         case OP_BUILDER_PUSH_INT: case OP_BUILDER_PUSH_CP:
         case OP_BUILDER_FINISH: case OP_RECORD_SPLIT:
+        case OP_READ_LINE: case OP_READ_INT: case OP_FILE_OPEN:
+        case OP_FILE_READ_LINE: case OP_FILE_WRITE_STRING:
+        case OP_FILE_CLOSE:
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
@@ -565,9 +583,9 @@ static Shape *find_shape(Program *p, uint64_t id) {
 }
 
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-6; a record shape is 100 + shape id. */
+   Base types are 0-7; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_BUILDER) {
+    if (token <= T_FILE) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -976,6 +994,28 @@ static int state_merge(CheckState *dst, const CheckState *src,
     var = work.stack[--work.depth]; \
 } while (0)
 
+/* Does this type hold a linear file, directly or inside a record?
+   Such a value cannot be copied or discarded either. */
+static bool type_holds_linear(Program *prog, int t, bool *seen) {
+    if (is_linear(t)) return true;
+    if (t < RECORD_TYPE_BASE) return false;
+    int idx = t - RECORD_TYPE_BASE;
+    if (seen[idx]) return false;
+    seen[idx] = true;
+    Shape *shape = &prog->shapes[idx];
+    for (int i = 0; i < shape->field_count; i++) {
+        if (type_holds_linear(prog, shape->field_types[i], seen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool holds_linear(Program *prog, int t) {
+    bool seen[MAX_SHAPES] = { false };
+    return type_holds_linear(prog, t, seen);
+}
+
 static int require_effect(Function *fn, size_t pc, uint64_t effect,
                           const char *name) {
     if (!(fn->effects & effect)) {
@@ -1050,7 +1090,14 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     { check_fail(fn, pc, "E133: bool must be 0 or 1"); goto done; }
                 CPUSH(T_BOOL); break;
             case OP_PUSH_STRING: CPUSH(T_STRING); break;
-            case OP_POP: CPOP(a); break;
+            case OP_POP:
+                CPOP(a);
+                if (holds_linear(prog, a)) {
+                    check_fail(fn, pc, "E228: a file is linear; close "
+                        "it with FILE_CLOSE (713), do not POP it");
+                    goto done;
+                }
+                break;
             case OP_DUP:
                 if (work.depth <= 0)
                     { check_fail(fn, pc, "E111: stack underflow"); goto done; }
@@ -1065,9 +1112,14 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 if (work.depth <= 0)
                     { check_fail(fn, pc, "E111: stack underflow"); goto done; }
                 a = work.stack[work.depth - 1];
+                if (holds_linear(prog, a)) {
+                    check_fail(fn, pc, "E229: a file is linear and "
+                        "cannot be cloned");
+                    goto done;
+                }
                 if (!is_owned(a)) {
-                    check_fail(fn, pc, "E211: CLONE is for owned strings "
-                        "and arrays; use DUP (106) for %s", type_name(a));
+                    check_fail(fn, pc, "E211: CLONE is for owned values; "
+                        "use DUP (106) for %s", type_name(a));
                     goto done;
                 }
                 CPUSH(a); break;
@@ -1097,7 +1149,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 CPUSH(a); break;
             case OP_EQ: case OP_NE:
                 CPOP(b); CPOP(a);
-                if (a != b || a == T_ARRAY || a == T_BUILDER ||
+                if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -1408,6 +1460,12 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     }
                     CPUSH(field_type);
                 } else {
+                    if (is_linear(field_type)) {
+                        check_fail(fn, pc, "E228: field %" PRIu64 " is "
+                            "linear; split the record and close the "
+                            "file explicitly", in->ops[0]);
+                        goto done;
+                    }
                     CPOP(a); CPOP(b);
                     if (a != field_type) {
                         check_fail(fn, pc, "E227: field %" PRIu64 " of "
@@ -1432,6 +1490,51 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 break;
             }
+            case OP_READ_LINE:
+                if (require_effect(fn, pc, E_INPUT, "input") != 0)
+                    goto done;
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_READ_INT:
+                if (require_effect(fn, pc, E_INPUT, "input") != 0)
+                    goto done;
+                CPUSH(T_INT); CPUSH(T_BOOL); break;
+            case OP_FILE_OPEN:
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_INT) {
+                    check_fail(fn, pc, "E230: FILE_OPEN needs path "
+                        "string, mode int (0 read, 1 write, 2 append)");
+                    goto done;
+                }
+                CPUSH(T_FILE); CPUSH(T_BOOL); break;
+            case OP_FILE_READ_LINE:
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                if (work.depth < 1 || work.stack[work.depth - 1] != T_FILE) {
+                    check_fail(fn, pc, "E231: FILE_READ_LINE needs a "
+                        "file"); goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_FILE_WRITE_STRING:
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_FILE ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E232: FILE_WRITE_STRING needs "
+                        "file, string"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_FILE_CLOSE:
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_FILE) {
+                    check_fail(fn, pc, "E233: FILE_CLOSE needs a file");
+                    goto done;
+                }
+                CPUSH(T_BOOL); break;
             case OP_PRINT_INT: case OP_PRINT_FLOAT:
             case OP_PRINT_BOOL: case OP_PRINT_STRING: {
                 if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
@@ -1589,6 +1692,12 @@ typedef struct {
 
 typedef struct MRecord MRecord;
 
+/* A linear file handle. One owner, consumed exactly once by
+   FILE_CLOSE; the checker forbids copying or discarding it. */
+typedef struct {
+    FILE *f;            /* NULL when open failed or already closed */
+} MFile;
+
 typedef struct {
     int type;
     union {
@@ -1599,6 +1708,7 @@ typedef struct {
         MArray *a;
         MBuilder *bd;
         MRecord *r;
+        MFile *file;
     } v;
 } Value;
 
@@ -1619,6 +1729,10 @@ static void value_drop(Value x) {
     if (x.type == T_STRING) free(x.v.s);
     else if (x.type == T_ARRAY) free(x.v.a);
     else if (x.type == T_BUILDER) free(x.v.bd);
+    else if (x.type == T_FILE) {
+        if (x.v.file->f) fclose(x.v.file->f);
+        free(x.v.file);
+    }
     else if (x.type >= RECORD_TYPE_BASE) {
         for (int i = 0; i < x.v.r->shape->field_count; i++) {
             value_drop(x.v.r->fields[i]);
@@ -1630,6 +1744,13 @@ static void value_drop(Value x) {
 /* Deep copy for CLONE (108): the only way to get a second owner,
    and the cost is explicit in the program. */
 static Value value_clone(Value x) {
+    /* Linear files never reach clone; the checker forbids it. */
+    if (x.type == T_FILE) {
+        MFile *mf = xmalloc(sizeof(MFile));
+        mf->f = NULL;
+        Value y = { T_FILE, { .file = mf } };
+        return y;
+    }
     if (x.type == T_STRING) {
         MString *s = xmalloc(sizeof(MString) + x.v.s->byte_len + 1);
         s->byte_len = x.v.s->byte_len;
@@ -1760,6 +1881,115 @@ static MBuilder *builder_reserve(MBuilder *bd, size_t extra) {
     bd = xrealloc(bd, sizeof(MBuilder) + cap + 1);
     bd->cap = cap;
     return bd;
+}
+
+/* Directory file effects are confined to. The grant is narrow:
+   --allow-effects 16 alone reaches only this subtree, never the
+   whole filesystem. Default is the current directory. */
+static const char *g_allow_dir = ".";
+
+/* Read one line, strip the newline, sanitize invalid UTF-8 bytes to
+   the replacement character. Input is untrusted: cap the line, never
+   echo raw bytes into errors. Returns NULL at end of input. */
+static MString *read_line_from(FILE *f) {
+    size_t cap = 256, len = 0;
+    char *buf = xmalloc(cap);
+    int ch;
+    bool any = false;
+    while ((ch = fgetc(f)) != EOF) {
+        any = true;
+        if (ch == '\n') break;
+        if (len + 1 >= cap) {
+            if (cap >= 1024 * 1024) break; /* line cap: discard rest */
+            cap *= 2;
+            buf = xrealloc(buf, cap);
+        }
+        buf[len++] = (char)ch;
+    }
+    if (!any) { free(buf); return NULL; }
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    /* Sanitize into a fresh string, counting codepoints. */
+    MString *str = xmalloc(sizeof(MString) + len * 3 + 1);
+    size_t out = 0, cps = 0, i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)buf[i];
+        size_t need = 0;
+        uint32_t cp = 0;
+        if (c < 0x80) { need = 1; cp = c; }
+        else if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
+        bool valid = need > 0 && i + need <= len;
+        if (valid && need > 1) {
+            for (size_t k = 1; k < need; k++) {
+                unsigned char cc = (unsigned char)buf[i + k];
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            uint32_t min_cp = need == 2 ? 0x80 : need == 3 ? 0x800 : 0x10000;
+            if (cp < min_cp || cp > 0x10FFFF ||
+                (cp >= 0xD800 && cp <= 0xDFFF)) valid = false;
+        }
+        if (valid) {
+            memcpy(str->bytes + out, buf + i, need);
+            out += need;
+            i += need;
+        } else {
+            memcpy(str->bytes + out, "\xEF\xBF\xBD", 3);
+            out += 3;
+            i += 1;
+        }
+        cps++;
+    }
+    free(buf);
+    str->byte_len = out;
+    str->cp_len = cps;
+    str->bytes[out] = '\0';
+    return str;
+}
+
+static bool path_has_dotdot(const char *path) {
+    const char *p = path;
+    while (*p) {
+        if ((p == path || p[-1] == '/') && p[0] == '.' && p[1] == '.' &&
+            (p[2] == '/' || p[2] == '\0')) return true;
+        p++;
+    }
+    return false;
+}
+
+static bool under_root(const char *root_real, const char *real) {
+    size_t n = strlen(root_real);
+    return strncmp(real, root_real, n) == 0 &&
+           (real[n] == '/' || real[n] == '\0');
+}
+
+/* Open a file confined under g_allow_dir. Absolute paths, parent
+   components, embedded NULs, and symlink escapes are refused.
+   Returns NULL on any refusal or open failure. */
+static FILE *confined_open(const MString *path, int64_t mode) {
+    if (path->byte_len == 0 || path->bytes[0] == '/' ||
+        memchr(path->bytes, '\0', path->byte_len) ||
+        path_has_dotdot(path->bytes)) return NULL;
+    char root_real[PATH_MAX];
+    if (!realpath(g_allow_dir, root_real)) return NULL;
+    char joined[PATH_MAX];
+    if (snprintf(joined, sizeof(joined), "%s/%s", root_real,
+                 path->bytes) >= (int)sizeof(joined)) return NULL;
+    /* The parent directory must resolve inside the root. */
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", joined);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = '\0';
+    char parent_real[PATH_MAX];
+    if (!realpath(parent, parent_real) ||
+        !under_root(root_real, parent_real)) return NULL;
+    /* An existing file must resolve inside the root too. */
+    char file_real[PATH_MAX];
+    if (realpath(joined, file_real) &&
+        !under_root(root_real, file_real)) return NULL;
+    const char *m = mode == 0 ? "rb" : mode == 1 ? "wb" : "ab";
+    return fopen(joined, m);
 }
 
 /* Allocation budget and stats, after Blood's @budget and profile:
@@ -2258,6 +2488,83 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 free(a.v.r);
                 break;
             }
+            case OP_READ_LINE: {
+                MString *str = read_line_from(stdin);
+                bool ok = str != NULL;
+                if (!str) {
+                    str = xmalloc(sizeof(MString) + 1);
+                    str->byte_len = 0; str->cp_len = 0;
+                    str->bytes[0] = '\0';
+                }
+                count_alloc(sizeof(MString) + str->byte_len + 1);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_READ_INT: {
+                MString *str = read_line_from(stdin);
+                int64_t value = 0;
+                bool ok = false;
+                if (str) {
+                    char *end = NULL;
+                    long long parsed = strtoll(str->bytes, &end, 10);
+                    if (end != str->bytes && *end == '\0') {
+                        value = (int64_t)parsed;
+                        ok = true;
+                    }
+                    free(str);
+                }
+                VPUSH(value_int(value)); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FILE_OPEN: {
+                b = VPOP(); a = VPOP();
+                FILE *f = NULL;
+                if (b.v.i >= 0 && b.v.i <= 2) {
+                    f = confined_open(a.v.s, b.v.i);
+                }
+                value_drop(a);
+                MFile *mf = xmalloc(sizeof(MFile));
+                mf->f = f;
+                count_alloc(sizeof(MFile));
+                Value y = { T_FILE, { .file = mf } };
+                VPUSH(y); VPUSH(value_bool(f != NULL));
+                break;
+            }
+            case OP_FILE_READ_LINE: {
+                a = frame->stack[frame->depth - 1];
+                MString *str = a.v.file->f
+                                   ? read_line_from(a.v.file->f) : NULL;
+                bool ok = str != NULL;
+                if (!str) {
+                    str = xmalloc(sizeof(MString) + 1);
+                    str->byte_len = 0; str->cp_len = 0;
+                    str->bytes[0] = '\0';
+                }
+                count_alloc(sizeof(MString) + str->byte_len + 1);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FILE_WRITE_STRING: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool ok = false;
+                if (a.v.file->f) {
+                    ok = fwrite(b.v.s->bytes, 1, b.v.s->byte_len,
+                                a.v.file->f) == b.v.s->byte_len;
+                }
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FILE_CLOSE: {
+                a = VPOP();
+                bool ok = true;
+                if (a.v.file->f) ok = fclose(a.v.file->f) == 0;
+                free(a.v.file);
+                VPUSH(value_bool(ok));
+                break;
+            }
             case OP_PRINT_INT:
                 a = VPOP(); printf("%" PRId64, a.v.i); break;
             case OP_PRINT_FLOAT:
@@ -2625,11 +2932,12 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.3, a programming language in full numbers,\n"
+    printf("Machina 0.4, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
-           "                  [--allow-effects MASK] <file>\n"
+           "                  [--allow-effects MASK] [--allow-dir DIR]\n"
+           "                  <file>\n"
            "  machina explain <file>\n"
            "  machina seal    <file.machina>\n"
            "  machina pack    <file.machina> <file.machbin>\n"
@@ -2638,7 +2946,8 @@ static void usage(void) {
            "Effects: 1 console, 2 input, 4 clock, 8 random, 16 file,\n"
            "32 graphics, 64 network, 128 audio. A run grants console,\n"
            "clock and random by default; stronger effects need an\n"
-           "explicit --allow-effects grant.\n");
+           "explicit --allow-effects grant. File effects are confined\n"
+           "to --allow-dir, default the current directory.\n");
 }
 
 int main(int argc, char **argv) {
@@ -2646,7 +2955,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.3 (language version 3)\n");
+        printf("machina 0.4 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -2668,6 +2977,8 @@ int main(int argc, char **argv) {
             want_stats = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
             allowed_effects = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--allow-dir") == 0 && i + 1 < argc) {
+            g_allow_dir = argv[++i];
         } else if (path_count < 2) {
             paths[path_count++] = argv[i];
         } else {
