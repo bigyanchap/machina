@@ -38,6 +38,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <time.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
@@ -151,7 +152,20 @@ enum {
     OP_GFX_SLEEP_MS = 916,
     OP_AUDIO_OPEN = 920, OP_AUDIO_WRITE = 921,
     OP_AUDIO_SPACE = 922, OP_AUDIO_CLOSE = 923,
-    OP_AUDIO_TONE = 924
+    OP_AUDIO_TONE = 924,
+    OP_ARG_COUNT = 714, OP_ARG_GET = 715, OP_ENV_GET = 716,
+    OP_PRINT_ERR_STRING = 717, OP_PRINT_ERR_INT = 718,
+    OP_DIR_LIST = 719, OP_FILE_EXISTS = 720,
+    OP_FILE_IS_DIR = 721, OP_FILE_SIZE = 722, OP_MKDIR = 723,
+    OP_REMOVE_FILE = 724, OP_RENAME_FILE = 725,
+    OP_JSON_VALID = 726, OP_JSON_GET_STRING = 727,
+    OP_JSON_GET_NUMBER = 728, OP_JSON_GET_BOOL = 729,
+    OP_JSON_GET_RAW = 730, OP_JSON_ARRAY_LEN = 731,
+    OP_JSON_ARRAY_GET_STRING = 732,
+    OP_JSON_ARRAY_GET_NUMBER = 733, OP_JSON_ARRAY_GET_RAW = 734,
+    OP_JSON_ESCAPE = 735, OP_DATE_FORMAT_MS = 736,
+    OP_DATE_PARSE_MS = 737, OP_DATE_WEEKDAY = 738,
+    OP_DATE_DAYS_BETWEEN = 739, OP_UNIX_TIME_S = 740
 };
 
 #define MAX_PARAMS        16
@@ -912,6 +926,33 @@ static const char *opcode_name(uint64_t op) {
         case OP_INTEGRAL: return "INTEGRAL";
         case OP_ROOT: return "ROOT";
         case OP_MINIMIZE: return "MINIMIZE";
+        case OP_ARG_COUNT: return "ARG_COUNT";
+        case OP_ARG_GET: return "ARG_GET";
+        case OP_ENV_GET: return "ENV_GET";
+        case OP_PRINT_ERR_STRING: return "PRINT_ERR_STRING";
+        case OP_PRINT_ERR_INT: return "PRINT_ERR_INT";
+        case OP_DIR_LIST: return "DIR_LIST";
+        case OP_FILE_EXISTS: return "FILE_EXISTS";
+        case OP_FILE_IS_DIR: return "FILE_IS_DIR";
+        case OP_FILE_SIZE: return "FILE_SIZE";
+        case OP_MKDIR: return "MKDIR";
+        case OP_REMOVE_FILE: return "REMOVE_FILE";
+        case OP_RENAME_FILE: return "RENAME_FILE";
+        case OP_JSON_VALID: return "JSON_VALID";
+        case OP_JSON_GET_STRING: return "JSON_GET_STRING";
+        case OP_JSON_GET_NUMBER: return "JSON_GET_NUMBER";
+        case OP_JSON_GET_BOOL: return "JSON_GET_BOOL";
+        case OP_JSON_GET_RAW: return "JSON_GET_RAW";
+        case OP_JSON_ARRAY_LEN: return "JSON_ARRAY_LEN";
+        case OP_JSON_ARRAY_GET_STRING: return "JSON_ARRAY_GET_STRING";
+        case OP_JSON_ARRAY_GET_NUMBER: return "JSON_ARRAY_GET_NUMBER";
+        case OP_JSON_ARRAY_GET_RAW: return "JSON_ARRAY_GET_RAW";
+        case OP_JSON_ESCAPE: return "JSON_ESCAPE";
+        case OP_DATE_FORMAT_MS: return "DATE_FORMAT_MS";
+        case OP_DATE_PARSE_MS: return "DATE_PARSE_MS";
+        case OP_DATE_WEEKDAY: return "DATE_WEEKDAY";
+        case OP_DATE_DAYS_BETWEEN: return "DATE_DAYS_BETWEEN";
+        case OP_UNIX_TIME_S: return "UNIX_TIME_S";
         default: return "UNKNOWN";
     }
 }
@@ -990,6 +1031,7 @@ static int operand_count(uint64_t op) {
         case OP_ARRAY_SUM: case OP_ARRAY_MEAN:
         case OP_ARRAY_MIN: case OP_ARRAY_MAX:
         case OP_ARRAY_RANGE:
+        case OP_ARG_COUNT: case OP_ARG_GET: case OP_ENV_GET: case OP_PRINT_ERR_STRING: case OP_PRINT_ERR_INT: case OP_DIR_LIST: case OP_FILE_EXISTS: case OP_FILE_IS_DIR: case OP_FILE_SIZE: case OP_MKDIR: case OP_REMOVE_FILE: case OP_RENAME_FILE: case OP_JSON_VALID: case OP_JSON_GET_STRING: case OP_JSON_GET_NUMBER: case OP_JSON_GET_BOOL: case OP_JSON_GET_RAW: case OP_JSON_ARRAY_LEN: case OP_JSON_ARRAY_GET_STRING: case OP_JSON_ARRAY_GET_NUMBER: case OP_JSON_ARRAY_GET_RAW: case OP_JSON_ESCAPE: case OP_DATE_FORMAT_MS: case OP_DATE_PARSE_MS: case OP_DATE_WEEKDAY: case OP_DATE_DAYS_BETWEEN: case OP_UNIX_TIME_S:
             return 0;
         default: return -2;
     }
@@ -2919,6 +2961,154 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 CPUSH(T_BOOL); break;
 
+            case OP_ARG_COUNT:
+                if (require_effect(fn, pc, E_INPUT, "input") != 0)
+                    goto done;
+                CPUSH(T_INT); break;
+            case OP_ARG_GET:
+                if (require_effect(fn, pc, E_INPUT, "input") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E293: ARG_GET needs an int "
+                        "index"); goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_ENV_GET:
+                if (require_effect(fn, pc, E_INPUT, "input") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E293: ENV_GET needs a name "
+                        "string"); goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_PRINT_ERR_STRING:
+                if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E293: PRINT_ERR_STRING needs "
+                        "a string"); goto done;
+                }
+                break;
+            case OP_PRINT_ERR_INT:
+                if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E293: PRINT_ERR_INT needs an "
+                        "int"); goto done;
+                }
+                break;
+            case OP_DIR_LIST: case OP_FILE_EXISTS:
+            case OP_FILE_IS_DIR: case OP_FILE_SIZE:
+            case OP_MKDIR: case OP_REMOVE_FILE: {
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E293: %s needs a path string",
+                               opcode_name(in->op)); goto done;
+                }
+                if (in->op == OP_DIR_LIST) {
+                    CPUSH(T_STRING); CPUSH(T_BOOL);
+                } else if (in->op == OP_FILE_SIZE) {
+                    CPUSH(T_INT); CPUSH(T_BOOL);
+                } else {
+                    CPUSH(T_BOOL);
+                }
+                break;
+            }
+            case OP_RENAME_FILE:
+                if (require_effect(fn, pc, E_FILE, "files") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E293: RENAME_FILE needs old "
+                        "path string, new path string"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_JSON_VALID:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E294: JSON_VALID needs a "
+                        "string"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_JSON_GET_STRING: case OP_JSON_GET_NUMBER:
+            case OP_JSON_GET_BOOL: case OP_JSON_GET_RAW:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E294: %s needs json string, "
+                        "key string", opcode_name(in->op));
+                    goto done;
+                }
+                CPUSH(in->op == OP_JSON_GET_NUMBER ? T_FLOAT :
+                      in->op == OP_JSON_GET_BOOL ? T_BOOL : T_STRING);
+                CPUSH(T_BOOL); break;
+            case OP_JSON_ARRAY_LEN:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E294: JSON_ARRAY_LEN needs "
+                        "a json string"); goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL); break;
+            case OP_JSON_ARRAY_GET_STRING:
+            case OP_JSON_ARRAY_GET_NUMBER:
+            case OP_JSON_ARRAY_GET_RAW:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E294: %s needs json string, "
+                        "int index", opcode_name(in->op));
+                    goto done;
+                }
+                work.depth -= 1;
+                CPUSH(in->op == OP_JSON_ARRAY_GET_NUMBER ? T_FLOAT
+                                                         : T_STRING);
+                CPUSH(T_BOOL); break;
+            case OP_JSON_ESCAPE:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E294: JSON_ESCAPE needs a "
+                        "string"); goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_DATE_FORMAT_MS:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E295: DATE_FORMAT_MS needs "
+                        "an int"); goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_DATE_PARSE_MS:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E295: DATE_PARSE_MS needs "
+                        "a string"); goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL); break;
+            case OP_DATE_WEEKDAY:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E295: DATE_WEEKDAY needs "
+                        "an int"); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_DATE_DAYS_BETWEEN:
+                CPOP(b); CPOP(a);
+                if (a != T_INT || b != T_INT) {
+                    check_fail(fn, pc, "E295: DATE_DAYS_BETWEEN "
+                        "needs two ints"); goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_UNIX_TIME_S:
+                if (require_effect(fn, pc, E_CLOCK, "the clock") != 0)
+                    goto done;
+                CPUSH(T_INT); break;
             case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                 CPOP(a);
                 if (a != T_BOOL) {
@@ -3958,6 +4148,624 @@ static bool parse_float_text(const MString *str, double *out) {
 static int compare_int64(const void *a, const void *b) {
     int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return (x > y) - (x < y);
+}
+
+
+/* CLI power, iteration 27: args and environment behind the input
+   effect, directory and file metadata inside the same confinement
+   as files, stderr printing, JSON text access, and dates. Args
+   and env are host input, so they reuse effect 2 and need the
+   same explicit runner grant as reading stdin. No new effect
+   bit, no format break. */
+static char **g_prog_args = NULL;
+static int g_prog_argc = 0;
+
+static MString *sanitize_bytes(const char *buf, size_t len) {
+    MString *str = xmalloc(sizeof(MString) + len * 3 + 1);
+    size_t out = 0, cps = 0, i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)buf[i];
+        size_t need = 0;
+        uint32_t cp = 0;
+        if (c < 0x80) { need = 1; cp = c; }
+        else if ((c & 0xE0) == 0xC0) { need = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 4; cp = c & 0x07; }
+        bool valid = need > 0 && i + need <= len;
+        if (valid && need > 1) {
+            for (size_t k = 1; k < need; k++) {
+                unsigned char cc = (unsigned char)buf[i + k];
+                if ((cc & 0xC0) != 0x80) { valid = false; break; }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            uint32_t min_cp = need == 2 ? 0x80 : need == 3 ? 0x800
+                                                             : 0x10000;
+            if (cp < min_cp || cp > 0x10FFFF ||
+                (cp >= 0xD800 && cp <= 0xDFFF)) valid = false;
+        }
+        if (valid) {
+            memcpy(str->bytes + out, buf + i, need);
+            out += need;
+            i += need;
+        } else {
+            memcpy(str->bytes + out, "\xEF\xBF\xBD", 3);
+            out += 3;
+            i += 1;
+        }
+        cps++;
+    }
+    str->byte_len = out;
+    str->cp_len = cps;
+    str->bytes[out] = '\0';
+    return str;
+}
+static MString *empty_string(void) {
+    return make_string_bytes("", 0, 0);
+}
+
+/* Resolve a confined path to a malloc'd filesystem path, or NULL
+   on refusal. Same rules as confined_open: no absolute path, no
+   parent component, no embedded NUL, parent and any existing
+   target resolve inside the allow-dir root. The single path "."
+   names the root itself when allow_dot is set, for listing and
+   metadata; creating or removing "." is refused by callers. */
+static char *confined_resolve(const MString *path, bool allow_dot) {
+    if (path->byte_len == 0 || path->bytes[0] == '/' ||
+        memchr(path->bytes, '\0', path->byte_len) ||
+        path_has_dotdot(path->bytes)) return NULL;
+    char root_real[PATH_MAX];
+    if (!realpath(g_allow_dir, root_real)) return NULL;
+    if (allow_dot && path->byte_len == 1 && path->bytes[0] == '.') {
+        size_t n = strlen(root_real) + 1;
+        char *copy = xmalloc(n);
+        memcpy(copy, root_real, n);
+        return copy;
+    }
+    char joined[PATH_MAX];
+    if (snprintf(joined, sizeof(joined), "%s/%s", root_real,
+                 path->bytes) >= (int)sizeof(joined)) return NULL;
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", joined);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = '\0';
+    char parent_real[PATH_MAX];
+    if (!realpath(parent, parent_real) ||
+        !under_root(root_real, parent_real)) return NULL;
+    char file_real[PATH_MAX];
+    if (realpath(joined, file_real) &&
+        !under_root(root_real, file_real)) return NULL;
+    size_t n = strlen(joined) + 1;
+    char *copy = xmalloc(n);
+    memcpy(copy, joined, n);
+    return copy;
+}
+static int cmp_strp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+/* Sorted entry names joined by newline, no trailing newline.
+   Dot entries excluded. Caps keep a hostile directory from
+   forcing unbounded work: 100000 entries, 16 MiB of names. */
+static MString *dir_list_string(const MString *path, bool *ok) {
+    *ok = false;
+    char *resolved = confined_resolve(path, true);
+    if (!resolved) return empty_string();
+    DIR *dir = opendir(resolved);
+    free(resolved);
+    if (!dir) return empty_string();
+    size_t cap = 64, count = 0, total = 0;
+    char **names = xmalloc(cap * sizeof(char *));
+    struct dirent *ent;
+    bool over = false;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 ||
+            strcmp(ent->d_name, "..") == 0) continue;
+        if (count >= 100000) { over = true; break; }
+        size_t n = strlen(ent->d_name);
+        total += n + 1;
+        if (total > 16u * 1024u * 1024u) { over = true; break; }
+        if (count == cap) {
+            cap *= 2;
+            names = xrealloc(names, cap * sizeof(char *));
+        }
+        names[count] = xmalloc(n + 1);
+        memcpy(names[count], ent->d_name, n + 1);
+        count++;
+    }
+    closedir(dir);
+    if (over) {
+        for (size_t i = 0; i < count; i++) free(names[i]);
+        free(names);
+        return empty_string();
+    }
+    qsort(names, count, sizeof(char *), cmp_strp);
+    size_t joined_len = count ? total - 1 : 0;
+    char *joined = xmalloc(joined_len + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strlen(names[i]);
+        if (i) joined[pos++] = '\n';
+        memcpy(joined + pos, names[i], n);
+        pos += n;
+        free(names[i]);
+    }
+    free(names);
+    MString *str = sanitize_bytes(joined, joined_len);
+    free(joined);
+    *ok = true;
+    return str;
+}
+
+/* JSON text access. The JSON value stays text; get operations
+   parse strictly and answer ok false on any invalid input.
+   Limits: 16 MiB of text, nesting depth 128. Duplicate object
+   keys: the first wins, documented. Numbers use the one float
+   parse definition; overflow answers ok false for get-number
+   while the text is still valid JSON. Raw extraction returns
+   the exact source slice of a nested value, so agents navigate
+   deeper by extracting then getting again. */
+#define JSON_MAX_BYTES (16u * 1024u * 1024u)
+#define JSON_MAX_DEPTH 128
+typedef struct {
+    const char *b;
+    size_t len;
+    size_t pos;
+} JsonScan;
+static void json_skip_ws(JsonScan *s) {
+    while (s->pos < s->len &&
+           (s->b[s->pos] == ' ' || s->b[s->pos] == '\t' ||
+            s->b[s->pos] == '\n' || s->b[s->pos] == '\r'))
+        s->pos++;
+}
+static bool json_hex4(JsonScan *s, uint32_t *out) {
+    if (s->pos + 4 > s->len) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = s->b[s->pos++];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
+        else return false;
+    }
+    *out = v;
+    return true;
+}
+/* Parse a JSON string at pos (opening quote). When decoded is
+   not NULL, the decoded bytes and codepoint count are returned
+   in a malloc'd buffer. Lone surrogates are invalid. */
+static bool json_parse_string(JsonScan *s, char **decoded,
+                              size_t *decoded_len, size_t *decoded_cps) {
+    if (s->pos >= s->len || s->b[s->pos] != '"') return false;
+    s->pos++;
+    char *buf = NULL;
+    size_t cap = 0, out = 0, cps = 0;
+    if (decoded) {
+        cap = 64;
+        buf = xmalloc(cap);
+    }
+    for (;;) {
+        if (s->pos >= s->len) { free(buf); return false; }
+        unsigned char c = (unsigned char)s->b[s->pos];
+        if (c == '"') { s->pos++; break; }
+        if (c < 0x20) { free(buf); return false; }
+        uint32_t cp;
+        size_t raw_len = 0;
+        const char *raw = NULL;
+        if (c == '\\') {
+            s->pos++;
+            if (s->pos >= s->len) { free(buf); return false; }
+            char e = s->b[s->pos++];
+            switch (e) {
+                case '"': cp = '"'; break;
+                case '\\': cp = '\\'; break;
+                case '/': cp = '/'; break;
+                case 'b': cp = 8; break;
+                case 'f': cp = 12; break;
+                case 'n': cp = 10; break;
+                case 'r': cp = 13; break;
+                case 't': cp = 9; break;
+                case 'u': {
+                    uint32_t hi;
+                    if (!json_hex4(s, &hi)) { free(buf); return false; }
+                    if (hi >= 0xD800 && hi <= 0xDBFF) {
+                        if (s->pos + 2 > s->len ||
+                            s->b[s->pos] != '\\' ||
+                            s->b[s->pos + 1] != 'u') {
+                            free(buf); return false;
+                        }
+                        s->pos += 2;
+                        uint32_t lo;
+                        if (!json_hex4(s, &lo) ||
+                            lo < 0xDC00 || lo > 0xDFFF) {
+                            free(buf); return false;
+                        }
+                        cp = 0x10000 + ((hi - 0xD800) << 10) +
+                             (lo - 0xDC00);
+                    } else if (hi >= 0xDC00 && hi <= 0xDFFF) {
+                        free(buf); return false;
+                    } else {
+                        cp = hi;
+                    }
+                    break;
+                }
+                default: free(buf); return false;
+            }
+        } else {
+            /* Raw UTF-8: the Machina string is already valid
+               UTF-8, so copy the whole sequence. */
+            raw_len = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (s->pos + raw_len > s->len) { free(buf); return false; }
+            raw = s->b + s->pos;
+            s->pos += raw_len;
+            cp = 0;
+        }
+        cps++;
+        if (decoded) {
+            char enc[4];
+            size_t n;
+            const char *src;
+            if (raw) { src = raw; n = raw_len; }
+            else { n = (size_t)encode_utf8(cp, enc); src = enc; }
+            if (out + n + 1 > cap) {
+                while (out + n + 1 > cap) cap *= 2;
+                buf = xrealloc(buf, cap);
+            }
+            memcpy(buf + out, src, n);
+            out += n;
+        }
+    }
+    if (decoded) {
+        buf[out] = '\0';
+        *decoded = buf;
+        *decoded_len = out;
+        *decoded_cps = cps;
+    }
+    return true;
+}
+static bool json_parse_value(JsonScan *s, int depth,
+                             size_t *start, size_t *end);
+static bool json_parse_number(JsonScan *s) {
+    size_t i = s->pos;
+    if (i < s->len && s->b[i] == '-') i++;
+    if (i >= s->len) return false;
+    if (s->b[i] == '0') i++;
+    else if (s->b[i] >= '1' && s->b[i] <= '9') {
+        while (i < s->len && s->b[i] >= '0' && s->b[i] <= '9') i++;
+    } else return false;
+    if (i < s->len && s->b[i] == '.') {
+        i++;
+        if (i >= s->len || s->b[i] < '0' || s->b[i] > '9')
+            return false;
+        while (i < s->len && s->b[i] >= '0' && s->b[i] <= '9') i++;
+    }
+    if (i < s->len && (s->b[i] == 'e' || s->b[i] == 'E')) {
+        i++;
+        if (i < s->len && (s->b[i] == '+' || s->b[i] == '-')) i++;
+        if (i >= s->len || s->b[i] < '0' || s->b[i] > '9')
+            return false;
+        while (i < s->len && s->b[i] >= '0' && s->b[i] <= '9') i++;
+    }
+    s->pos = i;
+    return true;
+}
+static bool json_parse_value(JsonScan *s, int depth,
+                             size_t *start, size_t *end) {
+    if (depth > JSON_MAX_DEPTH) return false;
+    json_skip_ws(s);
+    if (s->pos >= s->len) return false;
+    size_t st = s->pos;
+    char c = s->b[s->pos];
+    bool ok = false;
+    if (c == '{') {
+        s->pos++;
+        json_skip_ws(s);
+        if (s->pos < s->len && s->b[s->pos] == '}') {
+            s->pos++;
+            ok = true;
+        } else {
+            for (;;) {
+                json_skip_ws(s);
+                if (!json_parse_string(s, NULL, NULL, NULL)) break;
+                json_skip_ws(s);
+                if (s->pos >= s->len || s->b[s->pos] != ':') break;
+                s->pos++;
+                if (!json_parse_value(s, depth + 1, NULL, NULL)) break;
+                json_skip_ws(s);
+                if (s->pos < s->len && s->b[s->pos] == ',') {
+                    s->pos++;
+                    continue;
+                }
+                if (s->pos < s->len && s->b[s->pos] == '}') {
+                    s->pos++;
+                    ok = true;
+                }
+                break;
+            }
+        }
+    } else if (c == '[') {
+        s->pos++;
+        json_skip_ws(s);
+        if (s->pos < s->len && s->b[s->pos] == ']') {
+            s->pos++;
+            ok = true;
+        } else {
+            for (;;) {
+                if (!json_parse_value(s, depth + 1, NULL, NULL)) break;
+                json_skip_ws(s);
+                if (s->pos < s->len && s->b[s->pos] == ',') {
+                    s->pos++;
+                    continue;
+                }
+                if (s->pos < s->len && s->b[s->pos] == ']') {
+                    s->pos++;
+                    ok = true;
+                }
+                break;
+            }
+        }
+    } else if (c == '"') {
+        ok = json_parse_string(s, NULL, NULL, NULL);
+    } else if (c == 't') {
+        ok = s->pos + 4 <= s->len &&
+             memcmp(s->b + s->pos, "true", 4) == 0;
+        if (ok) s->pos += 4;
+    } else if (c == 'f') {
+        ok = s->pos + 5 <= s->len &&
+             memcmp(s->b + s->pos, "false", 5) == 0;
+        if (ok) s->pos += 5;
+    } else if (c == 'n') {
+        ok = s->pos + 4 <= s->len &&
+             memcmp(s->b + s->pos, "null", 4) == 0;
+        if (ok) s->pos += 4;
+    } else {
+        ok = json_parse_number(s);
+    }
+    if (ok) {
+        if (start) *start = st;
+        if (end) *end = s->pos;
+    }
+    return ok;
+}
+static bool json_valid_text(const MString *json) {
+    if (json->byte_len > JSON_MAX_BYTES) return false;
+    JsonScan s = { json->bytes, json->byte_len, 0 };
+    if (!json_parse_value(&s, 0, NULL, NULL)) return false;
+    json_skip_ws(&s);
+    return s.pos == s.len;
+}
+/* Find a top-level object member value slice. The whole text
+   must be valid JSON first, so a get never succeeds on a
+   document Python json would reject. First duplicate wins. */
+static bool json_object_get(const MString *json, const MString *key,
+                            size_t *vstart, size_t *vend) {
+    if (!json_valid_text(json)) return false;
+    JsonScan s = { json->bytes, json->byte_len, 0 };
+    json_skip_ws(&s);
+    if (s.pos >= s.len || s.b[s.pos] != '{') return false;
+    s.pos++;
+    json_skip_ws(&s);
+    if (s.pos < s.len && s.b[s.pos] == '}') return false;
+    for (;;) {
+        json_skip_ws(&s);
+        char *decoded = NULL;
+        size_t dlen = 0, dcps = 0;
+        if (!json_parse_string(&s, &decoded, &dlen, &dcps))
+            return false;
+        bool match = dlen == key->byte_len &&
+                     memcmp(decoded, key->bytes, dlen) == 0;
+        free(decoded);
+        json_skip_ws(&s);
+        if (s.pos >= s.len || s.b[s.pos] != ':') return false;
+        s.pos++;
+        size_t st = 0, en = 0;
+        if (!json_parse_value(&s, 1, &st, &en)) return false;
+        if (match) {
+            *vstart = st;
+            *vend = en;
+            return true;
+        }
+        json_skip_ws(&s);
+        if (s.pos < s.len && s.b[s.pos] == ',') { s.pos++; continue; }
+        return false;
+    }
+}
+static bool json_array_get(const MString *json, int64_t index,
+                           size_t *vstart, size_t *vend,
+                           int64_t *count_out) {
+    if (!json_valid_text(json)) return false;
+    JsonScan s = { json->bytes, json->byte_len, 0 };
+    json_skip_ws(&s);
+    if (s.pos >= s.len || s.b[s.pos] != '[') return false;
+    s.pos++;
+    json_skip_ws(&s);
+    int64_t count = 0;
+    bool found = false;
+    if (s.pos < s.len && s.b[s.pos] == ']') {
+        if (count_out) *count_out = 0;
+        return false;
+    }
+    for (;;) {
+        size_t st = 0, en = 0;
+        if (!json_parse_value(&s, 1, &st, &en)) return false;
+        if (count == index) {
+            *vstart = st;
+            *vend = en;
+            found = true;
+        }
+        count++;
+        json_skip_ws(&s);
+        if (s.pos < s.len && s.b[s.pos] == ',') { s.pos++; continue; }
+        break;
+    }
+    if (count_out) *count_out = count;
+    return found;
+}
+static MString *json_slice_string(const MString *json, size_t st,
+                                  size_t en, bool decode) {
+    if (decode) {
+        JsonScan s = { json->bytes, json->byte_len, st };
+        char *decoded = NULL;
+        size_t dlen = 0, dcps = 0;
+        if (!json_parse_string(&s, &decoded, &dlen, &dcps) ||
+            s.pos != en) {
+            free(decoded);
+            return NULL;
+        }
+        MString *str = make_string_bytes(decoded, dlen, dcps);
+        free(decoded);
+        return str;
+    }
+    size_t cps = 0;
+    for (size_t i = st; i < en; i++) {
+        if (((unsigned char)json->bytes[i] & 0xC0) != 0x80) cps++;
+    }
+    return make_string_bytes(json->bytes + st, en - st, cps);
+}
+static bool json_slice_number(const MString *json, size_t st,
+                              size_t en, double *out) {
+    if (st >= en || !(json->bytes[st] == '-' ||
+                      (json->bytes[st] >= '0' &&
+                       json->bytes[st] <= '9')))
+        return false;
+    MString *tmp = make_string_bytes(json->bytes + st, en - st,
+                                     en - st);
+    bool ok = parse_float_text(tmp, out);
+    free(tmp);
+    return ok;
+}
+static MString *json_escape_string(const MString *str) {
+    size_t cap = str->byte_len * 6 + 3;
+    char *buf = xmalloc(cap);
+    size_t out = 0, cps = 1;
+    buf[out++] = '"';
+    for (size_t i = 0; i < str->byte_len; i++) {
+        unsigned char c = (unsigned char)str->bytes[i];
+        const char *esc = NULL;
+        switch (c) {
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            default: break;
+        }
+        if (esc) {
+            buf[out++] = esc[0];
+            buf[out++] = esc[1];
+            cps += 2;
+        } else if (c < 0x20) {
+            out += (size_t)snprintf(buf + out, cap - out,
+                                    "\\u%04x", c);
+            cps += 6;
+        } else {
+            buf[out++] = (char)c;
+            if ((c & 0xC0) != 0x80) cps++;
+        }
+    }
+    buf[out++] = '"';
+    cps++;
+    MString *result = make_string_bytes(buf, out, cps);
+    free(buf);
+    return result;
+}
+
+/* Dates, pure arithmetic, one definition. Civil calendar from
+   days since 1970-01-01, proleptic Gregorian, leap years by the
+   4, 100, 400 rule. Format range is years 0000 to 9999. */
+#define DATE_MS_MIN (-62167219200000LL)
+#define DATE_MS_MAX 253402300799999LL
+static int64_t floor_div_i64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= m <= 2;
+    int64_t era = floor_div_i64(y, 400);
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static void civil_from_days(int64_t z, int64_t *y, int64_t *m,
+                            int64_t *d) {
+    z += 719468;
+    int64_t era = floor_div_i64(z, 146097);
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) /
+                  365;
+    int64_t yy = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp + (mp < 10 ? 3 : -9);
+    *y = yy + (*m <= 2);
+}
+static MString *date_format_ms(int64_t ms, bool *ok) {
+    *ok = ms >= DATE_MS_MIN && ms <= DATE_MS_MAX;
+    if (!*ok) return empty_string();
+    int64_t days = floor_div_i64(ms, 86400000LL);
+    int64_t rem = ms - days * 86400000LL;
+    int64_t y, mo, d;
+    civil_from_days(days, &y, &mo, &d);
+    int64_t hh = rem / 3600000;
+    int64_t mm = (rem / 60000) % 60;
+    int64_t ss = (rem / 1000) % 60;
+    int64_t mmm = rem % 1000;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf),
+                     "%04" PRId64 "-%02" PRId64 "-%02" PRId64
+                     "T%02" PRId64 ":%02" PRId64 ":%02" PRId64
+                     ".%03" PRId64 "Z",
+                     y, mo, d, hh, mm, ss, mmm);
+    return make_string_bytes(buf, (size_t)n, (size_t)n);
+}
+static bool date_digits(const MString *s, size_t pos, int count,
+                        int64_t *out) {
+    if (pos + (size_t)count > s->byte_len) return false;
+    int64_t v = 0;
+    for (int i = 0; i < count; i++) {
+        char c = s->bytes[pos + (size_t)i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    *out = v;
+    return true;
+}
+static bool date_parse_ms(const MString *s, int64_t *out) {
+    int64_t y, mo, d;
+    if (!date_digits(s, 0, 4, &y) || s->byte_len < 10 ||
+        s->bytes[4] != '-' || !date_digits(s, 5, 2, &mo) ||
+        s->bytes[7] != '-' || !date_digits(s, 8, 2, &d))
+        return false;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+    int64_t days = days_from_civil(y, mo, d);
+    int64_t cy, cm, cd;
+    civil_from_days(days, &cy, &cm, &cd);
+    if (cy != y || cm != mo || cd != d) return false;
+    int64_t rem = 0;
+    if (s->byte_len == 10) {
+        *out = days * 86400000LL;
+        return true;
+    }
+    int64_t hh, mm, ss, mmm = 0;
+    if (s->byte_len < 20 || s->bytes[10] != 'T' ||
+        !date_digits(s, 11, 2, &hh) || s->bytes[13] != ':' ||
+        !date_digits(s, 14, 2, &mm) || s->bytes[16] != ':' ||
+        !date_digits(s, 17, 2, &ss))
+        return false;
+    if (hh > 23 || mm > 59 || ss > 59) return false;
+    size_t pos = 19;
+    if (pos < s->byte_len && s->bytes[pos] == '.') {
+        if (!date_digits(s, pos + 1, 3, &mmm)) return false;
+        pos += 4;
+    }
+    if (pos + 1 != s->byte_len || s->bytes[pos] != 'Z') return false;
+    rem = ((hh * 60 + mm) * 60 + ss) * 1000 + mmm;
+    *out = days * 86400000LL + rem;
+    return true;
 }
 
 /* Allocation budget and stats, after budget and profile mechanisms:
@@ -7287,6 +8095,269 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 VPUSH(value_bool(ok));
                 break;
             }
+            case OP_ARG_COUNT:
+                VPUSH(value_int(g_prog_argc)); break;
+            case OP_ARG_GET: {
+                a = VPOP();
+                bool ok = a.v.i >= 0 && a.v.i < g_prog_argc;
+                MString *str = ok
+                    ? sanitize_bytes(g_prog_args[a.v.i],
+                                     strlen(g_prog_args[a.v.i]))
+                    : empty_string();
+                if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
+                    free(str);
+                    fail("R011: allocation budget exceeded");
+                    goto done;
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_ENV_GET: {
+                a = frame->stack[frame->depth - 1];
+                const char *val = NULL;
+                if (a.v.s->byte_len > 0 &&
+                    !memchr(a.v.s->bytes, '\0', a.v.s->byte_len) &&
+                    !memchr(a.v.s->bytes, '=', a.v.s->byte_len)) {
+                    val = getenv(a.v.s->bytes);
+                }
+                MString *str = val ? sanitize_bytes(val, strlen(val))
+                                   : empty_string();
+                if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
+                    free(str);
+                    fail("R011: allocation budget exceeded");
+                    goto done;
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(val != NULL));
+                break;
+            }
+            case OP_PRINT_ERR_STRING:
+                a = frame->stack[frame->depth - 1];
+                fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stderr);
+                break;
+            case OP_PRINT_ERR_INT:
+                a = VPOP();
+                fprintf(stderr, "%" PRId64, a.v.i);
+                break;
+            case OP_DIR_LIST: {
+                a = frame->stack[frame->depth - 1];
+                bool ok = false;
+                MString *str = dir_list_string(a.v.s, &ok);
+                if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
+                    free(str);
+                    fail("R011: allocation budget exceeded");
+                    goto done;
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_FILE_EXISTS: case OP_FILE_IS_DIR:
+            case OP_FILE_SIZE: case OP_MKDIR:
+            case OP_REMOVE_FILE: {
+                a = frame->stack[frame->depth - 1];
+                bool allow_dot = in->op == OP_FILE_EXISTS ||
+                                 in->op == OP_FILE_IS_DIR ||
+                                 in->op == OP_FILE_SIZE;
+                char *path = confined_resolve(a.v.s, allow_dot);
+                bool ok = false;
+                int64_t size = 0;
+                if (path) {
+                    struct stat st;
+                    if (in->op == OP_FILE_EXISTS) {
+                        ok = stat(path, &st) == 0;
+                    } else if (in->op == OP_FILE_IS_DIR) {
+                        ok = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+                    } else if (in->op == OP_FILE_SIZE) {
+                        ok = stat(path, &st) == 0 &&
+                             S_ISREG(st.st_mode);
+                        if (ok) size = (int64_t)st.st_size;
+                    } else if (in->op == OP_MKDIR) {
+#ifdef _WIN32
+                        ok = mkdir(path) == 0;
+#else
+                        ok = mkdir(path, 0777) == 0;
+#endif
+                    } else {
+                        ok = stat(path, &st) == 0 &&
+                             !S_ISDIR(st.st_mode) && unlink(path) == 0;
+                    }
+                    free(path);
+                }
+                if (in->op == OP_FILE_SIZE) {
+                    VPUSH(value_int(size)); VPUSH(value_bool(ok));
+                } else {
+                    VPUSH(value_bool(ok));
+                }
+                break;
+            }
+            case OP_RENAME_FILE: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                char *old_path = confined_resolve(a.v.s, false);
+                char *new_path = confined_resolve(b.v.s, false);
+                bool ok = false;
+                if (old_path && new_path) {
+                    struct stat st;
+                    ok = stat(old_path, &st) == 0 &&
+                         lstat(new_path, &st) != 0 &&
+                         rename(old_path, new_path) == 0;
+                }
+                free(old_path);
+                free(new_path);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_JSON_VALID:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_bool(json_valid_text(a.v.s)));
+                break;
+            case OP_JSON_GET_STRING: case OP_JSON_GET_NUMBER:
+            case OP_JSON_GET_BOOL: case OP_JSON_GET_RAW: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                size_t st = 0, en = 0;
+                bool found = json_object_get(a.v.s, b.v.s, &st, &en);
+                if (in->op == OP_JSON_GET_NUMBER) {
+                    double num = 0;
+                    bool ok = found &&
+                        json_slice_number(a.v.s, st, en, &num);
+                    VPUSH(value_float(ok ? num : 0));
+                    VPUSH(value_bool(ok));
+                } else if (in->op == OP_JSON_GET_BOOL) {
+                    bool val = found && en - st == 4 &&
+                        memcmp(a.v.s->bytes + st, "true", 4) == 0;
+                    bool ok = found && (val ||
+                        (en - st == 5 &&
+                         memcmp(a.v.s->bytes + st, "false", 5) == 0));
+                    VPUSH(value_bool(ok && val));
+                    VPUSH(value_bool(ok));
+                } else {
+                    MString *str = NULL;
+                    if (found) {
+                        str = json_slice_string(
+                            a.v.s, st, en,
+                            in->op == OP_JSON_GET_STRING);
+                    }
+                    bool ok = str != NULL;
+                    if (!str) str = empty_string();
+                    if (!count_alloc(sizeof(MString) +
+                                     str->byte_len + 1)) {
+                        free(str);
+                        fail("R011: allocation budget exceeded");
+                        goto done;
+                    }
+                    Value y = { T_STRING, { .s = str } };
+                    VPUSH(y); VPUSH(value_bool(ok));
+                }
+                break;
+            }
+            case OP_JSON_ARRAY_LEN: {
+                a = frame->stack[frame->depth - 1];
+                size_t st = 0, en = 0;
+                int64_t count = 0;
+                (void)json_array_get(a.v.s, -1, &st, &en, &count);
+                /* count is set only for a valid top array; a
+                   valid empty array also sets it to 0, so check
+                   the shape separately for the ok answer. */
+                bool ok = json_valid_text(a.v.s);
+                if (ok) {
+                    JsonScan scan = { a.v.s->bytes, a.v.s->byte_len, 0 };
+                    json_skip_ws(&scan);
+                    ok = scan.pos < scan.len &&
+                         scan.b[scan.pos] == '[';
+                }
+                VPUSH(value_int(ok ? count : 0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_JSON_ARRAY_GET_STRING:
+            case OP_JSON_ARRAY_GET_NUMBER:
+            case OP_JSON_ARRAY_GET_RAW: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                size_t st = 0, en = 0;
+                bool found = b.v.i >= 0 &&
+                    json_array_get(a.v.s, b.v.i, &st, &en, NULL);
+                if (in->op == OP_JSON_ARRAY_GET_NUMBER) {
+                    double num = 0;
+                    bool ok = found &&
+                        json_slice_number(a.v.s, st, en, &num);
+                    VPUSH(value_float(ok ? num : 0));
+                    VPUSH(value_bool(ok));
+                } else {
+                    MString *str = NULL;
+                    if (found) {
+                        str = json_slice_string(
+                            a.v.s, st, en,
+                            in->op == OP_JSON_ARRAY_GET_STRING);
+                    }
+                    bool ok = str != NULL;
+                    if (!str) str = empty_string();
+                    if (!count_alloc(sizeof(MString) +
+                                     str->byte_len + 1)) {
+                        free(str);
+                        fail("R011: allocation budget exceeded");
+                        goto done;
+                    }
+                    Value y = { T_STRING, { .s = str } };
+                    VPUSH(y); VPUSH(value_bool(ok));
+                }
+                break;
+            }
+            case OP_JSON_ESCAPE: {
+                a = frame->stack[frame->depth - 1];
+                MString *str = json_escape_string(a.v.s);
+                if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
+                    free(str);
+                    fail("R011: allocation budget exceeded");
+                    goto done;
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
+            case OP_DATE_FORMAT_MS: {
+                a = VPOP();
+                bool ok = false;
+                MString *str = date_format_ms(a.v.i, &ok);
+                if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
+                    free(str);
+                    fail("R011: allocation budget exceeded");
+                    goto done;
+                }
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_DATE_PARSE_MS: {
+                a = frame->stack[frame->depth - 1];
+                int64_t ms = 0;
+                bool ok = date_parse_ms(a.v.s, &ms);
+                VPUSH(value_int(ok ? ms : 0));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_DATE_WEEKDAY: {
+                a = VPOP();
+                int64_t days = floor_div_i64(a.v.i, 86400000LL);
+                int64_t wd = (days + 4) % 7;
+                if (wd < 0) wd += 7;
+                VPUSH(value_int(wd));
+                break;
+            }
+            case OP_DATE_DAYS_BETWEEN: {
+                b = VPOP(); a = VPOP();
+                __int128 diff = (__int128)b.v.i - (__int128)a.v.i;
+                int64_t days = (int64_t)(diff / 86400000);
+                if (diff % 86400000 != 0 && diff < 0) days--;
+                VPUSH(value_int(days));
+                break;
+            }
+            case OP_UNIX_TIME_S:
+                VPUSH(value_int((int64_t)time(NULL)));
+                break;
             case OP_GFX_NEW: {
                 b = VPOP(); a = VPOP();
                 bool ok = a.v.i >= 1 && b.v.i >= 1 &&
@@ -8128,11 +9199,16 @@ struct XEffectWord {
     const char *cannot;
 };
 static const struct XEffectWord X_EFFECTS[] = {
-    { E_CONSOLE,  "print to the console", "print to the console" },
-    { E_INPUT,    "read input from the user", "read input from the user" },
+    { E_CONSOLE,  "print to the console and to standard error",
+                  "print to the console" },
+    { E_INPUT,    "read input from the user, the command line "
+                  "arguments, and environment variables",
+                  "read input from the user" },
     { E_CLOCK,    "read the clock", "read the clock" },
     { E_RANDOM,   "use randomness", "use randomness" },
-    { E_FILE,     "read and write files inside the allowed folder only",
+    { E_FILE,     "read and write files inside the allowed folder only, "
+                  "list folders, and create, remove, and rename "
+                  "files there",
                   "touch files" },
     { E_GRAPHICS, "draw pictures into a framebuffer and open a window",
                   "draw graphics or open a window" },
@@ -9468,6 +10544,234 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
                         "undefined", true);
             return 0;
         }
+        case OP_ARG_COUNT: {
+            XExpr *e = x_expr(x_fmt("number of command line "
+                                    "arguments"), 5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_ARG_GET: {
+            XExpr *index = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("command line argument %s",
+                                    index->text), 5, T_STRING);
+            e->side_effect = true;
+            x_expr_free(index);
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_fmt("that argument exists"), NULL,
+                        "exists flag ignored; text is empty if absent",
+                        true);
+            return 0;
+        }
+        case OP_ENV_GET: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("environment variable %s",
+                                    owner->text), 5, T_STRING);
+            e->side_effect = true;
+            char *flag_text = x_fmt("environment variable %s is set",
+                                    owner->text);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "set flag ignored; text is empty if unset",
+                        true);
+            return 0;
+        }
+        case OP_PRINT_ERR_STRING: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_line(ctx, indent, "print %s to standard error",
+                   owner->text);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_PRINT_ERR_INT: {
+            XExpr *value = x_stack_pop(stack);
+            x_line(ctx, indent, "print %s to standard error",
+                   value->text);
+            x_expr_free(value);
+            return 0;
+        }
+        case OP_DIR_LIST: case OP_FILE_EXISTS:
+        case OP_FILE_IS_DIR: case OP_FILE_SIZE:
+        case OP_MKDIR: case OP_REMOVE_FILE: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what =
+                op == OP_DIR_LIST
+                    ? "sorted entry names in directory %s, one per "
+                      "line, inside the allowed folder"
+                : op == OP_FILE_EXISTS ? "%s exists in the allowed "
+                                         "folder"
+                : op == OP_FILE_IS_DIR ? "%s is a directory in the "
+                                         "allowed folder"
+                : op == OP_FILE_SIZE ? "size in bytes of file %s in "
+                                       "the allowed folder"
+                : op == OP_MKDIR ? "making directory %s in the "
+                                   "allowed folder succeeded"
+                : "removing file %s in the allowed folder succeeded";
+            int type = op == OP_DIR_LIST ? T_STRING
+                     : op == OP_FILE_SIZE ? T_INT : T_BOOL;
+            XExpr *e = x_expr(x_fmt(what, owner->text), 5, type);
+            e->side_effect = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            if (op == OP_DIR_LIST || op == OP_FILE_SIZE) {
+                x_push_flag(stack,
+                            x_fmt("that path could be read in the "
+                                  "allowed folder"),
+                            NULL, "ok flag ignored", true);
+            }
+            return 0;
+        }
+        case OP_RENAME_FILE: {
+            XExpr *new_path = x_stack_pop(stack);
+            XExpr *old_path = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, old_path);
+            x_borrow_owner(ctx, indent, new_path);
+            XExpr *e = x_expr(x_fmt(
+                "renaming %s to %s in the allowed folder succeeded, "
+                "refusing to overwrite",
+                old_path->text, new_path->text), 5, T_BOOL);
+            e->side_effect = true;
+            x_stack_push(stack, old_path);
+            x_stack_push(stack, new_path);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_JSON_VALID: case OP_JSON_ARRAY_LEN:
+        case OP_JSON_ESCAPE: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what = op == OP_JSON_VALID
+                    ? "%s is valid JSON"
+                : op == OP_JSON_ARRAY_LEN
+                    ? "number of elements in JSON array %s"
+                    : "%s as a quoted, escaped JSON string";
+            int type = op == OP_JSON_VALID ? T_BOOL
+                     : op == OP_JSON_ARRAY_LEN ? T_INT : T_STRING;
+            XExpr *e = x_expr(x_fmt(what, owner->text), 5, type);
+            e->side_effect = op == OP_JSON_ARRAY_LEN;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            if (op == OP_JSON_ARRAY_LEN) {
+                x_push_flag(stack,
+                            x_fmt("%s is a JSON array", owner->text),
+                            NULL, "ok flag ignored", true);
+            }
+            return 0;
+        }
+        case OP_JSON_GET_STRING: case OP_JSON_GET_NUMBER:
+        case OP_JSON_GET_BOOL: case OP_JSON_GET_RAW: {
+            XExpr *key = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_borrow_owner(ctx, indent, key);
+            const char *what =
+                op == OP_JSON_GET_STRING
+                    ? "string value of key %s in JSON object %s"
+                : op == OP_JSON_GET_NUMBER
+                    ? "number value of key %s in JSON object %s"
+                : op == OP_JSON_GET_BOOL
+                    ? "bool value of key %s in JSON object %s"
+                    : "raw JSON value of key %s in JSON object %s";
+            int type = op == OP_JSON_GET_NUMBER ? T_FLOAT
+                     : op == OP_JSON_GET_BOOL ? T_BOOL : T_STRING;
+            XExpr *e = x_expr(x_fmt(what, key->text, owner->text),
+                              5, type);
+            e->side_effect = true;
+            char *flag_text = x_fmt(
+                "key %s is present in %s with that JSON type",
+                key->text, owner->text);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, key);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "present flag ignored", true);
+            return 0;
+        }
+        case OP_JSON_ARRAY_GET_STRING:
+        case OP_JSON_ARRAY_GET_NUMBER:
+        case OP_JSON_ARRAY_GET_RAW: {
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            const char *what =
+                op == OP_JSON_ARRAY_GET_STRING
+                    ? "string element %s of JSON array %s"
+                : op == OP_JSON_ARRAY_GET_NUMBER
+                    ? "number element %s of JSON array %s"
+                    : "raw JSON element %s of JSON array %s";
+            int type = op == OP_JSON_ARRAY_GET_NUMBER ? T_FLOAT
+                                                      : T_STRING;
+            XExpr *e = x_expr(x_fmt(what, index->text, owner->text),
+                              5, type);
+            e->side_effect = true;
+            x_expr_free(index);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_fmt("that element exists with that JSON "
+                              "type"),
+                        NULL, "present flag ignored", true);
+            return 0;
+        }
+        case OP_DATE_FORMAT_MS: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "UTC ISO date text for epoch milliseconds %s",
+                value->text), 5, T_STRING);
+            e->side_effect = true;
+            x_expr_free(value);
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_fmt("that date is in years 0000 "
+                                     "to 9999"),
+                        NULL, "ok flag ignored", true);
+            return 0;
+        }
+        case OP_DATE_PARSE_MS: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt(
+                "epoch milliseconds parsed from UTC ISO date %s",
+                owner->text), 5, T_INT);
+            e->side_effect = true;
+            char *flag_text = x_fmt("parsing date %s succeeded",
+                                    owner->text);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            x_push_flag(stack, flag_text, NULL,
+                        "ok flag ignored", true);
+            return 0;
+        }
+        case OP_DATE_WEEKDAY: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "UTC weekday of epoch milliseconds %s, 0 Sunday",
+                value->text), 5, T_INT);
+            x_expr_free(value);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_DATE_DAYS_BETWEEN: {
+            XExpr *b = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "whole days from epoch milliseconds %s to %s",
+                a->text, b->text), 5, T_INT);
+            x_expr_free(a);
+            x_expr_free(b);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_UNIX_TIME_S: {
+            XExpr *e = x_expr(x_fmt("current Unix time in seconds"),
+                              5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            return 0;
+        }
         case OP_DERIVATIVE: {
             XExpr *x = x_stack_pop(stack);
             XExpr *e = x_expr(x_fmt(
@@ -10395,6 +11699,8 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         return true;
     if (op >= OP_AUDIO_OPEN && op <= OP_AUDIO_TONE)
         return true;
+    if (op >= OP_ARG_COUNT && op <= OP_UNIX_TIME_S)
+        return true;
     if (emit_supported(op)) return true;
     switch (op) {
         case OP_CLONE:
@@ -10592,11 +11898,23 @@ static bool prog_uses_files(Program *prog) {
     }
     return false;
 }
+static bool prog_uses_cli(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_ARG_COUNT && op <= OP_UNIX_TIME_S)
+                return true;
+        }
+    }
+    return false;
+}
 static bool prog_uses_io(Program *prog) {
     /* Graphics alone needs no host service; saving a picture
        counts as file use above, which brings the IO runtime. */
     return prog_uses_input(prog) || prog_uses_files(prog) ||
-           prog_uses_clock(prog) || prog_uses_random(prog);
+           prog_uses_clock(prog) || prog_uses_random(prog) ||
+           prog_uses_cli(prog);
 }
 
 /* Window opcodes, or a window value in a signature, slot, or
@@ -11008,6 +12326,41 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     d -= 3; cur[d++] = T_BOOL; break;
                 case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
                 case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
+                case OP_ARG_COUNT: case OP_UNIX_TIME_S:
+                    cur[d++] = T_INT; break;
+                case OP_ARG_GET:
+                    cur[d - 1] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_ENV_GET: case OP_DIR_LIST:
+                    cur[d++] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_PRINT_ERR_STRING: break;
+                case OP_PRINT_ERR_INT: d--; break;
+                case OP_FILE_EXISTS: case OP_FILE_IS_DIR:
+                case OP_MKDIR: case OP_REMOVE_FILE:
+                    cur[d++] = T_BOOL; break;
+                case OP_FILE_SIZE:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_RENAME_FILE: cur[d++] = T_BOOL; break;
+                case OP_JSON_VALID: cur[d++] = T_BOOL; break;
+                case OP_JSON_GET_STRING: case OP_JSON_GET_RAW:
+                    cur[d++] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_JSON_GET_NUMBER:
+                    cur[d++] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_JSON_GET_BOOL:
+                    cur[d++] = T_BOOL; cur[d++] = T_BOOL; break;
+                case OP_JSON_ARRAY_LEN:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_JSON_ARRAY_GET_STRING:
+                case OP_JSON_ARRAY_GET_RAW:
+                    cur[d - 1] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_JSON_ARRAY_GET_NUMBER:
+                    cur[d - 1] = T_FLOAT; cur[d++] = T_BOOL; break;
+                case OP_JSON_ESCAPE: cur[d++] = T_STRING; break;
+                case OP_DATE_FORMAT_MS:
+                    cur[d - 1] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_DATE_PARSE_MS:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_DATE_WEEKDAY: break;
+                case OP_DATE_DAYS_BETWEEN: d--; break;
                 case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                     d--; break;
                 case OP_REFINE_RANGE: break;
@@ -24667,6 +26020,13 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_READ_FILE, XIMP_CLOSE_HANDLE, XIMP_CREATE_FILE_W,
        XIMP_GET_FINAL_PATH, XIMP_GET_CURRENT_DIR,
        XIMP_GET_TICK_COUNT64,
+       /* CLI imports, iteration 27: kernel32, only in CLI
+          programs. */
+       XIMP_GET_COMMAND_LINE, XIMP_GET_ENVIRONMENT,
+       XIMP_FIND_FIRST, XIMP_FIND_NEXT, XIMP_FIND_CLOSE,
+       XIMP_GET_FILE_ATTRIBUTES, XIMP_CREATE_DIRECTORY,
+       XIMP_DELETE_FILE, XIMP_MOVE_FILE, XIMP_GET_SYSTEM_TIME,
+       XIMP_WIDE_TO_MULTI,
        /* Window imports, iteration 21: kernel32 additions,
           then user32, then gdi32. They exist only in window
           programs, so plain programs keep their exact import
@@ -38362,6 +39722,2949 @@ static void x_emit_audio_x64(X64Code *c, const size_t *heap,
     x_io_epilogue(c);
 }
 
+/* ------------------------------------------------------------------ */
+/* CLI runtime, iteration 27. One emitted helper serves args, env,   */
+/* stderr, confined directory and file metadata, JSON text access,   */
+/* and dates on every native target. The logic is written once      */
+/* against a tiny register layer below, then emitted as ARM64 or    */
+/* x86-64 instructions. Host differences stay in small branches:    */
+/* POSIX syscalls on Linux and macOS, kernel32 imports on Windows.  */
+/* Logical registers: A0 to A2 are helper arguments, RET and RET1   */
+/* are results, A3 to A9 are scratch. Frame locals are 8 byte       */
+/* slots from the stack pointer. Helpers preserve the value stack   */
+/* registers and the heap state register, like every runtime here.  */
+/* ------------------------------------------------------------------ */
+enum { CE_ARM_LINUX = 0, CE_ARM_MAC, CE_X64_LINUX, CE_X64_WIN };
+enum { CE_EQ = 0, CE_NE, CE_LT, CE_LE, CE_GT, CE_GE,
+       CE_LO, CE_LS, CE_HI, CE_HS };
+typedef struct {
+    int arch;
+    BinCode *bin;
+    X64Code *x;
+    const size_t *heap;
+    const size_t *io;
+    size_t write_label;      /* stdout write helper */
+    size_t print_int_label;
+} Ce;
+static bool ce_is_x(const Ce *e) { return e->arch >= CE_X64_LINUX; }
+static bool ce_is_win(const Ce *e) { return e->arch == CE_X64_WIN; }
+static bool ce_is_mac(const Ce *e) { return e->arch == CE_ARM_MAC; }
+static int ce_reg(const Ce *e, int r) {
+    static const int xregs[11] = { X_RCX, X_RDX, X_R8, X_R9,
+                                   X_R10, X_R11, X_RSI, X_RDI,
+                                   X_RAX, X_RBX, X_R10 };
+    return ce_is_x(e) ? xregs[r] : r;
+}
+#define CE_RET 8
+#define CE_RET1 1
+static size_t ce_label(Ce *e) {
+    return ce_is_x(e) ? x_new_label(e->x) : bin_new_label(e->bin);
+}
+static void ce_set(Ce *e, size_t label) {
+    if (ce_is_x(e)) x_set_label(e->x, label);
+    else bin_set_label(e->bin, label);
+}
+static void ce_mov(Ce *e, int d, int s) {
+    if (d == s) return;
+    if (ce_is_x(e)) x_mov_rr(e->x, ce_reg(e, d), ce_reg(e, s));
+    else bin_mov_reg(e->bin, d, s);
+}
+static void ce_imm(Ce *e, int d, uint64_t v) {
+    if (ce_is_x(e)) x_mov_ri(e->x, ce_reg(e, d), v);
+    else bin_imm(e->bin, d, v);
+}
+static void ce_ld(Ce *e, int d, int slot) {
+    if (ce_is_x(e)) x_load_mem(e->x, ce_reg(e, d), X_RSP, slot * 8);
+    else bin_ldr_off(e->bin, d, 31, slot * 8);
+}
+static void ce_st(Ce *e, int slot, int s) {
+    if (ce_is_x(e)) x_store_mem(e->x, ce_reg(e, s), X_RSP, slot * 8);
+    else bin_str_off(e->bin, s, 31, slot * 8);
+}
+static void ce_lea_local(Ce *e, int d, int slot) {
+    if (ce_is_x(e)) x_lea_rsp(e->x, ce_reg(e, d), slot * 8);
+    else bin_add_imm(e->bin, d, 31, slot * 8);
+}
+static void ce_load_mem(Ce *e, int d, int base, int disp) {
+    if (ce_is_x(e))
+        x_load_mem(e->x, ce_reg(e, d), ce_reg(e, base), disp);
+    else bin_ldr_off(e->bin, d, base, disp);
+}
+static void ce_store_mem(Ce *e, int s, int base, int disp) {
+    if (ce_is_x(e))
+        x_store_mem(e->x, ce_reg(e, s), ce_reg(e, base), disp);
+    else bin_str_off(e->bin, s, base, disp);
+}
+static void ce_load_state(Ce *e, int d, int disp) {
+    if (ce_is_x(e)) x_load_mem(e->x, ce_reg(e, d), X_R14, disp);
+    else bin_ldr_off(e->bin, d, 22, disp);
+}
+static void ce_load_byte(Ce *e, int d, int base, int idx) {
+    if (ce_is_x(e))
+        x_load_byte(e->x, ce_reg(e, d), ce_reg(e, base),
+                    ce_reg(e, idx));
+    else bin_ldrb_reg(e->bin, d, base, idx);
+}
+static void ce_store_byte(Ce *e, int s, int base, int idx) {
+    if (ce_is_x(e))
+        x_store_byte(e->x, ce_reg(e, s), ce_reg(e, base),
+                     ce_reg(e, idx));
+    else bin_strb_reg(e->bin, s, base, idx);
+}
+static void ce_alu(Ce *e, int op, int d, int a, int b) {
+    /* op: 0 add, 1 sub, 2 and, 3 or, 4 xor, 5 mul */
+    if (ce_is_x(e)) {
+        static const uint8_t xops[5] = { 0x01, 0x29, 0x21, 0x09,
+                                         0x31 };
+        if (d != a && d == b) {
+            ce_mov(e, 5, b);
+            b = 5;
+        }
+        if (d != a) ce_mov(e, d, a);
+        if (op == 5) x_imul_rr(e->x, ce_reg(e, d), ce_reg(e, b));
+        else x_alu_rr(e->x, xops[op], ce_reg(e, d), ce_reg(e, b));
+    } else {
+        if (op == 0) bin_add_reg(e->bin, d, a, b);
+        else if (op == 1) bin_sub_reg(e->bin, d, a, b);
+        else if (op == 2) bin_and_reg(e->bin, d, a, b);
+        else if (op == 3) bin_orr_reg(e->bin, d, a, b);
+        else if (op == 4) bin_eor_reg(e->bin, d, a, b);
+        else bin_mul_reg(e->bin, d, a, b);
+    }
+}
+static void ce_alu_imm(Ce *e, int op, int d, int a, int64_t v) {
+    if (ce_is_x(e)) {
+        static const int ext[5] = { 0, 5, 4, 1, 6 };
+        if (d != a) ce_mov(e, d, a);
+        if (op == 5) {
+            ce_imm(e, 9, (uint64_t)v);
+            ce_alu(e, 5, d, d, 9);
+        } else x_alu_ri(e->x, ext[op], ce_reg(e, d), v);
+    } else if (op == 0 && v >= 0 && v <= 4095) {
+        bin_add_imm(e->bin, d, a, (int)v);
+    } else if (op == 1 && v >= 0 && v <= 4095) {
+        bin_sub_imm(e->bin, d, a, (int)v);
+    } else {
+        ce_imm(e, 9, (uint64_t)v);
+        ce_alu(e, op, d, a, 9);
+    }
+}
+static void ce_shl_imm(Ce *e, int d, int a, int n) {
+    if (ce_is_x(e)) {
+        if (d != a) ce_mov(e, d, a);
+        x_shl_imm(e->x, ce_reg(e, d), n);
+    } else bin_lsl_imm(e->bin, d, a, n);
+}
+static void ce_shr_imm(Ce *e, int d, int a, int n) {
+    if (ce_is_x(e)) {
+        if (d != a) ce_mov(e, d, a);
+        x_shr_imm(e->x, ce_reg(e, d), n);
+    } else bin_lsr_imm(e->bin, d, a, n);
+}
+static void ce_cmp(Ce *e, int a, int b) {
+    if (ce_is_x(e))
+        x_alu_rr(e->x, 0x39, ce_reg(e, a), ce_reg(e, b));
+    else bin_cmp_reg(e->bin, a, b);
+}
+static void ce_cmp_imm(Ce *e, int a, int64_t v) {
+    if (ce_is_x(e)) x_alu_ri(e->x, 7, ce_reg(e, a), v);
+    else if (v >= 0 && v <= 4095) bin_cmp_imm(e->bin, a, (int)v);
+    else { ce_imm(e, 9, (uint64_t)v); ce_cmp(e, a, 9); }
+}
+static void ce_jmp(Ce *e, size_t label) {
+    if (ce_is_x(e)) x_jmp(e->x, label);
+    else bin_b(e->bin, label);
+}
+static void ce_jcc(Ce *e, int cond, size_t label) {
+    if (ce_is_x(e)) {
+        static const int xc[10] = { XCC_E, XCC_NE, XCC_L, XCC_LE,
+                                    XCC_G, XCC_GE, XCC_B, XCC_BE,
+                                    XCC_A, XCC_AE };
+        x_jcc(e->x, xc[cond], label);
+    } else {
+        static const int bc[10] = { CC_EQ, CC_NE, CC_LT, CC_LE,
+                                    CC_GT, CC_GE, CC_LO, CC_LS,
+                                    CC_HI, CC_HS };
+        bin_bcond(e->bin, bc[cond], label);
+    }
+}
+static void ce_call(Ce *e, size_t label) {
+    if (ce_is_x(e)) x_call(e->x, label);
+    else bin_bl(e->bin, label);
+}
+static void ce_prologue(Ce *e, int slots) {
+    int bytes = ((slots * 8) + 15) & ~15;
+    if (ce_is_x(e)) {
+        x_push(e->x, X_RBP);
+        x_mov_rr(e->x, X_RBP, X_RSP);
+        x_byte(e->x, 0x48); x_byte(e->x, 0x83); x_byte(e->x, 0xE4);
+        x_byte(e->x, 0xF0);              /* and rsp, -16 */
+        x_alu_ri(e->x, 5, X_RSP, bytes);
+    } else {
+        bin_stp_pre(e->bin, 29, 30);
+        bin_mov_reg(e->bin, 29, 31);
+        bin_sp_adjust(e->bin, bytes, true);
+    }
+}
+static void ce_epilogue(Ce *e, int slots) {
+    int bytes = ((slots * 8) + 15) & ~15;
+    if (ce_is_x(e)) {
+        x_mov_rr(e->x, X_RSP, X_RBP);
+        x_pop(e->x, X_RBP);
+        x_ret(e->x);
+    } else {
+        bin_sp_adjust(e->bin, bytes, false);
+        bin_ldp_post(e->bin, 29, 30);
+        bin_ret(e->bin);
+    }
+}
+/* Signed divide and remainder: d = a / b, r = a % b, b nonzero. */
+static void ce_sdivmod(Ce *e, int d, int r, int a, int b) {
+    if (ce_is_x(e)) {
+        /* rax = a, divisor in r11 to survive cqo. */
+        x_mov_rr(e->x, X_R11, ce_reg(e, b));
+        x_mov_rr(e->x, X_RAX, ce_reg(e, a));
+        x_idiv(e->x, X_R11);
+        if (r >= 0 && r != CE_RET) x_mov_rr(e->x, ce_reg(e, r), X_RDX);
+        if (d != CE_RET) x_mov_rr(e->x, ce_reg(e, d), X_RAX);
+        else if (r == CE_RET) x_mov_rr(e->x, X_RAX, X_RDX);
+    } else {
+        bin_sdiv_reg(e->bin, 9, a, b);
+        if (r >= 0) bin_msub_reg(e->bin, r, 9, b, a);
+        if (d >= 0) bin_mov_reg(e->bin, d, 9);
+    }
+}
+
+#define CE_L(r, s) ce_ld(e, r, s)
+#define CE_S(s, r) ce_st(e, s, r)
+#define CE_I(r, v) ce_imm(e, r, (uint64_t)(v))
+#define CE_M(d, s) ce_mov(e, d, s)
+#define CE_CI(r, v) ce_cmp_imm(e, r, v)
+#define CE_C(a, b) ce_cmp(e, a, b)
+#define CE_J(cond, l) ce_jcc(e, cond, l)
+#define CE_JMP(l) ce_jmp(e, l)
+#define CE_LAB(l) ce_set(e, l)
+#define CE_NEW() ce_label(e)
+#define CE_ADD_I(d, a, v) ce_alu_imm(e, 0, d, a, v)
+#define CE_SUB_I(d, a, v) ce_alu_imm(e, 1, d, a, v)
+#define CE_AND_I(d, a, v) ce_alu_imm(e, 2, d, a, v)
+#define CE_ADD(d, a, b) ce_alu(e, 0, d, a, b)
+#define CE_SUB(d, a, b) ce_alu(e, 1, d, a, b)
+#define CE_MUL(d, a, b) ce_alu(e, 5, d, a, b)
+
+typedef struct {
+    size_t sanitize, json_skip, json_str_end, json_value_end;
+    size_t json_decode, json_hex, empty_str, cli;
+    size_t walk_parent, dir_list_posix, win_path;
+    size_t win_args, win_env;
+} CeLabels;
+
+/* empty_str() -> RET string. Counts one allocation. */
+static void ce_emit_empty_str(Ce *e, size_t label) {
+    CE_LAB(label);
+    ce_prologue(e, 4);
+    ce_lea_local(e, 0, 0);
+    CE_I(1, 0); CE_I(2, 0);
+    ce_call(e, e->heap[HEAP_STR_FROM]);
+    ce_epilogue(e, 4);
+}
+
+/* sanitize(A0 ptr, A1 len) -> RET string. Invalid UTF-8 bytes
+   become the replacement character, one per bad byte, exactly
+   like the interpreter. Counts one allocation. */
+static void ce_emit_sanitize(Ce *e, size_t label) {
+    /* slots: 0 ptr, 1 len, 2 buf, 3 out, 4 cps, 5 i, 6 ch,
+       7 need, 8 cp, 9 valid, 10 k, 11 result */
+    CE_LAB(label);
+    ce_prologue(e, 16);
+    CE_S(0, 0); CE_S(1, 1);
+    CE_M(0, 1); CE_I(3, 3); CE_MUL(0, 0, 3); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(2, CE_RET);
+    CE_I(0, 0); CE_S(3, 0); CE_S(4, 0); CE_S(5, 0);
+    size_t loop = CE_NEW(), done = CE_NEW(), check = CE_NEW();
+    size_t invalid = CE_NEW(), valid = CE_NEW();
+    CE_LAB(loop);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, done);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1); CE_S(6, 3);
+    CE_I(0, 0); CE_S(7, 0); CE_S(8, 0);
+    size_t n1 = CE_NEW(), n2 = CE_NEW(), n3 = CE_NEW();
+    size_t n4 = CE_NEW();
+    CE_L(3, 6); CE_CI(3, 0x80); CE_J(CE_LO, n1);
+    CE_AND_I(4, 3, 0xE0); CE_CI(4, 0xC0); CE_J(CE_EQ, n2);
+    CE_AND_I(4, 3, 0xF0); CE_CI(4, 0xE0); CE_J(CE_EQ, n3);
+    CE_AND_I(4, 3, 0xF8); CE_CI(4, 0xF0); CE_J(CE_EQ, n4);
+    CE_JMP(check);
+    CE_LAB(n1); CE_I(0, 1); CE_S(7, 0); CE_L(0, 6); CE_S(8, 0);
+    CE_JMP(check);
+    CE_LAB(n2); CE_I(0, 2); CE_S(7, 0);
+    CE_L(0, 6); CE_AND_I(0, 0, 31); CE_S(8, 0); CE_JMP(check);
+    CE_LAB(n3); CE_I(0, 3); CE_S(7, 0);
+    CE_L(0, 6); CE_AND_I(0, 0, 15); CE_S(8, 0); CE_JMP(check);
+    CE_LAB(n4); CE_I(0, 4); CE_S(7, 0);
+    CE_L(0, 6); CE_AND_I(0, 0, 7); CE_S(8, 0);
+    CE_LAB(check);
+    CE_I(0, 1); CE_S(9, 0);
+    CE_L(0, 7); CE_CI(0, 0); CE_J(CE_EQ, invalid);
+    CE_L(0, 5); CE_L(1, 7); CE_ADD(0, 0, 1); CE_L(1, 1);
+    CE_C(0, 1); CE_J(CE_HI, invalid);
+    CE_L(0, 7); CE_CI(0, 1); CE_J(CE_EQ, valid);
+    CE_I(0, 1); CE_S(10, 0);
+    size_t cont = CE_NEW(), cont_done = CE_NEW();
+    CE_LAB(cont);
+    CE_L(0, 10); CE_L(1, 7); CE_C(0, 1); CE_J(CE_HS, cont_done);
+    CE_L(0, 0); CE_L(1, 5); CE_L(2, 10); CE_ADD(1, 1, 2);
+    ce_load_byte(e, 3, 0, 1);
+    CE_AND_I(4, 3, 0xC0); CE_CI(4, 0x80); CE_J(CE_NE, invalid);
+    CE_L(0, 8); ce_shl_imm(e, 0, 0, 6);
+    CE_AND_I(3, 3, 63); ce_alu(e, 3, 0, 0, 3); CE_S(8, 0);
+    CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+    CE_JMP(cont);
+    CE_LAB(cont_done);
+    /* min cp and range */
+    CE_L(0, 7); CE_CI(0, 2); size_t min2 = CE_NEW();
+    CE_J(CE_EQ, min2);
+    CE_L(0, 7); CE_CI(0, 3); size_t min3 = CE_NEW();
+    CE_J(CE_EQ, min3);
+    CE_I(1, 0x10000); size_t min_done = CE_NEW(); CE_JMP(min_done);
+    CE_LAB(min2); CE_I(1, 0x80); CE_JMP(min_done);
+    CE_LAB(min3); CE_I(1, 0x800);
+    CE_LAB(min_done);
+    CE_L(0, 8); CE_C(0, 1); CE_J(CE_LO, invalid);
+    CE_CI(0, 0x10FFFF); CE_J(CE_HI, invalid);
+    CE_SUB_I(0, 0, 0xD800); CE_CI(0, 0x7FF); CE_J(CE_LS, invalid);
+    CE_JMP(valid);
+    CE_LAB(invalid);
+    CE_I(0, 0); CE_S(9, 0);
+    CE_LAB(valid);
+    CE_L(0, 9); CE_CI(0, 0); size_t do_invalid = CE_NEW();
+    CE_J(CE_EQ, do_invalid);
+    /* copy need bytes */
+    CE_I(0, 0); CE_S(10, 0);
+    size_t copy = CE_NEW(), copy_done = CE_NEW();
+    CE_LAB(copy);
+    CE_L(0, 10); CE_L(1, 7); CE_C(0, 1); CE_J(CE_HS, copy_done);
+    CE_L(0, 0); CE_L(1, 5); CE_L(2, 10); CE_ADD(1, 1, 2);
+    ce_load_byte(e, 3, 0, 1);
+    CE_L(0, 2); CE_L(1, 3); CE_L(2, 10); CE_ADD(1, 1, 2);
+    ce_store_byte(e, 3, 0, 1);
+    CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+    CE_JMP(copy);
+    CE_LAB(copy_done);
+    CE_L(0, 3); CE_L(1, 7); CE_ADD(0, 0, 1); CE_S(3, 0);
+    CE_L(0, 5); CE_ADD(0, 0, 1); CE_S(5, 0);
+    size_t bump_cp = CE_NEW(); CE_JMP(bump_cp);
+    CE_LAB(do_invalid);
+    CE_L(0, 2); CE_L(1, 3);
+    CE_I(3, 0xEF); ce_store_byte(e, 3, 0, 1);
+    CE_ADD_I(1, 1, 1); CE_I(3, 0xBF); ce_store_byte(e, 3, 0, 1);
+    CE_ADD_I(1, 1, 1); CE_I(3, 0xBD); ce_store_byte(e, 3, 0, 1);
+    CE_L(0, 3); CE_ADD_I(0, 0, 3); CE_S(3, 0);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_LAB(bump_cp);
+    CE_L(0, 4); CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(loop);
+    CE_LAB(done);
+    CE_L(0, 2); CE_L(1, 3); CE_L(2, 4);
+    ce_call(e, e->heap[HEAP_STR_FROM]);
+    CE_S(11, CE_RET);
+    CE_L(0, 2); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(CE_RET, 11);
+    ce_epilogue(e, 16);
+}
+
+/* json_skip(A0 ptr, A1 len, A2 pos) -> RET pos */
+static void ce_emit_json_skip(Ce *e, size_t label) {
+    CE_LAB(label);
+    ce_prologue(e, 8);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2);
+    size_t loop = CE_NEW(), done = CE_NEW();
+    CE_LAB(loop);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, done);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 32); size_t adv = CE_NEW(); CE_J(CE_EQ, adv);
+    CE_CI(3, 9); CE_J(CE_EQ, adv);
+    CE_CI(3, 10); CE_J(CE_EQ, adv);
+    CE_CI(3, 13); CE_J(CE_EQ, adv);
+    CE_JMP(done);
+    CE_LAB(adv);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_JMP(loop);
+    CE_LAB(done);
+    CE_L(CE_RET, 2);
+    ce_epilogue(e, 8);
+}
+
+/* json_hex(A0 ptr, A1 len, A2 pos) -> RET value or -1.
+   Reads exactly 4 hex digits at pos. */
+static void ce_emit_json_hex(Ce *e, size_t label) {
+    CE_LAB(label);
+    ce_prologue(e, 12);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2);
+    CE_L(0, 2); CE_ADD_I(0, 0, 4); CE_L(1, 1); CE_C(0, 1);
+    size_t fail = CE_NEW(); CE_J(CE_HI, fail);
+    CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+    size_t loop = CE_NEW(), done = CE_NEW();
+    CE_LAB(loop);
+    CE_L(0, 4); CE_CI(0, 4); CE_J(CE_HS, done);
+    CE_L(0, 0); CE_L(1, 2); CE_L(2, 4); CE_ADD(1, 1, 2);
+    ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, fail);
+    CE_CI(3, 57); size_t digit = CE_NEW(); CE_J(CE_LS, digit);
+    CE_CI(3, 97); CE_J(CE_LO, fail);
+    CE_CI(3, 102); size_t lower = CE_NEW(); CE_J(CE_LS, lower);
+    CE_CI(3, 65); CE_J(CE_LO, fail);
+    CE_CI(3, 70); CE_J(CE_HI, fail);
+    CE_SUB_I(3, 3, 55); size_t acc = CE_NEW(); CE_JMP(acc);
+    CE_LAB(digit); CE_SUB_I(3, 3, 48); CE_JMP(acc);
+    CE_LAB(lower); CE_SUB_I(3, 3, 87);
+    CE_LAB(acc);
+    CE_S(5, 3);
+    CE_L(0, 3); ce_shl_imm(e, 0, 0, 4);
+    CE_L(1, 5); ce_alu(e, 3, 0, 0, 1); CE_S(3, 0);
+    CE_L(0, 4); CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(loop);
+    CE_LAB(done);
+    CE_L(CE_RET, 3);
+    ce_epilogue(e, 12);
+    CE_LAB(fail);
+    CE_I(CE_RET, -1);
+    ce_epilogue(e, 12);
+}
+
+/* json_str_end(A0 ptr, A1 len, A2 pos) -> RET end or -1.
+   Validates one JSON string, escapes and surrogate pairs. */
+static void ce_emit_json_str_end(Ce *e, const CeLabels *lb) {
+    /* slots: 0 ptr, 1 len, 2 pos, 3 ch, 4 hi, 5 lo */
+    CE_LAB(lb->json_str_end);
+    ce_prologue(e, 12);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2);
+    size_t fail = CE_NEW();
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 34); CE_J(CE_NE, fail);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    size_t loop = CE_NEW();
+    CE_LAB(loop);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1); CE_S(3, 3);
+    CE_CI(3, 34); size_t end_ok = CE_NEW(); CE_J(CE_EQ, end_ok);
+    CE_CI(3, 32); CE_J(CE_LO, fail);
+    CE_CI(3, 92); size_t escape = CE_NEW(); CE_J(CE_EQ, escape);
+    /* raw byte: advance by UTF-8 width, string already valid */
+    CE_CI(3, 0x80); size_t w1 = CE_NEW(); CE_J(CE_LO, w1);
+    CE_CI(3, 0xE0); size_t w2 = CE_NEW(); CE_J(CE_LO, w2);
+    CE_CI(3, 0xF0); size_t w3 = CE_NEW(); CE_J(CE_LO, w3);
+    CE_I(0, 4); size_t adv = CE_NEW(); CE_JMP(adv);
+    CE_LAB(w1); CE_I(0, 1); CE_JMP(adv);
+    CE_LAB(w2); CE_I(0, 2); CE_JMP(adv);
+    CE_LAB(w3); CE_I(0, 3);
+    CE_LAB(adv);
+    CE_S(4, 0);
+    CE_L(0, 2); CE_L(1, 4); CE_ADD(0, 0, 1); CE_S(2, 0);
+    CE_L(1, 1); CE_C(0, 1); CE_J(CE_HI, fail);
+    CE_JMP(loop);
+    CE_LAB(end_ok);
+    CE_L(CE_RET, 2); CE_ADD_I(CE_RET, CE_RET, 1);
+    ce_epilogue(e, 12);
+    CE_LAB(escape);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1); CE_S(3, 3);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(3, 3);
+    const char simples[] = {34, 92, 47, 98, 102, 110, 114, 116};
+    for (int i = 0; i < 8; i++) {
+        CE_CI(3, simples[i]); CE_J(CE_EQ, loop);
+    }
+    CE_CI(3, 117); CE_J(CE_NE, fail);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_hex);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_S(4, CE_RET);
+    CE_L(0, 2); CE_ADD_I(0, 0, 4); CE_S(2, 0);
+    CE_L(0, 4); CE_CI(0, 0xD800); size_t not_hi = CE_NEW();
+    CE_J(CE_LO, not_hi);
+    CE_CI(0, 0xDBFF); CE_J(CE_HI, not_hi);
+    /* high surrogate: need \uDC00 to \uDFFF next */
+    CE_L(0, 2); CE_ADD_I(0, 0, 2); CE_L(1, 1); CE_C(0, 1);
+    CE_J(CE_HI, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 92); CE_J(CE_NE, fail);
+    CE_L(0, 0); CE_L(1, 2); CE_ADD_I(1, 1, 1);
+    ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 117); CE_J(CE_NE, fail);
+    CE_L(0, 2); CE_ADD_I(0, 0, 2); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_hex);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_S(5, CE_RET);
+    CE_L(0, 2); CE_ADD_I(0, 0, 4); CE_S(2, 0);
+    CE_L(0, 5); CE_CI(0, 0xDC00); CE_J(CE_LO, fail);
+    CE_CI(0, 0xDFFF); CE_J(CE_HI, fail);
+    CE_JMP(loop);
+    CE_LAB(not_hi);
+    CE_L(0, 4); CE_CI(0, 0xDC00); size_t ok_cp = CE_NEW();
+    CE_J(CE_LO, ok_cp);
+    CE_CI(0, 0xDFFF); CE_J(CE_LS, fail);
+    CE_LAB(ok_cp);
+    CE_JMP(loop);
+    CE_LAB(fail);
+    CE_I(CE_RET, -1);
+    ce_epilogue(e, 12);
+}
+
+/* json_value_end(A0 ptr, A1 len, A2 pos, A3 depth) -> RET end
+   or -1. Pos must be at the value start, whitespace skipped by
+   caller or here. Recursive, depth capped like interpreter. */
+static void ce_emit_json_value_end(Ce *e, const CeLabels *lb) {
+    /* slots: 0 ptr, 1 len, 2 pos, 3 depth, 4 ch, 5 i */
+    CE_LAB(lb->json_value_end);
+    ce_prologue(e, 12);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2); CE_S(3, 3);
+    size_t fail = CE_NEW();
+    CE_L(0, 3); CE_CI(0, 128); CE_J(CE_GT, fail);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip);
+    CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1); CE_S(4, 3);
+    CE_CI(3, 123); size_t is_obj = CE_NEW(); CE_J(CE_EQ, is_obj);
+    CE_CI(3, 91); size_t is_arr = CE_NEW(); CE_J(CE_EQ, is_arr);
+    CE_CI(3, 34); size_t is_str = CE_NEW(); CE_J(CE_EQ, is_str);
+    CE_CI(3, 116); size_t is_true = CE_NEW(); CE_J(CE_EQ, is_true);
+    CE_CI(3, 102); size_t is_false = CE_NEW(); CE_J(CE_EQ, is_false);
+    CE_CI(3, 110); size_t is_null = CE_NEW(); CE_J(CE_EQ, is_null);
+    /* number */
+    CE_L(0, 2); CE_S(5, 0);
+    CE_L(3, 4); CE_CI(3, 45); size_t num_int = CE_NEW();
+    CE_J(CE_NE, num_int);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_LAB(num_int);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1); CE_S(4, 3);
+    CE_CI(3, 48); size_t num_zero = CE_NEW(); CE_J(CE_EQ, num_zero);
+    CE_CI(3, 49); CE_J(CE_LO, fail);
+    CE_CI(3, 57); CE_J(CE_HI, fail);
+    size_t digits = CE_NEW(), digits_done = CE_NEW();
+    CE_LAB(digits);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, digits_done);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, digits_done);
+    CE_CI(3, 57); CE_J(CE_HI, digits_done);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_JMP(digits);
+    CE_LAB(num_zero);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_LAB(digits_done);
+    /* fraction */
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); size_t num_exp = CE_NEW();
+    CE_J(CE_HS, num_exp);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_NE, num_exp);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, fail);
+    CE_CI(3, 57); CE_J(CE_HI, fail);
+    size_t frac = CE_NEW(), frac_done = CE_NEW();
+    CE_LAB(frac);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, frac_done);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, frac_done);
+    CE_CI(3, 57); CE_J(CE_HI, frac_done);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_JMP(frac);
+    CE_LAB(frac_done);
+    CE_LAB(num_exp);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); size_t num_done = CE_NEW();
+    CE_J(CE_HS, num_done);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 101); size_t exp_go = CE_NEW(); CE_J(CE_EQ, exp_go);
+    CE_CI(3, 69); CE_J(CE_NE, num_done);
+    CE_LAB(exp_go);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 43); size_t exp_sign = CE_NEW(); CE_J(CE_EQ, exp_sign);
+    CE_CI(3, 45); CE_J(CE_NE, exp_sign + 0);
+    CE_LAB(exp_sign);
+    /* if sign present advance; check again */
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 43); size_t exp_adv = CE_NEW(); CE_J(CE_EQ, exp_adv);
+    CE_CI(3, 45); size_t exp_digits = CE_NEW();
+    CE_J(CE_NE, exp_digits);
+    CE_LAB(exp_adv);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_LAB(exp_digits);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, fail);
+    CE_CI(3, 57); CE_J(CE_HI, fail);
+    size_t exp_loop = CE_NEW(), exp_done = CE_NEW();
+    CE_LAB(exp_loop);
+    CE_L(0, 5); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, exp_done);
+    CE_L(0, 0); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 48); CE_J(CE_LO, exp_done);
+    CE_CI(3, 57); CE_J(CE_HI, exp_done);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1); CE_S(5, 0);
+    CE_JMP(exp_loop);
+    CE_LAB(exp_done);
+    CE_LAB(num_done);
+    CE_L(CE_RET, 5);
+    ce_epilogue(e, 12);
+    /* literals: compare bytes */
+    struct { size_t lab; const char *word; int n; } lits[3] = {
+        { is_true, "true", 4 }, { is_false, "false", 5 },
+        { is_null, "null", 4 } };
+    for (int t = 0; t < 3; t++) {
+        CE_LAB(lits[t].lab);
+        CE_L(0, 2); CE_ADD_I(0, 0, lits[t].n); CE_L(1, 1);
+        CE_C(0, 1); CE_J(CE_HI, fail);
+        for (int i = 0; i < lits[t].n; i++) {
+            CE_L(0, 0); CE_L(1, 2); CE_ADD_I(1, 1, i);
+            ce_load_byte(e, 3, 0, 1);
+            CE_CI(3, (unsigned char)lits[t].word[i]);
+            CE_J(CE_NE, fail);
+        }
+        CE_L(CE_RET, 2); CE_ADD_I(CE_RET, CE_RET, lits[t].n);
+        ce_epilogue(e, 12);
+    }
+    CE_LAB(is_str);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_str_end);
+    ce_epilogue(e, 12);
+    /* object */
+    CE_LAB(is_obj);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); size_t obj_loop = CE_NEW();
+    CE_J(CE_HS, obj_loop);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 125); size_t close_ok = CE_NEW(); CE_J(CE_EQ, close_ok);
+    CE_LAB(obj_loop);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_str_end);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_S(2, CE_RET);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 58); CE_J(CE_NE, fail);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2); CE_L(3, 3);
+    CE_ADD_I(3, 3, 1);
+    ce_call(e, lb->json_value_end);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_S(2, CE_RET);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 44); size_t obj_next = CE_NEW(); CE_J(CE_EQ, obj_next);
+    CE_CI(3, 125); CE_J(CE_EQ, close_ok);
+    CE_JMP(fail);
+    CE_LAB(obj_next);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_JMP(obj_loop);
+    /* array */
+    CE_LAB(is_arr);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); size_t arr_loop = CE_NEW();
+    CE_J(CE_HS, arr_loop);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 93); CE_J(CE_EQ, close_ok);
+    CE_LAB(arr_loop);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2); CE_L(3, 3);
+    CE_ADD_I(3, 3, 1);
+    ce_call(e, lb->json_value_end);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_S(2, CE_RET);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_skip); CE_S(2, CE_RET);
+    CE_L(0, 2); CE_L(1, 1); CE_C(0, 1); CE_J(CE_HS, fail);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 44); size_t arr_next = CE_NEW(); CE_J(CE_EQ, arr_next);
+    CE_CI(3, 93); CE_J(CE_EQ, close_ok);
+    CE_JMP(fail);
+    CE_LAB(arr_next);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_JMP(arr_loop);
+    CE_LAB(close_ok);
+    CE_L(CE_RET, 2); CE_ADD_I(CE_RET, CE_RET, 1);
+    ce_epilogue(e, 12);
+    CE_LAB(fail);
+    CE_I(CE_RET, -1);
+    ce_epilogue(e, 12);
+}
+
+/* json_decode(A0 ptr, A1 len, A2 start, A3 end) -> RET string.
+   The slice is a validated JSON string. Counts one allocation. */
+static void ce_emit_json_decode(Ce *e, const CeLabels *lb) {
+    /* slots: 0 ptr, 1 len, 2 pos, 3 end, 4 buf, 5 out, 6 cps,
+       7 ch, 8 cp, 9 hi, 10 result, 11 width */
+    CE_LAB(lb->json_decode);
+    ce_prologue(e, 16);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2); CE_S(3, 3);
+    CE_L(0, 3); CE_L(1, 2); CE_SUB(0, 0, 1); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(4, CE_RET);
+    CE_I(0, 0); CE_S(5, 0); CE_S(6, 0);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    size_t loop = CE_NEW(), done = CE_NEW(), emit_cp = CE_NEW();
+    CE_LAB(loop);
+    CE_L(0, 2); CE_L(1, 3); CE_SUB_I(1, 1, 1); CE_C(0, 1);
+    CE_J(CE_HS, done);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1); CE_S(7, 3);
+    CE_CI(3, 92); size_t escape = CE_NEW(); CE_J(CE_EQ, escape);
+    /* raw sequence copy */
+    CE_CI(3, 0x80); size_t w1 = CE_NEW(); CE_J(CE_LO, w1);
+    CE_CI(3, 0xE0); size_t w2 = CE_NEW(); CE_J(CE_LO, w2);
+    CE_CI(3, 0xF0); size_t w3 = CE_NEW(); CE_J(CE_LO, w3);
+    CE_I(0, 4); size_t copy = CE_NEW(); CE_JMP(copy);
+    CE_LAB(w1); CE_I(0, 1); CE_JMP(copy);
+    CE_LAB(w2); CE_I(0, 2); CE_JMP(copy);
+    CE_LAB(w3); CE_I(0, 3);
+    CE_LAB(copy);
+    CE_S(11, 0);
+    CE_L(0, 4); CE_L(1, 5); CE_ADD(0, 0, 1);
+    CE_L(1, 0); CE_L(2, 2); CE_ADD(1, 1, 2);
+    CE_L(2, 11);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 5); CE_L(1, 11); CE_ADD(0, 0, 1); CE_S(5, 0);
+    CE_L(0, 2); CE_ADD(0, 0, 1); CE_S(2, 0);
+    CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+    CE_JMP(loop);
+    CE_LAB(escape);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 2); ce_load_byte(e, 3, 0, 1); CE_S(7, 3);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_L(3, 7);
+    struct { int in; int cp; } simple[8] = {
+        {34,34},{92,92},{47,47},{98,8},{102,12},{110,10},
+        {114,13},{116,9} };
+    for (int i = 0; i < 8; i++) {
+        size_t hit = CE_NEW();
+        CE_CI(3, simple[i].in); CE_J(CE_EQ, hit);
+        size_t next = CE_NEW(); CE_JMP(next);
+        CE_LAB(hit); CE_I(0, simple[i].cp); CE_S(8, 0);
+        CE_JMP(emit_cp);
+        CE_LAB(next);
+    }
+    /* unicode escape */
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_hex);
+    CE_S(9, CE_RET);
+    CE_L(0, 2); CE_ADD_I(0, 0, 4); CE_S(2, 0);
+    CE_L(0, 9); CE_CI(0, 0xD800); size_t plain = CE_NEW();
+    CE_J(CE_LO, plain);
+    CE_CI(0, 0xDBFF); CE_J(CE_HI, plain);
+    CE_L(0, 2); CE_ADD_I(0, 0, 2); CE_S(2, 0);
+    CE_L(0, 0); CE_L(1, 1); CE_L(2, 2);
+    ce_call(e, lb->json_hex);
+    CE_S(8, CE_RET);
+    CE_L(0, 2); CE_ADD_I(0, 0, 4); CE_S(2, 0);
+    CE_L(0, 9); CE_SUB_I(0, 0, 0xD800); ce_shl_imm(e, 0, 0, 10);
+    CE_L(1, 8); CE_SUB_I(1, 1, 0xDC00); CE_ADD(0, 0, 1);
+    CE_ADD_I(0, 0, 0x10000); CE_S(8, 0);
+    CE_JMP(emit_cp);
+    CE_LAB(plain);
+    CE_L(0, 9); CE_S(8, 0);
+    CE_LAB(emit_cp);
+    CE_L(0, 8);
+    CE_L(1, 4); CE_L(2, 5); CE_ADD(1, 1, 2);
+    ce_call(e, e->heap[HEAP_UTF8]);
+    CE_L(0, 5); CE_ADD(0, 0, CE_RET); CE_S(5, 0);
+    CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+    CE_JMP(loop);
+    CE_LAB(done);
+    CE_L(0, 4); CE_L(1, 5); CE_L(2, 6);
+    ce_call(e, e->heap[HEAP_STR_FROM]);
+    CE_S(10, CE_RET);
+    CE_L(0, 4); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(CE_RET, 10);
+    ce_epilogue(e, 16);
+}
+
+/* cli(A0 mode, A1 a, A2 b) -> RET, RET1. Mode is opcode - 714.
+   Borrowed string owners are never freed here. */
+static void ce_emit_cli(Ce *e, const CeLabels *lb) {
+    CE_LAB(lb->cli);
+    ce_prologue(e, 96);
+    CE_S(0, 0); CE_S(1, 1); CE_S(2, 2);
+    CE_I(0, 0); CE_S(3, 0); CE_S(4, 0); CE_S(34, 0);
+    size_t mode_lab[27];
+    for (int i = 0; i < 27; i++) mode_lab[i] = CE_NEW();
+    size_t finish = CE_NEW();
+    for (int i = 0; i < 27; i++) {
+        CE_L(0, 0); CE_CI(0, i); CE_J(CE_EQ, mode_lab[i]);
+    }
+    CE_JMP(finish);
+    /* 714 ARG_COUNT */
+    CE_LAB(mode_lab[0]);
+    if (ce_is_win(e)) {
+        ce_call(e, lb->win_args);
+        ce_load_state(e, CE_RET, 40);
+        CE_SUB_I(CE_RET, CE_RET, 1);
+        CE_CI(CE_RET, 0); size_t pos = CE_NEW(); CE_J(CE_GE, pos);
+        CE_I(CE_RET, 0);
+        CE_LAB(pos);
+        CE_S(3, CE_RET);
+    } else {
+        ce_load_state(e, CE_RET, 40);
+        CE_SUB_I(CE_RET, CE_RET, 1);
+        CE_CI(CE_RET, 0); size_t pos = CE_NEW(); CE_J(CE_GE, pos);
+        CE_I(CE_RET, 0);
+        CE_LAB(pos);
+        CE_S(3, CE_RET);
+    }
+    CE_JMP(finish);
+    /* 715 ARG_GET: a index */
+    CE_LAB(mode_lab[1]);
+    if (ce_is_win(e)) ce_call(e, lb->win_args);
+    CE_L(0, 1); CE_CI(0, 0); size_t arg_bad = CE_NEW();
+    CE_J(CE_LT, arg_bad);
+    ce_load_state(e, 1, 40); CE_SUB_I(1, 1, 1);
+    CE_C(0, 1); CE_J(CE_HS, arg_bad);
+    ce_load_state(e, 0, 48);
+    CE_L(1, 1); CE_ADD_I(1, 1, 1); ce_shl_imm(e, 1, 1, 3);
+    CE_ADD(0, 0, 1);
+    ce_load_mem(e, 0, 0, 0);
+    CE_S(54, 0);
+    /* strlen */
+    CE_I(0, 0); CE_S(6, 0);
+    size_t sl = CE_NEW(), sl_done = CE_NEW();
+    CE_LAB(sl);
+    CE_L(0, 54); CE_L(1, 6); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 0); CE_J(CE_EQ, sl_done);
+    CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+    CE_JMP(sl);
+    CE_LAB(sl_done);
+    CE_L(0, 54); CE_L(1, 6);
+    ce_call(e, lb->sanitize);
+    CE_S(3, CE_RET);
+    CE_I(0, 1); CE_S(4, 0);
+    CE_JMP(finish);
+    CE_LAB(arg_bad);
+    ce_call(e, lb->empty_str);
+    CE_S(3, CE_RET);
+    CE_JMP(finish);
+    /* 716 ENV_GET: a name string */
+    CE_LAB(mode_lab[2]);
+    CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
+    CE_CI(1, 0); size_t env_bad = CE_NEW(); CE_J(CE_EQ, env_bad);
+    /* reject NUL and '=' in name */
+    CE_I(0, 0); CE_S(10, 0);
+    size_t env_scan = CE_NEW(), env_scan_done = CE_NEW();
+    CE_LAB(env_scan);
+    CE_L(0, 10); CE_L(1, 6); CE_C(0, 1); CE_J(CE_HS, env_scan_done);
+    CE_L(0, 1); CE_ADD_I(0, 0, 32); CE_L(1, 10);
+    ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 0); CE_J(CE_EQ, env_bad);
+    CE_CI(3, 61); CE_J(CE_EQ, env_bad);
+    CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+    CE_JMP(env_scan);
+    CE_LAB(env_scan_done);
+    if (ce_is_win(e)) {
+        CE_L(0, 1);
+        ce_call(e, lb->win_env);
+        CE_S(3, CE_RET); CE_S(4, CE_RET1);
+        CE_JMP(finish);
+    } else {
+        ce_load_state(e, 0, 56); CE_S(53, 0);
+        CE_I(0, 0); CE_S(10, 0);
+        size_t env_loop = CE_NEW(), env_found = CE_NEW();
+        CE_LAB(env_loop);
+        CE_L(0, 53); CE_L(1, 10); ce_shl_imm(e, 1, 1, 3);
+        CE_ADD(0, 0, 1); ce_load_mem(e, 0, 0, 0);
+        CE_CI(0, 0); CE_J(CE_EQ, env_bad);
+        CE_S(54, 0);
+        /* compare name then '=' */
+        CE_I(0, 0); CE_S(11, 0);
+        size_t cmp = CE_NEW(), cmp_done = CE_NEW();
+        CE_LAB(cmp);
+        CE_L(0, 11); CE_L(1, 6); CE_C(0, 1); CE_J(CE_HS, cmp_done);
+        CE_L(0, 54); CE_L(1, 11); ce_load_byte(e, 3, 0, 1);
+        CE_L(0, 1); CE_ADD_I(0, 0, 32); CE_L(1, 11);
+        ce_load_byte(e, 4, 0, 1);
+        CE_C(3, 4); size_t env_next = CE_NEW(); CE_J(CE_NE, env_next);
+        CE_L(0, 11); CE_ADD_I(0, 0, 1); CE_S(11, 0);
+        CE_JMP(cmp);
+        CE_LAB(cmp_done);
+        CE_L(0, 54); CE_L(1, 6); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 61); CE_J(CE_EQ, env_found);
+        CE_LAB(env_next);
+        CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+        CE_JMP(env_loop);
+        CE_LAB(env_found);
+        CE_L(0, 54); CE_L(1, 6); CE_ADD(0, 0, 1);
+        CE_ADD_I(0, 0, 1); CE_S(54, 0);
+        CE_I(0, 0); CE_S(6, 0);
+        size_t vsl = CE_NEW(), vsl_done = CE_NEW();
+        CE_LAB(vsl);
+        CE_L(0, 54); CE_L(1, 6); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 0); CE_J(CE_EQ, vsl_done);
+        CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+        CE_JMP(vsl);
+        CE_LAB(vsl_done);
+        CE_L(0, 54); CE_L(1, 6);
+        ce_call(e, lb->sanitize);
+        CE_S(3, CE_RET);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    CE_LAB(env_bad);
+    ce_call(e, lb->empty_str);
+    CE_S(3, CE_RET);
+    CE_JMP(finish);
+    /* 717 PRINT_ERR_STRING: a string borrowed */
+    CE_LAB(mode_lab[3]);
+    CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
+    if (ce_is_x(e)) {
+        /* write helper: rcx buf, rdx len, r8 fd or handle id.
+           Our write_label is stdout wrapper; stderr needs the
+           write_to helper, passed in io[IO_CLOCK] slot reuse is
+           wrong, so use syscall or import directly here. */
+        if (ce_is_win(e)) {
+            /* GetStdHandle(-12), WriteFile */
+            x_mov_ri(e->x, X_RCX, (uint64_t)-12);
+            x_call_iat(e->x, XIMP_GET_STD_HANDLE);
+            x_mov_rr(e->x, X_RCX, X_RAX);
+            CE_L(0, 1); CE_ADD_I(0, 0, 32);
+            x_mov_rr(e->x, X_RDX, ce_reg(e, 0));
+            CE_L(2, 6);
+            ce_lea_local(e, 3, 15);
+            x_mov_ri(e->x, X_RAX, 0);
+            x_store_mem(e->x, X_RAX, X_RSP, 32);
+            x_call_iat(e->x, XIMP_WRITE_FILE);
+        } else {
+            CE_L(6, 1); CE_ADD_I(6, 6, 32); /* rsi buf */
+            CE_L(2, 6);                      /* rdx len */
+            CE_I(7, 2);                      /* rdi fd */
+            x_syscall(e->x, 1);
+        }
+    } else {
+        CE_L(0, 1); CE_ADD_I(1, 0, 32); CE_I(0, 2); CE_L(2, 6);
+        bin_syscall(e->bin, ce_is_mac(e), 64, 4);
+    }
+    CE_JMP(finish);
+    /* 718 PRINT_ERR_INT: a int. Format then write stderr. */
+    CE_LAB(mode_lab[4]);
+    {
+        /* Use HEAP_INT_FORMAT(a, buf) -> len, buf in frame. */
+        CE_L(0, 1);
+        ce_lea_local(e, 1, 56);
+        ce_call(e, e->heap[HEAP_INT_FORMAT]);
+        CE_S(6, CE_RET);
+        if (ce_is_x(e)) {
+            if (ce_is_win(e)) {
+                x_mov_ri(e->x, X_RCX, (uint64_t)-12);
+                x_call_iat(e->x, XIMP_GET_STD_HANDLE);
+                x_mov_rr(e->x, X_RCX, X_RAX);
+                ce_lea_local(e, 0, 56);
+                x_mov_rr(e->x, X_RDX, ce_reg(e, 0));
+                CE_L(2, 6);
+                ce_lea_local(e, 3, 15);
+                x_mov_ri(e->x, X_RAX, 0);
+                x_store_mem(e->x, X_RAX, X_RSP, 32);
+                x_call_iat(e->x, XIMP_WRITE_FILE);
+            } else {
+                ce_lea_local(e, 6, 56);
+                CE_L(2, 6);
+                CE_I(7, 2);
+                x_syscall(e->x, 1);
+            }
+        } else {
+            ce_lea_local(e, 1, 56);
+            CE_I(0, 2); CE_L(2, 6);
+            bin_syscall(e->bin, ce_is_mac(e), 64, 4);
+        }
+    }
+    CE_JMP(finish);
+    /* 740 UNIX_TIME_S */
+    CE_LAB(mode_lab[26]);
+    if (ce_is_win(e)) {
+        ce_lea_local(e, 0, 56);
+        x_call_iat(e->x, XIMP_GET_SYSTEM_TIME);
+        ce_lea_local(e, 0, 56);
+        ce_load_mem(e, 0, 0, 0);
+        CE_I(1, 116444736000000000ULL);
+        CE_SUB(0, 0, 1);
+        CE_I(1, 10000000);
+        ce_sdivmod(e, CE_RET, -1, 0, 1);
+        CE_S(3, CE_RET);
+    } else if (ce_is_x(e)) {
+        ce_lea_local(e, 6, 56);
+        CE_I(7, 0);
+        x_syscall(e->x, 228); /* clock_gettime realtime */
+        ce_lea_local(e, 0, 56);
+        ce_load_mem(e, CE_RET, 0, 0);
+        CE_S(3, CE_RET);
+    } else if (ce_is_mac(e)) {
+        ce_lea_local(e, 0, 56);
+        CE_I(1, 0);
+        bin_syscall(e->bin, true, 0, 116); /* gettimeofday */
+        ce_lea_local(e, 0, 56);
+        ce_load_mem(e, CE_RET, 0, 0);
+        CE_S(3, CE_RET);
+    } else {
+        CE_I(0, 0);
+        ce_lea_local(e, 1, 56);
+        bin_syscall(e->bin, false, 113, 0);
+        ce_lea_local(e, 0, 56);
+        ce_load_mem(e, CE_RET, 0, 0);
+        CE_S(3, CE_RET);
+    }
+    CE_JMP(finish);
+    /* JSON modes 726 to 735 share validation first.
+       Slots: 5 json ptr, 6 json len, 7 pos, 8 start, 9 end,
+       20 key string, 21 vstart, 22 vend, 23 found, 52 index. */
+    {
+        size_t json_common = CE_NEW();
+        size_t json_bad = CE_NEW();
+        size_t json_obj = CE_NEW();
+        size_t json_arr = CE_NEW();
+        for (int i = 12; i <= 21; i++) {
+            if (i == 21) continue; /* escape separate */
+            CE_LAB(mode_lab[i]);
+            CE_JMP(json_common);
+        }
+        CE_LAB(json_common);
+        CE_L(0, 1); CE_ADD_I(0, 0, 32); CE_S(5, 0);
+        CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
+        CE_CI(1, 16777216); CE_J(CE_HI, json_bad);
+        CE_L(0, 5); CE_L(1, 6); CE_I(2, 0); CE_I(3, 0);
+        ce_call(e, lb->json_value_end);
+        CE_CI(CE_RET, 0); CE_J(CE_LT, json_bad);
+        CE_S(9, CE_RET);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 9);
+        ce_call(e, lb->json_skip);
+        CE_L(1, 6); CE_C(CE_RET, 1); CE_J(CE_NE, json_bad);
+        /* valid */
+        CE_L(0, 0); CE_CI(0, 12); size_t not_valid = CE_NEW();
+        CE_J(CE_NE, not_valid);
+        CE_I(0, 1); CE_S(3, 0);
+        CE_JMP(finish);
+        CE_LAB(not_valid);
+        CE_L(0, 0); CE_CI(0, 17); CE_J(CE_LT, json_obj);
+        CE_JMP(json_arr);
+        /* object get modes 13..16 */
+        CE_LAB(json_obj);
+        CE_L(0, 5); CE_L(1, 6); CE_I(2, 0);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 123); CE_J(CE_NE, json_bad);
+        CE_L(0, 7); CE_ADD_I(0, 0, 1); CE_S(7, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 125); CE_J(CE_EQ, json_bad);
+        size_t obj_loop = CE_NEW();
+        CE_LAB(obj_loop);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 7); CE_S(8, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_str_end);
+        CE_CI(CE_RET, 0); CE_J(CE_LT, json_bad);
+        CE_S(9, CE_RET);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 8); CE_L(3, 9);
+        ce_call(e, lb->json_decode);
+        CE_S(20, CE_RET);
+        CE_L(0, 9); CE_S(7, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 7); CE_ADD_I(0, 0, 1); CE_S(7, 0); /* colon */
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(21, CE_RET);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 21); CE_I(3, 1);
+        ce_call(e, lb->json_value_end);
+        CE_S(22, CE_RET);
+        /* match key? */
+        CE_L(0, 20); ce_load_mem(e, 1, 0, 0);
+        CE_L(0, 2); ce_load_mem(e, 2, 0, 0);
+        CE_C(1, 2); size_t no_match = CE_NEW(); CE_J(CE_NE, no_match);
+        CE_I(0, 0); CE_S(10, 0);
+        size_t kcmp = CE_NEW(), kcmp_done = CE_NEW();
+        CE_LAB(kcmp);
+        CE_L(0, 10); CE_L(1, 20); ce_load_mem(e, 1, 1, 0);
+        CE_C(0, 1); CE_J(CE_HS, kcmp_done);
+        CE_L(0, 20); CE_ADD_I(0, 0, 32); CE_L(1, 10);
+        ce_load_byte(e, 3, 0, 1);
+        CE_L(0, 2); CE_ADD_I(0, 0, 32); CE_L(1, 10);
+        ce_load_byte(e, 4, 0, 1);
+        CE_C(3, 4); CE_J(CE_NE, no_match);
+        CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+        CE_JMP(kcmp);
+        CE_LAB(kcmp_done);
+        CE_L(0, 20); ce_call(e, e->heap[HEAP_FREE]);
+        size_t json_extract = CE_NEW();
+        CE_JMP(json_extract);
+        CE_LAB(no_match);
+        CE_L(0, 20); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 22); CE_S(7, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 44); CE_J(CE_NE, json_bad);
+        CE_L(0, 7); CE_ADD_I(0, 0, 1); CE_S(7, 0);
+        CE_JMP(obj_loop);
+        /* array modes 17..20: len and gets */
+        CE_LAB(json_arr);
+        CE_L(0, 2); CE_S(52, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_I(2, 0);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 91); CE_J(CE_NE, json_bad);
+        CE_L(0, 7); CE_ADD_I(0, 0, 1); CE_S(7, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_I(0, 0); CE_S(19, 0); CE_S(23, 0);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 93); size_t arr_empty = CE_NEW(); CE_J(CE_EQ, arr_empty);
+        size_t arr_loop = CE_NEW();
+        CE_LAB(arr_loop);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(8, CE_RET);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 8); CE_I(3, 1);
+        ce_call(e, lb->json_value_end);
+        CE_S(9, CE_RET);
+        CE_L(0, 19); CE_L(1, 52); CE_C(0, 1);
+        size_t arr_not = CE_NEW(); CE_J(CE_NE, arr_not);
+        CE_L(0, 8); CE_S(21, 0);
+        CE_L(0, 9); CE_S(22, 0);
+        CE_I(0, 1); CE_S(23, 0);
+        CE_LAB(arr_not);
+        CE_L(0, 19); CE_ADD_I(0, 0, 1); CE_S(19, 0);
+        CE_L(0, 9); CE_S(7, 0);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 7);
+        ce_call(e, lb->json_skip); CE_S(7, CE_RET);
+        CE_L(0, 5); CE_L(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 44); size_t arr_next = CE_NEW(); CE_J(CE_EQ, arr_next);
+        CE_JMP(arr_empty);
+        CE_LAB(arr_next);
+        CE_L(0, 7); CE_ADD_I(0, 0, 1); CE_S(7, 0);
+        CE_JMP(arr_loop);
+        CE_LAB(arr_empty);
+        CE_L(0, 0); CE_CI(0, 17); size_t arr_get = CE_NEW();
+        CE_J(CE_NE, arr_get);
+        CE_L(0, 19); CE_S(3, 0);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(arr_get);
+        CE_L(0, 23); CE_CI(0, 0); CE_J(CE_EQ, json_bad);
+        CE_JMP(json_extract);
+        /* extract slice 21..22 by mode */
+        size_t json_ex_string = CE_NEW();
+        size_t ex_bool = CE_NEW();
+        size_t json_ex_bool = CE_NEW();
+        CE_LAB(json_extract);
+        CE_L(0, 0);
+        CE_CI(0, 13); size_t ex_num = CE_NEW(); CE_J(CE_NE, ex_num);
+        CE_JMP(json_ex_string);
+        CE_LAB(ex_num);
+        CE_CI(0, 18); CE_J(CE_NE, ex_bool);
+        CE_JMP(json_ex_string);
+        CE_LAB(ex_bool);
+        /* modes 14,19 number; 15 bool; 16,20 raw */
+        CE_L(0, 0); CE_CI(0, 15); size_t ex_raw = CE_NEW();
+        CE_J(CE_EQ, json_ex_bool);
+        CE_CI(0, 16); CE_J(CE_EQ, ex_raw);
+        CE_CI(0, 20); CE_J(CE_EQ, ex_raw);
+        /* number */
+        {
+            CE_L(0, 5); CE_L(1, 21); ce_load_byte(e, 3, 0, 1);
+            CE_CI(3, 45); size_t num_ok = CE_NEW(); CE_J(CE_EQ, num_ok);
+            CE_CI(3, 48); CE_J(CE_LO, json_bad);
+            CE_CI(3, 57); CE_J(CE_HI, json_bad);
+            CE_LAB(num_ok);
+            CE_L(0, 5); CE_L(1, 21); CE_ADD(0, 0, 1);
+            CE_L(1, 22); CE_L(2, 21); CE_SUB(1, 1, 2);
+            CE_M(2, 1); CE_I(3, 1);
+            ce_call(e, e->io[IO_STR_FROM]);
+            CE_S(20, CE_RET);
+            CE_L(0, 20);
+            ce_call(e, e->heap[HEAP_PARSE_FLOAT]);
+            CE_S(3, CE_RET); CE_S(4, CE_RET1);
+            CE_L(0, 20); ce_call(e, e->heap[HEAP_FREE]);
+            CE_L(0, 4); CE_CI(0, 0); CE_J(CE_NE, finish);
+            CE_I(0, 0); CE_S(3, 0);
+            CE_JMP(finish);
+        }
+        CE_LAB(json_ex_bool);
+        CE_L(0, 5); CE_L(1, 21); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 116); size_t bool_true = CE_NEW();
+        CE_J(CE_EQ, bool_true);
+        CE_CI(3, 102); CE_J(CE_NE, json_bad);
+        CE_I(0, 0); CE_S(3, 0);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bool_true);
+        CE_I(0, 1); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(ex_raw);
+        {
+            CE_L(0, 5); CE_L(1, 21); CE_ADD(0, 0, 1);
+            CE_L(1, 22); CE_L(2, 21); CE_SUB(1, 1, 2); CE_S(6, 1);
+            /* cp count */
+            CE_I(0, 0); CE_S(14, 0); CE_S(10, 0);
+            size_t cpc = CE_NEW(), cpc_done = CE_NEW();
+            CE_LAB(cpc);
+            CE_L(0, 10); CE_L(1, 6); CE_C(0, 1);
+            CE_J(CE_HS, cpc_done);
+            CE_L(0, 5); CE_L(1, 21); CE_L(2, 10);
+            CE_ADD(1, 1, 2); ce_load_byte(e, 3, 0, 1);
+            CE_AND_I(3, 3, 0xC0); CE_CI(3, 0x80);
+            size_t cpc_next = CE_NEW(); CE_J(CE_EQ, cpc_next);
+            CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+            CE_LAB(cpc_next);
+            CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+            CE_JMP(cpc);
+            CE_LAB(cpc_done);
+            CE_L(0, 5); CE_L(1, 21); CE_ADD(0, 0, 1);
+            CE_L(1, 6); CE_L(2, 14);
+            ce_call(e, e->heap[HEAP_STR_FROM]);
+            CE_S(3, CE_RET);
+            CE_I(0, 1); CE_S(4, 0);
+            CE_JMP(finish);
+        }
+        CE_LAB(json_ex_string);
+        CE_L(0, 5); CE_L(1, 21); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 34); CE_J(CE_NE, json_bad);
+        CE_L(0, 5); CE_L(1, 6); CE_L(2, 21); CE_L(3, 22);
+        ce_call(e, lb->json_decode);
+        CE_S(3, CE_RET);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(json_bad);
+        CE_L(0, 0);
+        CE_CI(0, 12); size_t bad_valid = CE_NEW();
+        CE_J(CE_NE, bad_valid);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bad_valid);
+        size_t bad_string = CE_NEW();
+        CE_CI(0, 13); CE_J(CE_EQ, bad_string);
+        CE_CI(0, 16); CE_J(CE_EQ, bad_string);
+        CE_CI(0, 18); CE_J(CE_EQ, bad_string);
+        CE_CI(0, 20); CE_J(CE_EQ, bad_string);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bad_string);
+        ce_call(e, lb->empty_str);
+        CE_S(3, CE_RET);
+        CE_I(0, 0); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    /* 735 JSON_ESCAPE: a string borrowed */
+    CE_LAB(mode_lab[21]);
+    {
+        CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
+        CE_M(0, 1); CE_I(3, 6); CE_MUL(0, 0, 3); CE_ADD_I(0, 0, 3);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(12, CE_RET);
+        CE_I(0, 0); CE_S(13, 0); CE_I(0, 1); CE_S(14, 0);
+        CE_L(0, 12); CE_I(1, 0); CE_I(3, 34);
+        ce_store_byte(e, 3, 0, 1);
+        CE_I(0, 1); CE_S(13, 0);
+        CE_I(0, 0); CE_S(10, 0);
+        size_t loop = CE_NEW(), done = CE_NEW();
+        CE_LAB(loop);
+        CE_L(0, 10); CE_L(1, 6); CE_C(0, 1); CE_J(CE_HS, done);
+        CE_L(0, 1); CE_ADD_I(0, 0, 32); CE_L(1, 10);
+        ce_load_byte(e, 3, 0, 1); CE_S(35, 3);
+        CE_CI(3, 34); size_t esc2 = CE_NEW(); CE_J(CE_EQ, esc2);
+        CE_CI(3, 92); CE_J(CE_EQ, esc2);
+        CE_CI(3, 8); size_t esc_b = CE_NEW(); CE_J(CE_EQ, esc_b);
+        CE_CI(3, 12); size_t esc_f = CE_NEW(); CE_J(CE_EQ, esc_f);
+        CE_CI(3, 10); size_t esc_n = CE_NEW(); CE_J(CE_EQ, esc_n);
+        CE_CI(3, 13); size_t esc_r = CE_NEW(); CE_J(CE_EQ, esc_r);
+        CE_CI(3, 9); size_t esc_t = CE_NEW(); CE_J(CE_EQ, esc_t);
+        CE_CI(3, 32); size_t esc_u = CE_NEW(); CE_J(CE_LO, esc_u);
+        /* raw byte */
+        CE_L(0, 12); CE_L(1, 13); CE_L(3, 35);
+        ce_store_byte(e, 3, 0, 1);
+        CE_L(0, 13); CE_ADD_I(0, 0, 1); CE_S(13, 0);
+        CE_AND_I(3, 3, 0xC0); CE_CI(3, 0x80);
+        size_t next = CE_NEW(); CE_J(CE_EQ, next);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_LAB(next);
+        CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+        CE_JMP(loop);
+        struct { size_t lab; int ch; } escs[5] = {
+            { esc_b, 98 }, { esc_f, 102 }, { esc_n, 110 },
+            { esc_r, 114 }, { esc_t, 116 } };
+        for (int i = 0; i < 5; i++) {
+            CE_LAB(escs[i].lab);
+            CE_L(0, 12); CE_L(1, 13); CE_I(3, 92);
+            ce_store_byte(e, 3, 0, 1);
+            CE_ADD_I(1, 1, 1); CE_I(3, escs[i].ch);
+            ce_store_byte(e, 3, 0, 1);
+            CE_L(0, 13); CE_ADD_I(0, 0, 2); CE_S(13, 0);
+            CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+            CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+            CE_JMP(loop);
+        }
+        CE_LAB(esc2);
+        CE_L(0, 12); CE_L(1, 13); CE_I(3, 92);
+        ce_store_byte(e, 3, 0, 1);
+        CE_ADD_I(1, 1, 1); CE_L(3, 35);
+        ce_store_byte(e, 3, 0, 1);
+        CE_L(0, 13); CE_ADD_I(0, 0, 2); CE_S(13, 0);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+        CE_JMP(loop);
+        CE_LAB(esc_u);
+        /* \u00xx */
+        CE_L(0, 12); CE_L(1, 13);
+        const char prefix[4] = {92, 117, 48, 48};
+        for (int i = 0; i < 4; i++) {
+            CE_I(3, prefix[i]); ce_store_byte(e, 3, 0, 1);
+            CE_ADD_I(1, 1, 1);
+        }
+        CE_L(3, 35); ce_shr_imm(e, 3, 3, 4);
+        CE_CI(3, 10); size_t hi_digit = CE_NEW();
+        CE_J(CE_LO, hi_digit);
+        CE_ADD_I(3, 3, 87); size_t hi_done = CE_NEW();
+        CE_JMP(hi_done);
+        CE_LAB(hi_digit); CE_ADD_I(3, 3, 48);
+        CE_LAB(hi_done);
+        ce_store_byte(e, 3, 0, 1);
+        CE_ADD_I(1, 1, 1);
+        CE_L(3, 35); CE_AND_I(3, 3, 15);
+        CE_CI(3, 10); size_t lo_digit = CE_NEW();
+        CE_J(CE_LO, lo_digit);
+        CE_ADD_I(3, 3, 87); size_t lo_done = CE_NEW();
+        CE_JMP(lo_done);
+        CE_LAB(lo_digit); CE_ADD_I(3, 3, 48);
+        CE_LAB(lo_done);
+        ce_store_byte(e, 3, 0, 1);
+        CE_L(0, 13); CE_ADD_I(0, 0, 6); CE_S(13, 0);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_L(0, 10); CE_ADD_I(0, 0, 1); CE_S(10, 0);
+        CE_JMP(loop);
+        CE_LAB(done);
+        CE_L(0, 12); CE_L(1, 13); CE_I(3, 34);
+        ce_store_byte(e, 3, 0, 1);
+        CE_L(0, 13); CE_ADD_I(0, 0, 1); CE_S(13, 0);
+        CE_L(0, 12); CE_L(1, 13); CE_L(2, 14);
+        ce_call(e, e->heap[HEAP_STR_FROM]);
+        CE_S(3, CE_RET);
+        CE_L(0, 12); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+    }
+    /* Dates. Slots: 37 year, 38 month, 39 day, 40 hour,
+       41 min, 42 sec, 43 ms, 44 days, 45 era, 46 yoe,
+       47 doy, 48 doe, 49 mp, 50 z, 51 sign. */
+    /* 738 DATE_WEEKDAY mode 24, 739 DAYS_BETWEEN mode 25 */
+    CE_LAB(mode_lab[24]);
+    {
+        CE_L(0, 1); CE_I(1, 86400000);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_S(44, 3);
+        CE_M(0, 4); CE_CI(0, 0); size_t wd_pos = CE_NEW();
+        CE_J(CE_GE, wd_pos);
+        CE_L(0, 44); CE_SUB_I(0, 0, 1); CE_S(44, 0);
+        CE_LAB(wd_pos);
+        CE_L(0, 44); CE_ADD_I(0, 0, 4); CE_I(1, 7);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_M(0, 4); CE_CI(0, 0); size_t wd_done = CE_NEW();
+        CE_J(CE_GE, wd_done);
+        CE_ADD_I(0, 0, 7);
+        CE_LAB(wd_done);
+        CE_S(3, 0);
+    }
+    CE_JMP(finish);
+    CE_LAB(mode_lab[25]);
+    {
+        CE_L(0, 2); CE_L(1, 1); CE_SUB(0, 0, 1);
+        CE_I(1, 86400000);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_S(3, 3);
+        CE_M(0, 4); CE_CI(0, 0); size_t db_done = CE_NEW();
+        CE_J(CE_GE, db_done);
+        CE_L(0, 3); CE_SUB_I(0, 0, 1); CE_S(3, 0);
+        CE_LAB(db_done);
+    }
+    CE_JMP(finish);
+    /* 736 DATE_FORMAT_MS mode 22 */
+    CE_LAB(mode_lab[22]);
+    {
+        size_t bad = CE_NEW();
+        CE_L(0, 1); CE_I(1, -62167219200000LL); CE_C(0, 1);
+        CE_J(CE_LT, bad);
+        CE_I(1, 253402300799999LL); CE_C(0, 1); CE_J(CE_GT, bad);
+        CE_L(0, 1); CE_I(1, 86400000);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_S(44, 3); CE_S(43, 4);
+        CE_M(0, 4); CE_CI(0, 0); size_t rem_pos = CE_NEW();
+        CE_J(CE_GE, rem_pos);
+        CE_L(0, 44); CE_SUB_I(0, 0, 1); CE_S(44, 0);
+        CE_L(0, 43); CE_I(1, 86400000); CE_ADD(0, 0, 1);
+        CE_S(43, 0);
+        CE_LAB(rem_pos);
+        CE_L(0, 43); CE_I(1, 3600000);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(40, 3); CE_S(43, 4);
+        CE_L(0, 43); CE_I(1, 60000);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(41, 3); CE_S(43, 4);
+        CE_L(0, 43); CE_I(1, 1000);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(42, 3); CE_S(43, 4);
+        /* civil_from_days */
+        CE_L(0, 44); CE_I(1, 719468); CE_ADD(0, 0, 1); CE_S(50, 0);
+        CE_L(0, 50); CE_CI(0, 0); size_t era_pos = CE_NEW();
+        CE_J(CE_GE, era_pos);
+        CE_SUB_I(0, 0, 146096);
+        size_t era_div = CE_NEW(); CE_JMP(era_div);
+        CE_LAB(era_pos);
+        CE_L(0, 50);
+        CE_LAB(era_div);
+        CE_I(1, 146097);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(45, 3);
+        CE_M(0, 3); CE_I(1, 146097); CE_MUL(0, 0, 1);
+        CE_L(1, 50); CE_SUB(0, 1, 0); CE_S(48, 0);
+        /* yoe = (doe - doe/1460 + doe/36524 - doe/146096)/365 */
+        CE_L(0, 48); CE_S(15, 0);
+        CE_L(0, 48); CE_I(1, 1460); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_SUB(0, 0, 3); CE_S(15, 0);
+        CE_L(0, 48); CE_I(1, 36524); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_ADD(0, 0, 3); CE_S(15, 0);
+        CE_L(0, 48); CE_I(1, 146096); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_SUB(0, 0, 3);
+        CE_I(1, 365); ce_sdivmod(e, 3, 4, 0, 1); CE_S(46, 3);
+        CE_L(0, 46); CE_L(1, 45); CE_I(2, 400); CE_MUL(1, 1, 2);
+        CE_ADD(0, 0, 1); CE_S(37, 0);
+        /* doy = doe - (365*yoe + yoe/4 - yoe/100) */
+        CE_L(0, 46); CE_I(1, 365); CE_MUL(0, 0, 1); CE_S(15, 0);
+        CE_L(0, 46); CE_I(1, 4); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_ADD(0, 0, 3); CE_S(15, 0);
+        CE_L(0, 46); CE_I(1, 100); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_SUB(0, 0, 3);
+        CE_L(1, 48); CE_SUB(0, 1, 0); CE_S(47, 0);
+        /* mp = (5*doy + 2)/153 */
+        CE_L(0, 47); CE_I(1, 5); CE_MUL(0, 0, 1);
+        CE_ADD_I(0, 0, 2); CE_I(1, 153);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(49, 3);
+        /* day = doy - (153*mp+2)/5 + 1 */
+        CE_L(0, 49); CE_I(1, 153); CE_MUL(0, 0, 1);
+        CE_ADD_I(0, 0, 2); CE_I(1, 5);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 47); CE_SUB(0, 0, 3); CE_ADD_I(0, 0, 1);
+        CE_S(39, 0);
+        /* month = mp < 10 ? mp+3 : mp-9 */
+        CE_L(0, 49); CE_CI(0, 10); size_t mon_hi = CE_NEW();
+        CE_J(CE_GE, mon_hi);
+        CE_ADD_I(0, 0, 3); size_t mon_done = CE_NEW();
+        CE_JMP(mon_done);
+        CE_LAB(mon_hi); CE_SUB_I(0, 0, 9);
+        CE_LAB(mon_done); CE_S(38, 0);
+        CE_CI(0, 2); size_t year_done = CE_NEW();
+        CE_J(CE_GT, year_done);
+        CE_L(0, 37); CE_ADD_I(0, 0, 1); CE_S(37, 0);
+        CE_LAB(year_done);
+        /* write YYYY-MM-DDTHH:MM:SS.sssZ into frame slots 56.. */
+        ce_lea_local(e, 0, 56); CE_S(12, 0);
+        struct { int slot; int pos; int width; } fields[7] = {
+            {37,0,4},{38,5,2},{39,8,2},{40,11,2},{41,14,2},
+            {42,17,2},{43,20,3} };
+        const char seps[24] = "    -  -  T  :  :  .   Z";
+        for (int i = 0; i < 24; i++) {
+            if (seps[i] == ' ') continue;
+            CE_L(0, 12); CE_I(1, i); CE_I(3, seps[i]);
+            ce_store_byte(e, 3, 0, 1);
+        }
+        for (int f = 0; f < 7; f++) {
+            CE_L(0, fields[f].slot); CE_S(15, 0);
+            for (int d = fields[f].width - 1; d >= 0; d--) {
+                CE_L(0, 15); CE_I(1, 10);
+                ce_sdivmod(e, 3, 4, 0, 1);
+                CE_S(15, 3);
+                CE_L(0, 12); CE_I(1, fields[f].pos + d);
+                CE_ADD_I(4, 4, 48);
+                ce_store_byte(e, 4, 0, 1);
+            }
+        }
+        CE_L(0, 12); CE_I(1, 24); CE_I(2, 24);
+        ce_call(e, e->heap[HEAP_STR_FROM]);
+        CE_S(3, CE_RET);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bad);
+        ce_call(e, lb->empty_str);
+        CE_S(3, CE_RET);
+        CE_I(0, 0); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    /* 737 DATE_PARSE_MS mode 23 */
+    CE_LAB(mode_lab[23]);
+    {
+        size_t bad = CE_NEW();
+        CE_L(0, 1); CE_ADD_I(0, 0, 32); CE_S(5, 0);
+        CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
+        CE_I(0, 0); CE_S(40, 0); CE_S(41, 0); CE_S(42, 0);
+        CE_S(43, 0);
+        CE_L(0, 6); CE_CI(0, 10); size_t len20 = CE_NEW();
+        CE_J(CE_NE, len20);
+        size_t parse_date = CE_NEW(); CE_JMP(parse_date);
+        CE_LAB(len20);
+        CE_CI(0, 20); size_t len24 = CE_NEW(); CE_J(CE_NE, len24);
+        size_t parse_time = CE_NEW(); CE_JMP(parse_time);
+        CE_LAB(len24);
+        CE_CI(0, 24); CE_J(CE_NE, bad);
+        /* .sss at 19..22, Z at 23 */
+        CE_L(0, 5); CE_I(1, 19); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 46); CE_J(CE_NE, bad);
+        CE_L(0, 5); CE_I(1, 23); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 90); CE_J(CE_NE, bad);
+        CE_LAB(parse_time);
+        CE_L(0, 5); CE_I(1, 10); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 84); CE_J(CE_NE, bad);
+        CE_L(0, 5); CE_I(1, 13); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 58); CE_J(CE_NE, bad);
+        CE_L(0, 5); CE_I(1, 16); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 58); CE_J(CE_NE, bad);
+        CE_L(0, 6); CE_CI(0, 20); size_t no_ms = CE_NEW();
+        CE_J(CE_NE, no_ms);
+        CE_L(0, 5); CE_I(1, 19); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 90); CE_J(CE_NE, bad);
+        CE_LAB(no_ms);
+        CE_LAB(parse_date);
+        CE_L(0, 5); CE_I(1, 4); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 45); CE_J(CE_NE, bad);
+        CE_L(0, 5); CE_I(1, 7); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 45); CE_J(CE_NE, bad);
+        /* digit fields */
+        struct { int slot; int pos; int width; } fields[7] = {
+            {37,0,4},{38,5,2},{39,8,2},{40,11,2},{41,14,2},
+            {42,17,2},{43,20,3} };
+        for (int f = 0; f < 7; f++) {
+            size_t skip = CE_NEW();
+            if (f >= 3 && f < 6) {
+                CE_L(0, 6); CE_CI(0, 10); CE_J(CE_EQ, skip);
+            }
+            if (f == 6) {
+                CE_L(0, 6); CE_CI(0, 24); CE_J(CE_NE, skip);
+            }
+            CE_I(0, 0); CE_S(fields[f].slot, 0);
+            for (int d = 0; d < fields[f].width; d++) {
+                CE_L(0, 5); CE_I(1, fields[f].pos + d);
+                ce_load_byte(e, 3, 0, 1);
+                CE_CI(3, 48); CE_J(CE_LO, bad);
+                CE_CI(3, 57); CE_J(CE_HI, bad);
+                CE_SUB_I(3, 3, 48); CE_S(15, 3);
+                CE_L(0, fields[f].slot); CE_I(1, 10);
+                CE_MUL(0, 0, 1); CE_L(1, 15);
+                CE_ADD(0, 0, 1); CE_S(fields[f].slot, 0);
+            }
+            CE_LAB(skip);
+        }
+        /* validate ranges */
+        CE_L(0, 38); CE_CI(0, 1); CE_J(CE_LO, bad);
+        CE_CI(0, 12); CE_J(CE_HI, bad);
+        CE_L(0, 39); CE_CI(0, 1); CE_J(CE_LO, bad);
+        CE_CI(0, 31); CE_J(CE_HI, bad);
+        CE_L(0, 40); CE_CI(0, 23); CE_J(CE_HI, bad);
+        CE_L(0, 41); CE_CI(0, 59); CE_J(CE_HI, bad);
+        CE_L(0, 42); CE_CI(0, 59); CE_J(CE_HI, bad);
+        /* days in month */
+        CE_L(0, 38); CE_S(15, 0);
+        CE_I(0, 31); CE_S(16, 0);
+        const int dim[13] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+        for (int m = 1; m <= 12; m++) {
+            CE_L(0, 15); CE_CI(0, m);
+            size_t hit = CE_NEW(); CE_J(CE_EQ, hit);
+            size_t next = CE_NEW(); CE_JMP(next);
+            CE_LAB(hit); CE_I(0, dim[m]); CE_S(16, 0);
+            CE_LAB(next);
+        }
+        CE_L(0, 38); CE_CI(0, 2); size_t dim_done = CE_NEW();
+        CE_J(CE_NE, dim_done);
+        /* leap? */
+        CE_L(0, 37); CE_I(1, 4); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_M(0, 4); CE_CI(0, 0); CE_J(CE_NE, dim_done);
+        CE_L(0, 37); CE_I(1, 100); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_M(0, 4); CE_CI(0, 0); size_t leap = CE_NEW();
+        CE_J(CE_NE, leap);
+        CE_L(0, 37); CE_I(1, 400); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_M(0, 4); CE_CI(0, 0); CE_J(CE_NE, dim_done);
+        CE_LAB(leap);
+        CE_I(0, 29); CE_S(16, 0);
+        CE_LAB(dim_done);
+        CE_L(0, 39); CE_L(1, 16); CE_C(0, 1); CE_J(CE_HI, bad);
+        /* days_from_civil */
+        CE_L(0, 38); CE_CI(0, 2); size_t adj_done = CE_NEW();
+        CE_J(CE_GT, adj_done);
+        CE_L(0, 37); CE_SUB_I(0, 0, 1); CE_S(37, 0);
+        CE_LAB(adj_done);
+        CE_L(0, 37); CE_CI(0, 0); size_t era_pos = CE_NEW();
+        CE_J(CE_GE, era_pos);
+        CE_SUB_I(0, 0, 399); CE_S(50, 0);
+        size_t era_go = CE_NEW(); CE_JMP(era_go);
+        CE_LAB(era_pos); CE_L(0, 37); CE_S(50, 0);
+        CE_LAB(era_go);
+        CE_L(0, 50); CE_I(1, 400);
+        ce_sdivmod(e, 3, 4, 0, 1); CE_S(45, 3);
+        CE_L(0, 45); CE_I(1, 400); CE_MUL(0, 0, 1);
+        CE_L(1, 37); CE_SUB(0, 1, 0); CE_S(46, 0);
+        /* mp = month > 2 ? month-3 : month+9 */
+        CE_L(0, 38); CE_CI(0, 2); size_t mp_hi = CE_NEW();
+        CE_J(CE_GT, mp_hi);
+        CE_ADD_I(0, 0, 9); size_t mp_done = CE_NEW();
+        CE_JMP(mp_done);
+        CE_LAB(mp_hi); CE_SUB_I(0, 0, 3);
+        CE_LAB(mp_done); CE_S(49, 0);
+        /* doy = (153*mp+2)/5 + day-1 */
+        CE_L(0, 49); CE_I(1, 153); CE_MUL(0, 0, 1);
+        CE_ADD_I(0, 0, 2); CE_I(1, 5);
+        ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 39); CE_SUB_I(0, 0, 1); CE_ADD(0, 0, 3);
+        CE_S(47, 0);
+        /* doe = yoe*365 + yoe/4 - yoe/100 + doy */
+        CE_L(0, 46); CE_I(1, 365); CE_MUL(0, 0, 1); CE_S(15, 0);
+        CE_L(0, 46); CE_I(1, 4); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_ADD(0, 0, 3); CE_S(15, 0);
+        CE_L(0, 46); CE_I(1, 100); ce_sdivmod(e, 3, 4, 0, 1);
+        CE_L(0, 15); CE_SUB(0, 0, 3); CE_L(1, 47);
+        CE_ADD(0, 0, 1); CE_S(48, 0);
+        CE_L(0, 45); CE_I(1, 146097); CE_MUL(0, 0, 1);
+        CE_L(1, 48); CE_ADD(0, 0, 1);
+        CE_I(1, 719468); CE_SUB(0, 0, 1); CE_S(44, 0);
+        CE_L(0, 44); CE_I(1, 86400000); CE_MUL(0, 0, 1);
+        CE_S(15, 0);
+        CE_L(0, 40); CE_I(1, 3600000); CE_MUL(0, 0, 1);
+        CE_L(1, 15); CE_ADD(0, 0, 1); CE_S(15, 0);
+        CE_L(0, 41); CE_I(1, 60000); CE_MUL(0, 0, 1);
+        CE_L(1, 15); CE_ADD(0, 0, 1); CE_S(15, 0);
+        CE_L(0, 42); CE_I(1, 1000); CE_MUL(0, 0, 1);
+        CE_L(1, 15); CE_ADD(0, 0, 1);
+        CE_L(1, 43); CE_ADD(0, 0, 1);
+        CE_S(3, 0);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bad);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    /* Directory and metadata modes 5..11 (719..725).
+       POSIX: component walk from cwd, no symlink component,
+       final symlink not followed. Windows branch below. */
+    if (!ce_is_win(e)) {
+        size_t dir_common = CE_NEW();
+        size_t dir_bad = CE_NEW();
+        size_t dir_stat = CE_NEW();
+        for (int i = 5; i <= 11; i++) {
+            CE_LAB(mode_lab[i]);
+            CE_JMP(dir_common);
+        }
+        CE_LAB(dir_common);
+        /* walk parent of a; for rename also walk b later.
+           Slots: 17 parent fd, 24 name buf, 25 name len,
+           26 parent2 fd, 27 name2 buf, 15 name2 len. */
+        CE_L(0, 1); CE_I(1, 0);
+        /* allow_dot for list/exists/is_dir/size modes 5..8 */
+        CE_L(0, 0); CE_CI(0, 8); size_t allow_dot = CE_NEW();
+        CE_J(CE_LS, allow_dot);
+        CE_I(1, 0); size_t walk_go = CE_NEW(); CE_JMP(walk_go);
+        CE_LAB(allow_dot); CE_I(1, 1);
+        CE_LAB(walk_go);
+        CE_L(0, 1);
+        ce_call(e, lb->walk_parent);
+        CE_S(17, CE_RET); CE_S(24, CE_RET1);
+        CE_CI(CE_RET, 0); CE_J(CE_LT, dir_bad);
+        CE_L(0, 0); CE_CI(0, 11); size_t not_rename = CE_NEW();
+        CE_J(CE_NE, not_rename);
+        CE_L(0, 2); CE_I(1, 0);
+        ce_call(e, lb->walk_parent);
+        CE_S(26, CE_RET); CE_S(27, CE_RET1);
+        CE_CI(CE_RET, 0); size_t rename_bad = CE_NEW();
+        CE_J(CE_LT, rename_bad);
+        /* dest must not exist */
+        CE_L(0, 26); CE_L(1, 27);
+        ce_lea_local(e, 2, 56); CE_I(3, 256);
+        if (ce_is_x(e)) {
+            CE_M(6, 1); CE_M(1, 2); CE_M(7, 0);
+            CE_I(10, 256);
+            x_syscall(e->x, 262);
+        } else {
+            bin_syscall(e->bin, ce_is_mac(e), 79, 470);
+        }
+        CE_CI(CE_RET, 0); size_t rename_go = CE_NEW();
+        CE_J(CE_NE, rename_go);
+        CE_I(0, 0); CE_S(3, 0);
+        size_t rename_cleanup = CE_NEW(); CE_JMP(rename_cleanup);
+        CE_LAB(rename_go);
+        CE_L(0, 17); CE_L(1, 24); CE_L(2, 26); CE_L(3, 27);
+        if (ce_is_x(e)) {
+            CE_M(10, 3); CE_M(6, 1); CE_M(1, 2); CE_M(7, 0);
+            x_syscall(e->x, 264);
+        } else {
+            bin_syscall(e->bin, ce_is_mac(e), 38, 465);
+        }
+        CE_CI(CE_RET, 0); size_t rename_ok = CE_NEW();
+        CE_J(CE_EQ, rename_ok);
+        CE_I(0, 0); CE_S(3, 0); CE_JMP(rename_cleanup);
+        CE_LAB(rename_ok);
+        CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(rename_cleanup);
+        CE_L(0, 17); ce_call(e, lb->win_path); /* close fd helper */
+        CE_L(0, 26); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 27); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(rename_bad);
+        CE_L(0, 17); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_I(0, 0); CE_S(3, 0);
+        CE_JMP(finish);
+        CE_LAB(not_rename);
+        CE_L(0, 0); CE_CI(0, 5); size_t not_list = CE_NEW();
+        CE_J(CE_NE, not_list);
+        /* DIR_LIST */
+        CE_L(0, 17); CE_L(1, 24); CE_S(15, 0);
+        ce_call(e, lb->dir_list_posix);
+        CE_S(3, CE_RET); CE_S(4, CE_RET1);
+        CE_L(0, 17); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(not_list);
+        CE_L(0, 0); CE_CI(0, 9); size_t not_mkdir = CE_NEW();
+        CE_J(CE_NE, not_mkdir);
+        CE_L(0, 17); CE_L(1, 24); CE_I(2, 0777);
+        if (ce_is_x(e)) {
+            CE_M(6, 1); CE_M(7, 0); CE_I(1, 0777);
+            x_syscall(e->x, 258);
+        } else {
+            bin_syscall(e->bin, ce_is_mac(e), 34, 475);
+        }
+        CE_CI(CE_RET, 0); size_t mkdir_ok = CE_NEW();
+        CE_J(CE_EQ, mkdir_ok);
+        CE_I(0, 0); CE_S(3, 0); size_t mkdir_done = CE_NEW();
+        CE_JMP(mkdir_done);
+        CE_LAB(mkdir_ok); CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(mkdir_done);
+        CE_L(0, 17); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(not_mkdir);
+        CE_L(0, 0); CE_CI(0, 10); CE_J(CE_NE, dir_stat);
+        CE_L(0, 17); CE_L(1, 24); CE_I(2, 0);
+        if (ce_is_x(e)) {
+            CE_M(6, 1); CE_M(7, 0); CE_I(1, 0);
+            x_syscall(e->x, 263);
+        } else {
+            bin_syscall(e->bin, ce_is_mac(e), 35, 472);
+        }
+        CE_CI(CE_RET, 0); size_t rm_ok = CE_NEW();
+        CE_J(CE_EQ, rm_ok);
+        CE_I(0, 0); CE_S(3, 0); size_t rm_done = CE_NEW();
+        CE_JMP(rm_done);
+        CE_LAB(rm_ok); CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(rm_done);
+        CE_L(0, 17); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        /* exists, is_dir, size via fstatat nofollow */
+        CE_LAB(dir_stat);
+        CE_L(0, 17); CE_L(1, 24);
+        ce_lea_local(e, 2, 56); CE_I(3, 256);
+        if (ce_is_x(e)) {
+            CE_M(6, 1); CE_M(1, 2); CE_M(7, 0);
+            CE_I(10, 256);
+            x_syscall(e->x, 262);
+        } else {
+            bin_syscall(e->bin, ce_is_mac(e), 79, 470);
+        }
+        CE_S(15, CE_RET);
+        CE_L(0, 17); ce_call(e, lb->win_path);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 15); CE_CI(0, 0); size_t stat_bad = CE_NEW();
+        CE_J(CE_NE, stat_bad);
+        /* mode word */
+        ce_lea_local(e, 0, 56);
+        if (ce_is_mac(e)) {
+            ce_load_mem(e, 1, 0, 0);
+            ce_shr_imm(e, 1, 1, 32);
+            CE_I(3, 0xFFFFULL);
+            ce_alu(e, 2, 1, 1, 3);
+        } else if (ce_is_x(e)) {
+            ce_load_mem(e, 1, 0, 24);
+            CE_I(3, 0xFFFFFFFFULL);
+            ce_alu(e, 2, 1, 1, 3);
+        } else {
+            ce_load_mem(e, 1, 0, 16);
+            CE_I(3, 0xFFFFFFFFULL);
+            ce_alu(e, 2, 1, 1, 3);
+        }
+        CE_S(16, 1);
+        CE_L(0, 0); CE_CI(0, 6); size_t stat_isdir = CE_NEW();
+        CE_J(CE_NE, stat_isdir);
+        CE_I(0, 1); CE_S(3, 0);
+        CE_JMP(finish);
+        CE_LAB(stat_isdir);
+        CE_L(0, 0); CE_CI(0, 7); size_t stat_size = CE_NEW();
+        CE_J(CE_NE, stat_size);
+        CE_L(0, 16); CE_I(1, 0xF000); ce_alu(e, 2, 0, 0, 1);
+        CE_CI(0, 0x4000); size_t isdir_yes = CE_NEW();
+        CE_J(CE_EQ, isdir_yes);
+        CE_I(0, 0); CE_S(3, 0); CE_JMP(finish);
+        CE_LAB(isdir_yes);
+        CE_I(0, 1); CE_S(3, 0); CE_JMP(finish);
+        CE_LAB(stat_size);
+        CE_L(0, 16); CE_I(1, 0xF000); ce_alu(e, 2, 0, 0, 1);
+        CE_CI(0, 0x8000); CE_J(CE_NE, stat_bad);
+        ce_lea_local(e, 0, 56);
+        ce_load_mem(e, 1, 0, ce_is_mac(e) ? 96 : 48);
+        CE_S(3, 1);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(stat_bad);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(dir_bad);
+        CE_L(0, 0); CE_CI(0, 5); size_t bad_not_list = CE_NEW();
+        CE_J(CE_NE, bad_not_list);
+        ce_call(e, lb->empty_str);
+        CE_S(3, CE_RET);
+        CE_I(0, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(bad_not_list);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    if (ce_is_win(e)) {
+        /* Windows directory and metadata. Lexical confinement:
+           no absolute path, no drive, no parent component, no
+           NUL. Reparse points are refused for the final path.
+           Parent symlink escape is checked by final path for
+           existing targets in the file helper; here the check
+           is lexical plus reparse refusal, stated in SECURITY. */
+        size_t win_common = CE_NEW();
+        size_t win_bad = CE_NEW();
+        for (int i = 5; i <= 11; i++) {
+            CE_LAB(mode_lab[i]);
+            CE_JMP(win_common);
+        }
+        CE_LAB(win_common);
+        /* validate a, convert to UTF16 in slot 24 */
+        CE_L(0, 1); CE_I(1, 0);
+        CE_L(0, 0); CE_CI(0, 8); size_t w_allow = CE_NEW();
+        CE_J(CE_LS, w_allow);
+        CE_I(1, 0); size_t w_go = CE_NEW(); CE_JMP(w_go);
+        CE_LAB(w_allow); CE_I(1, 1);
+        CE_LAB(w_go);
+        CE_L(0, 1);
+        ce_call(e, lb->walk_parent); /* win: validate+convert */
+        CE_S(24, CE_RET);
+        CE_CI(CE_RET, 0); CE_J(CE_EQ, win_bad);
+        CE_L(0, 0); CE_CI(0, 11); size_t w_not_rename = CE_NEW();
+        CE_J(CE_NE, w_not_rename);
+        CE_L(0, 2); CE_I(1, 0);
+        ce_call(e, lb->walk_parent);
+        CE_S(27, CE_RET);
+        CE_CI(CE_RET, 0); size_t w_rename_bad = CE_NEW();
+        CE_J(CE_EQ, w_rename_bad);
+        /* dest must not exist */
+        CE_L(0, 27);
+        x_call_iat(e->x, XIMP_GET_FILE_ATTRIBUTES);
+        CE_I(1, 0xFFFFFFFFULL); CE_C(CE_RET, 1);
+        size_t w_rename_go = CE_NEW(); CE_J(CE_EQ, w_rename_go);
+        CE_I(0, 0); CE_S(3, 0);
+        size_t w_rename_done = CE_NEW(); CE_JMP(w_rename_done);
+        CE_LAB(w_rename_go);
+        CE_L(0, 24); CE_L(1, 27);
+        x_call_iat(e->x, XIMP_MOVE_FILE);
+        CE_CI(CE_RET, 0); size_t w_rename_ok = CE_NEW();
+        CE_J(CE_NE, w_rename_ok);
+        CE_I(0, 0); CE_S(3, 0); CE_JMP(w_rename_done);
+        CE_LAB(w_rename_ok); CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(w_rename_done);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 27); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(w_rename_bad);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_I(0, 0); CE_S(3, 0);
+        CE_JMP(finish);
+        CE_LAB(w_not_rename);
+        CE_L(0, 0); CE_CI(0, 5); size_t w_not_list = CE_NEW();
+        CE_J(CE_NE, w_not_list);
+        CE_L(0, 24);
+        ce_call(e, lb->dir_list_posix); /* win list */
+        CE_S(3, CE_RET); CE_S(4, CE_RET1);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(w_not_list);
+        CE_L(0, 0); CE_CI(0, 9); size_t w_not_mkdir = CE_NEW();
+        CE_J(CE_NE, w_not_mkdir);
+        CE_L(0, 24); CE_I(1, 0);
+        x_call_iat(e->x, XIMP_CREATE_DIRECTORY);
+        CE_CI(CE_RET, 0); size_t w_mkdir_ok = CE_NEW();
+        CE_J(CE_NE, w_mkdir_ok);
+        CE_I(0, 0); CE_S(3, 0); size_t w_mkdir_done = CE_NEW();
+        CE_JMP(w_mkdir_done);
+        CE_LAB(w_mkdir_ok); CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(w_mkdir_done);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(w_not_mkdir);
+        CE_L(0, 0); CE_CI(0, 10); size_t w_stat = CE_NEW();
+        CE_J(CE_NE, w_stat);
+        CE_L(0, 24);
+        x_call_iat(e->x, XIMP_DELETE_FILE);
+        CE_CI(CE_RET, 0); size_t w_rm_ok = CE_NEW();
+        CE_J(CE_NE, w_rm_ok);
+        CE_I(0, 0); CE_S(3, 0); size_t w_rm_done = CE_NEW();
+        CE_JMP(w_rm_done);
+        CE_LAB(w_rm_ok); CE_I(0, 1); CE_S(3, 0);
+        CE_LAB(w_rm_done);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(w_stat);
+        CE_L(0, 24);
+        x_call_iat(e->x, XIMP_GET_FILE_ATTRIBUTES);
+        CE_S(15, CE_RET);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 15); CE_I(1, 0xFFFFFFFFULL); CE_C(0, 1);
+        size_t w_stat_bad = CE_NEW(); CE_J(CE_EQ, w_stat_bad);
+        CE_L(0, 0); CE_CI(0, 6); size_t w_isdir = CE_NEW();
+        CE_J(CE_NE, w_isdir);
+        CE_I(0, 1); CE_S(3, 0); CE_JMP(finish);
+        CE_LAB(w_isdir);
+        CE_L(0, 15); CE_AND_I(0, 0, 0x10);
+        CE_CI(0, 0); size_t w_dir_yes = CE_NEW();
+        CE_J(CE_NE, w_dir_yes);
+        CE_L(0, 0); CE_CI(0, 7); CE_J(CE_EQ, w_stat_bad);
+        /* size of regular file: FindFirstFile data size */
+        CE_L(0, 1); CE_I(1, 1);
+        ce_call(e, lb->walk_parent);
+        CE_S(24, CE_RET);
+        CE_CI(CE_RET, 0); CE_J(CE_EQ, w_stat_bad);
+        CE_L(0, 24); ce_lea_local(e, 1, 56);
+        x_call_iat(e->x, XIMP_FIND_FIRST);
+        CE_S(17, CE_RET);
+        CE_I(1, -1); CE_C(CE_RET, 1); size_t w_size_bad = CE_NEW();
+        CE_J(CE_EQ, w_size_bad);
+        CE_L(0, 17); x_call_iat(e->x, XIMP_FIND_CLOSE);
+        ce_lea_local(e, 0, 56);
+        /* WIN32_FIND_DATAW: attrs0, times 4..27, size high28,
+           size low32 */
+        ce_load_mem(e, 1, 0, 28);
+        CE_I(3, 0xFFFFFFFFULL); ce_alu(e, 2, 1, 1, 3);
+        ce_shl_imm(e, 1, 1, 32);
+        ce_load_mem(e, 2, 0, 32);
+        ce_alu(e, 2, 2, 2, 3);
+        ce_alu(e, 3, 1, 1, 2);
+        CE_S(3, 1);
+        CE_I(0, 1); CE_S(4, 0);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(finish);
+        CE_LAB(w_size_bad);
+        CE_L(0, 24); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(w_stat_bad);
+        CE_LAB(w_dir_yes);
+        CE_L(0, 0); CE_CI(0, 7); CE_J(CE_NE, w_stat_bad);
+        CE_I(0, 1); CE_S(3, 0); CE_JMP(finish);
+        CE_LAB(w_stat_bad);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(win_bad);
+        CE_L(0, 0); CE_CI(0, 5); size_t w_bad_list = CE_NEW();
+        CE_J(CE_NE, w_bad_list);
+        ce_call(e, lb->empty_str);
+        CE_S(3, CE_RET);
+        CE_I(0, 0); CE_S(4, 0);
+        CE_JMP(finish);
+        CE_LAB(w_bad_list);
+        CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
+        CE_JMP(finish);
+    }
+    CE_LAB(finish);
+    CE_L(CE_RET, 3);
+    CE_L(CE_RET1, 4);
+    ce_epilogue(e, 96);
+}
+
+static void ce_posix_syscall(Ce *e, int arm_linux, int mac,
+                             int x64_no) {
+    if (ce_is_x(e)) {
+        CE_M(10, 3); CE_M(6, 1); CE_M(1, 2); CE_M(7, 0);
+        x_syscall(e->x, x64_no);
+    } else {
+        bin_syscall(e->bin, ce_is_mac(e), arm_linux, mac);
+    }
+}
+static int ce_dir_flags(Ce *e) {
+    return ce_is_mac(e) ? 0x1100100 : 0xB0000;
+}
+/* close_fd(A0 fd): POSIX close, Windows no-op placeholder. */
+static void ce_emit_close_fd(Ce *e, size_t label) {
+    CE_LAB(label);
+    if (!ce_is_win(e)) {
+        CE_I(1, 0); CE_I(2, 0); CE_I(3, 0);
+        ce_posix_syscall(e, 57, 6, 3);
+    }
+    if (ce_is_x(e)) x_ret(e->x);
+    else bin_ret(e->bin);
+}
+/* walk_parent(A0 path string, A1 allow_dot) ->
+   POSIX: RET parent fd or -1, RET1 name buffer.
+   Windows: RET UTF16 path buffer or 0. */
+static void ce_emit_walk_parent(Ce *e, const CeLabels *lb) {
+    CE_LAB(lb->walk_parent);
+    ce_prologue(e, 32);
+    CE_S(0, 0); CE_S(1, 1);
+    CE_L(0, 0); ce_load_mem(e, 1, 0, 0); CE_S(2, 1);
+    CE_L(0, 0); CE_ADD_I(0, 0, 32); CE_S(3, 0);
+    size_t fail = CE_NEW();
+    CE_L(0, 2); CE_CI(0, 0); CE_J(CE_EQ, fail);
+    CE_L(0, 3); CE_I(1, 0); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 47); CE_J(CE_EQ, fail);
+    if (ce_is_win(e)) {
+        CE_CI(3, 92); CE_J(CE_EQ, fail);
+        /* drive letter */
+        CE_L(0, 2); CE_CI(0, 2); size_t no_drive = CE_NEW();
+        CE_J(CE_LO, no_drive);
+        CE_L(0, 3); CE_I(1, 1); ce_load_byte(e, 3, 0, 1);
+        CE_CI(3, 58); CE_J(CE_EQ, fail);
+        CE_LAB(no_drive);
+    }
+    /* scan components */
+    CE_I(0, 0); CE_S(4, 0); CE_S(7, 0); CE_S(8, 0); CE_S(11, 0);
+    CE_I(0, -1); CE_S(7, 0);
+    size_t scan = CE_NEW(), scan_done = CE_NEW();
+    CE_LAB(scan);
+    CE_L(0, 4); CE_L(1, 2); CE_C(0, 1); CE_J(CE_HS, scan_done);
+    CE_L(0, 4); CE_S(5, 0);
+    size_t comp = CE_NEW(), comp_done = CE_NEW();
+    CE_LAB(comp);
+    CE_L(0, 4); CE_L(1, 2); CE_C(0, 1); CE_J(CE_HS, comp_done);
+    CE_L(0, 3); CE_L(1, 4); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 0); CE_J(CE_EQ, fail);
+    CE_CI(3, 47); CE_J(CE_EQ, comp_done);
+    if (ce_is_win(e)) {
+        CE_CI(3, 92); CE_J(CE_EQ, comp_done);
+    }
+    CE_L(0, 4); CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(comp);
+    CE_LAB(comp_done);
+    CE_L(0, 4); CE_L(1, 5); CE_SUB(0, 0, 1); CE_S(6, 0);
+    CE_CI(0, 0); size_t comp_next = CE_NEW(); CE_J(CE_EQ, comp_next);
+    CE_CI(0, 1); size_t comp_meaning = CE_NEW();
+    CE_J(CE_NE, comp_meaning);
+    CE_L(0, 3); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_EQ, comp_next);
+    CE_JMP(comp_meaning);
+    CE_LAB(comp_meaning);
+    CE_L(0, 6); CE_CI(0, 2); size_t not_dotdot = CE_NEW();
+    CE_J(CE_NE, not_dotdot);
+    CE_L(0, 3); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_NE, not_dotdot);
+    CE_L(0, 3); CE_L(1, 5); CE_ADD_I(1, 1, 1);
+    ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_EQ, fail);
+    CE_LAB(not_dotdot);
+    CE_L(0, 5); CE_S(7, 0);
+    CE_L(0, 6); CE_S(8, 0);
+    CE_L(0, 11); CE_ADD_I(0, 0, 1); CE_S(11, 0);
+    CE_LAB(comp_next);
+    CE_L(0, 4); CE_L(1, 2); CE_C(0, 1); CE_J(CE_HS, scan_done);
+    CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(scan);
+    CE_LAB(scan_done);
+    if (ce_is_win(e)) {
+        CE_L(0, 11); CE_CI(0, 0); size_t win_convert = CE_NEW();
+        CE_J(CE_NE, win_convert);
+        CE_L(0, 1); CE_CI(0, 0); CE_J(CE_EQ, fail);
+        CE_LAB(win_convert);
+        /* MultiByteToWideChar(CP_UTF8,0,path,len,0,0) size */
+        CE_I(0, 65001); CE_I(1, 0); CE_L(2, 3); CE_L(3, 2);
+        x_mov_ri(e->x, X_RAX, 0);
+        x_store_mem(e->x, X_RAX, X_RSP, 32);
+        x_store_mem(e->x, X_RAX, X_RSP, 40);
+        x_call_iat(e->x, XIMP_MULTI_BYTE_TO_WIDE);
+        CE_S(12, CE_RET);
+        CE_CI(CE_RET, 0); CE_J(CE_EQ, fail);
+        CE_L(0, 12); CE_ADD_I(0, 0, 1); ce_shl_imm(e, 0, 0, 1);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(10, CE_RET);
+        CE_I(0, 65001); CE_I(1, 0); CE_L(2, 3); CE_L(3, 2);
+        CE_L(4, 10);
+        x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+        x_store_mem(e->x, X_R10, X_RSP, 32);
+        CE_L(4, 12); CE_ADD_I(4, 4, 1);
+        x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+        x_store_mem(e->x, X_R10, X_RSP, 40);
+        x_call_iat(e->x, XIMP_MULTI_BYTE_TO_WIDE);
+        CE_CI(CE_RET, 0); size_t win_ok = CE_NEW();
+        CE_J(CE_NE, win_ok);
+        CE_L(0, 10); ce_call(e, e->heap[HEAP_FREE]);
+        CE_JMP(fail);
+        CE_LAB(win_ok);
+        CE_L(0, 10); CE_L(1, 12); ce_shl_imm(e, 1, 1, 1);
+        CE_I(3, 0); ce_store_byte(e, 3, 0, 1);
+        CE_ADD_I(1, 1, 1); ce_store_byte(e, 3, 0, 1);
+        CE_L(CE_RET, 10);
+        ce_epilogue(e, 32);
+        CE_LAB(fail);
+        CE_I(CE_RET, 0);
+        ce_epilogue(e, 32);
+        return;
+    }
+    /* POSIX */
+    CE_L(0, 11); CE_CI(0, 0); size_t have_last = CE_NEW();
+    CE_J(CE_NE, have_last);
+    CE_L(0, 1); CE_CI(0, 0); CE_J(CE_EQ, fail);
+    /* name "." parent cwd */
+    CE_I(0, 2); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(10, CE_RET);
+    CE_L(0, 10); CE_I(1, 0); CE_I(3, 46);
+    ce_store_byte(e, 3, 0, 1);
+    CE_I(1, 1); CE_I(3, 0); ce_store_byte(e, 3, 0, 1);
+    CE_I(0, -100);
+    ce_lea_local(e, 1, 20);
+    CE_I(3, 46); CE_I(2, 0);
+    ce_store_byte(e, 3, 1, 2);
+    CE_I(3, 0); CE_I(2, 1);
+    ce_store_byte(e, 3, 1, 2);
+    ce_lea_local(e, 1, 20);
+    CE_I(2, ce_dir_flags(e)); CE_I(3, 0);
+    ce_posix_syscall(e, 56, 463, 257);
+    CE_S(9, CE_RET);
+    CE_CI(CE_RET, 0); size_t dot_fail = CE_NEW();
+    CE_J(CE_LT, dot_fail);
+    CE_L(CE_RET, 9); CE_L(CE_RET1, 10);
+    ce_epilogue(e, 32);
+    CE_LAB(dot_fail);
+    CE_L(0, 10); ce_call(e, e->heap[HEAP_FREE]);
+    CE_JMP(fail);
+    CE_LAB(have_last);
+    /* name buffer */
+    CE_L(0, 8); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(10, CE_RET);
+    CE_L(0, 10); CE_L(1, 3); CE_L(2, 7); CE_ADD(1, 1, 2);
+    CE_L(2, 8);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 10); CE_L(1, 8); CE_I(3, 0);
+    ce_store_byte(e, 3, 0, 1);
+    /* open cwd */
+    CE_I(0, -100);
+    ce_lea_local(e, 1, 20);
+    CE_I(3, 46); CE_I(2, 0); ce_store_byte(e, 3, 1, 2);
+    CE_I(3, 0); CE_I(2, 1); ce_store_byte(e, 3, 1, 2);
+    ce_lea_local(e, 1, 20);
+    CE_I(2, ce_dir_flags(e)); CE_I(3, 0);
+    ce_posix_syscall(e, 56, 463, 257);
+    CE_S(9, CE_RET);
+    CE_CI(CE_RET, 0); size_t open_fail = CE_NEW();
+    CE_J(CE_LT, open_fail);
+    /* walk components before last */
+    CE_I(0, 0); CE_S(4, 0);
+    size_t walk = CE_NEW(), walk_done = CE_NEW();
+    CE_LAB(walk);
+    CE_L(0, 4); CE_L(1, 7); CE_C(0, 1); CE_J(CE_HS, walk_done);
+    CE_L(0, 4); CE_S(5, 0);
+    size_t wcomp = CE_NEW(), wcomp_done = CE_NEW();
+    CE_LAB(wcomp);
+    CE_L(0, 4); CE_L(1, 7); CE_C(0, 1); CE_J(CE_HS, wcomp_done);
+    CE_L(0, 3); CE_L(1, 4); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 47); CE_J(CE_EQ, wcomp_done);
+    CE_L(0, 4); CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(wcomp);
+    CE_LAB(wcomp_done);
+    CE_L(0, 4); CE_L(1, 5); CE_SUB(0, 0, 1); CE_S(6, 0);
+    CE_CI(0, 0); size_t walk_next = CE_NEW(); CE_J(CE_EQ, walk_next);
+    CE_CI(0, 1); size_t walk_open = CE_NEW();
+    CE_J(CE_NE, walk_open);
+    CE_L(0, 3); CE_L(1, 5); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_EQ, walk_next);
+    CE_LAB(walk_open);
+    /* temp comp buffer slot 12 */
+    CE_L(0, 6); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(12, CE_RET);
+    CE_L(0, 12); CE_L(1, 3); CE_L(2, 5); CE_ADD(1, 1, 2);
+    CE_L(2, 6);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 12); CE_L(1, 6); CE_I(3, 0);
+    ce_store_byte(e, 3, 0, 1);
+    CE_L(0, 9); CE_L(1, 12); CE_I(2, ce_dir_flags(e)); CE_I(3, 0);
+    ce_posix_syscall(e, 56, 463, 257);
+    CE_S(13, CE_RET);
+    CE_L(0, 12); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 13); CE_CI(0, 0); size_t walk_fail = CE_NEW();
+    CE_J(CE_LT, walk_fail);
+    CE_L(0, 9);
+    ce_call(e, lb->win_path);
+    CE_L(0, 13); CE_S(9, 0);
+    CE_LAB(walk_next);
+    CE_L(0, 4); CE_L(1, 7); CE_C(0, 1); CE_J(CE_HS, walk_done);
+    CE_ADD_I(0, 0, 1); CE_S(4, 0);
+    CE_JMP(walk);
+    CE_LAB(walk_done);
+    CE_L(CE_RET, 9); CE_L(CE_RET1, 10);
+    ce_epilogue(e, 32);
+    CE_LAB(walk_fail);
+    CE_L(0, 9); ce_call(e, lb->win_path);
+    CE_LAB(open_fail);
+    CE_L(0, 10); ce_call(e, e->heap[HEAP_FREE]);
+    CE_LAB(fail);
+    CE_I(CE_RET, -1); CE_I(CE_RET1, 0);
+    ce_epilogue(e, 32);
+}
+
+/* dir_list(A0 parent fd or UTF16 path, A1 name) -> string, ok */
+static void ce_emit_dir_list(Ce *e, const CeLabels *lb) {
+    CE_LAB(lb->dir_list_posix);
+    ce_prologue(e, 160);
+    CE_S(0, 0); CE_S(1, 1);
+    size_t fail = CE_NEW();
+    if (ce_is_win(e)) {
+        /* Build path + \* in UTF16, FindFirstFileW loop.
+           Names convert to UTF8 and collect like POSIX. */
+        /* slots shared with POSIX below from 8 onward */
+        CE_I(0, 1024); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(8, CE_RET);
+        CE_I(0, 0); CE_S(9, 0);
+        CE_I(0, 64); CE_S(10, 0);
+        CE_I(0, 4096); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(11, CE_RET);
+        CE_I(0, 0); CE_S(12, 0);
+        CE_I(0, 4096); CE_S(13, 0);
+        /* pattern buffer: copy path16, append \* */
+        CE_L(0, 0); CE_S(16, 0);
+        CE_I(0, 0); CE_S(14, 0);
+        size_t plen = CE_NEW(), plen_done = CE_NEW();
+        CE_LAB(plen);
+        CE_L(0, 16); CE_L(1, 14); ce_shl_imm(e, 1, 1, 1);
+        CE_ADD(0, 0, 1); ce_load_mem(e, 3, 0, 0);
+        CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4);
+        CE_CI(3, 0); CE_J(CE_EQ, plen_done);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_JMP(plen);
+        CE_LAB(plen_done);
+        CE_L(0, 14); CE_ADD_I(0, 0, 3); ce_shl_imm(e, 0, 0, 1);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(3, CE_RET);
+        CE_L(0, 3); CE_L(1, 16); CE_L(2, 14);
+        ce_shl_imm(e, 2, 2, 1);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 3); CE_L(1, 14); ce_shl_imm(e, 1, 1, 1);
+        CE_ADD(0, 0, 1);
+        CE_I(3, 92); CE_I(2, 0); ce_store_byte(e, 3, 0, 2);
+        CE_I(3, 0); CE_I(2, 1); ce_store_byte(e, 3, 0, 2);
+        CE_I(3, 42); CE_I(2, 2); ce_store_byte(e, 3, 0, 2);
+        CE_I(3, 0); CE_I(2, 3); ce_store_byte(e, 3, 0, 2);
+        CE_I(3, 0); CE_I(2, 4); ce_store_byte(e, 3, 0, 2);
+        CE_I(2, 5); ce_store_byte(e, 3, 0, 2);
+        CE_L(0, 3); ce_lea_local(e, 1, 20);
+        x_call_iat(e->x, XIMP_FIND_FIRST);
+        CE_S(2, CE_RET);
+        CE_I(1, -1); CE_C(CE_RET, 1); CE_J(CE_EQ, fail);
+        size_t wloop = CE_NEW();
+        CE_LAB(wloop);
+        /* name at find data + 44, UTF16 */
+        ce_lea_local(e, 0, 20); CE_ADD_I(0, 0, 44); CE_S(16, 0);
+        /* skip . and .. */
+        ce_load_mem(e, 3, 0, 0);
+        CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4);
+        CE_CI(3, 46); size_t wcollect = CE_NEW();
+        CE_J(CE_NE, wcollect);
+        CE_L(0, 16); ce_load_mem(e, 3, 0, 2);
+        CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4);
+        CE_CI(3, 0); size_t wnext = CE_NEW(); CE_J(CE_EQ, wnext);
+        CE_CI(3, 46); CE_J(CE_NE, wcollect);
+        CE_L(0, 16); ce_load_mem(e, 3, 0, 4);
+        CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4);
+        CE_CI(3, 0); CE_J(CE_EQ, wnext);
+        CE_LAB(wcollect);
+        /* WideCharToMultiByte(CP_UTF8,0,name,-1,buf,cap,0,0)
+           into frame buffer slots 36.. then collect bytes */
+        CE_I(0, 65001); CE_I(1, 0); CE_L(2, 16); CE_I(3, -1);
+        ce_lea_local(e, 4, 36);
+        x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+        x_store_mem(e->x, X_R10, X_RSP, 32);
+        x_mov_ri(e->x, X_R10, 512);
+        x_store_mem(e->x, X_R10, X_RSP, 40);
+        x_mov_ri(e->x, X_R10, 0);
+        x_store_mem(e->x, X_R10, X_RSP, 48);
+        x_store_mem(e->x, X_R10, X_RSP, 56);
+        x_call_iat(e->x, XIMP_WIDE_TO_MULTI);
+        CE_S(19, CE_RET);
+        CE_CI(CE_RET, 1); CE_J(CE_LS, wnext);
+        CE_L(0, 19); CE_SUB_I(0, 0, 1); CE_S(19, 0);
+        ce_lea_local(e, 0, 36); CE_S(18, 0);
+        size_t collect = CE_NEW(); CE_JMP(collect);
+        CE_LAB(wnext);
+        CE_L(0, 2); ce_lea_local(e, 1, 20);
+        x_call_iat(e->x, XIMP_FIND_NEXT);
+        CE_CI(CE_RET, 0); CE_J(CE_NE, wloop);
+        CE_L(0, 2); x_call_iat(e->x, XIMP_FIND_CLOSE);
+        CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+        size_t sort_join = CE_NEW(); CE_JMP(sort_join);
+        CE_LAB(collect);
+        /* shared collect: name ptr slot18 len slot19 */
+        CE_L(0, 9); CE_CI(0, 100000); CE_J(CE_HS, fail);
+        CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1);
+        CE_I(1, 16777216); CE_C(0, 1); CE_J(CE_HI, fail);
+        /* grow entries */
+        CE_L(0, 9); CE_L(1, 10); CE_C(0, 1);
+        size_t entries_ok = CE_NEW(); CE_J(CE_LO, entries_ok);
+        CE_L(0, 10); ce_shl_imm(e, 0, 0, 1); CE_S(10, 0);
+        CE_I(1, 16); CE_MUL(0, 0, 1);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(16, CE_RET);
+        CE_L(0, 16); CE_L(1, 8); CE_L(2, 9);
+        ce_shl_imm(e, 2, 2, 4);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 8); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 16); CE_S(8, 0);
+        CE_LAB(entries_ok);
+        /* grow names */
+        CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1);
+        CE_L(1, 13); CE_C(0, 1);
+        size_t names_ok = CE_NEW(); CE_J(CE_LS, names_ok);
+        CE_L(0, 13); ce_shl_imm(e, 0, 0, 1); CE_S(13, 0);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(16, CE_RET);
+        CE_L(0, 16); CE_L(1, 11); CE_L(2, 12);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 11); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 16); CE_S(11, 0);
+        CE_LAB(names_ok);
+        CE_L(0, 11); CE_L(1, 12); CE_ADD(0, 0, 1);
+        CE_L(1, 18); CE_L(2, 19);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 8); CE_L(1, 9); ce_shl_imm(e, 1, 1, 4);
+        CE_ADD(0, 0, 1);
+        CE_L(1, 12); ce_store_mem(e, 1, 0, 0);
+        CE_L(1, 19); ce_store_mem(e, 1, 0, 8);
+        CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1); CE_S(12, 0);
+        CE_L(0, 9); CE_ADD_I(0, 0, 1); CE_S(9, 0);
+        CE_JMP(wnext);
+        CE_LAB(sort_join);
+        /* insertion sort entries by name bytes */
+        CE_I(0, 1); CE_S(14, 0);
+        size_t sort_i = CE_NEW(), sort_done = CE_NEW();
+        CE_LAB(sort_i);
+        CE_L(0, 14); CE_L(1, 9); CE_C(0, 1); CE_J(CE_HS, sort_done);
+        CE_L(0, 8); CE_L(1, 14); ce_shl_imm(e, 1, 1, 4);
+        CE_ADD(0, 0, 1);
+        ce_load_mem(e, 1, 0, 0); CE_S(16, 1);
+        ce_load_mem(e, 1, 0, 8); CE_S(17, 1);
+        CE_L(0, 14); CE_SUB_I(0, 0, 1); CE_S(15, 0);
+        size_t sort_j = CE_NEW(), sort_place = CE_NEW();
+        CE_LAB(sort_j);
+        CE_L(0, 15); CE_CI(0, 0); CE_J(CE_LT, sort_place);
+        /* compare entry j vs key: result slot 18 */
+        CE_L(0, 8); CE_L(1, 15); ce_shl_imm(e, 1, 1, 4);
+        CE_ADD(0, 0, 1);
+        ce_load_mem(e, 1, 0, 0); CE_S(19, 1);
+        ce_load_mem(e, 1, 0, 8); CE_S(20, 1);
+        CE_I(0, 0); CE_S(21, 0); CE_S(18, 0);
+        size_t cmp_loop = CE_NEW(), cmp_done = CE_NEW();
+        CE_LAB(cmp_loop);
+        CE_L(0, 21); CE_L(1, 20); CE_C(0, 1); CE_J(CE_HS, cmp_done);
+        CE_L(0, 21); CE_L(1, 17); CE_C(0, 1); CE_J(CE_HS, cmp_done);
+        CE_L(0, 11); CE_L(1, 19); CE_L(2, 21);
+        CE_ADD(1, 1, 2); ce_load_byte(e, 3, 0, 1);
+        CE_L(0, 11); CE_L(1, 16); CE_L(2, 21);
+        CE_ADD(1, 1, 2); ce_load_byte(e, 4, 0, 1);
+        CE_C(3, 4); size_t cmp_diff = CE_NEW();
+        CE_J(CE_NE, cmp_diff);
+        CE_L(0, 21); CE_ADD_I(0, 0, 1); CE_S(21, 0);
+        CE_JMP(cmp_loop);
+        CE_LAB(cmp_diff);
+        CE_SUB(3, 3, 4); CE_S(18, 3);
+        CE_JMP(cmp_done);
+        CE_LAB(cmp_done);
+        CE_L(0, 18); CE_CI(0, 0); size_t cmp_len = CE_NEW();
+        CE_J(CE_NE, cmp_len);
+        CE_L(0, 20); CE_L(1, 17); CE_SUB(0, 0, 1); CE_S(18, 0);
+        CE_LAB(cmp_len);
+        CE_L(0, 18); CE_CI(0, 0); CE_J(CE_LE, sort_place);
+        /* shift entry j to j+1 */
+        CE_L(0, 8); CE_L(1, 15); ce_shl_imm(e, 1, 1, 4);
+        CE_ADD(0, 0, 1);
+        ce_load_mem(e, 1, 0, 0); CE_S(19, 1);
+        ce_load_mem(e, 1, 0, 8); CE_S(20, 1);
+        CE_L(0, 8); CE_L(1, 15); CE_ADD_I(1, 1, 1);
+        ce_shl_imm(e, 1, 1, 4); CE_ADD(0, 0, 1);
+        CE_L(1, 19); ce_store_mem(e, 1, 0, 0);
+        CE_L(1, 20); ce_store_mem(e, 1, 0, 8);
+        CE_L(0, 15); CE_SUB_I(0, 0, 1); CE_S(15, 0);
+        CE_JMP(sort_j);
+        CE_LAB(sort_place);
+        CE_L(0, 8); CE_L(1, 15); CE_ADD_I(1, 1, 1);
+        ce_shl_imm(e, 1, 1, 4); CE_ADD(0, 0, 1);
+        CE_L(1, 16); ce_store_mem(e, 1, 0, 0);
+        CE_L(1, 17); ce_store_mem(e, 1, 0, 8);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_JMP(sort_i);
+        CE_LAB(sort_done);
+        /* join */
+        CE_L(0, 12); CE_S(18, 0);
+        CE_L(0, 9); CE_CI(0, 0); size_t join_alloc = CE_NEW();
+        CE_J(CE_EQ, join_alloc);
+        CE_L(0, 18); CE_L(1, 9); CE_ADD(0, 0, 1);
+        CE_SUB_I(0, 0, 1); CE_S(18, 0);
+        CE_LAB(join_alloc);
+        CE_L(0, 18); CE_ADD_I(0, 0, 1);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(3, CE_RET);
+        CE_I(0, 0); CE_S(13, 0); CE_S(14, 0);
+        size_t join_loop = CE_NEW(), join_done = CE_NEW();
+        CE_LAB(join_loop);
+        CE_L(0, 14); CE_L(1, 9); CE_C(0, 1); CE_J(CE_HS, join_done);
+        CE_L(0, 14); CE_CI(0, 0); size_t join_copy = CE_NEW();
+        CE_J(CE_EQ, join_copy);
+        CE_L(0, 3); CE_L(1, 13); CE_I(3, 10);
+        ce_store_byte(e, 3, 0, 1);
+        CE_L(0, 13); CE_ADD_I(0, 0, 1); CE_S(13, 0);
+        CE_LAB(join_copy);
+        CE_L(0, 8); CE_L(1, 14); ce_shl_imm(e, 1, 1, 4);
+        CE_ADD(0, 0, 1);
+        ce_load_mem(e, 1, 0, 0); CE_S(16, 1);
+        ce_load_mem(e, 1, 0, 8); CE_S(17, 1);
+        CE_L(0, 3); CE_L(1, 13); CE_ADD(0, 0, 1);
+        CE_L(1, 11); CE_L(2, 16); CE_ADD(1, 1, 2);
+        CE_L(2, 17);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 13); CE_L(1, 17); CE_ADD(0, 0, 1); CE_S(13, 0);
+        CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+        CE_JMP(join_loop);
+        CE_LAB(join_done);
+        CE_L(0, 3); CE_L(1, 18);
+        ce_call(e, lb->sanitize);
+        CE_S(17, CE_RET);
+        CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 8); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 11); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(CE_RET, 17);
+        CE_I(CE_RET1, 1);
+        ce_epilogue(e, 160);
+        CE_LAB(fail);
+        ce_call(e, lb->empty_str);
+        CE_I(CE_RET1, 0);
+        ce_epilogue(e, 160);
+        return;
+    }
+    /* POSIX dir list */
+    CE_L(0, 0); CE_L(1, 1); CE_I(2, ce_dir_flags(e)); CE_I(3, 0);
+    ce_posix_syscall(e, 56, 463, 257);
+    CE_S(2, CE_RET);
+    CE_CI(CE_RET, 0); CE_J(CE_LT, fail);
+    CE_I(0, 1024); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(8, CE_RET);
+    CE_I(0, 0); CE_S(9, 0);
+    CE_I(0, 64); CE_S(10, 0);
+    CE_I(0, 4096); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(11, CE_RET);
+    CE_I(0, 0); CE_S(12, 0);
+    CE_I(0, 4096); CE_S(13, 0);
+    CE_I(0, 32768); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(3, CE_RET);
+    CE_I(0, 0); CE_S(4, 0); CE_S(5, 0);
+    size_t read_loop = CE_NEW(), list_done = CE_NEW();
+    size_t entry_loop = CE_NEW();
+    CE_LAB(read_loop);
+    CE_L(0, 2); CE_L(1, 3); CE_I(2, 32768);
+    if (ce_is_mac(e)) {
+        ce_lea_local(e, 3, 22);
+        CE_I(0, 0); CE_S(22, 0);
+        CE_L(0, 2); CE_L(1, 3); CE_I(2, 32768);
+        ce_lea_local(e, 3, 22);
+        bin_syscall(e->bin, true, 0, 344);
+    } else {
+        ce_posix_syscall(e, 61, 0, 217);
+    }
+    CE_S(4, CE_RET);
+    CE_CI(CE_RET, 0); CE_J(CE_EQ, list_done);
+    CE_J(CE_LT, fail);
+    CE_I(0, 0); CE_S(5, 0);
+    CE_LAB(entry_loop);
+    CE_L(0, 5); CE_L(1, 4); CE_C(0, 1); CE_J(CE_HS, read_loop);
+    CE_L(0, 3); CE_L(1, 5); CE_ADD(0, 0, 1); CE_S(16, 0);
+    ce_load_mem(e, 1, 0, 16);
+    CE_I(3, 0xFFFFULL); ce_alu(e, 2, 1, 1, 3);
+    CE_S(6, 1);
+    CE_CI(1, 0); CE_J(CE_EQ, list_done);
+    CE_L(0, 16); CE_ADD_I(0, 0, ce_is_mac(e) ? 21 : 19);
+    CE_S(18, 0);
+    /* name length */
+    CE_I(0, 0); CE_S(19, 0);
+    size_t nlen = CE_NEW(), nlen_done = CE_NEW();
+    CE_LAB(nlen);
+    CE_L(0, 18); CE_L(1, 19); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 0); CE_J(CE_EQ, nlen_done);
+    CE_L(0, 19); CE_ADD_I(0, 0, 1); CE_S(19, 0);
+    CE_JMP(nlen);
+    CE_LAB(nlen_done);
+    /* skip . and .. */
+    CE_L(0, 19); CE_CI(0, 1); size_t not_dot = CE_NEW();
+    CE_J(CE_NE, not_dot);
+    CE_L(0, 18); CE_I(1, 0); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); size_t entry_next = CE_NEW();
+    CE_J(CE_EQ, entry_next);
+    CE_LAB(not_dot);
+    CE_L(0, 19); CE_CI(0, 2); size_t collect_p = CE_NEW();
+    CE_J(CE_NE, collect_p);
+    CE_L(0, 18); CE_I(1, 0); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_NE, collect_p);
+    CE_L(0, 18); CE_I(1, 1); ce_load_byte(e, 3, 0, 1);
+    CE_CI(3, 46); CE_J(CE_EQ, entry_next);
+    CE_LAB(collect_p);
+    /* collect name slot18 len19, same as Windows collect */
+    CE_L(0, 9); CE_CI(0, 100000); CE_J(CE_HS, fail);
+    CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1);
+    CE_I(1, 16777216); CE_C(0, 1); CE_J(CE_HI, fail);
+    CE_L(0, 9); CE_L(1, 10); CE_C(0, 1);
+    size_t entries_ok = CE_NEW(); CE_J(CE_LO, entries_ok);
+    CE_L(0, 10); ce_shl_imm(e, 0, 0, 1); CE_S(10, 0);
+    CE_I(1, 16); CE_MUL(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(16, CE_RET);
+    CE_L(0, 16); CE_L(1, 8); CE_L(2, 9);
+    ce_shl_imm(e, 2, 2, 4);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 8); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 16); CE_S(8, 0);
+    CE_LAB(entries_ok);
+    CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1);
+    CE_L(1, 13); CE_C(0, 1);
+    size_t names_ok = CE_NEW(); CE_J(CE_LS, names_ok);
+    CE_L(0, 13); ce_shl_imm(e, 0, 0, 1); CE_S(13, 0);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(16, CE_RET);
+    CE_L(0, 16); CE_L(1, 11); CE_L(2, 12);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 11); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 16); CE_S(11, 0);
+    CE_LAB(names_ok);
+    CE_L(0, 11); CE_L(1, 12); CE_ADD(0, 0, 1);
+    CE_L(1, 18); CE_L(2, 19);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 8); CE_L(1, 9); ce_shl_imm(e, 1, 1, 4);
+    CE_ADD(0, 0, 1);
+    CE_L(1, 12); ce_store_mem(e, 1, 0, 0);
+    CE_L(1, 19); ce_store_mem(e, 1, 0, 8);
+    CE_L(0, 12); CE_L(1, 19); CE_ADD(0, 0, 1); CE_S(12, 0);
+    CE_L(0, 9); CE_ADD_I(0, 0, 1); CE_S(9, 0);
+    CE_LAB(entry_next);
+    CE_L(0, 5); CE_L(1, 6); CE_ADD(0, 0, 1); CE_S(5, 0);
+    CE_JMP(entry_loop);
+    CE_LAB(list_done);
+    CE_L(0, 2); ce_call(e, lb->win_path);
+    CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+    /* sort and join, same shape as Windows branch */
+    CE_I(0, 1); CE_S(14, 0);
+    size_t sort_i = CE_NEW(), sort_done = CE_NEW();
+    CE_LAB(sort_i);
+    CE_L(0, 14); CE_L(1, 9); CE_C(0, 1); CE_J(CE_HS, sort_done);
+    CE_L(0, 8); CE_L(1, 14); ce_shl_imm(e, 1, 1, 4);
+    CE_ADD(0, 0, 1);
+    ce_load_mem(e, 1, 0, 0); CE_S(16, 1);
+    ce_load_mem(e, 1, 0, 8); CE_S(17, 1);
+    CE_L(0, 14); CE_SUB_I(0, 0, 1); CE_S(15, 0);
+    size_t sort_j = CE_NEW(), sort_place = CE_NEW();
+    CE_LAB(sort_j);
+    CE_L(0, 15); CE_CI(0, 0); CE_J(CE_LT, sort_place);
+    CE_L(0, 8); CE_L(1, 15); ce_shl_imm(e, 1, 1, 4);
+    CE_ADD(0, 0, 1);
+    ce_load_mem(e, 1, 0, 0); CE_S(19, 1);
+    ce_load_mem(e, 1, 0, 8); CE_S(20, 1);
+    CE_I(0, 0); CE_S(21, 0); CE_S(18, 0);
+    size_t cmp_loop = CE_NEW(), cmp_done = CE_NEW();
+    CE_LAB(cmp_loop);
+    CE_L(0, 21); CE_L(1, 20); CE_C(0, 1); CE_J(CE_HS, cmp_done);
+    CE_L(0, 21); CE_L(1, 17); CE_C(0, 1); CE_J(CE_HS, cmp_done);
+    CE_L(0, 11); CE_L(1, 19); CE_L(2, 21);
+    CE_ADD(1, 1, 2); ce_load_byte(e, 3, 0, 1);
+    CE_L(0, 11); CE_L(1, 16); CE_L(2, 21);
+    CE_ADD(1, 1, 2); ce_load_byte(e, 4, 0, 1);
+    CE_C(3, 4); size_t cmp_diff = CE_NEW(); CE_J(CE_NE, cmp_diff);
+    CE_L(0, 21); CE_ADD_I(0, 0, 1); CE_S(21, 0);
+    CE_JMP(cmp_loop);
+    CE_LAB(cmp_diff);
+    CE_SUB(3, 3, 4); CE_S(18, 3);
+    CE_JMP(cmp_done);
+    CE_LAB(cmp_done);
+    CE_L(0, 18); CE_CI(0, 0); size_t cmp_len = CE_NEW();
+    CE_J(CE_NE, cmp_len);
+    CE_L(0, 20); CE_L(1, 17); CE_SUB(0, 0, 1); CE_S(18, 0);
+    CE_LAB(cmp_len);
+    CE_L(0, 18); CE_CI(0, 0); CE_J(CE_LE, sort_place);
+    CE_L(0, 8); CE_L(1, 15); ce_shl_imm(e, 1, 1, 4);
+    CE_ADD(0, 0, 1);
+    ce_load_mem(e, 1, 0, 0); CE_S(19, 1);
+    ce_load_mem(e, 1, 0, 8); CE_S(20, 1);
+    CE_L(0, 8); CE_L(1, 15); CE_ADD_I(1, 1, 1);
+    ce_shl_imm(e, 1, 1, 4); CE_ADD(0, 0, 1);
+    CE_L(1, 19); ce_store_mem(e, 1, 0, 0);
+    CE_L(1, 20); ce_store_mem(e, 1, 0, 8);
+    CE_L(0, 15); CE_SUB_I(0, 0, 1); CE_S(15, 0);
+    CE_JMP(sort_j);
+    CE_LAB(sort_place);
+    CE_L(0, 8); CE_L(1, 15); CE_ADD_I(1, 1, 1);
+    ce_shl_imm(e, 1, 1, 4); CE_ADD(0, 0, 1);
+    CE_L(1, 16); ce_store_mem(e, 1, 0, 0);
+    CE_L(1, 17); ce_store_mem(e, 1, 0, 8);
+    CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+    CE_JMP(sort_i);
+    CE_LAB(sort_done);
+    CE_L(0, 12); CE_S(18, 0);
+    CE_L(0, 9); CE_CI(0, 0); size_t join_alloc = CE_NEW();
+    CE_J(CE_EQ, join_alloc);
+    CE_L(0, 18); CE_L(1, 9); CE_ADD(0, 0, 1);
+    CE_SUB_I(0, 0, 1); CE_S(18, 0);
+    CE_LAB(join_alloc);
+    CE_L(0, 18); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(3, CE_RET);
+    CE_I(0, 0); CE_S(13, 0); CE_S(14, 0);
+    size_t join_loop = CE_NEW(), join_done = CE_NEW();
+    CE_LAB(join_loop);
+    CE_L(0, 14); CE_L(1, 9); CE_C(0, 1); CE_J(CE_HS, join_done);
+    CE_L(0, 14); CE_CI(0, 0); size_t join_copy = CE_NEW();
+    CE_J(CE_EQ, join_copy);
+    CE_L(0, 3); CE_L(1, 13); CE_I(3, 10);
+    ce_store_byte(e, 3, 0, 1);
+    CE_L(0, 13); CE_ADD_I(0, 0, 1); CE_S(13, 0);
+    CE_LAB(join_copy);
+    CE_L(0, 8); CE_L(1, 14); ce_shl_imm(e, 1, 1, 4);
+    CE_ADD(0, 0, 1);
+    ce_load_mem(e, 1, 0, 0); CE_S(16, 1);
+    ce_load_mem(e, 1, 0, 8); CE_S(17, 1);
+    CE_L(0, 3); CE_L(1, 13); CE_ADD(0, 0, 1);
+    CE_L(1, 11); CE_L(2, 16); CE_ADD(1, 1, 2);
+    CE_L(2, 17);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 13); CE_L(1, 17); CE_ADD(0, 0, 1); CE_S(13, 0);
+    CE_L(0, 14); CE_ADD_I(0, 0, 1); CE_S(14, 0);
+    CE_JMP(join_loop);
+    CE_LAB(join_done);
+    CE_L(0, 3); CE_L(1, 18);
+    ce_call(e, lb->sanitize);
+    CE_S(17, CE_RET);
+    CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 8); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 11); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(CE_RET, 17);
+    CE_I(CE_RET1, 1);
+    ce_epilogue(e, 160);
+    CE_LAB(fail);
+    ce_call(e, lb->empty_str);
+    CE_I(CE_RET1, 0);
+    ce_epilogue(e, 160);
+}
+
+/* Windows args: parse GetCommandLineW once, cache count and
+   argv array of UTF-8 C strings in heap state slots 40 and 48.
+   Quote rules are the standard Windows rules: whitespace
+   separates, quotes group, backslashes before a quote escape
+   it in pairs. Documented in the manual. */
+static void ce_emit_win_args(Ce *e, const CeLabels *lb) {
+    CE_LAB(lb->win_args);
+    if (!ce_is_win(e)) {
+        if (ce_is_x(e)) x_ret(e->x);
+        else bin_ret(e->bin);
+        return;
+    }
+    ce_prologue(e, 32);
+    ce_load_state(e, 0, 40);
+    CE_CI(0, 0); size_t done = CE_NEW(); CE_J(CE_NE, done);
+    x_call_iat(e->x, XIMP_GET_COMMAND_LINE);
+    CE_S(0, CE_RET);
+    CE_I(0, 0); CE_S(1, 0); CE_S(2, 0);
+    CE_I(0, 16); CE_S(4, 0);
+    CE_I(0, 128); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(3, CE_RET);
+    CE_I(0, 256); ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(5, CE_RET);
+    CE_I(0, 0); CE_S(6, 0);
+    CE_I(0, 128); CE_S(7, 0);
+    size_t arg_loop = CE_NEW(), all_done = CE_NEW();
+    CE_LAB(arg_loop);
+    /* skip spaces and tabs */
+    size_t skip = CE_NEW(), skip_done = CE_NEW();
+    CE_LAB(skip);
+    CE_L(0, 0); CE_L(1, 1); ce_shl_imm(e, 1, 1, 1);
+    CE_ADD(0, 0, 1); ce_load_mem(e, 3, 0, 0);
+    CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4); CE_S(10, 3);
+    CE_CI(3, 32); size_t skip_adv = CE_NEW(); CE_J(CE_EQ, skip_adv);
+    CE_CI(3, 9); CE_J(CE_EQ, skip_adv);
+    CE_JMP(skip_done);
+    CE_LAB(skip_adv);
+    CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+    CE_JMP(skip);
+    CE_LAB(skip_done);
+    CE_L(0, 10); CE_CI(0, 0); CE_J(CE_EQ, all_done);
+    CE_I(0, 0); CE_S(6, 0); CE_S(8, 0);
+    size_t char_loop = CE_NEW(), arg_done = CE_NEW();
+    CE_LAB(char_loop);
+    CE_L(0, 0); CE_L(1, 1); ce_shl_imm(e, 1, 1, 1);
+    CE_ADD(0, 0, 1); ce_load_mem(e, 3, 0, 0);
+    CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4); CE_S(10, 3);
+    CE_CI(3, 0); CE_J(CE_EQ, arg_done);
+    CE_CI(3, 92); size_t backslash = CE_NEW();
+    CE_J(CE_EQ, backslash);
+    CE_CI(3, 34); size_t quote = CE_NEW(); CE_J(CE_EQ, quote);
+    CE_CI(3, 32); size_t space = CE_NEW(); CE_J(CE_EQ, space);
+    CE_CI(3, 9); CE_J(CE_EQ, space);
+    size_t append = CE_NEW(); CE_JMP(append);
+    CE_LAB(space);
+    CE_L(0, 8); CE_CI(0, 0); CE_J(CE_EQ, arg_done);
+    CE_JMP(append);
+    CE_LAB(quote);
+    CE_L(0, 8); CE_I(1, 1); ce_alu(e, 4, 0, 0, 1); CE_S(8, 0);
+    CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+    CE_JMP(char_loop);
+    CE_LAB(backslash);
+    CE_I(0, 0); CE_S(9, 0);
+    size_t bs_loop = CE_NEW(), bs_done = CE_NEW();
+    CE_LAB(bs_loop);
+    CE_L(0, 0); CE_L(1, 1); ce_shl_imm(e, 1, 1, 1);
+    CE_ADD(0, 0, 1); ce_load_mem(e, 3, 0, 0);
+    CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4);
+    CE_CI(3, 92); CE_J(CE_NE, bs_done);
+    CE_L(0, 9); CE_ADD_I(0, 0, 1); CE_S(9, 0);
+    CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+    CE_JMP(bs_loop);
+    CE_LAB(bs_done);
+    CE_L(0, 0); CE_L(1, 1); ce_shl_imm(e, 1, 1, 1);
+    CE_ADD(0, 0, 1); ce_load_mem(e, 3, 0, 0);
+    CE_I(4, 0xFFFFULL); ce_alu(e, 2, 3, 3, 4); CE_S(10, 3);
+    CE_CI(3, 34); size_t bs_plain = CE_NEW();
+    CE_J(CE_NE, bs_plain);
+    /* n backslashes before quote: append n/2 */
+    CE_L(0, 9); ce_shr_imm(e, 0, 0, 1); CE_S(11, 0);
+    size_t bs_append = CE_NEW(), bs_append_done = CE_NEW();
+    CE_LAB(bs_append);
+    CE_L(0, 11); CE_CI(0, 0); CE_J(CE_EQ, bs_append_done);
+    CE_I(0, 92); CE_S(10, 0);
+    size_t append_bs = CE_NEW(); CE_JMP(append_bs);
+    CE_LAB(bs_append_done);
+    CE_L(0, 9); CE_AND_I(0, 0, 1); CE_CI(0, 0);
+    size_t bs_toggle = CE_NEW(); CE_J(CE_EQ, bs_toggle);
+    CE_I(0, 34); CE_S(10, 0);
+    CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+    CE_JMP(append);
+    CE_LAB(bs_toggle);
+    CE_L(0, 8); CE_I(1, 1); ce_alu(e, 4, 0, 0, 1); CE_S(8, 0);
+    CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+    CE_JMP(char_loop);
+    CE_LAB(bs_plain);
+    CE_L(0, 9); CE_S(11, 0);
+    size_t bs_plain_loop = CE_NEW(), bs_plain_done = CE_NEW();
+    CE_LAB(bs_plain_loop);
+    CE_L(0, 11); CE_CI(0, 0); CE_J(CE_EQ, bs_plain_done);
+    CE_I(0, 92); CE_S(10, 0);
+    size_t append_bs2 = CE_NEW(); CE_JMP(append_bs2);
+    CE_LAB(bs_plain_done);
+    CE_JMP(char_loop);
+    /* append char slot10, return to char_loop after advancing
+       pos only for plain append path; backslash appends use
+       append_bs labels that decrement slot11. */
+    CE_LAB(append);
+    {
+        size_t grow = CE_NEW(), grow_done = CE_NEW();
+        CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_L(1, 7); CE_C(0, 1);
+        CE_J(CE_LO, grow_done);
+        CE_L(0, 7); ce_shl_imm(e, 0, 0, 1); CE_S(7, 0);
+        ce_shl_imm(e, 0, 0, 1);
+        ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+        CE_S(12, CE_RET);
+        CE_L(0, 12); CE_L(1, 5); CE_L(2, 6);
+        ce_shl_imm(e, 2, 2, 1);
+        ce_call(e, e->heap[HEAP_MEMCPY]);
+        CE_L(0, 5); ce_call(e, e->heap[HEAP_FREE]);
+        CE_L(0, 12); CE_S(5, 0);
+        CE_LAB(grow_done);
+        (void)grow;
+        CE_L(0, 5); CE_L(1, 6); ce_shl_imm(e, 1, 1, 1);
+        CE_ADD(0, 0, 1);
+        CE_L(3, 10); ce_store_mem(e, 3, 0, 0);
+        CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+        CE_L(0, 1); CE_ADD_I(0, 0, 1); CE_S(1, 0);
+        CE_JMP(char_loop);
+    }
+    CE_LAB(append_bs);
+    {
+        CE_L(0, 5); CE_L(1, 6); ce_shl_imm(e, 1, 1, 1);
+        CE_ADD(0, 0, 1);
+        CE_L(3, 10); ce_store_mem(e, 3, 0, 0);
+        CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+        CE_L(0, 11); CE_SUB_I(0, 0, 1); CE_S(11, 0);
+        CE_JMP(bs_append);
+    }
+    CE_LAB(append_bs2);
+    {
+        CE_L(0, 5); CE_L(1, 6); ce_shl_imm(e, 1, 1, 1);
+        CE_ADD(0, 0, 1);
+        CE_L(3, 10); ce_store_mem(e, 3, 0, 0);
+        CE_L(0, 6); CE_ADD_I(0, 0, 1); CE_S(6, 0);
+        CE_L(0, 11); CE_SUB_I(0, 0, 1); CE_S(11, 0);
+        CE_JMP(bs_plain_loop);
+    }
+    CE_LAB(arg_done);
+    /* convert cur UTF16 to UTF8 C string */
+    CE_L(0, 5); CE_L(1, 6); ce_shl_imm(e, 1, 1, 1);
+    CE_ADD(0, 0, 1); CE_I(3, 0); ce_store_mem(e, 3, 0, 0);
+    CE_I(0, 65001); CE_I(1, 0); CE_L(2, 5); CE_I(3, -1);
+    x_mov_ri(e->x, X_R10, 0);
+    x_store_mem(e->x, X_R10, X_RSP, 32);
+    x_store_mem(e->x, X_R10, X_RSP, 40);
+    x_store_mem(e->x, X_R10, X_RSP, 48);
+    x_store_mem(e->x, X_R10, X_RSP, 56);
+    x_call_iat(e->x, XIMP_WIDE_TO_MULTI);
+    CE_S(12, CE_RET);
+    CE_L(0, 12); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(13, CE_RET);
+    CE_I(0, 65001); CE_I(1, 0); CE_L(2, 5); CE_I(3, -1);
+    CE_L(4, 13);
+    x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+    x_store_mem(e->x, X_R10, X_RSP, 32);
+    CE_L(4, 12); CE_ADD_I(4, 4, 1);
+    x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+    x_store_mem(e->x, X_R10, X_RSP, 40);
+    x_mov_ri(e->x, X_R10, 0);
+    x_store_mem(e->x, X_R10, X_RSP, 48);
+    x_store_mem(e->x, X_R10, X_RSP, 56);
+    x_call_iat(e->x, XIMP_WIDE_TO_MULTI);
+    /* grow argv */
+    CE_L(0, 2); CE_L(1, 4); CE_C(0, 1);
+    size_t argv_ok = CE_NEW(); CE_J(CE_LO, argv_ok);
+    CE_L(0, 4); ce_shl_imm(e, 0, 0, 1); CE_S(4, 0);
+    ce_shl_imm(e, 0, 0, 3);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(14, CE_RET);
+    CE_L(0, 14); CE_L(1, 3); CE_L(2, 2); ce_shl_imm(e, 2, 2, 3);
+    ce_call(e, e->heap[HEAP_MEMCPY]);
+    CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 14); CE_S(3, 0);
+    CE_LAB(argv_ok);
+    CE_L(0, 3); CE_L(1, 2); ce_shl_imm(e, 1, 1, 3);
+    CE_ADD(0, 0, 1);
+    CE_L(1, 13); ce_store_mem(e, 1, 0, 0);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); CE_S(2, 0);
+    CE_JMP(arg_loop);
+    CE_LAB(all_done);
+    CE_L(0, 5); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 2); CE_CI(0, 0); size_t store = CE_NEW();
+    CE_J(CE_NE, store);
+    CE_I(0, 1); CE_S(2, 0);
+    CE_LAB(store);
+    CE_L(0, 2);
+    x_store_mem(e->x, ce_reg(e, 0), X_R14, 40);
+    CE_L(0, 3);
+    x_store_mem(e->x, ce_reg(e, 0), X_R14, 48);
+    CE_LAB(done);
+    ce_epilogue(e, 32);
+}
+/* Windows env: A0 name string -> RET string, RET1 ok */
+static void ce_emit_win_env(Ce *e, const CeLabels *lb) {
+    CE_LAB(lb->win_env);
+    if (!ce_is_win(e)) {
+        if (ce_is_x(e)) x_ret(e->x);
+        else bin_ret(e->bin);
+        return;
+    }
+    ce_prologue(e, 32);
+    CE_S(0, 0);
+    CE_L(0, 0); CE_I(1, 1);
+    ce_call(e, lb->walk_parent);
+    CE_S(1, CE_RET);
+    size_t fail_free = CE_NEW();
+    size_t fail_free2 = CE_NEW();
+    CE_CI(CE_RET, 0); size_t fail = CE_NEW(); CE_J(CE_EQ, fail);
+    CE_L(0, 1); CE_I(1, 0); CE_I(2, 0);
+    x_call_iat(e->x, XIMP_GET_ENVIRONMENT);
+    CE_S(2, CE_RET);
+    CE_CI(CE_RET, 0); CE_J(CE_EQ, fail_free);
+    CE_L(0, 2); CE_ADD_I(0, 0, 1); ce_shl_imm(e, 0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(3, CE_RET);
+    CE_L(0, 1); CE_L(1, 3); CE_L(2, 2); CE_ADD_I(2, 2, 1);
+    x_call_iat(e->x, XIMP_GET_ENVIRONMENT);
+    CE_S(4, CE_RET);
+    CE_CI(CE_RET, 0); CE_J(CE_EQ, fail_free2);
+    /* convert value UTF16 to UTF8 */
+    CE_I(0, 65001); CE_I(1, 0); CE_L(2, 3); CE_I(3, -1);
+    x_mov_ri(e->x, X_R10, 0);
+    x_store_mem(e->x, X_R10, X_RSP, 32);
+    x_store_mem(e->x, X_R10, X_RSP, 40);
+    x_store_mem(e->x, X_R10, X_RSP, 48);
+    x_store_mem(e->x, X_R10, X_RSP, 56);
+    x_call_iat(e->x, XIMP_WIDE_TO_MULTI);
+    CE_S(5, CE_RET);
+    CE_L(0, 5); CE_ADD_I(0, 0, 1);
+    ce_call(e, e->heap[HEAP_ALLOC_RAW]);
+    CE_S(6, CE_RET);
+    CE_I(0, 65001); CE_I(1, 0); CE_L(2, 3); CE_I(3, -1);
+    CE_L(4, 6);
+    x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+    x_store_mem(e->x, X_R10, X_RSP, 32);
+    CE_L(4, 5); CE_ADD_I(4, 4, 1);
+    x_mov_rr(e->x, X_R10, ce_reg(e, 4));
+    x_store_mem(e->x, X_R10, X_RSP, 40);
+    x_mov_ri(e->x, X_R10, 0);
+    x_store_mem(e->x, X_R10, X_RSP, 48);
+    x_store_mem(e->x, X_R10, X_RSP, 56);
+    x_call_iat(e->x, XIMP_WIDE_TO_MULTI);
+    CE_L(0, 6); CE_L(1, 5); CE_SUB_I(1, 1, 1);
+    ce_call(e, lb->sanitize);
+    CE_S(7, CE_RET);
+    CE_L(0, 1); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(0, 6); ce_call(e, e->heap[HEAP_FREE]);
+    CE_L(CE_RET, 7);
+    CE_I(CE_RET1, 1);
+    ce_epilogue(e, 32);
+    CE_LAB(fail_free2);
+    CE_L(0, 3); ce_call(e, e->heap[HEAP_FREE]);
+    CE_LAB(fail_free);
+    CE_L(0, 1); ce_call(e, e->heap[HEAP_FREE]);
+    CE_LAB(fail);
+    ce_call(e, lb->empty_str);
+    CE_I(CE_RET1, 0);
+    ce_epilogue(e, 32);
+}
+static void ce_emit_all(Ce *e, size_t cli_label) {
+    CeLabels lb;
+    lb.cli = cli_label;
+    lb.sanitize = ce_label(e);
+    lb.json_skip = ce_label(e);
+    lb.json_str_end = ce_label(e);
+    lb.json_value_end = ce_label(e);
+    lb.json_decode = ce_label(e);
+    lb.json_hex = ce_label(e);
+    lb.empty_str = ce_label(e);
+    lb.walk_parent = ce_label(e);
+    lb.dir_list_posix = ce_label(e);
+    lb.win_path = ce_label(e);
+    lb.win_args = ce_label(e);
+    lb.win_env = ce_label(e);
+    ce_emit_empty_str(e, lb.empty_str);
+    ce_emit_sanitize(e, lb.sanitize);
+    ce_emit_json_skip(e, lb.json_skip);
+    ce_emit_json_hex(e, lb.json_hex);
+    ce_emit_json_str_end(e, &lb);
+    ce_emit_json_value_end(e, &lb);
+    ce_emit_json_decode(e, &lb);
+    ce_emit_close_fd(e, lb.win_path);
+    ce_emit_walk_parent(e, &lb);
+    ce_emit_dir_list(e, &lb);
+    ce_emit_win_args(e, &lb);
+    ce_emit_win_env(e, &lb);
+    ce_emit_cli(e, &lb);
+}
+
 static int emit_bin_x64(Program *prog, const char *out_path,
                         bool linux) {
     g_x64_linux = linux;
@@ -38392,6 +42695,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         imp_enabled[XIMP_GET_CURRENT_DIR] = true;
     }
     if (uses_clock) imp_enabled[XIMP_GET_TICK_COUNT64] = true;
+    if (prog_uses_cli(prog)) {
+        for (int i = XIMP_GET_COMMAND_LINE;
+             i <= XIMP_WIDE_TO_MULTI; i++) {
+            imp_enabled[i] = true;
+        }
+        imp_enabled[XIMP_MULTI_BYTE_TO_WIDE] = true;
+        imp_enabled[XIMP_CLOSE_HANDLE] = true;
+    }
     if (uses_window) {
         for (int i = XIMP_GET_MODULE_HANDLE;
              i < XIMP_BCRYPT_GEN_RANDOM; i++) {
@@ -38460,6 +42771,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     size_t aud[AUD_COUNT];
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = x_new_label(&c);
     size_t lbl_stats = x_new_label(&c);
+    size_t lbl_cli = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -38491,7 +42803,27 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         if (prog->funcs[i].id == prog->entry_id) entry_index = i;
     }
     x_mov_ri(&c, X_R15, 0);   /* call depth counter */
-    if (linux && uses_heap) {
+    if (linux && uses_heap && prog_uses_cli(prog)) {
+        /* Capture argc, argv, envp for CLI ops. */
+        x_byte(&c, 0x48); x_byte(&c, 0x8B); x_byte(&c, 0x04);
+        x_byte(&c, 0x24);                /* mov rax, [rsp] */
+        x_byte(&c, 0x48); x_byte(&c, 0x8D); x_byte(&c, 0x4C);
+        x_byte(&c, 0x24); x_byte(&c, 8); /* lea rcx, [rsp+8] */
+        x_byte(&c, 0x48); x_byte(&c, 0x8D); x_byte(&c, 0x54);
+        x_byte(&c, 0xC4); x_byte(&c, 16);
+        /* lea rdx, [rsp + rax*8 + 16] */
+        x_push(&c, X_RAX);
+        x_push(&c, X_RCX);
+        x_push(&c, X_RDX);
+        x_call(&c, heap[HEAP_INIT]);
+        x_pop(&c, X_RDX);
+        x_pop(&c, X_RCX);
+        x_pop(&c, X_RAX);
+        x_store_mem(&c, X_RAX, X_R14, 40);
+        x_store_mem(&c, X_RCX, X_R14, 48);
+        x_store_mem(&c, X_RDX, X_R14, 56);
+        x_store_mem(&c, X_RDX, X_R14, 808);
+    } else if (linux && uses_heap) {
         /* envp = rsp + 8 * (argc + 2), kept across heap init
            on the stack, then stored in the state page for the
            window runtime DISPLAY lookup. */
@@ -38671,7 +43003,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
-                    aud, uses_audio, prog_uses_string_power(prog),
+                    aud, uses_audio, prog_uses_string_power(prog) || prog_uses_cli(prog),
                     prog_uses_sets(prog));
     }
     if (prog_uses_stats(prog)) {
@@ -38700,6 +43032,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     }
     if (uses_audio) {
         x_emit_audio_x64(&c, heap, aud, sine_label, dsp_label);
+    }
+    if (prog_uses_cli(prog)) {
+        Ce ce = { linux ? CE_X64_LINUX : CE_X64_WIN, NULL, &c,
+                  heap, io, lbl_write, lbl_print_int };
+        ce_emit_all(&ce, lbl_cli);
     }
 
     /* One numeric function per Machina function. Internal calling
@@ -39689,6 +44026,58 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_call(&c, io[IO_FILE_CLOSE]);
                     x_store_top(&c, X_RAX);
                     break;
+                case OP_ARG_COUNT: case OP_ARG_GET:
+                case OP_ENV_GET: case OP_PRINT_ERR_STRING:
+                case OP_PRINT_ERR_INT: case OP_DIR_LIST:
+                case OP_FILE_EXISTS: case OP_FILE_IS_DIR:
+                case OP_FILE_SIZE: case OP_MKDIR:
+                case OP_REMOVE_FILE: case OP_RENAME_FILE:
+                case OP_JSON_VALID: case OP_JSON_GET_STRING:
+                case OP_JSON_GET_NUMBER: case OP_JSON_GET_BOOL:
+                case OP_JSON_GET_RAW: case OP_JSON_ARRAY_LEN:
+                case OP_JSON_ARRAY_GET_STRING:
+                case OP_JSON_ARRAY_GET_NUMBER:
+                case OP_JSON_ARRAY_GET_RAW: case OP_JSON_ESCAPE:
+                case OP_DATE_FORMAT_MS: case OP_DATE_PARSE_MS:
+                case OP_DATE_WEEKDAY: case OP_DATE_DAYS_BETWEEN:
+                case OP_UNIX_TIME_S: {
+                    uint64_t mode = in->op - OP_ARG_COUNT;
+                    int nargs = (mode == 0 || mode == 26) ? 0 :
+                        (mode == 11 || (mode >= 13 && mode <= 16) ||
+                         (mode >= 18 && mode <= 20) ||
+                         mode == 25) ? 2 : 1;
+                    x_mov_ri(&c, X_RCX, mode);
+                    if (nargs >= 1)
+                        x_load_at(&c, X_RDX, nargs);
+                    if (nargs >= 2)
+                        x_load_at(&c, X_R8, 1);
+                    x_call(&c, lbl_cli);
+                    if (mode == 3) {
+                        /* stderr string borrowed, no result */
+                    } else if (mode == 4) {
+                        x_alu_ri(&c, 5, X_R12, 1);
+                    } else if (mode == 1 || mode == 18 ||
+                               mode == 19 || mode == 20 ||
+                               mode == 22) {
+                        x_store_top(&c, X_RAX);
+                        x_push_val(&c, X_RDX);
+                    } else if (mode == 24) {
+                        x_store_top(&c, X_RAX);
+                    } else if (mode == 25) {
+                        x_store_at(&c, X_RAX, 2);
+                        x_alu_ri(&c, 5, X_R12, 1);
+                    } else if (mode == 0 || mode == 26 ||
+                               mode == 6 || mode == 7 ||
+                               mode == 9 || mode == 10 ||
+                               mode == 11 || mode == 12 ||
+                               mode == 21) {
+                        x_push_val(&c, X_RAX);
+                    } else {
+                        x_push_val(&c, X_RAX);
+                        x_push_val(&c, X_RDX);
+                    }
+                    break;
+                }
 
                 case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
                 case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
@@ -39944,7 +44333,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             if (kind == 0) {
                 if (c.labels[label] < 0) {
                     rc = fail("E303: emit-bin internal label "
-                              "missing");
+                              "%zu missing", label);
                     break;
                 }
                 disp = c.labels[label] - (int64_t)(at + 4);
@@ -40077,6 +44466,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         "CloseHandle", "CreateFileW",
         "GetFinalPathNameByHandleW", "GetCurrentDirectoryW",
         "GetTickCount64",
+        "GetCommandLineW", "GetEnvironmentVariableW",
+        "FindFirstFileW", "FindNextFileW", "FindClose",
+        "GetFileAttributesW", "CreateDirectoryW",
+        "DeleteFileW", "MoveFileW", "GetSystemTimeAsFileTime",
+        "WideCharToMultiByte",
         "GetModuleHandleW", "Sleep", "MultiByteToWideChar",
         "RegisterClassExW", "CreateWindowExW",
         "DefWindowProcW", "PeekMessageW", "TranslateMessage",
@@ -40129,7 +44523,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         int64_t disp;
         if (kind == 0) {
             if (c.labels[label] < 0) {
-                rc = fail("E303: emit-bin internal label missing");
+                rc = fail("E303: emit-bin internal label %zu missing", label);
                 break;
             }
             disp = c.labels[label] - (int64_t)(at + 4);
@@ -40385,6 +44779,7 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t lbl_stats = bin_new_label(&c);
+    size_t lbl_cli = bin_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
     size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -40427,8 +44822,32 @@ static int emit_bin(Program *prog, const char *out_path,
         bin_lsl_imm(&c, 9, 9, 3);
         bin_add_reg(&c, 23, 31, 9);
     }
+    if (prog_uses_cli(prog) && !macos) {
+        bin_word(&c, 0x910003F9u);   /* mov x25, sp */
+    }
+    if (prog_uses_cli(prog) && macos) {
+        bin_mov_reg(&c, 25, 0);
+        bin_mov_reg(&c, 26, 1);
+        bin_mov_reg(&c, 27, 2);
+    }
     bin_movz(&c, 24, 0, 0);   /* call depth counter */
     if (uses_heap) bin_bl(&c, heap[HEAP_INIT]);
+    if (prog_uses_cli(prog) && uses_heap) {
+        if (macos) {
+            bin_str_off(&c, 25, 22, 40);
+            bin_str_off(&c, 26, 22, 48);
+            bin_str_off(&c, 27, 22, 56);
+        } else {
+            bin_ldr_off(&c, 9, 25, 0);
+            bin_str_off(&c, 9, 22, 40);
+            bin_add_imm(&c, 10, 25, 8);
+            bin_str_off(&c, 10, 22, 48);
+            bin_add_imm(&c, 9, 9, 2);
+            bin_lsl_imm(&c, 9, 9, 3);
+            bin_add_reg(&c, 9, 25, 9);
+            bin_str_off(&c, 9, 22, 56);
+        }
+    }
     bin_bl(&c, lbl_fn[entry_index]);
     bin_syscall(&c, macos, 93, 1);   /* exit(x0) */
 
@@ -40519,7 +44938,7 @@ static int emit_bin(Program *prog, const char *out_path,
                       shape_meta_label, prog_uses_maps(prog),
                       io, prog_uses_files(prog),
                       win, uses_window, aud, uses_audio,
-                      prog_uses_string_power(prog),
+                      prog_uses_string_power(prog) || prog_uses_cli(prog),
                       prog_uses_sets(prog));
     }
     /* Input, files, clock, and random helpers, only when used.
@@ -40544,6 +44963,11 @@ static int emit_bin(Program *prog, const char *out_path,
     if (uses_audio) {
         bin_emit_audio(&c, macos, heap, aud, aud_str_base,
                        sine_label);
+    }
+    if (prog_uses_cli(prog)) {
+        Ce ce = { macos ? CE_ARM_MAC : CE_ARM_LINUX, &c, NULL,
+                  heap, io, lbl_write, lbl_print_int };
+        ce_emit_all(&ce, lbl_cli);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -41692,6 +46116,69 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
+                case OP_ARG_COUNT: case OP_ARG_GET:
+                case OP_ENV_GET: case OP_PRINT_ERR_STRING:
+                case OP_PRINT_ERR_INT: case OP_DIR_LIST:
+                case OP_FILE_EXISTS: case OP_FILE_IS_DIR:
+                case OP_FILE_SIZE: case OP_MKDIR:
+                case OP_REMOVE_FILE: case OP_RENAME_FILE:
+                case OP_JSON_VALID: case OP_JSON_GET_STRING:
+                case OP_JSON_GET_NUMBER: case OP_JSON_GET_BOOL:
+                case OP_JSON_GET_RAW: case OP_JSON_ARRAY_LEN:
+                case OP_JSON_ARRAY_GET_STRING:
+                case OP_JSON_ARRAY_GET_NUMBER:
+                case OP_JSON_ARRAY_GET_RAW: case OP_JSON_ESCAPE:
+                case OP_DATE_FORMAT_MS: case OP_DATE_PARSE_MS:
+                case OP_DATE_WEEKDAY: case OP_DATE_DAYS_BETWEEN:
+                case OP_UNIX_TIME_S: {
+                    uint64_t mode = in->op - OP_ARG_COUNT;
+                    int nargs = (mode == 0 || mode == 26) ? 0 :
+                        (mode == 11 || (mode >= 13 && mode <= 16) ||
+                         (mode >= 18 && mode <= 20) ||
+                         mode == 25) ? 2 : 1;
+                    bin_imm(&c, 0, mode);
+                    if (nargs >= 1) {
+                        bin_sub_imm(&c, 9, 20, nargs);
+                        bin_ldr_stack(&c, 1, 19, 9);
+                    }
+                    if (nargs >= 2) {
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_ldr_stack(&c, 2, 19, 9);
+                    }
+                    bin_bl(&c, lbl_cli);
+                    if (mode == 3) {
+                        /* stderr string borrowed, no result */
+                    } else if (mode == 4) {
+                        bin_sub_imm(&c, 20, 20, 1);
+                    } else if (mode == 1 || mode == 18 ||
+                               mode == 19 || mode == 20 ||
+                               mode == 22) {
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_str_stack(&c, 0, 19, 9);
+                        bin_str_stack(&c, 1, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    } else if (mode == 24) {
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_str_stack(&c, 0, 19, 9);
+                    } else if (mode == 25) {
+                        bin_sub_imm(&c, 9, 20, 2);
+                        bin_str_stack(&c, 0, 19, 9);
+                        bin_sub_imm(&c, 20, 20, 1);
+                    } else if (mode == 0 || mode == 26 ||
+                               mode == 6 || mode == 7 ||
+                               mode == 9 || mode == 10 ||
+                               mode == 11 || mode == 12 ||
+                               mode == 21) {
+                        bin_str_stack(&c, 0, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    } else {
+                        bin_str_stack(&c, 0, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                        bin_str_stack(&c, 1, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    }
+                    break;
+                }
 
                 case OP_GFX_NEW: case OP_GFX_CLEAR: case OP_GFX_SET:
                 case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
@@ -42775,7 +47262,7 @@ static void usage(void) {
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
-           "                  <file>\n"
+           "                  <file> [-- args...]\n"
            "  machina explain [--raw] <file>  plain summary and\n"
            "                  readable pseudocode; --raw is the exact\n"
            "                  opcode disassembly\n"
@@ -42823,7 +47310,13 @@ int main(int argc, char **argv) {
     const char *paths[2] = { NULL, NULL };
     int path_count = 0;
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--") == 0) {
+            /* Everything after -- is the program's own args,
+               read with ARG_COUNT and ARG_GET. */
+            g_prog_args = argv + i + 1;
+            g_prog_argc = argc - i - 1;
+            break;
+        } else if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
             max_steps = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-allocs") == 0 && i + 1 < argc) {
             g_max_allocs = strtoull(argv[++i], NULL, 10);

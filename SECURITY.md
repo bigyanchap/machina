@@ -413,6 +413,34 @@ Stated plainly, so nobody over-trusts it:
   assignment, effects, ownership, and call contracts. It does not
   yet verify refinement ranges or program logic. A checked program
   can still compute the wrong answer.
+- **Args and env are input.** ARG_COUNT, ARG_GET, and ENV_GET
+  declare the input effect and need the same explicit runner
+  grant as stdin. Explain names them, so a human sees before
+  running that a program can read its arguments and any
+  environment variable the runner exposes. There is no env
+  writing. Invalid UTF-8 in an argument or value is sanitized
+  to the replacement character, never echoed raw.
+- **Folder operations stay confined.** DIR_LIST, FILE_EXISTS,
+  FILE_IS_DIR, FILE_SIZE, MKDIR, REMOVE_FILE, and RENAME_FILE
+  use the same confinement as FILE_OPEN: relative paths only,
+  no parent component, no absolute path, no embedded NUL, the
+  interpreter allow-dir or the native current directory
+  subtree. Rename refuses an existing destination. Remove
+  refuses folders. Native POSIX code walks components with
+  no-follow opens and does not follow a final symlink for
+  metadata, stricter than the interpreter, which resolves
+  symlinks that stay inside the root. Windows folder
+  operations validate the path lexically and convert to
+  UTF-16; parent reparse escape there is not final-path
+  checked like Windows FILE_OPEN, a stated limit. The rename
+  destination check and the rename are two steps, so a race
+  with another process remains, the same shape as the Windows
+  file confinement race.
+- **JSON and dates are bounded pure computation.** JSON text
+  over 16 MiB or nested past depth 128 answers invalid or ok
+  false, never a crash. Folder listing caps at 100000 entries
+  and 16 MiB of names. Date formatting is bounded to years
+  0000 to 9999 and answers ok false outside.
 - **Granted effects are trusted within their confinement.**
   Granting file access gives the program read and write inside the
   allow-dir with your privileges. The grant is the decision; make

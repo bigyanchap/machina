@@ -114,6 +114,9 @@ opcode when it can.
 | E290 | Calculus target signature is wrong: derivative, integral, root, and minimize need one float parameter and a float return; partial and gradient need one float array parameter and a float return. |
 | E291 | Calculus callee effects are not declared by the caller. |
 | E292 | Calculus stack arguments have the wrong types. |
+| E293 | CLI host operation on wrong types: args, env, standard error, folder list, and file metadata shapes. |
+| E294 | JSON operation on wrong types. |
+| E295 | Date operation on wrong types. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |

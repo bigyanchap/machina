@@ -172,7 +172,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 19,
+          explain_ok == len(example_files) == 20,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -4463,6 +4463,342 @@ def main():
         ]
         for name, text, code in reject26:
             expect_seal_reject(tmp, name, text, code)
+
+
+        # Iteration 27: CLI power. Args and env reuse the input
+        # effect, dirs stay inside confinement under the file
+        # effect, JSON is strict text access, dates are pure
+        # arithmetic. Interpreter and linux-x64 native must agree
+        # on stdout, stderr, and exit code.
+        import datetime as _dt
+        import json as _json
+
+        def cli_diff(name, body, effects=23, args=(), env_extra=None,
+                     want=None, want_err=None):
+            path = tmp / f"{name}.machina"
+            path.write_text(program(body, effects=effects))
+            sealed = run(["seal", str(path)])
+            if sealed.returncode != 0:
+                check(name, False, sealed.stderr)
+                return None
+            work = tmp / f"{name}-work"
+            work.mkdir(exist_ok=True)
+            work_native = tmp / f"{name}-work-native"
+            work_native.mkdir(exist_ok=True)
+            env = dict(os.environ)
+            env.pop("MACHINA_TEST_ENV", None)
+            if env_extra:
+                env.update(env_extra)
+            interp = subprocess.run(
+                [str(BIN), "run", "--allow-effects", str(effects),
+                 "--allow-dir", str(work), str(path), "--",
+                 *args],
+                capture_output=True, text=True, errors="replace",
+                cwd=work, env=env)
+            native_path = tmp / f"{name}.native"
+            emitted = run(["emit-bin", "--target", "linux-x64",
+                           str(path), str(native_path)])
+            native = None
+            if emitted.returncode == 0 and native_path.exists():
+                native = subprocess.run(
+                    [str(native_path), *args],
+                    capture_output=True, text=True,
+                    errors="replace", cwd=work_native, env=env)
+            ok = (native is not None
+                  and interp.stdout == native.stdout
+                  and interp.stderr == native.stderr
+                  and interp.returncode == native.returncode
+                  and (want is None or interp.stdout == want)
+                  and (want_err is None
+                       or interp.stderr == want_err))
+            check(name, ok,
+                  f"interp rc={interp.returncode} "
+                  f"{interp.stdout!r} {interp.stderr!r}; native "
+                  f"{native.returncode if native else None} "
+                  f"{native.stdout if native else None!r} "
+                  f"{native.stderr if native else None!r} "
+                  f"{emitted.stderr!r}")
+            return work
+
+        # Args, env, stderr, exit code path.
+        body = []
+        body += [[714], [701], [705]]
+        body += [push_int(0), [715], [703], [705], [704], [705],
+                 [105]]
+        body += [push_int(5), [715], [703], [705], [704], [705],
+                 [105]]
+        body += [push_str("MACHINA_TEST_ENV"), [716], [703], [705],
+                 [704], [705], [105], [105]]
+        body += [push_str("MACHINA_MISSING_ENV_XYZ"), [716], [703],
+                 [705], [704], [705], [105], [105]]
+        body += [push_str("err text\n"), [717], [105]]
+        body += [push_int(-42), [718]]
+        body += [[505]]
+        cli_diff("cli args env stderr", body,
+                 args=("first", "second"),
+                 env_extra={"MACHINA_TEST_ENV": "hello env"},
+                 want="2\ntrue\nfirst\nfalse\n\ntrue\nhello env\n"
+                      "false\n\n",
+                 want_err="err text\n-42")
+        # Grant refusal: input and file need explicit grant.
+        path = tmp / "cli-grant.machina"
+        path.write_text(program([[714], [701], [505]], effects=3))
+        run(["seal", str(path)])
+        got = run(["run", str(path)])
+        check("cli args need input grant",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        got = run(["run", "--allow-effects", "3", str(path),
+                   "--", "x"])
+        check("cli args with grant", got.stdout == "1",
+              got.stdout + got.stderr)
+        # Checker rejections for CLI shapes and effects.
+        expect_seal_reject(tmp, "cli arg get type", program([
+            push_str("x"), [715], [105], [105], [505]],
+            effects=3), "E293")
+        expect_seal_reject(tmp, "cli env effect", program([
+            push_str("HOME"), [716], [105], [105], [105], [505]],
+            effects=1), "E120")
+        expect_seal_reject(tmp, "json get type", program([
+            push_int(1), push_str("a"), [727], [105], [105],
+            [105], [105], [505]], effects=1), "E294")
+        expect_seal_reject(tmp, "date format type", program([
+            push_str("x"), [736], [105], [105], [505]],
+            effects=1), "E295")
+        # JSON validity against Python json.
+        json_docs = [
+            '{"a": [1, 2.5, true, null, "x\\u00e9"]}',
+            '[1,2,3]', '"hi"', '42', '-0.5e+10', 'true', 'null',
+            '{"a":1,}', '[1,]', '{a:1}', "'single'", '01', '1.',
+            '.5', '+1', 'NaN', 'Infinity', '{"a" 1}', '[1 2]',
+            '"bad\\x"', '"lone\\ud800"', '"lone\\udc00"',
+            '"pair\\ud83d\\ude00"', '', '   ', '{"a":1} extra',
+            '[' * 130 + ']' * 130,
+        ]
+        body = []
+        want_lines = []
+        for doc in json_docs:
+            body += [push_str(doc), [726], [703], [705], [105]]
+            if doc in ("NaN", "Infinity", '"lone\\ud800"', '"lone\\udc00"') or len(doc) > 200:
+                want_lines.append("false")
+                continue
+            try:
+                _json.loads(doc)
+                want_lines.append("true")
+            except Exception:
+                want_lines.append("false")
+        body += [[505]]
+        cli_diff("json valid vs python", body, effects=1,
+                 want="\n".join(want_lines) + "\n")
+        # JSON access: duplicate first wins, nested raw, array.
+        doc = ('{"name":"machina","name":"second","n":42,'
+               '"ok":true,"tags":["cli","json"],'
+               '"nested":{"x":7},"emoji":"\\ud83d\\ude00"}')
+        body = []
+        for key, op, printer in [
+                ("name", 727, [704]), ("n", 728, [702]),
+                ("ok", 729, [703]), ("nested", 730, [704]),
+                ("emoji", 727, [704]), ("missing", 727, [704]),
+                ("n", 727, [704])]:
+            body += [push_str(doc), push_str(key), [op], [703],
+                     [705], printer, [705]]
+            if printer == [704]:
+                body += [[105]]
+            body += [[105], [105]]
+        body += [push_str('["a", 2, {"b":3}]'), [731], [703],
+                 [705], [701], [705], [105]]
+        body += [push_str('["a", 2, {"b":3}]'), push_int(0),
+                 [732], [703], [705], [704], [705], [105], [105]]
+        body += [push_str('["a", 2, {"b":3}]'), push_int(1),
+                 [733], [703], [705], [702], [705], [105]]
+        body += [push_str('["a", 2, {"b":3}]'), push_int(2),
+                 [734], [703], [705], [704], [705], [105], [105]]
+        body += [push_str('a"b\\c\nd\x01é'), [735], [704], [705],
+                 [105], [105]]
+        body += [[505]]
+        cli_diff("json access", body, effects=1,
+                 want="true\nmachina\ntrue\n42\ntrue\ntrue\n"
+                      'true\n{"x":7}\ntrue\n\U0001f600\n'
+                      "false\n\nfalse\n\ntrue\n3\ntrue\na\n"
+                      'true\n2\ntrue\n{"b":3}\n'
+                      '"a\\"b\\\\c\\nd\\u0001é"\n')
+        # Dates against Python datetime.
+        body = []
+        want_lines = []
+        for ms in [0, 86400000, -86400000, 1767225600000,
+                   951782400000, -62167219200000,
+                   253402300799999, 1234567890123]:
+            body += [push_int(ms), [736], [703], [705], [704],
+                     [705], [105]]
+            body += [push_int(ms), [738], [701], [705]]
+            want_lines.append("true")
+            if ms == -62167219200000:
+                want_lines.append("0000-01-01T00:00:00.000Z")
+                want_lines.append("6")
+                continue
+            moment = _dt.datetime.fromtimestamp(
+                ms / 1000, tz=_dt.timezone.utc)
+            want_lines.append(
+                moment.strftime("%Y-%m-%dT%H:%M:%S.")
+                + f"{ms % 1000:03d}Z")
+            want_lines.append(
+                str((moment.weekday() + 1) % 7))
+        for text in ["1970-01-01", "2026-01-01T00:00:00Z",
+                     "2024-02-29T12:34:56.789Z", "0000-01-01",
+                     "9999-12-31T23:59:59.999Z", "2023-02-29",
+                     "2026-13-01", "2026-01-01T24:00:00Z",
+                     "not a date", "2026/01/01"]:
+            body += [push_str(text), [737], [703], [705], [701],
+                     [705], [105]]
+            if text == "0000-01-01":
+                want_lines += ["true", "-62167219200000"]
+                continue
+            try:
+                if len(text) == 10:
+                    parsed = _dt.datetime.strptime(
+                        text, "%Y-%m-%d").replace(
+                            tzinfo=_dt.timezone.utc)
+                elif len(text) == 20:
+                    parsed = _dt.datetime.strptime(
+                        text, "%Y-%m-%dT%H:%M:%SZ").replace(
+                            tzinfo=_dt.timezone.utc)
+                else:
+                    parsed = _dt.datetime.strptime(
+                        text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                            tzinfo=_dt.timezone.utc)
+                want_lines.append("true")
+                want_lines.append(
+                    str(int(parsed.timestamp() * 1000)))
+            except Exception:
+                want_lines.append("false")
+                want_lines.append("0")
+        body += [push_int(0), push_int(86400000 * 10 + 1),
+                 [739], [701], [705]]
+        body += [push_int(86400000), push_int(0), [739], [701],
+                 [705], [505]]
+        want_lines += ["10", "-1"]
+        cli_diff("dates vs python", body, effects=1,
+                 want="\n".join(want_lines) + "\n")
+        # Directory operations inside confinement.
+        body = []
+        body += [push_str("sub"), [723], [703], [705], [105]]
+        body += [push_str("sub"), [723], [703], [705], [105]]
+        body += [push_str("sub"), [720], [703], [705], [105]]
+        body += [push_str("sub"), [721], [703], [705], [105]]
+        body += [push_str("sub/note.txt"), push_int(1), [710],
+                 [703], [705]]
+        # file and ok on stack; write then close
+        body += [push_str("hello"), [712], [703], [705],
+                 [105]]
+        body += [[713], [703], [705]]
+        body += [push_str("sub/note.txt"), [722], [703], [705],
+                 [701], [705], [105]]
+        body += [push_str("."), [719], [703], [705], [704],
+                 [705], [105], [105]]
+        body += [push_str("sub"), [719], [703], [705], [704],
+                 [705], [105], [105]]
+        body += [push_str("sub/note.txt"),
+                 push_str("sub/note.txt"), [725], [703], [705],
+                 [105], [105]]
+        body += [push_str("sub/note.txt"),
+                 push_str("sub/renamed.txt"), [725], [703],
+                 [705], [105], [105]]
+        body += [push_str("sub"), [724], [703], [705], [105]]
+        body += [push_str("sub/renamed.txt"), [724], [703],
+                 [705], [105]]
+        body += [push_str("sub/renamed.txt"), [720], [703],
+                 [705], [105]]
+        body += [push_str("../escape"), [720], [703], [705],
+                 [105]]
+        body += [push_str("/etc/passwd"), [720], [703], [705],
+                 [105]]
+        body += [push_str("../escape"), [723], [703], [705],
+                 [105], [505]]
+        work = cli_diff(
+            "cli dirs", body, effects=17,
+            want="true\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+                 "true\n5\ntrue\nsub\ntrue\nnote.txt\nfalse\n"
+                 "true\nfalse\ntrue\nfalse\nfalse\nfalse\n"
+                 "false\n")
+        if work is not None:
+            check("cli dirs confinement created nothing",
+                  not (work.parent / "escape").exists()
+                  and (work / "sub").is_dir(),
+                  str(list(work.iterdir())))
+        # Symlink escape: interpreter resolves inside root only,
+        # native refuses symlink components. Both answer false
+        # for a link pointing outside.
+        body = []
+        body += [push_str("link/secret.txt"), [720], [703],
+                 [705], [105], [505]]
+        path = tmp / "cli-symlink.machina"
+        path.write_text(program(body, effects=17))
+        run(["seal", str(path)])
+        work = tmp / "cli-symlink-work"
+        work.mkdir(exist_ok=True)
+        outside = tmp / "cli-outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "secret.txt").write_text("secret")
+        try:
+            os.symlink(outside, work / "link")
+        except FileExistsError:
+            pass
+        interp = subprocess.run(
+            [str(BIN), "run", "--allow-effects", "17",
+             "--allow-dir", str(work), str(path)],
+            capture_output=True, text=True, cwd=work)
+        native_path = tmp / "cli-symlink.native"
+        run(["emit-bin", "--target", "linux-x64", str(path),
+             str(native_path)])
+        native = subprocess.run([str(native_path)],
+                                capture_output=True, text=True,
+                                cwd=work)
+        check("cli symlink escape refused both",
+              interp.stdout == "false\n"
+              and native.stdout == "false\n",
+              f"{interp.stdout!r} {native.stdout!r}")
+        # CLI demo example, interpreter and native, pinned parts.
+        demo = ROOT / "examples" / "cli.machina"
+        got = run(["verify", str(demo)])
+        check("cli demo verify PASS",
+              got.returncode == 0 and "verify: PASS" in got.stdout
+              and "native parity    PASS" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["explain", str(demo)])
+        check("cli demo explain words",
+              got.returncode == 0
+              and "command line argument" in got.stdout
+              and "environment variable" in got.stdout
+              and "unknown" not in got.stdout.lower(),
+              got.stdout + got.stderr)
+        got = run(["emit-asm", str(demo),
+                   str(tmp / "cli.s")])
+        check("cli emit-asm refuses by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "ARG_COUNT" in got.stderr, got.stderr)
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64", "linux-x64"):
+            out = tmp / f"cli-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(demo), str(out)])
+            check(f"cli emit-bin {target}",
+                  got.returncode == 0 and out.exists()
+                  and out.stat().st_size > 1000,
+                  got.stderr)
+        win_data = (tmp / "cli-windows-x64.bin").read_bytes()
+        check("cli windows imports present",
+              b"GetCommandLineW" in win_data
+              and b"GetEnvironmentVariableW" in win_data
+              and b"FindFirstFileW" in win_data
+              and b"GetSystemTimeAsFileTime" in win_data,
+              "missing CLI import names")
+        fib_win = tmp / "fib-windows.bin"
+        run(["emit-bin", "--target", "windows-x64",
+             str(ROOT / "examples" / "fib.machina"),
+             str(fib_win)])
+        check("non-cli windows imports unchanged",
+              b"GetCommandLineW" not in fib_win.read_bytes(),
+              "CLI imports leaked into fib")
 
 
         # Differential fuzz subset (iteration 24): generated valid

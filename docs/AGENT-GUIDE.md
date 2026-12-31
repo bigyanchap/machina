@@ -448,6 +448,33 @@ that returns an int exit code.
   FILE_CLOSE (713); never POP or CLONE it. Declare effects 2 and 16;
   the runner grants them only with `--allow-effects`. See
   `examples/echo.machina` and `examples/files.machina`.
+- CLI power: ARG_COUNT (714) and ARG_GET (715) read command
+  line arguments, ENV_GET (716) reads an environment variable,
+  all under the input effect (2), granted only with
+  `--allow-effects`. Interpreter user arguments go after `--`.
+  PRINT_ERR_STRING (717) and PRINT_ERR_INT (718) write standard
+  error under the console effect. DIR_LIST (719) answers sorted
+  names joined by newline; FILE_EXISTS (720), FILE_IS_DIR
+  (721), FILE_SIZE (722), MKDIR (723), REMOVE_FILE (724), and
+  RENAME_FILE (725, never overwrites) stay inside the same
+  confinement as FILE_OPEN under the file effect (16). JSON
+  726 to 735 is strict text access with ok bools, duplicate
+  keys first wins, raw slices for nesting, no effect. Dates
+  736 to 739 are pure UTC arithmetic, years 0000 to 9999;
+  UNIX_TIME_S (740) needs the clock effect. Exact CLI demo
+  steps. If a step is done, you can skip it:
+  1. Build the tool: `make`.
+  2. Set the demo variable and run with arguments:
+     `MACHINA_DEMO=hello ./machina run --allow-effects 23 examples/cli.machina -- first second`
+  3. Expected: `2`, `true`, `first`, `true`, `hello`, `true`,
+     the sorted names in the current folder, then `true`,
+     `machina`, `true`, `42`, `true`, `true`, `true`,
+     `2026-01-01T00:00:00.000Z`, `4`, `true` on standard
+     output, and `cli demo stderr` on standard error.
+  4. Native form: `./machina emit-bin --target macos-arm64 examples/cli.machina cli`,
+     then `chmod +x cli`, then
+     `MACHINA_DEMO=hello ./cli first second`. Same output,
+     with the folder list naming the files beside it.
 - Graphics: GFX_NEW (901) takes width and height and returns a
   framebuffer and an ok bool. Each side is 1 to 4096, at most
   16777216 pixels; a refused size returns a zero dummy and ok

@@ -344,7 +344,8 @@ class Gen:
         rng = self.rng
         choices = ["acc", "facc", "bool", "string", "array", "farray",
                    "map", "builder", "record", "gfx", "contract",
-                   "recurse", "set", "power", "stats", "calculus"]
+                   "recurse", "set", "power", "stats", "calculus",
+                   "json", "date"]
         if depth < 2:
             choices += ["branch", "loop"]
         kind = rng.choice(choices)
@@ -906,6 +907,104 @@ class Gen:
             else:
                 print_int(b)
         b.emit(105)
+
+    def stmt_json(self, depth):
+        rng, b = self.rng, self.b
+        docs = [
+            '{"a":1,"b":"x","c":true,"d":[1,2,3]}',
+            '{"a":1,"a":2}', '[10,"two",false,{"k":9}]',
+            '"plain"', '42', '{"deep":{"x":[true,null]}}',
+            '{"emoji":"\\ud83d\\ude00"}',
+        ]
+        doc = rng.choice(docs)
+        # Hostile mutation: flip or drop one character.
+        if rng.random() < 0.5 and doc:
+            chars = list(doc)
+            i = rng.randrange(len(chars))
+            if rng.random() < 0.5:
+                chars[i] = rng.choice('{}[],:"012ab\\ ')
+            else:
+                del chars[i]
+            doc = "".join(chars)
+        kind = rng.choice(["valid", "get_string", "get_number",
+                           "get_bool", "get_raw", "array_len",
+                           "array_get", "escape"])
+        if kind == "valid":
+            push_str(b, doc)
+            b.emit(726)
+            b.emit(703); newline(b)
+            b.emit(105)
+        elif kind in ("get_string", "get_number", "get_bool",
+                      "get_raw"):
+            push_str(b, doc)
+            push_str(b, rng.choice(["a", "b", "c", "d", "deep",
+                                    "emoji", "missing"]))
+            b.emit({"get_string": 727, "get_number": 728,
+                    "get_bool": 729, "get_raw": 730}[kind])
+            b.emit(703); newline(b)
+            if kind == "get_number":
+                b.emit(702); newline(b)
+            elif kind == "get_bool":
+                b.emit(703); newline(b)
+            else:
+                b.emit(704); newline(b)
+                b.emit(105)
+            b.emit(105); b.emit(105)
+        elif kind == "array_len":
+            push_str(b, doc)
+            b.emit(731)
+            b.emit(703); newline(b)
+            print_int(b)
+            b.emit(105)
+        elif kind == "array_get":
+            push_str(b, doc)
+            push_int(b, rng.randrange(-1, 5))
+            op = rng.choice([732, 733, 734])
+            b.emit(op)
+            b.emit(703); newline(b)
+            if op == 733:
+                b.emit(702); newline(b)
+            else:
+                b.emit(704); newline(b)
+                b.emit(105)
+            b.emit(105)
+        else:
+            push_str(b, rng.choice(["plain", 'a"b', "back\\slash",
+                                    "tab\there"]))
+            b.emit(735)
+            b.emit(704); newline(b)
+            b.emit(105); b.emit(105)
+
+    def stmt_date(self, depth):
+        rng, b = self.rng, self.b
+        kind = rng.choice(["format", "parse", "weekday",
+                           "between"])
+        if kind == "format":
+            push_int(b, rng.choice([
+                0, 86400000, -86400000, 1767225600000,
+                rng.randrange(-62167219200000, 253402300800000)]))
+            b.emit(736)
+            b.emit(703); newline(b)
+            b.emit(704); newline(b)
+            b.emit(105)
+        elif kind == "parse":
+            push_str(b, rng.choice([
+                "1970-01-01", "2024-02-29T12:00:00Z",
+                "2023-02-29", "9999-12-31T23:59:59.999Z",
+                "0000-01-01", "bad", "2026-13-40"]))
+            b.emit(737)
+            b.emit(703); newline(b)
+            print_int(b)
+            b.emit(105)
+        elif kind == "weekday":
+            push_int(b, rng.randrange(-10**12, 10**12))
+            b.emit(738)
+            print_int(b)
+        else:
+            push_int(b, rng.randrange(-10**10, 10**10))
+            push_int(b, rng.randrange(-10**10, 10**10))
+            b.emit(739)
+            print_int(b)
 
     def stmt_calculus(self, depth):
         rng, b = self.rng, self.b

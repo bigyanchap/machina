@@ -6,7 +6,7 @@ agent or a human can learn all of Machina from this file alone.
 This manual covers everything built through iteration 26. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-163 opcodes.
+191 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -511,7 +511,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 163 opcodes. Stack effect is written as `before -> after`,
+All 191 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -657,6 +657,33 @@ opcodes. Network effect 64 is reserved and has no opcodes yet.
 | 711 | FILE_READ_LINE | file ; `file -> file string bool` | Read one line. Bool false at end of file. | file 16 | emit-bin all 4; emit-asm E300 |
 | 712 | FILE_WRITE_STRING | file ; `file string -> file string bool` | Write a string. Borrows both. | file 16 | emit-bin all 4; emit-asm E300 |
 | 713 | FILE_CLOSE | file ; `file -> bool` | Close. Consumes the linear file. | file 16 | emit-bin all 4; emit-asm E300 |
+| 714 | ARG_COUNT | `-> int` | Number of user command line arguments. The program name is not counted. | input 2 | emit-bin all 4; emit-asm E300 |
+| 715 | ARG_GET | `int -> string bool` | Argument by index, 0 is first. Out of range answers empty and ok false. Invalid UTF-8 becomes the replacement character. | input 2 | emit-bin all 4; emit-asm E300 |
+| 716 | ENV_GET | `string -> string bool` | Environment variable by name. Borrows the name. Missing, empty name, embedded NUL, or a name with = answers empty and ok false. No env writing. | input 2 | emit-bin all 4; emit-asm E300 |
+| 717 | PRINT_ERR_STRING | `string -> string` | Print string to standard error, no newline added. Borrows. | console 1 | emit-bin all 4; emit-asm E300 |
+| 718 | PRINT_ERR_INT | `int ->` | Print integer to standard error, no newline added. | console 1 | emit-bin all 4; emit-asm E300 |
+| 719 | DIR_LIST | `string -> string bool` | List a folder inside confinement. Borrows the path. Answer is sorted entry names joined by newline, no trailing newline, dot entries excluded. Caps 100000 entries and 16 MiB of names; over cap answers empty and ok false. | file 16 | emit-bin all 4; emit-asm E300 |
+| 720 | FILE_EXISTS | `string -> bool` | True when the confined path exists. Borrows. | file 16 | emit-bin all 4; emit-asm E300 |
+| 721 | FILE_IS_DIR | `string -> bool` | True when the confined path is a folder. Borrows. Native code does not follow a final symlink, so a link to a folder answers false there. | file 16 | emit-bin all 4; emit-asm E300 |
+| 722 | FILE_SIZE | `string -> int bool` | Size in bytes of a regular file. Borrows. A folder or missing path answers 0 and ok false. | file 16 | emit-bin all 4; emit-asm E300 |
+| 723 | MKDIR | `string -> bool` | Create one folder inside confinement. Borrows. False when it exists or the parent is missing. | file 16 | emit-bin all 4; emit-asm E300 |
+| 724 | REMOVE_FILE | `string -> bool` | Remove one file inside confinement. Borrows. Refuses folders. | file 16 | emit-bin all 4; emit-asm E300 |
+| 725 | RENAME_FILE | `string string -> bool` | Rename inside confinement. Borrows both paths. Refuses when the destination exists; never overwrites. | file 16 | emit-bin all 4; emit-asm E300 |
+| 726 | JSON_VALID | `string -> bool` | Strict JSON validity. Borrows. Max 16 MiB, max nesting depth 128. NaN and Infinity are not JSON here. | none | emit-bin all 4; emit-asm E300 |
+| 727 | JSON_GET_STRING | `string string -> string bool` | Top level object string value by key. Borrows both. Duplicate keys: first wins. Wrong type or invalid JSON answers empty and ok false. | none | emit-bin all 4; emit-asm E300 |
+| 728 | JSON_GET_NUMBER | `string string -> float bool` | Top level object number value by key, as float. Borrows both. Overflow answers 0 and ok false; the text can still be valid JSON. | none | emit-bin all 4; emit-asm E300 |
+| 729 | JSON_GET_BOOL | `string string -> bool bool` | Top level object bool value by key: value below ok. Borrows both. | none | emit-bin all 4; emit-asm E300 |
+| 730 | JSON_GET_RAW | `string string -> string bool` | Exact source slice of the top level object value by key. Borrows both. Extract nested JSON, then get again inside it. | none | emit-bin all 4; emit-asm E300 |
+| 731 | JSON_ARRAY_LEN | `string -> int bool` | Top level array length. Borrows. Not an array answers 0 and ok false. | none | emit-bin all 4; emit-asm E300 |
+| 732 | JSON_ARRAY_GET_STRING | `string int -> string bool` | Array string by index. Borrows the JSON. Out of range answers empty and ok false. | none | emit-bin all 4; emit-asm E300 |
+| 733 | JSON_ARRAY_GET_NUMBER | `string int -> float bool` | Array number by index, as float. Borrows the JSON. | none | emit-bin all 4; emit-asm E300 |
+| 734 | JSON_ARRAY_GET_RAW | `string int -> string bool` | Exact source slice of the array value by index. Borrows the JSON. | none | emit-bin all 4; emit-asm E300 |
+| 735 | JSON_ESCAPE | `string -> string` | Quoted, escaped JSON string for the borrowed text. Control characters escape as short forms or unicode escapes; other UTF-8 passes through. | none | emit-bin all 4; emit-asm E300 |
+| 736 | DATE_FORMAT_MS | `int -> string bool` | Format epoch milliseconds as UTC ISO text YYYY-MM-DDTHH:MM:SS.sssZ. Years 0000 to 9999. Out of range answers empty and ok false. | none | emit-bin all 4; emit-asm E300 |
+| 737 | DATE_PARSE_MS | `string -> int bool` | Parse YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ, or with .sss before Z, to epoch milliseconds. Borrows. Invalid dates, including 2023-02-29, answer 0 and ok false. No leap second. | none | emit-bin all 4; emit-asm E300 |
+| 738 | DATE_WEEKDAY | `int -> int` | Weekday of epoch milliseconds in UTC: 0 Sunday to 6 Saturday. | none | emit-bin all 4; emit-asm E300 |
+| 739 | DATE_DAYS_BETWEEN | `int int -> int` | Whole days from the first epoch millisecond value to the second, floor division, so a negative partial day counts as -1. | none | emit-bin all 4; emit-asm E300 |
+| 740 | UNIX_TIME_S | `-> int` | Current Unix time in seconds. | clock 4 | emit-bin all 4; emit-asm E300 |
 
 #### Conversion
 
@@ -1544,7 +1571,7 @@ and its opcode dictionary complete against the source table.
 
 ## 19. All examples
 
-Nineteen sealed examples. Run commands assume the tool is built
+Twenty sealed examples. Run commands assume the tool is built
 with make. Outputs below are exact, verified by running.
 
 | Example | What it shows | Run | Expected output |
@@ -1568,6 +1595,7 @@ with make. Outputs below are exact, verified by running.
 | power.machina | String power, sets, math | `./machina run examples/power.machina` | Lines: `machina numbers`, `MACHINA`, `6`, `machina`, `true`, `42`, `true`, `2.5`, `3.14159265358979`, `ababab`, `1 two 1`, `0.841470984807897`, `1.4142135623731`, `1024`, `true`, `true`, `false`, `true`, `3`, `true`, `true`, `2` |
 | stats.machina | Statistics: mean, median, stddev, mode, percentile, correlation, regression, int sum and mean | `./machina run examples/stats.machina` | Lines: `mean 5`, `median 4.5`, `stddev 2`, `mode 4`, `percentile75 5.5`, `correlation 1`, `intercept 0`, `slope 2`, `int sum 14`, `int mean 2.8` |
 | calculus.machina | Calculus: derivative, integral, gradient, root, minimize | `./machina run examples/calculus.machina` | Lines: `derivative sin at 1 0.540302305863103`, `integral sin 0 to pi 2.00000000000108`, `gradient x 5.99999999994575`, `gradient y 7.99999999989508`, `root sin 3.14159265358979`, `minimum 2` |
+| cli.machina | Args, env, folder list, JSON, date, standard error | `./machina run --allow-effects 23 examples/cli.machina -- first second` with MACHINA_DEMO=hello set | Lines: `2`, `true`, `first`, `true`, `hello`, `true`, the sorted names in the current folder, `true`, `machina`, `true`, `42`, `true`, `true`, `true`, `2026-01-01T00:00:00.000Z`, `4`, `true`; standard error gets `cli demo stderr` |
 
 Every example verifies PASS with `./machina verify
 examples/<name>.machina`, with named NOTEs for stronger effects
@@ -1615,7 +1643,7 @@ platform notes stated honestly.
 
 ## 21. Roadmap
 
-Done through iteration 26: numeric source and dictionary, seal,
+Done through iteration 27: numeric source and dictionary, seal,
 packed form, checker, ownership, records, builder, input, confined
 files, maps, sets, float arrays, contracts and refinement, string
 power, math, statistics, calculus, native binaries for linux-arm64, macos-arm64,

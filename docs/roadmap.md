@@ -188,6 +188,17 @@ dates, GUI, and systems programs.
   on all four targets, helper emitted only for statistics
   users; emit-asm refuses by name. Examples stats and
   calculus, 19 examples.
+- CLI power (iteration 27): command line arguments and
+  environment under the input effect (714 to 716), standard
+  error printing (717, 718), confined folder listing and file
+  metadata, mkdir, remove, and rename without overwrite (719
+  to 725), strict JSON text access with raw slices, duplicate
+  keys first wins, depth and size limits (726 to 735), and
+  pure UTC dates plus Unix time (736 to 740). Runner user
+  arguments after `--`; native argv on Linux, Mac, and
+  Windows with documented quote rules. Native in emit-bin on
+  all four targets; emit-asm refuses by name. Example cli,
+  20 examples, 191 opcodes.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -204,8 +215,8 @@ dates, GUI, and systems programs.
 ## Next iterations
 
 1. **General-purpose power, continued.** Map values beyond int,
-   string split and join, JSON and dates, modules and packages,
-   concurrency, CLI and automation helpers, data and text
+   string split and join, modules and packages,
+   concurrency, data and text
    processing, GUI depth, systems programs, and servers only
    under the locked network rule in item 3.
 2. **Stronger checking, continued.** Property tests written in

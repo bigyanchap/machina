@@ -474,6 +474,62 @@ binaries keep their exact old bytes. emit-asm refuses
 statistics and calculus by name (E300). See
 `examples/calculus.machina`.
 
+CLI power (714 to 740) makes Machina programs real command line
+tools. Args and env reuse the input effect (2): they are host
+input, the same family as stdin, so the runner grant stays
+explicit and explain names them. The interpreter takes user
+arguments after `--`: `machina run file.machina -- args...`.
+Native binaries take argv from the operating system: the Linux
+stack, Mac LC_MAIN argc and argv, and Windows GetCommandLineW
+parsed with the standard Windows quote rules (whitespace
+separates, quotes group, a backslash run before a quote gives
+half as many backslashes and a literal quote when the run is
+odd). Exit code is the entry function int return, as before.
+Standard error printing needs the console effect. Folder and
+file metadata operations need the file effect and stay inside
+the same confinement as FILE_OPEN; no path widens it. JSON is
+strict text access, no JSON type: the whole text must be valid
+before any get succeeds, duplicate keys answer the first, raw
+extraction returns the exact source slice so nested values are
+read by extracting then getting again, numbers answer as float,
+unicode escapes and surrogate pairs decode correctly, and lone
+surrogates are invalid. Dates are pure arithmetic, proleptic
+Gregorian with the 4, 100, 400 leap rule, UTC only, years 0000
+to 9999. JSON and date operations are pure and need no effect;
+UNIX_TIME_S needs the clock effect. Native in emit-bin on all
+four targets; emit-asm refuses 714 to 740 by name (E300). See
+`examples/cli.machina`.
+
+| Opcode | Operand | Stack | Meaning |
+|---|---|---|---|
+| 714 | | `-> int` | Number of user command line arguments. The program name is not counted. Effect: input 2. |
+| 715 | | `int -> string bool` | Argument by index, 0 is first. Out of range answers empty and ok false. Invalid UTF-8 becomes the replacement character. Effect: input 2. |
+| 716 | | `string -> string bool` | Environment variable by name. Borrows the name. Missing, empty name, embedded NUL, or a name with = answers empty and ok false. No env writing. Effect: input 2. |
+| 717 | | `string -> string` | Print string to standard error, no newline added. Borrows. Effect: console 1. |
+| 718 | | `int ->` | Print integer to standard error, no newline added. Effect: console 1. |
+| 719 | | `string -> string bool` | List a folder inside confinement. Borrows the path. Answer is sorted entry names joined by newline, no trailing newline, dot entries excluded. Caps 100000 entries and 16 MiB of names; over cap answers empty and ok false. Effect: file 16. |
+| 720 | | `string -> bool` | True when the confined path exists. Borrows. Effect: file 16. |
+| 721 | | `string -> bool` | True when the confined path is a folder. Borrows. Native code does not follow a final symlink, so a link to a folder answers false there. Effect: file 16. |
+| 722 | | `string -> int bool` | Size in bytes of a regular file. Borrows. A folder or missing path answers 0 and ok false. Effect: file 16. |
+| 723 | | `string -> bool` | Create one folder inside confinement. Borrows. False when it exists or the parent is missing. Effect: file 16. |
+| 724 | | `string -> bool` | Remove one file inside confinement. Borrows. Refuses folders. Effect: file 16. |
+| 725 | | `string string -> bool` | Rename inside confinement. Borrows both paths. Refuses when the destination exists; never overwrites. Effect: file 16. |
+| 726 | | `string -> bool` | Strict JSON validity. Borrows. Max 16 MiB, max nesting depth 128. NaN and Infinity are not JSON here. Effect: none. |
+| 727 | | `string string -> string bool` | Top level object string value by key. Borrows both. Duplicate keys: first wins. Wrong type or invalid JSON answers empty and ok false. Effect: none. |
+| 728 | | `string string -> float bool` | Top level object number value by key, as float. Borrows both. Overflow answers 0 and ok false; the text can still be valid JSON. Effect: none. |
+| 729 | | `string string -> bool bool` | Top level object bool value by key: value below ok. Borrows both. Effect: none. |
+| 730 | | `string string -> string bool` | Exact source slice of the top level object value by key. Borrows both. Extract nested JSON, then get again inside it. Effect: none. |
+| 731 | | `string -> int bool` | Top level array length. Borrows. Not an array answers 0 and ok false. Effect: none. |
+| 732 | | `string int -> string bool` | Array string by index. Borrows the JSON. Out of range answers empty and ok false. Effect: none. |
+| 733 | | `string int -> float bool` | Array number by index, as float. Borrows the JSON. Effect: none. |
+| 734 | | `string int -> string bool` | Exact source slice of the array value by index. Borrows the JSON. Effect: none. |
+| 735 | | `string -> string` | Quoted, escaped JSON string for the borrowed text. Control characters escape as short forms or unicode escapes; other UTF-8 passes through. Effect: none. |
+| 736 | | `int -> string bool` | Format epoch milliseconds as UTC ISO text YYYY-MM-DDTHH:MM:SS.sssZ. Years 0000 to 9999. Out of range answers empty and ok false. Effect: none. |
+| 737 | | `string -> int bool` | Parse YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ, or with .sss before Z, to epoch milliseconds. Borrows. Invalid dates, including 2023-02-29, answer 0 and ok false. No leap second. Effect: none. |
+| 738 | | `int -> int` | Weekday of epoch milliseconds in UTC: 0 Sunday to 6 Saturday. Effect: none. |
+| 739 | | `int int -> int` | Whole days from the first epoch millisecond value to the second, floor division, so a negative partial day counts as -1. Effect: none. |
+| 740 | | `-> int` | Current Unix time in seconds. Effect: clock 4. |
+
 | 810 | `bool ->` | Assert. Traps if false. Provably false is a check error. |
 | 811 | `bool ->` | Require: entry contract, traps blaming the caller. |
 | 812 | `bool ->` | Ensure: exit contract, traps blaming the function. |
