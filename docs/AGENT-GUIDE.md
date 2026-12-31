@@ -197,6 +197,16 @@ that returns an int exit code.
   input, and files are refused by name (E300); the interpreter runs
   those. The native binary has no instruction budget, so emit only
   for trusted programs.
+- Direct binary: `machina emit-bin [--target linux-arm64]
+  <file.machina> <program>` writes a complete ELF64 AArch64
+  executable. No assembly letters, no assembler, no linker:
+  Machina computes every instruction word and the ELF headers
+  itself. Same core subset and same E300 refusal by name as
+  emit-asm. macos-arm64 (Mach-O plus Apple signing) and
+  windows-x64 are planned; asking for them is refused E302.
+  Native run is not yet verified on ARM64; encodings are verified
+  against clang in the test suite. Emit only for trusted
+  programs, same as emit-asm.
 - Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
   ENSURE (812, exit, blames the function) take a bool and trap if
   false. REFINE_RANGE (813) takes lo sign, lo, hi sign, hi operands

@@ -443,6 +443,190 @@ def main():
               got.returncode != 0 and "E300" in got.stderr
               and "MAP_NEW" in got.stderr, got.stderr)
 
+        # Direct numeric machine code: emit-bin writes a complete
+        # ELF64 AArch64 executable. No assembly letters, no
+        # assembler, no linker. Native run is not verified here:
+        # no qemu-aarch64 on this machine. What is verified: ELF
+        # structure, branch and ADR targets landing where they
+        # must, and instruction words matching clang's assembler
+        # word for word for every form the encoder emits.
+        import struct as _struct
+        bin_words = set()
+        for name in ("hello", "fib", "loop", "contracts", "squares"):
+            out_bin = tmp / f"{name}.bin"
+            got = run(["emit-bin",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out_bin)])
+            data = out_bin.read_bytes() if out_bin.exists() else b""
+            ok = got.returncode == 0 and len(data) > 120
+            if ok:
+                ok = data[:4] == b"\x7fELF" and data[4] == 2 \
+                    and data[5] == 1
+                machine = _struct.unpack_from("<H", data, 18)[0]
+                entry = _struct.unpack_from("<Q", data, 24)[0]
+                phoff = _struct.unpack_from("<Q", data, 32)[0]
+                p_type, p_flags = _struct.unpack_from(
+                    "<II", data, phoff)
+                p_offset, p_vaddr = _struct.unpack_from(
+                    "<QQ", data, phoff + 8)
+                p_filesz = _struct.unpack_from(
+                    "<Q", data, phoff + 32)[0]
+                ok = ok and machine == 183 and p_type == 1 \
+                    and p_flags == 5 \
+                    and p_vaddr <= entry < p_vaddr + p_filesz \
+                    and p_filesz == len(data) \
+                    and entry - p_vaddr + p_offset == 120
+                code = data[120:]
+                for i in range(0, len(code) - 3, 4):
+                    bin_words.add(
+                        _struct.unpack_from("<I", code, i)[0])
+            check(f"emit-bin {name} ELF structure", ok,
+                  got.stderr)
+        # Entry word is a branch-link into the code, landing on a
+        # function prologue (stp x29, x30, [sp, #-16]!).
+        hello_data = (tmp / "hello.bin").read_bytes()
+        first = _struct.unpack_from("<I", hello_data, 120)[0]
+        bl_off = first & 0x3FFFFFF
+        if bl_off & 0x2000000:
+            bl_off -= 0x4000000
+        target_at = 120 + bl_off * 4
+        target_word = _struct.unpack_from(
+            "<I", hello_data, target_at)[0] \
+            if 0 <= target_at < len(hello_data) - 3 else 0
+        check("emit-bin entry branches to a prologue",
+              (first & 0xFC000000) == 0x94000000
+              and target_word == 0xA9BF7BFD,
+              f"first={first:08x} target={target_word:08x}")
+        # An ADR in hello must point at the greeting bytes.
+        adr_ok = False
+        for i in range(120, len(hello_data) - 3, 4):
+            w = _struct.unpack_from("<I", hello_data, i)[0]
+            if (w & 0x9F000000) == 0x10000000:
+                imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
+                if imm & 0x100000:
+                    imm -= 0x200000
+                at = i + imm
+                if hello_data[at:at + 18] == b"Hello from Machina":
+                    adr_ok = True
+        check("emit-bin ADR points at string data", adr_ok)
+        # A crafted program covering the remaining encoder forms.
+        cover = program([
+            push_int(5), [402, 0], [404, 0],
+            push_int(4660), [106], [201], [701], [705],
+            push_int(305419896), [105],
+            [102, 0, 35, 1], [102, 0, 15, 1], [201], [802],
+            [701], [705],
+            [102, 0, 35, 1], [102, 0, 15, 1], [202], [802],
+            [701], [705],
+            [102, 0, 35, 1], [102, 0, 2, 0], [203], [802],
+            [701], [705],
+            [102, 0, 35, 1], [102, 0, 2, 0], [204], [802],
+            [701], [705],
+            [102, 0, 35, 1], [206], [802], [701], [705],
+            push_int(7), [801], [802], [701], [705],
+            [103, 1], [103, 0], [307], [309], [703], [705],
+            [103, 1], [103, 0], [308], [703], [705],
+            push_int(17), push_int(5), [204], [701], [705],
+            push_int(17), push_int(5), [205], [701], [705],
+            push_int(7), [206], [701], [705],
+            push_int(3), push_int(4), [203], [701], [705],
+            push_int(10), push_int(3), [202], [701], [705],
+            push_int(42), [813, 0, 0, 0, 100], [701], [705],
+            push_int(42), [814, 0, 0, 0, 100], [703], [105], [705],
+            [103, 1], [810],
+            [104, 2, 72, 105], [704], [105], [705],
+            [505],
+        ], locals_=1)
+        cover_path = tmp / "cover.machina"
+        cover_path.write_text(cover)
+        sealed = run(["seal", str(cover_path)])
+        got = run(["emit-bin", str(cover_path),
+                   str(tmp / "cover.bin")])
+        cover_data = (tmp / "cover.bin").read_bytes() \
+            if (tmp / "cover.bin").exists() else b""
+        for i in range(120, len(cover_data) - 3, 4):
+            bin_words.add(_struct.unpack_from(
+                "<I", cover_data, i)[0])
+        check("emit-bin coverage program",
+              sealed.returncode == 0 and got.returncode == 0,
+              sealed.stderr + got.stderr)
+        if clang:
+            # Every instruction form the encoder emits, assembled
+            # by clang. Each word must appear verbatim in some
+            # emitted binary above. Branch and ADR forms carry
+            # offsets, so they are verified by decoding instead.
+            snippet = [
+                "movz x9, #4660", "movk x9, #4660, lsl #16",
+                "mov x2, x1", "mov x0, #0", "mov x1, #4",
+                "mov x8, #64", "mov x8, #93", "svc #0", "ret",
+                "stp x29, x30, [sp, #-16]!",
+                "stp x19, x20, [sp, #-16]!",
+                "ldp x21, x22, [sp], #16",
+                "ldp x29, x30, [sp], #16",
+                "add x20, x20, #1", "sub x20, x20, #1",
+                "sub sp, sp, #48", "add x1, sp, #47",
+                "cmp x0, #0", "cmp x11, x10", "cmp w10, #0",
+                "adds x11, x11, x10", "subs x11, x11, x10",
+                "and x11, x11, x10", "orr x11, x11, x10",
+                "and x11, x11, #1", "eor x10, x10, #1",
+                "ldr x10, [x19, x9, lsl #3]",
+                "str x10, [x19, x9, lsl #3]",
+                "ldr x9, [x21, #0]", "str x9, [x21, #0]",
+                "str xzr, [x21, #0]",
+                "mul x12, x11, x10", "smulh x13, x11, x10",
+                "asr x14, x12, #63", "sdiv x11, x11, x10",
+                "udiv x5, x0, x4", "msub x6, x5, x4, x0",
+                "neg x10, x10", "cset x11, lt", "cset x13, ge",
+                "cset x14, le", "ldrb w10, [x1]", "strb w6, [x1]",
+                "fmov d0, x11", "fmov x11, d0",
+                "fadd d0, d0, d1", "fsub d0, d0, d1",
+                "fmul d0, d0, d1", "fdiv d0, d0, d1",
+                "fneg d0, d0", "scvtf d0, x10", "fcvtzs x10, d0",
+            ]
+            asm = tmp / "enc-check.s"
+            asm.write_text(".text\n.globl _start\n_start:\n"
+                           + "\n".join(snippet) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "aarch64-linux-gnu", "-c",
+                 str(asm), "-o", str(tmp / "enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "enc-check.o").read_bytes()
+                shoff = _struct.unpack_from("<Q", obj, 40)[0]
+                shentsize, shnum, shstrndx = \
+                    _struct.unpack_from("<HHH", obj, 58)
+                secs = []
+                for i in range(shnum):
+                    off = shoff + i * shentsize
+                    name = _struct.unpack_from("<I", obj, off)[0]
+                    offset, size = _struct.unpack_from(
+                        "<QQ", obj, off + 24)
+                    secs.append((name, offset, size))
+                str_off = secs[shstrndx][1]
+                for name, offset, size in secs:
+                    end = obj.index(b"\0", str_off + name)
+                    if obj[str_off + name:end] == b".text":
+                        words = list(_struct.unpack_from(
+                            f"<{size // 4}I", obj, offset))
+            missing = [s for s, w in zip(snippet, words)
+                       if w not in bin_words]
+            check("emit-bin words match clang assembler",
+                  got.returncode == 0 and len(words) == len(snippet)
+                  and not missing,
+                  f"missing {missing} {got.stderr}")
+        got = run(["emit-bin", str(ROOT / "examples" / "maps.machina"),
+                   str(tmp / "maps.bin")])
+        check("emit-bin refuses unsupported by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "MAP_NEW" in got.stderr, got.stderr)
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(ROOT / "examples" / "hello.machina"),
+                   str(tmp / "hello-mac.bin")])
+        check("emit-bin refuses macos target for now",
+              got.returncode != 0 and "E302" in got.stderr
+              and "Mach-O" in got.stderr, got.stderr)
+
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.
         got = run(["verify", str(ROOT / "examples" / "fib.machina")])

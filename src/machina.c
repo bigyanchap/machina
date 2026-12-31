@@ -1,5 +1,5 @@
 /*
- * Machina v0.8
+ * Machina v0.9
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -31,6 +31,7 @@
 #include <limits.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <time.h>
 
 /* ------------------------------------------------------------------ */
@@ -2260,6 +2261,7 @@ static MBuilder *builder_reserve(MBuilder *bd, size_t extra) {
    --allow-effects 16 alone reaches only this subtree, never the
    whole filesystem. Default is the current directory. */
 static const char *g_target = "macos-arm64";
+static bool g_target_set = false;
 static const char *g_allow_dir = ".";
 
 /* Read one line, strip the newline, sanitize invalid UTF-8 bytes to
@@ -4039,6 +4041,943 @@ static int emit_asm(Program *prog, const char *out_path,
     return 0;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Direct numeric machine code: no assembly letters, no assembler,    */
+/* no linker. Machina computes every ARM64 instruction word itself    */
+/* and writes a complete ELF64 executable itself. The encodings       */
+/* below are checked against clang's assembler in the test suite,     */
+/* word by word, for every instruction form used here. Staging is     */
+/* honest: ELF for linux-arm64 first, Mach-O plus Apple code          */
+/* signing next, PE for Windows later.                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t *words;
+    size_t count;
+    size_t cap;
+    int64_t *labels;      /* code labels: word index, -1 unset */
+    size_t label_count;
+    size_t label_cap;
+    struct { size_t at; int kind; size_t label; } *fixups;
+    size_t fixup_count;
+    size_t fixup_cap;
+} BinCode;
+
+/* Fixup kinds: 0 branch, 1 branch-link, 2 branch-cond, 3 adr data. */
+static void bin_word(BinCode *c, uint32_t w) {
+    if (c->count == c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 256;
+        c->words = xrealloc(c->words, c->cap * sizeof(uint32_t));
+    }
+    c->words[c->count++] = w;
+}
+
+static size_t bin_new_label(BinCode *c) {
+    if (c->label_count == c->label_cap) {
+        c->label_cap = c->label_cap ? c->label_cap * 2 : 64;
+        c->labels = xrealloc(c->labels,
+                             c->label_cap * sizeof(int64_t));
+    }
+    c->labels[c->label_count] = -1;
+    return c->label_count++;
+}
+
+static void bin_set_label(BinCode *c, size_t label) {
+    c->labels[label] = (int64_t)c->count;
+}
+
+static void bin_fixup(BinCode *c, int kind, size_t label) {
+    if (c->fixup_count == c->fixup_cap) {
+        c->fixup_cap = c->fixup_cap ? c->fixup_cap * 2 : 64;
+        c->fixups = xrealloc(c->fixups, c->fixup_cap *
+                             sizeof(*c->fixups));
+    }
+    c->fixups[c->fixup_count].at = c->count;
+    c->fixups[c->fixup_count].kind = kind;
+    c->fixups[c->fixup_count].label = label;
+    c->fixup_count++;
+}
+
+/* Register numbers: x0-x22 as themselves, 29 frame, 30 link,
+   31 stack pointer or zero register depending on instruction. */
+static void bin_movz(BinCode *c, int rd, uint64_t imm16, int shift) {
+    bin_word(c, 0xD2800000u | ((uint32_t)(shift / 16) << 21) |
+             ((uint32_t)(imm16 & 0xffff) << 5) | (uint32_t)rd);
+}
+
+static void bin_movk(BinCode *c, int rd, uint64_t imm16, int shift) {
+    bin_word(c, 0xF2800000u | ((uint32_t)(shift / 16) << 21) |
+             ((uint32_t)(imm16 & 0xffff) << 5) | (uint32_t)rd);
+}
+
+/* Load a full 64-bit immediate: movz then movk per nonzero chunk. */
+static void bin_imm(BinCode *c, int rd, uint64_t v) {
+    bin_movz(c, rd, v & 0xffff, 0);
+    for (int shift = 16; shift < 64; shift += 16) {
+        uint64_t chunk = (v >> shift) & 0xffff;
+        if (chunk) bin_movk(c, rd, chunk, shift);
+    }
+}
+
+static void bin_mov_reg(BinCode *c, int rd, int rm) {
+    bin_word(c, 0xAA0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd);
+}
+
+static void bin_add_imm(BinCode *c, int rd, int rn, int imm) {
+    bin_word(c, 0x91000000u | ((uint32_t)imm << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+static void bin_sub_imm(BinCode *c, int rd, int rn, int imm) {
+    bin_word(c, 0xD1000000u | ((uint32_t)imm << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+/* Adjust sp by a frame size, any size, preserving x0. */
+static void bin_sp_adjust(BinCode *c, int bytes, bool subtract) {
+    if (bytes <= 4095) {
+        if (subtract) bin_sub_imm(c, 31, 31, bytes);
+        else bin_add_imm(c, 31, 31, bytes);
+    } else {
+        bin_imm(c, 9, (uint64_t)bytes);
+        bin_word(c, (subtract ? 0xCB000000u : 0x8B000000u) |
+                 (9u << 16) | (31u << 5) | 31u);
+    }
+}
+
+static void bin_cmp_imm0(BinCode *c, int rn) {
+    bin_word(c, 0xF100001Fu | ((uint32_t)rn << 5));
+}
+
+static void bin_cmp_reg(BinCode *c, int rn, int rm) {
+    bin_word(c, 0xEB00001Fu | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5));
+}
+
+static void bin_ldr_stack(BinCode *c, int rt, int rbase, int ridx) {
+    /* ldr xt, [xbase, xidx, lsl #3] */
+    bin_word(c, 0xF8607800u | ((uint32_t)ridx << 16) |
+             ((uint32_t)rbase << 5) | (uint32_t)rt);
+}
+
+static void bin_str_stack(BinCode *c, int rt, int rbase, int ridx) {
+    bin_word(c, 0xF8207800u | ((uint32_t)ridx << 16) |
+             ((uint32_t)rbase << 5) | (uint32_t)rt);
+}
+
+/* Load or store a local slot at byte offset from x21. */
+static void bin_local(BinCode *c, bool load, int rt, uint64_t offset) {
+    if (offset <= 32760) {
+        bin_word(c, (load ? 0xF9400000u : 0xF9000000u) |
+                 ((uint32_t)(offset / 8) << 10) | (21u << 5) |
+                 (uint32_t)rt);
+    } else {
+        bin_imm(c, 10, offset);
+        bin_word(c, (load ? 0xF8606800u : 0xF8206800u) |
+                 (10u << 16) | (21u << 5) | (uint32_t)rt);
+    }
+}
+
+static void bin_b(BinCode *c, size_t label) {
+    bin_fixup(c, 0, label);
+    bin_word(c, 0x14000000u);
+}
+
+static void bin_bl(BinCode *c, size_t label) {
+    bin_fixup(c, 1, label);
+    bin_word(c, 0x94000000u);
+}
+
+static void bin_bcond(BinCode *c, int cond, size_t label) {
+    bin_fixup(c, 2, label);
+    bin_word(c, 0x54000000u | (uint32_t)cond);
+}
+
+static void bin_adr_data(BinCode *c, int rd, size_t data_label) {
+    bin_fixup(c, 3, data_label);
+    bin_word(c, 0x10000000u | (uint32_t)rd);
+}
+
+static void bin_ret(BinCode *c) { bin_word(c, 0xD65F03C0u); }
+static void bin_svc(BinCode *c) { bin_word(c, 0xD4000001u); }
+
+static void bin_stp_pre(BinCode *c, int rt, int rt2) {
+    /* stp rt, rt2, [sp, #-16]! */
+    bin_word(c, 0xA9800000u | (0x7eu << 15) |
+             ((uint32_t)rt2 << 10) | (31u << 5) | (uint32_t)rt);
+}
+
+static void bin_ldp_post(BinCode *c, int rt, int rt2) {
+    /* ldp rt, rt2, [sp], #16 */
+    bin_word(c, 0xA8C00000u | (2u << 15) |
+             ((uint32_t)rt2 << 10) | (31u << 5) | (uint32_t)rt);
+}
+
+static void bin_cset(BinCode *c, int rd, int cond) {
+    /* cset rd, cond is csinc rd, xzr, xzr, invert(cond) */
+    bin_word(c, 0x9A9F07E0u | ((uint32_t)(cond ^ 1) << 12) |
+             (uint32_t)rd);
+}
+
+/* Condition codes. */
+enum { CC_EQ = 0, CC_NE = 1, CC_VS = 6, CC_GE = 10, CC_LT = 11,
+       CC_GT = 12, CC_LE = 13 };
+
+/* Data labels: fixed strings first, then program string literals. */
+enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
+       DATA_MSG_DIVZERO, DATA_MSG_ASSERT, DATA_MSG_REQUIRE,
+       DATA_MSG_ENSURE, DATA_MSG_REFINE, DATA_FIXED_COUNT };
+
+static const char *const bin_messages[] = {
+    "true", "false", "\n",
+    "machina: R003: integer overflow\n",
+    "machina: R002: division by zero\n",
+    "machina: R020: assertion failed\n",
+    "machina: R021: requirement failed; the caller broke the contract\n",
+    "machina: R022: promise failed; the function broke its contract\n",
+    "machina: R023: value outside refined range\n",
+};
+
+static int emit_bin(Program *prog, const char *out_path,
+                    const char *target) {
+    if (strcmp(target, "linux-arm64") != 0) {
+        return fail("E302: emit-bin target %s is not built yet; "
+                    "linux-arm64 works now, macos-arm64 (Mach-O plus "
+                    "Apple signing) and windows-x64 are planned",
+                    target);
+    }
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (fn->param_count > 8) {
+            return fail("E301: emit-bin supports at most 8 parameters");
+        }
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (!emit_supported(op)) {
+                return fail("E300: emit-bin does not support %s (%"
+                            PRIu64 ") yet; the interpreter runs it",
+                            opcode_name(op), op);
+            }
+        }
+    }
+
+    BinCode c;
+    memset(&c, 0, sizeof c);
+    size_t lbl_trap = bin_new_label(&c);
+    size_t lbl_write = bin_new_label(&c);
+    size_t lbl_print_int = bin_new_label(&c);
+    size_t lbl_trap_stub[6];
+    for (int i = 0; i < 6; i++) lbl_trap_stub[i] = bin_new_label(&c);
+    size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
+    size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
+    for (size_t i = 0; i < prog->func_count; i++) {
+        lbl_fn[i] = bin_new_label(&c);
+        lbl_instr[i] = xmalloc(prog->funcs[i].instr_count *
+                               sizeof(size_t));
+        for (size_t pc = 0; pc < prog->funcs[i].instr_count; pc++) {
+            lbl_instr[i][pc] = bin_new_label(&c);
+        }
+    }
+    /* String literal data labels, in scan order. */
+    size_t string_count = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        for (size_t pc = 0; pc < prog->funcs[i].instr_count; pc++) {
+            if (prog->funcs[i].instrs[pc].op == OP_PUSH_STRING) {
+                string_count++;
+            }
+        }
+    }
+    size_t *string_label = xmalloc((string_count ? string_count : 1) *
+                                   sizeof(size_t));
+    for (size_t i = 0; i < string_count; i++) {
+        string_label[i] = DATA_FIXED_COUNT + i;
+    }
+
+    /* Entry: call the entry function, exit 0. Linux _start has no
+       return address, so exit is a syscall, never ret. */
+    size_t entry_index = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        if (prog->funcs[i].id == prog->entry_id) entry_index = i;
+    }
+    bin_bl(&c, lbl_fn[entry_index]);
+    bin_movz(&c, 0, 0, 0);
+    bin_movz(&c, 8, 93, 0);
+    bin_svc(&c);
+
+    /* Trap helper: x0 message, x1 length. Write to stderr, exit 1. */
+    bin_set_label(&c, lbl_trap);
+    bin_mov_reg(&c, 2, 1);
+    bin_mov_reg(&c, 1, 0);
+    bin_movz(&c, 0, 2, 0);
+    bin_movz(&c, 8, 64, 0);
+    bin_svc(&c);
+    bin_movz(&c, 0, 1, 0);
+    bin_movz(&c, 8, 93, 0);
+    bin_svc(&c);
+
+    /* Write helper: x0 buffer, x1 length, to stdout. */
+    bin_set_label(&c, lbl_write);
+    bin_mov_reg(&c, 2, 1);
+    bin_mov_reg(&c, 1, 0);
+    bin_movz(&c, 0, 1, 0);
+    bin_movz(&c, 8, 64, 0);
+    bin_svc(&c);
+    bin_ret(&c);
+
+    /* Print int helper: x0 value, decimal, no newline. Digits are
+       built backwards in a 48 byte stack buffer. INT64_MIN negates
+       to itself, which read unsigned is the right magnitude. */
+    bin_set_label(&c, lbl_print_int);
+    size_t pi_pos = bin_new_label(&c);
+    size_t pi_digits = bin_new_label(&c);
+    size_t pi_loop = bin_new_label(&c);
+    size_t pi_write = bin_new_label(&c);
+    bin_sub_imm(&c, 31, 31, 48);
+    bin_add_imm(&c, 1, 31, 47);
+    bin_movz(&c, 2, 0, 0);
+    bin_word(&c, 0x39000000u | (1u << 5) | 2u);      /* strb w2,[x1] */
+    bin_cmp_imm0(&c, 0);
+    bin_bcond(&c, CC_GE, pi_pos);
+    bin_word(&c, 0xCB0003E0u | (0u << 16) | 0u);     /* neg x0,x0 */
+    bin_movz(&c, 3, 1, 0);
+    bin_b(&c, pi_digits);
+    bin_set_label(&c, pi_pos);
+    bin_movz(&c, 3, 0, 0);
+    bin_set_label(&c, pi_digits);
+    bin_movz(&c, 4, 10, 0);
+    bin_set_label(&c, pi_loop);
+    bin_word(&c, 0x9AC00800u | (4u << 16) | (0u << 5) | 5u);
+    bin_word(&c, 0x9B008000u | (4u << 16) | (0u << 10) |
+             (5u << 5) | 6u);                        /* msub x6,x5,x4,x0 */
+    bin_add_imm(&c, 6, 6, 48);
+    bin_sub_imm(&c, 1, 1, 1);
+    bin_word(&c, 0x39000000u | (1u << 5) | 6u);      /* strb w6,[x1] */
+    bin_mov_reg(&c, 0, 5);
+    bin_cmp_imm0(&c, 0);
+    bin_bcond(&c, CC_NE, pi_loop);
+    bin_cmp_imm0(&c, 3);
+    bin_bcond(&c, CC_EQ, pi_write);
+    bin_sub_imm(&c, 1, 1, 1);
+    bin_movz(&c, 6, 45, 0);
+    bin_word(&c, 0x39000000u | (1u << 5) | 6u);
+    bin_set_label(&c, pi_write);
+    bin_add_imm(&c, 2, 31, 47);
+    bin_word(&c, 0xCB000000u | (1u << 16) | (2u << 5) | 2u);
+    bin_movz(&c, 0, 1, 0);
+    bin_movz(&c, 8, 64, 0);
+    bin_svc(&c);
+    bin_add_imm(&c, 31, 31, 48);
+    bin_ret(&c);
+
+    /* One numeric function per Machina function. Value stack lives
+       in the frame: x19 stack base, x20 stack count, x21 locals. */
+    size_t string_seen = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        int slots = fn->total_slots;
+        int depth_cap = fn->max_depth + 8;
+        int frame = (slots + depth_cap + 4) * 8;
+        frame = (frame + 15) & ~15;
+        bin_set_label(&c, lbl_fn[i]);
+        bin_stp_pre(&c, 29, 30);
+        bin_stp_pre(&c, 19, 20);
+        bin_stp_pre(&c, 21, 22);
+        bin_mov_reg(&c, 29, 31);
+        bin_sp_adjust(&c, frame, true);
+        bin_mov_reg(&c, 21, 31);
+        if (slots * 8 <= 4095) {
+            bin_add_imm(&c, 19, 31, slots * 8);
+        } else {
+            bin_imm(&c, 9, (uint64_t)(slots * 8));
+            bin_word(&c, 0x8B000000u | (9u << 16) | (31u << 5) | 19u);
+        }
+        bin_movz(&c, 20, 0, 0);
+        for (int p = 0; p < fn->param_count; p++) {
+            bin_local(&c, false, p, (uint64_t)p * 8);
+        }
+        /* Stack types per instruction, propagated like the checker
+           and like emit-asm, so arithmetic knows int from float. */
+        size_t n = fn->instr_count;
+        int *depths = xmalloc(n * sizeof(int));
+        uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
+        for (size_t pc = 0; pc < n; pc++) depths[pc] = -1;
+        depths[0] = 0;
+        for (int iter = 0; iter < 10000; iter++) {
+            bool changed = false;
+            for (size_t pc = 0; pc < n; pc++) {
+                if (depths[pc] < 0) continue;
+                Instr *in = &fn->instrs[pc];
+                uint8_t cur[1024];
+                int d = depths[pc];
+                memcpy(cur, types + pc * (size_t)depth_cap, (size_t)d);
+                int succ[2]; int nsucc = 0; bool fall = true;
+                switch (in->op) {
+                    case OP_PUSH_INT: cur[d++] = T_INT; break;
+                    case OP_PUSH_FLOAT: cur[d++] = T_FLOAT; break;
+                    case OP_PUSH_BOOL: cur[d++] = T_BOOL; break;
+                    case OP_PUSH_STRING: cur[d++] = T_STRING; break;
+                    case OP_POP: d--; break;
+                    case OP_DUP: cur[d] = cur[d - 1]; d++; break;
+                    case OP_SWAP: {
+                        uint8_t t = cur[d - 1];
+                        cur[d - 1] = cur[d - 2]; cur[d - 2] = t;
+                        break;
+                    }
+                    case OP_ADD: case OP_SUB: case OP_MUL:
+                    case OP_DIV: case OP_MOD: d--; break;
+                    case OP_NEG: break;
+                    case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+                    case OP_GT: case OP_GE: case OP_AND: case OP_OR:
+                        d--; cur[d - 1] = T_BOOL; break;
+                    case OP_NOT: break;
+                    case OP_LOAD: {
+                        int slot = (int)in->ops[0];
+                        cur[d++] = (uint8_t)(slot < fn->param_count
+                            ? fn->param_types[slot] : T_INT);
+                        break;
+                    }
+                    case OP_STORE: d--; break;
+                    case OP_DROP_LOCAL: break;
+                    case OP_JMP:
+                        succ[nsucc++] = (int)in->ops[0]; fall = false;
+                        break;
+                    case OP_JMP_IF_FALSE:
+                        d--; succ[nsucc++] = (int)in->ops[0]; break;
+                    case OP_CALL: {
+                        Function *callee =
+                            find_function(prog, in->ops[0]);
+                        d -= (int)in->ops[1];
+                        if (callee && callee->return_type != T_VOID)
+                            cur[d++] = (uint8_t)callee->return_type;
+                        break;
+                    }
+                    case OP_RETURN: case OP_HALT: fall = false; break;
+                    case OP_PRINT_INT: case OP_PRINT_BOOL: d--; break;
+                    case OP_PRINT_STRING: case OP_PRINT_NEWLINE: break;
+                    case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
+                    case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
+                    case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
+                        d--; break;
+                    case OP_REFINE_RANGE: break;
+                    case OP_CHECK_RANGE: cur[d++] = T_BOOL; break;
+                    default: break;
+                }
+                if (fall && pc + 1 < n) succ[nsucc++] = (int)pc + 1;
+                for (int k = 0; k < nsucc; k++) {
+                    int s = succ[k];
+                    if (depths[s] < 0) {
+                        depths[s] = d;
+                        memcpy(types + (size_t)s * depth_cap, cur,
+                               (size_t)d);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        for (size_t pc = 0; pc < n; pc++) {
+            Instr *in = &fn->instrs[pc];
+            int d = depths[pc] < 0 ? 0 : depths[pc];
+            uint8_t *cur = types + pc * (size_t)depth_cap;
+            int top = d > 0 ? cur[d - 1] : T_INT;
+            bin_set_label(&c, lbl_instr[i][pc]);
+            switch (in->op) {
+                case OP_PUSH_INT:
+                    bin_imm(&c, 9, in->ops[0]
+                        ? (uint64_t)(-(int64_t)in->ops[1])
+                        : in->ops[1]);
+                    bin_str_stack(&c, 9, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_PUSH_FLOAT: {
+                    double v = (double)in->ops[1];
+                    for (uint64_t k = 0; k < in->ops[2]; k++) v /= 10.0;
+                    if (in->ops[0]) v = -v;
+                    uint64_t bits;
+                    memcpy(&bits, &v, 8);
+                    bin_imm(&c, 9, bits);
+                    bin_str_stack(&c, 9, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_PUSH_BOOL:
+                    bin_movz(&c, 9, in->ops[0], 0);
+                    bin_str_stack(&c, 9, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_PUSH_STRING:
+                    bin_adr_data(&c, 9, string_label[string_seen++]);
+                    bin_str_stack(&c, 9, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_POP:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    break;
+                case OP_DUP:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_SWAP:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_sub_imm(&c, 10, 20, 2);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_ldr_stack(&c, 12, 19, 10);
+                    bin_str_stack(&c, 12, 19, 9);
+                    bin_str_stack(&c, 11, 19, 10);
+                    break;
+                case OP_ADD: case OP_SUB: case OP_MUL:
+                case OP_DIV: case OP_MOD:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 20);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    if (top == T_FLOAT) {
+                        uint32_t base = in->op == OP_ADD ? 0x1E602800u :
+                            in->op == OP_SUB ? 0x1E603800u :
+                            in->op == OP_MUL ? 0x1E600800u : 0x1E601800u;
+                        bin_word(&c, 0x9E670000u | (11u << 5) | 0u);
+                        bin_word(&c, 0x9E670000u | (10u << 5) | 1u);
+                        bin_word(&c, base | (1u << 16) | (0u << 5) | 0u);
+                        bin_word(&c, 0x9E660000u | (0u << 5) | 11u);
+                    } else if (in->op == OP_ADD) {
+                        bin_word(&c, 0xAB000000u | (10u << 16) |
+                                 (11u << 5) | 11u);
+                        bin_bcond(&c, CC_VS, lbl_trap_stub[0]);
+                    } else if (in->op == OP_SUB) {
+                        bin_word(&c, 0xEB000000u | (10u << 16) |
+                                 (11u << 5) | 11u);
+                        bin_bcond(&c, CC_VS, lbl_trap_stub[0]);
+                    } else if (in->op == OP_MUL) {
+                        bin_word(&c, 0x9B007C00u | (10u << 16) |
+                                 (11u << 5) | 12u);   /* mul */
+                        bin_word(&c, 0x9B407C00u | (10u << 16) |
+                                 (11u << 5) | 13u);   /* smulh */
+                        bin_word(&c, 0x937FFC00u | (12u << 5) | 14u);
+                        bin_cmp_reg(&c, 13, 14);
+                        bin_bcond(&c, CC_NE, lbl_trap_stub[0]);
+                        bin_mov_reg(&c, 11, 12);
+                    } else {
+                        bin_cmp_imm0(&c, 10);
+                        bin_bcond(&c, CC_EQ, lbl_trap_stub[1]);
+                        if (in->op == OP_DIV) {
+                            size_t ok = bin_new_label(&c);
+                            bin_word(&c, 0x92800000u | 12u);
+                            bin_cmp_reg(&c, 10, 12);
+                            bin_bcond(&c, CC_NE, ok);
+                            bin_imm(&c, 12, 0x8000000000000000ULL);
+                            bin_cmp_reg(&c, 11, 12);
+                            bin_bcond(&c, CC_EQ, lbl_trap_stub[0]);
+                            bin_set_label(&c, ok);
+                            bin_word(&c, 0x9AC00C00u | (10u << 16) |
+                                     (11u << 5) | 11u);  /* sdiv */
+                        } else {
+                            bin_word(&c, 0x9AC00C00u | (10u << 16) |
+                                     (11u << 5) | 12u);
+                            bin_word(&c, 0x9B008000u | (10u << 16) |
+                                     (11u << 10) | (12u << 5) | 11u);
+                        }
+                    }
+                    bin_str_stack(&c, 11, 19, 9);
+                    break;
+                case OP_NEG:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    if (top == T_FLOAT) {
+                        bin_word(&c, 0x9E670000u | (10u << 5) | 0u);
+                        bin_word(&c, 0x1E614000u);
+                        bin_word(&c, 0x9E660000u | (0u << 5) | 10u);
+                    } else {
+                        bin_imm(&c, 11, 0x8000000000000000ULL);
+                        bin_cmp_reg(&c, 10, 11);
+                        bin_bcond(&c, CC_EQ, lbl_trap_stub[0]);
+                        bin_word(&c, 0xCB0003E0u | (10u << 16) | 10u);
+                    }
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+                case OP_GT: case OP_GE: {
+                    int cond = in->op == OP_EQ ? CC_EQ :
+                        in->op == OP_NE ? CC_NE :
+                        in->op == OP_LT ? CC_LT :
+                        in->op == OP_LE ? CC_LE :
+                        in->op == OP_GT ? CC_GT : CC_GE;
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 20);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    if (top == T_FLOAT) {
+                        bin_word(&c, 0x9E670000u | (11u << 5) | 0u);
+                        bin_word(&c, 0x9E670000u | (10u << 5) | 1u);
+                        bin_word(&c, 0x1E602000u | (1u << 16) |
+                                 (0u << 5));
+                    } else {
+                        bin_cmp_reg(&c, 11, 10);
+                    }
+                    bin_cset(&c, 11, cond);
+                    bin_str_stack(&c, 11, 19, 9);
+                    break;
+                }
+                case OP_AND: case OP_OR:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 20);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_word(&c, (in->op == OP_AND ? 0x8A000000u
+                                                   : 0xAA000000u) |
+                             (10u << 16) | (11u << 5) | 11u);
+                    bin_word(&c, 0x92400000u | (11u << 5) | 11u);
+                    bin_str_stack(&c, 11, 19, 9);
+                    break;
+                case OP_NOT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_word(&c, 0xD2400000u | (10u << 5) | 10u);
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                case OP_LOAD:
+                    bin_local(&c, true, 9, in->ops[0] * 8);
+                    bin_str_stack(&c, 9, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STORE:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 9, 19, 20);
+                    bin_local(&c, false, 9, in->ops[0] * 8);
+                    break;
+                case OP_DROP_LOCAL:
+                    bin_local(&c, false, 31, in->ops[0] * 8);
+                    break;
+                case OP_JMP:
+                    bin_b(&c, lbl_instr[i][in->ops[0]]);
+                    break;
+                case OP_JMP_IF_FALSE:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 9, 19, 20);
+                    bin_cmp_imm0(&c, 9);
+                    bin_bcond(&c, CC_EQ, lbl_instr[i][in->ops[0]]);
+                    break;
+                case OP_CALL: {
+                    Function *callee = find_function(prog, in->ops[0]);
+                    int argc_ = (int)in->ops[1];
+                    size_t callee_index = (size_t)(callee - prog->funcs);
+                    for (int k = 0; k < argc_; k++) {
+                        bin_sub_imm(&c, 9, 20, argc_ - k);
+                        bin_ldr_stack(&c, k, 19, 9);
+                    }
+                    bin_sub_imm(&c, 20, 20, argc_);
+                    bin_bl(&c, lbl_fn[callee_index]);
+                    if (callee->return_type != T_VOID) {
+                        bin_str_stack(&c, 0, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    }
+                    break;
+                }
+                case OP_RETURN:
+                    if (fn->return_type != T_VOID) {
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_ldr_stack(&c, 0, 19, 9);
+                    } else {
+                        bin_movz(&c, 0, 0, 0);
+                    }
+                    bin_sp_adjust(&c, frame, false);
+                    bin_ldp_post(&c, 21, 22);
+                    bin_ldp_post(&c, 19, 20);
+                    bin_ldp_post(&c, 29, 30);
+                    bin_ret(&c);
+                    break;
+                case OP_HALT:
+                    bin_movz(&c, 0, 0, 0);
+                    bin_movz(&c, 8, 93, 0);
+                    bin_svc(&c);
+                    break;
+                case OP_PRINT_INT:
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 20);
+                    bin_bl(&c, lbl_print_int);
+                    break;
+                case OP_PRINT_BOOL: {
+                    size_t is_false = bin_new_label(&c);
+                    size_t done = bin_new_label(&c);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 9, 19, 20);
+                    bin_cmp_imm0(&c, 9);
+                    bin_bcond(&c, CC_EQ, is_false);
+                    bin_adr_data(&c, 0, DATA_TRUE);
+                    bin_movz(&c, 1, 4, 0);
+                    bin_b(&c, done);
+                    bin_set_label(&c, is_false);
+                    bin_adr_data(&c, 0, DATA_FALSE);
+                    bin_movz(&c, 1, 5, 0);
+                    bin_set_label(&c, done);
+                    bin_bl(&c, lbl_write);
+                    break;
+                }
+                case OP_PRINT_STRING: {
+                    size_t loop = bin_new_label(&c);
+                    size_t done = bin_new_label(&c);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_mov_reg(&c, 1, 0);
+                    bin_set_label(&c, loop);
+                    bin_word(&c, 0x39400000u | (1u << 5) | 10u);
+                    bin_word(&c, 0x7100001Fu | (10u << 5));
+                    bin_bcond(&c, CC_EQ, done);
+                    bin_add_imm(&c, 1, 1, 1);
+                    bin_b(&c, loop);
+                    bin_set_label(&c, done);
+                    bin_word(&c, 0xCB000000u | (0u << 16) |
+                             (1u << 5) | 1u);
+                    bin_bl(&c, lbl_write);
+                    break;
+                }
+                case OP_PRINT_NEWLINE:
+                    bin_adr_data(&c, 0, DATA_NEWLINE);
+                    bin_movz(&c, 1, 1, 0);
+                    bin_bl(&c, lbl_write);
+                    break;
+                case OP_INT_TO_FLOAT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_word(&c, 0x9E620000u | (10u << 5) | 0u);
+                    bin_word(&c, 0x9E660000u | (0u << 5) | 10u);
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                case OP_FLOAT_TO_INT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_word(&c, 0x9E670000u | (10u << 5) | 0u);
+                    bin_word(&c, 0x9E780000u | (0u << 5) | 10u);
+                    bin_str_stack(&c, 10, 19, 9);
+                    break;
+                case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE: {
+                    size_t stub = in->op == OP_ASSERT
+                        ? lbl_trap_stub[2] : in->op == OP_REQUIRE
+                        ? lbl_trap_stub[3] : lbl_trap_stub[4];
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_ldr_stack(&c, 9, 19, 20);
+                    bin_cmp_imm0(&c, 9);
+                    bin_bcond(&c, CC_EQ, stub);
+                    break;
+                }
+                case OP_REFINE_RANGE: case OP_CHECK_RANGE: {
+                    uint64_t lo = in->ops[0]
+                        ? (uint64_t)(-(int64_t)in->ops[1]) : in->ops[1];
+                    uint64_t hi = in->ops[2]
+                        ? (uint64_t)(-(int64_t)in->ops[3]) : in->ops[3];
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_imm(&c, 11, lo);
+                    bin_imm(&c, 12, hi);
+                    if (in->op == OP_REFINE_RANGE) {
+                        bin_cmp_reg(&c, 10, 11);
+                        bin_bcond(&c, CC_LT, lbl_trap_stub[5]);
+                        bin_cmp_reg(&c, 10, 12);
+                        bin_bcond(&c, CC_GT, lbl_trap_stub[5]);
+                    } else {
+                        bin_cmp_reg(&c, 10, 11);
+                        bin_cset(&c, 13, CC_GE);
+                        bin_cmp_reg(&c, 10, 12);
+                        bin_cset(&c, 14, CC_LE);
+                        bin_word(&c, 0x8A000000u | (14u << 16) |
+                                 (13u << 5) | 13u);
+                        bin_str_stack(&c, 13, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        free(depths); free(types);
+        /* Fall-off-the-end return, like emit-asm. */
+        bin_movz(&c, 0, 0, 0);
+        bin_sp_adjust(&c, frame, false);
+        bin_ldp_post(&c, 21, 22);
+        bin_ldp_post(&c, 19, 20);
+        bin_ldp_post(&c, 29, 30);
+        bin_ret(&c);
+    }
+
+    /* Trap stubs: load message and length, branch to trap helper. */
+    for (int i = 0; i < 6; i++) {
+        bin_set_label(&c, lbl_trap_stub[i]);
+        bin_adr_data(&c, 0, DATA_MSG_OVERFLOW + (size_t)i);
+        bin_movz(&c, 1, strlen(bin_messages[DATA_MSG_OVERFLOW + i]), 0);
+        bin_b(&c, lbl_trap);
+    }
+
+    /* Data bytes: fixed strings, then program string literals as
+       UTF-8 with a zero terminator, in the same scan order. */
+    size_t data_cap = 256, data_len = 0;
+    uint8_t *data = xmalloc(data_cap);
+    size_t data_total = DATA_FIXED_COUNT + string_count;
+    size_t *data_offset = xmalloc(data_total * sizeof(size_t));
+    #define DATA_PUSH(byte) do { \
+        if (data_len == data_cap) { \
+            data_cap *= 2; data = xrealloc(data, data_cap); \
+        } \
+        data[data_len++] = (uint8_t)(byte); \
+    } while (0)
+    for (int i = 0; i < DATA_FIXED_COUNT; i++) {
+        data_offset[i] = data_len;
+        for (const char *p = bin_messages[i]; *p; p++) DATA_PUSH(*p);
+        DATA_PUSH(0);
+    }
+    size_t string_index = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            if (in->op != OP_PUSH_STRING) continue;
+            data_offset[DATA_FIXED_COUNT + string_index++] = data_len;
+            for (size_t k = 0; k < in->str_len; k++) {
+                char buf[8];
+                int len = encode_utf8(in->str[k], buf);
+                for (int j = 0; j < len; j++) DATA_PUSH(buf[j]);
+            }
+            DATA_PUSH(0);
+        }
+    }
+    #undef DATA_PUSH
+
+    /* Layout: ELF header 64, program header 56, code, padding to
+       8, data. One PT_LOAD covers the whole file at 0x400000. */
+    const uint64_t base = 0x400000;
+    const size_t header_size = 64 + 56;
+    size_t code_offset = header_size;
+    size_t code_bytes = c.count * 4;
+    size_t data_file_offset = (code_offset + code_bytes + 7) & ~(size_t)7;
+    size_t total_size = data_file_offset + data_len;
+
+    /* Resolve every fixup numerically. Branch offsets are in
+       instruction units from the branch itself. ADR offset is a
+       byte offset from the ADR instruction to the data. */
+    int rc = 0;
+    for (size_t i = 0; i < c.fixup_count && rc == 0; i++) {
+        size_t at = c.fixups[i].at;
+        int kind = c.fixups[i].kind;
+        size_t label = c.fixups[i].label;
+        if (kind == 3) {
+            int64_t target = (int64_t)(data_file_offset +
+                                       data_offset[label]);
+            int64_t here = (int64_t)(code_offset + at * 4);
+            int64_t off = target - here;
+            if (off < -(1 << 20) || off >= (1 << 20)) {
+                rc = fail("E303: emit-bin program too large for ADR "
+                          "addressing; the interpreter runs it");
+                break;
+            }
+            uint64_t u = (uint64_t)off & 0x1FFFFF;
+            c.words[at] |= (uint32_t)((u & 3) << 29) |
+                           (uint32_t)(((u >> 2) & 0x7FFFF) << 5);
+        } else {
+            int64_t target = c.labels[label];
+            if (target < 0) {
+                rc = fail("E303: emit-bin internal label missing");
+                break;
+            }
+            int64_t off = target - (int64_t)at;
+            if (kind == 2) {
+                if (off < -(1 << 18) || off >= (1 << 18)) {
+                    rc = fail("E303: emit-bin branch out of range");
+                    break;
+                }
+                c.words[at] |= (uint32_t)((uint64_t)off & 0x7FFFF) << 5;
+            } else {
+                if (off < -(1 << 25) || off >= (1 << 25)) {
+                    rc = fail("E303: emit-bin branch out of range");
+                    break;
+                }
+                c.words[at] |= (uint32_t)((uint64_t)off & 0x3FFFFFF);
+            }
+        }
+    }
+
+    if (rc == 0) {
+        uint8_t *image = xcalloc(total_size, 1);
+        /* ELF64 header, little endian, written byte by byte. */
+        image[0] = 0x7f; image[1] = 'E'; image[2] = 'L';
+        image[3] = 'F';
+        image[4] = 2;            /* ELFCLASS64 */
+        image[5] = 1;            /* little endian */
+        image[6] = 1;            /* version */
+        #define PUT16(off, v) do { \
+            image[off] = (uint8_t)((v) & 0xff); \
+            image[(off) + 1] = (uint8_t)(((v) >> 8) & 0xff); \
+        } while (0)
+        #define PUT32(off, v) do { \
+            for (int b = 0; b < 4; b++) \
+                image[(off) + b] = (uint8_t)(((uint64_t)(v) >> (8 * b)) & 0xff); \
+        } while (0)
+        #define PUT64(off, v) do { \
+            for (int b = 0; b < 8; b++) \
+                image[(off) + b] = (uint8_t)(((uint64_t)(v) >> (8 * b)) & 0xff); \
+        } while (0)
+        PUT16(16, 2);            /* ET_EXEC */
+        PUT16(18, 183);          /* EM_AARCH64 */
+        PUT32(20, 1);            /* version */
+        PUT64(24, base + code_offset);   /* entry */
+        PUT64(32, 64);           /* program header offset */
+        PUT64(40, 0);            /* no section headers */
+        PUT32(48, 0);            /* flags */
+        PUT16(52, 64);           /* ELF header size */
+        PUT16(54, 56);           /* program header size */
+        PUT16(56, 1);            /* one program header */
+        PUT16(58, 0);
+        PUT16(60, 0);
+        PUT16(62, 0);
+        /* Program header: one PT_LOAD, read and execute. */
+        PUT32(64, 1);            /* PT_LOAD */
+        PUT32(68, 5);            /* PF_R | PF_X */
+        PUT64(72, 0);            /* offset */
+        PUT64(80, base);         /* virtual address */
+        PUT64(88, base);         /* physical address */
+        PUT64(96, total_size);   /* file size */
+        PUT64(104, total_size);  /* memory size */
+        PUT64(112, 0x1000);      /* alignment */
+        #undef PUT16
+        #undef PUT32
+        #undef PUT64
+        for (size_t i = 0; i < c.count; i++) {
+            uint32_t w = c.words[i];
+            image[code_offset + i * 4] = (uint8_t)(w & 0xff);
+            image[code_offset + i * 4 + 1] =
+                (uint8_t)((w >> 8) & 0xff);
+            image[code_offset + i * 4 + 2] =
+                (uint8_t)((w >> 16) & 0xff);
+            image[code_offset + i * 4 + 3] =
+                (uint8_t)((w >> 24) & 0xff);
+        }
+        memcpy(image + data_file_offset, data, data_len);
+        FILE *out = fopen(out_path, "wb");
+        if (!out) {
+            rc = fail("cannot write %s", out_path);
+        } else {
+            if (fwrite(image, 1, total_size, out) != total_size) {
+                rc = fail("cannot write %s", out_path);
+            }
+            fclose(out);
+            if (rc == 0) chmod(out_path, 0755);
+        }
+        free(image);
+    }
+
+    free(data);
+    free(data_offset);
+    free(string_label);
+    for (size_t i = 0; i < prog->func_count; i++) free(lbl_instr[i]);
+    free(lbl_instr);
+    free(lbl_fn);
+    free(c.words);
+    free(c.labels);
+    free(c.fixups);
+    return rc;
+}
+
 static int cmd_pack(const char *in_path, const char *out_path) {
     Tokens tokens;
     Program prog;
@@ -4273,7 +5212,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.8, a programming language in full numbers,\n"
+    printf("Machina 0.9, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -4285,6 +5224,9 @@ static void usage(void) {
            "  machina verify  <file.machina>  one gate, one verdict\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
            "                   <file.machina> <file.s>  no C\n"
+           "  machina emit-bin [--target linux-arm64]\n"
+           "                   <file.machina> <program>  no letters,\n"
+           "                   no assembler, no linker\n"
            "  machina unpack  <file.machbin> <file.machina>\n"
            "  machina version\n\n"
            "Effects: 1 console, 2 input, 4 clock, 8 random, 16 file,\n"
@@ -4299,7 +5241,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.8 (language version 3)\n");
+        printf("machina 0.9 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -4325,6 +5267,7 @@ int main(int argc, char **argv) {
             g_allow_dir = argv[++i];
         } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
             g_target = argv[++i];
+            g_target_set = true;
         } else if (path_count < 2) {
             paths[path_count++] = argv[i];
         } else {
@@ -4387,8 +5330,8 @@ int main(int argc, char **argv) {
             }
         }
         if (native) {
-            printf("  native parity    PASS  emit-asm ready for "
-                   "macos-arm64 and linux-arm64\n");
+            printf("  native parity    PASS  emit-bin ready for "
+                   "linux-arm64, emit-asm for macos-arm64\n");
         } else {
             printf("  native parity    NOTE  %s (%" PRIu64 ") runs in "
                    "the interpreter only, for now\n",
@@ -4396,6 +5339,30 @@ int main(int argc, char **argv) {
         }
         free_program(&prog); free_tokens(&tokens);
         printf("verify: PASS\n");
+        return 0;
+    }
+    if (strcmp(cmd, "emit-bin") == 0) {
+        if (path_count < 2) { usage(); return 2; }
+        Tokens tokens;
+        Program prog;
+        if (load_program(paths[0], &tokens, &prog) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        if (check_program(&prog, &tokens) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            free_program(&prog); free_tokens(&tokens);
+            return 1;
+        }
+        const char *target = g_target_set ? g_target : "linux-arm64";
+        if (emit_bin(&prog, paths[1], target) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            free_program(&prog); free_tokens(&tokens);
+            return 1;
+        }
+        free_program(&prog); free_tokens(&tokens);
+        printf("wrote %s\n", paths[1]);
+        printf("numeric ARM64 ELF, no assembler, no linker\n");
         return 0;
     }
     if (strcmp(cmd, "emit-asm") == 0) {

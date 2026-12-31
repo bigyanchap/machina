@@ -291,3 +291,17 @@ the Mach-O binary ourselves, dropping even the assembler, is a
 later iteration; Apple Silicon code signing is part of that work.
 The toolchain itself is still C today; self-hosting is the
 long-term answer.
+
+## Revisit, iteration 10: numeric machine code
+
+Blood trusts LLVM and Clang to turn its checked program into
+native code. Machina now trusts less: emit-bin computes every
+ARM64 instruction word itself and writes the ELF executable
+itself, no assembler, no linker. The lesson taken from Blood is
+not the toolchain, it is the verdict discipline: every encoding
+the emitter produces is checked against clang's assembler in the
+test suite, so trust in our own encoder is measured, not assumed.
+That check caught real bugs (pair load/store offsets, a swapped
+multiply-subtract operand, a shift overflow in the ELF writer).
+Native run on ARM64 is still unverified; encoding proof is not
+run proof.

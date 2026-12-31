@@ -302,3 +302,40 @@ the safety story.
 - Tests grew to 98, passing under AddressSanitizer and
   UndefinedBehaviorSanitizer. Tool is 0.8, language stays
   version 3.
+
+## Iteration 10: 2026-12-31, direct numeric machine code
+
+Bigyan chose: no assembly letters. emit-bin computes every ARM64
+instruction word itself and writes a complete ELF64 AArch64
+executable itself. No assembler, no linker, no letters anywhere
+in the output path. Same core subset as emit-asm, same E300
+refusal by name; value stack in the frame, checked arithmetic
+with explicit traps, print helpers and Linux syscalls as numeric
+instructions, branch, call, and ADR fixups computed numerically.
+
+Honest staging: ELF for linux-arm64 first. macos-arm64 needs
+Mach-O plus Apple code signing and is refused E302 until built;
+windows-x64 PE comes later. Native run is NOT verified: no
+qemu-aarch64 here and no ARM64 machine at hand. Encoding proof is
+not run proof.
+
+Verification is the point of this iteration:
+
+- Tests emit hello, fib, loop, contracts, and squares, parse the
+  ELF header and program header (magic, AArch64 machine 183,
+  entry inside the load segment), decode the entry branch-link
+  to its prologue, and decode an ADR to the greeting bytes.
+- A coverage program exercises the remaining encoder forms.
+  Every instruction form emitted is assembled by clang for
+  aarch64-linux-gnu and must appear word for word in an emitted
+  binary. Branch and ADR forms carry offsets, so those are
+  verified by decoding targets instead.
+- The clang comparison caught real bugs before shipping: pair
+  load/store immediate scaling, a swapped multiply-subtract
+  operand in print-int and modulo, and UBSan caught a shift
+  overflow in the ELF header writer.
+- ELF sizes: hello 833 bytes, fib 1182, loop 1030, contracts
+  1062, squares 1086.
+- Tests grew to 109, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer. Tool is 0.9, language stays
+  version 3.

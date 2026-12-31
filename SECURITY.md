@@ -28,6 +28,16 @@ source is a security bug, not a cosmetic bug.
   interpreter would trap cleanly. The interpreter stays the safe
   default for untrusted programs; native is opt-in for trusted
   ones. The toolchain itself is still written in C today.
+- **emit-bin trusts only our own encoder.** No assembler and no
+  linker touch the output: Machina computes every ARM64
+  instruction word and writes the ELF file itself. Trust moves
+  into our encoder and ELF writer, so the test suite checks every
+  instruction form it emits against clang's assembler, word for
+  word, and decodes branch and address targets in the emitted
+  binary. That check caught real encoding bugs before they
+  shipped. Honest limit: the binary has not run on ARM64 yet, so
+  encoding proof is not run proof. The interpreter stays the safe
+  default for untrusted programs.
 - **Contracts trap, and literals are proven.** ASSERT, REQUIRE, and
   ENSURE trap at run time with blame in the message; REFINE_RANGE
   traps outside its range. The checker tracks known constants
@@ -53,7 +63,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.8 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.9 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and

@@ -24,6 +24,8 @@ Rules that never change:
   adjust again. Record each iteration in ITERATIONS.md.
 - Keep going until the whole goal is met: at least 100
   iterations, Mac, Linux, and Windows, ending with the racing
-  game built in Machina. One iteration or one verify PASS is
+  game built in Machina, in its own separate GitHub
+  repository that Bigyan creates himself, never in this
+  repo. One iteration or one verify PASS is
   not done. Stop only at the goal, at Bigyan's word, or at a
   named blocker that needs his decision. See GUARDRAILS.md.

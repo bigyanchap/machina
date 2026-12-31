@@ -87,7 +87,7 @@ It is a reading tool. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.8 is a working reference implementation: lexer, parser,
+Version 0.9 is a working reference implementation: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
 arrays, records with numbered fields, a string builder, functions,
@@ -102,8 +102,16 @@ answers, and passes under AddressSanitizer and
 UndefinedBehaviorSanitizer (`make test-asan`). Security limits are
 stated plainly in [SECURITY.md](SECURITY.md).
 
-This is an interpreter, not yet a native compiler. Fast, memory
-efficient, lightweight is the direction; the roadmap in
+Native output now exists in two forms. emit-asm writes ARM64
+assembly for macOS and Linux. emit-bin goes further: Machina
+computes every ARM64 instruction word itself and writes a complete
+Linux ELF executable itself, no assembly letters, no assembler, no
+linker. The hello program is an 833 byte executable. Native run is
+not yet verified on ARM64 hardware or an emulator; the encodings
+are verified word by word against clang's assembler in the test
+suite. Mach-O for Mac, with Apple code signing, is next; PE for
+Windows later. Fast, memory efficient, lightweight is the
+direction; the roadmap in
 [docs/roadmap.md](docs/roadmap.md) says how Machina gets there,
 ending with the final proof: a beautiful car racing game as a Mac
 desktop app, made using Machina.

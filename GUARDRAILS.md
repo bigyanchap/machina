@@ -35,7 +35,10 @@ stranger test.
 - **Parity.** A program that runs in the interpreter must produce
   identical output natively, on Mac, Linux, and Windows. Verify
   reports native readiness by name; interpreter-only operations
-  are a NOTE, never a silent difference.
+  are a NOTE, never a silent difference. emit-bin encodings are
+  checked against clang's assembler word by word in the test
+  suite; until the binary runs on ARM64 and matches interpreter
+  output, parity is a target with partial proof, not a claim.
 - **Stranger test.** A fresh agent, given only the guide and the
   dictionary, writes a working sealed program. Iteration 9 passed
   on the first attempt: sum of squares, printed 385. Its
@@ -51,7 +54,12 @@ blueprint: a numeric language only AI understands, fast, memory
 efficient, lightweight, checking like Blood, working on Mac,
 Linux, and Windows, iterated at least 100 times with demo
 programs proving each step, ending with a beautiful car racing
-game built in Machina on a MacBook.
+game built in Machina on a MacBook. The racing game lives in
+its own separate GitHub repository, never in this repo.
+Bigyan creates that repository himself; agents build the game
+using Machina, the language, and upload it into that repository.
+Agents never create the repository for him. This repo is
+the language only.
 
 - One iteration done is not the goal done. Record it, then take
   the next one.
@@ -73,4 +81,5 @@ game built in Machina on a MacBook.
   grants. The interpreter stays the safe default for untrusted
   programs.
 - Windows native is planned, not built. Asking for it is refused
-  by name until it exists.
+  by name until it exists. The same holds for emit-bin on Mac:
+  Mach-O plus Apple signing is next, refused E302 until built.
