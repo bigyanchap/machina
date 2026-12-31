@@ -205,8 +205,9 @@ that returns an int exit code.
   opcode number is refused with the nearest valid number named.
 - Native: `machina emit-asm [--target T] <file.machina> <file.s>`
   writes assembly, no C involved. Targets today: macos-arm64
-  (default) and linux-arm64. Windows x64 and Linux x64 are planned;
-  Machina must work on Mac, Linux, and Windows. The interpreter
+  (default) and linux-arm64. Linux x64 assembly is planned;
+  Windows is emit-bin only. Machina must work on Mac, Linux,
+  and Windows. The interpreter
   already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
   bools, string literals, calls, jumps, contracts. Heap types,
   input, and files are refused by name (E300); the interpreter runs
@@ -215,14 +216,33 @@ that returns an int exit code.
 - Direct binary: `machina emit-bin [--target T]
   <file.machina> <program>` writes a complete executable. No
   assembly letters, no assembler, no linker: Machina computes
-  every instruction word and the file headers itself. Targets:
-  linux-arm64 (ELF, the default) and macos-arm64 (Mach-O with an
-  ad-hoc code signature written by Machina, no codesign tool).
-  windows-x64 is planned; asking for it is refused E302. Same
-  core subset and same E300 refusal by name as emit-asm. Native
-  run is not yet verified on ARM64 or on a Mac; encodings and
-  signature page hashes are verified in the test suite. Emit
-  only for trusted programs, same as emit-asm.
+  every instruction and the file headers itself. Targets:
+  linux-arm64 (ELF, the default), macos-arm64 (Mach-O with an
+  ad-hoc code signature written by Machina, no codesign tool),
+  and windows-x64 (PE32+ with a hand-written kernel32 import
+  table: GetStdHandle, WriteFile, ExitProcess, nothing else).
+  Same core subset and same E300 refusal by name as emit-asm.
+  Native run is not yet verified on ARM64, on a Mac, or on
+  Windows; encodings, signature page hashes, PE structure, and
+  imports are verified in the test suite. Emit only for
+  trusted programs, same as emit-asm.
+- Running the Windows binary, exact steps on a Windows machine.
+  If a step is done, you can skip it. One idea per step:
+  1. Get the machina folder onto the Windows machine, with a
+     fib.exe made by emit-bin --target windows-x64, or build
+     machina there and make fib.exe there.
+  2. Open Command Prompt or PowerShell.
+  3. Go to the folder that holds fib.exe.
+  4. Run it: `.\fib.exe`.
+  5. Expected output: `6765`.
+  The same steps with hello print `Hello from Machina`, loop
+  prints `5000050000`, contracts prints `84`, squares prints
+  `385`. If Windows refuses to run it, copy the exact message
+  or error code. That message is the verdict this iteration is
+  waiting for. Note: a downloaded .exe can draw a SmartScreen
+  warning because it is unsigned; that warning is about
+  provenance, not about the code. Building it locally avoids
+  the download mark.
 - Running the Mac binary, exact steps on Bigyan's MacBook. If a
   step is done, you can skip it. One idea per step:
   1. Open Terminal.

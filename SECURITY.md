@@ -41,16 +41,28 @@ source is a security bug, not a cosmetic bug.
   default for untrusted programs; native is opt-in for trusted
   ones. The toolchain itself is still written in C today.
 - **emit-bin trusts only our own encoder.** No assembler and no
-  linker touch the output: Machina computes every ARM64
-  instruction word and writes the executable file itself, ELF for
-  Linux and Mach-O for the Mac. Trust moves into our encoder and
-  file writers, so the test suite checks every instruction form
-  it emits against clang's assembler, word for word, and decodes
-  branch and address targets in the emitted binary. That check
-  caught real encoding bugs before they shipped. Honest limit:
-  the binary has not run on ARM64 or on a Mac yet, so encoding
-  proof is not run proof. The interpreter stays the safe default
-  for untrusted programs.
+  linker touch the output: Machina computes every instruction
+  and writes the executable file itself, ELF for Linux, Mach-O
+  for the Mac, PE32+ for Windows. Trust moves into our encoders
+  and file writers, so the test suite checks the instruction
+  forms it emits against clang's assembler and decodes branch
+  and address targets in the emitted binary. That check caught
+  real encoding bugs before they shipped. Honest limit: the
+  binary has not run on ARM64, on a Mac, or on Windows yet, so
+  encoding proof is not run proof. The interpreter stays the
+  safe default for untrusted programs.
+- **Windows trusts kernel32, by necessity.** Windows has no
+  stable raw syscall surface for console output, so the PE
+  binary imports exactly three kernel32 functions:
+  GetStdHandle, WriteFile, and ExitProcess. The import table is
+  written by Machina, and those three names are the whole
+  surface: no other DLL, no other function. Every address in
+  the code is RIP-relative, so the image carries no relocation
+  fixups and loads at any base; DYNAMIC_BASE and NX_COMPAT are
+  set. One numeric difference is known: converting an
+  out-of-range float to int gives the x86 indefinite value on
+  Windows, where the interpreter and ARM64 behave differently.
+  That corner is not yet parity.
 - **The Mac signature is ad-hoc, and Machina writes it.** Apple
   Silicon refuses to run an unsigned binary, so emit-bin for
   macos-arm64 embeds a code signature superblob with a
@@ -87,7 +99,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.11 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.12 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and

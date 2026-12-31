@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.11
+## Done: version 0.12
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -39,7 +39,13 @@ blueprint is in [blueprint.md](blueprint.md).
   complete Mach-O ARM64 executable with an ad-hoc code signature
   computed by Machina itself, no codesign tool (iteration 11).
   Structure and every page hash verified in tests; run verdict
-  pending Bigyan's MacBook. PE for Windows later.
+  pending Bigyan's MacBook.
+- PE for Windows: emit-bin --target windows-x64 writes a
+  complete PE32+ x86-64 executable itself, hand-written headers
+  and a kernel32 import table for GetStdHandle, WriteFile, and
+  ExitProcess, no assembler, no linker (iteration 13). PE
+  structure, imports, and encodings verified in tests; run
+  verdict pending a Windows machine.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -63,10 +69,10 @@ blueprint is in [blueprint.md](blueprint.md).
 3. **Graphics and audio.** The reserved effects the racing game
    needs, behind the same declared-effects discipline.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
-   ELF (iteration 10) and Mac Mach-O with ad-hoc signing
-   (iteration 11) directly. Next: run both on real ARM64 and on
-   Bigyan's MacBook and prove parity with the interpreter, then
-   PE for Windows, then wider opcode coverage. This is where fast,
+   ELF (iteration 10), Mac Mach-O with ad-hoc signing
+   (iteration 11), and Windows PE32+ (iteration 13) directly.
+   Next: run all three on real hardware and prove parity with
+   the interpreter, then wider opcode coverage. This is where fast,
    memory efficient, lightweight becomes a measurement: binary size,
    memory use, and speed against Python, Rust, and other modern
    languages on the same demo programs.

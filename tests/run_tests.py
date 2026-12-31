@@ -597,6 +597,14 @@ def main():
             push_int(42), [814, 0, 0, 0, 100], [703], [105], [705],
             [103, 1], [810],
             [104, 2, 72, 105], [704], [105], [705],
+            push_int(1), push_int(2), [107], [202], [701], [705],
+            push_int(1), push_int(2), [301], [703], [705],
+            push_int(1), push_int(2), [302], [703], [705],
+            push_int(1), push_int(2), [304], [703], [705],
+            push_int(1), push_int(2), [305], [703], [705],
+            push_int(1), push_int(2), [306], [703], [705],
+            [102, 0, 35, 1], [102, 0, 15, 1], [303], [703], [705],
+            [102, 0, 35, 1], [102, 0, 15, 1], [301], [703], [705],
             [505],
         ], locals_=1)
         cover_path = tmp / "cover.machina"
@@ -682,12 +690,249 @@ def main():
         check("emit-bin refuses unsupported by name",
               got.returncode != 0 and "E300" in got.stderr
               and "MAP_NEW" in got.stderr, got.stderr)
+        # PE32+ for Windows x64, written by Machina: hand-written
+        # headers, sections, and a kernel32 import table. Native
+        # run is not verified here (no Windows, no wine); what is
+        # verified is the full PE structure, import names, entry
+        # and RIP-relative targets decoded from the bytes, and
+        # instruction encodings against clang's assembler.
+        win_texts = []
+        win_ok_all = True
+        for name in ("hello", "fib", "loop", "contracts",
+                     "squares"):
+            out_exe = tmp / f"{name}.exe"
+            got = run(["emit-bin", "--target", "windows-x64",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out_exe)])
+            data = out_exe.read_bytes() if out_exe.exists() else b""
+            ok = got.returncode == 0 and len(data) >= 2048
+            if ok:
+                pe = _struct.unpack_from("<I", data, 0x3C)[0]
+                machine, nsect = _struct.unpack_from(
+                    "<HH", data, pe + 4)
+                opt_size = _struct.unpack_from(
+                    "<H", data, pe + 20)[0]
+                opt = pe + 24
+                magic = _struct.unpack_from("<H", data, opt)[0]
+                entry_rva = _struct.unpack_from(
+                    "<I", data, opt + 16)[0]
+                image_base = _struct.unpack_from(
+                    "<Q", data, opt + 24)[0]
+                sect_align, file_align = _struct.unpack_from(
+                    "<II", data, opt + 32)
+                size_image = _struct.unpack_from(
+                    "<I", data, opt + 56)[0]
+                subsystem, dll_chars = _struct.unpack_from(
+                    "<HH", data, opt + 68)
+                imp_rva, imp_size = _struct.unpack_from(
+                    "<II", data, opt + 112 + 8)
+                reloc_rva, reloc_size = _struct.unpack_from(
+                    "<II", data, opt + 112 + 40)
+                sects = []
+                for i in range(nsect):
+                    s = opt + opt_size + i * 40
+                    sname = data[s:s + 8].split(b"\0")[0]
+                    vsize, rva, raw_size, raw_off = \
+                        _struct.unpack_from("<IIII", data, s + 8)
+                    chars = _struct.unpack_from(
+                        "<I", data, s + 36)[0]
+                    sects.append((sname, vsize, rva, raw_size,
+                                  raw_off, chars))
+
+                def rva_off(rva):
+                    for _, vsize, srva, raw_size, raw_off, _ in sects:
+                        if srva <= rva < srva + max(vsize, raw_size):
+                            return raw_off + (rva - srva)
+                    return None
+
+                def cstr_at(rva):
+                    off = rva_off(rva)
+                    if off is None:
+                        return None
+                    end = data.index(b"\0", off)
+                    return data[off:end].decode()
+
+                text = sects[0] if sects else None
+                ok = data[:2] == b"MZ" \
+                    and data[pe:pe + 4] == b"PE\0\0" \
+                    and machine == 0x8664 and nsect == 3 \
+                    and opt_size == 240 and magic == 0x20B \
+                    and image_base == 0x140000000 \
+                    and sect_align == 0x1000 \
+                    and file_align == 0x200 \
+                    and subsystem == 3 \
+                    and dll_chars & 0x40 and dll_chars & 0x100 \
+                    and [s[0] for s in sects] == \
+                        [b".text", b".rdata", b".reloc"] \
+                    and text is not None \
+                    and text[2] <= entry_rva < text[2] + text[1] \
+                    and text[5] & 0x20000000 \
+                    and not text[5] & 0x80000000 \
+                    and size_image == sects[2][2] + 0x1000 \
+                    and len(data) == sects[2][4] + 0x200
+                if ok:
+                    win_texts.append(
+                        data[text[4]:text[4] + text[1]])
+                    # Import directory: one kernel32 descriptor,
+                    # then the null descriptor.
+                    doff = rva_off(imp_rva)
+                    ilt_rva, _, _, dll_rva, iat_rva = \
+                        _struct.unpack_from("<IIIII", data, doff)
+                    null_desc = data[doff + 20:doff + 40]
+                    names = []
+                    iat_slots = []
+                    for i in range(3):
+                        ilt_entry = _struct.unpack_from(
+                            "<Q", data,
+                            rva_off(ilt_rva) + i * 8)[0]
+                        iat_entry = _struct.unpack_from(
+                            "<Q", data,
+                            rva_off(iat_rva) + i * 8)[0]
+                        names.append(cstr_at(ilt_entry + 2))
+                        iat_slots.append(iat_rva + i * 8)
+                        ok = ok and ilt_entry == iat_entry \
+                            and not ilt_entry >> 63
+                    ok = ok and imp_size == 40 \
+                        and cstr_at(dll_rva) == "kernel32.dll" \
+                        and names == ["GetStdHandle", "WriteFile",
+                                      "ExitProcess"] \
+                        and null_desc == b"\0" * 20
+                    # Relocation block: present, zero fixups.
+                    roff = rva_off(reloc_rva)
+                    page_rva, block_size = _struct.unpack_from(
+                        "<II", data, roff)
+                    first_entry = _struct.unpack_from(
+                        "<H", data, roff + 8)[0]
+                    ok = ok and reloc_size == 10 \
+                        and block_size == 10 \
+                        and page_rva == text[2] \
+                        and first_entry == 0
+                    # Entry is a call into .text; every call
+                    # through the IAT lands on an import slot.
+                    code = win_texts[-1]
+                    ok = ok and code[0] == 0xE8
+                    call_disp = _struct.unpack_from(
+                        "<i", code, 1)[0]
+                    ok = ok and 0 <= 5 + call_disp < len(code)
+                    iat_calls = 0
+                    for i in range(len(code) - 5):
+                        if code[i] == 0xFF and code[i + 1] == 0x15:
+                            disp = _struct.unpack_from(
+                                "<i", code, i + 2)[0]
+                            target = text[2] + i + 6 + disp
+                            if target in iat_slots:
+                                iat_calls += 1
+                    ok = ok and iat_calls >= 3
+                    if name == "hello":
+                        # A RIP-relative lea must point at the
+                        # greeting inside .rdata.
+                        lea_ok = False
+                        for i in range(len(code) - 6):
+                            if code[i] == 0x48 \
+                                    and code[i + 1] == 0x8D \
+                                    and code[i + 2] & 0xC7 == 0x05:
+                                disp = _struct.unpack_from(
+                                    "<i", code, i + 3)[0]
+                                target = text[2] + i + 7 + disp
+                                if cstr_at(target) == \
+                                        "Hello from Machina":
+                                    lea_ok = True
+                        ok = ok and lea_ok
+            win_ok_all = win_ok_all and ok
+            check(f"emit-bin {name} PE32+ structure", ok,
+                  got.stderr)
+        # The coverage program through the Windows encoder too.
         got = run(["emit-bin", "--target", "windows-x64",
+                   str(cover_path), str(tmp / "cover.exe")])
+        cover_exe = (tmp / "cover.exe").read_bytes() \
+            if (tmp / "cover.exe").exists() else b""
+        if len(cover_exe) > 0x200:
+            pe = _struct.unpack_from("<I", cover_exe, 0x3C)[0]
+            opt = pe + 24
+            s = opt + 240
+            vsize, rva, raw_size, raw_off = \
+                _struct.unpack_from("<IIII", cover_exe, s + 8)
+            win_texts.append(cover_exe[raw_off:raw_off + vsize])
+        check("emit-bin windows coverage program",
+              got.returncode == 0 and win_ok_all, got.stderr)
+        if clang:
+            # Instruction forms assembled by clang for the Windows
+            # target, one at a time; each encoding must appear
+            # verbatim in an emitted Windows binary. Relative
+            # branches and RIP-relative forms carry offsets, so
+            # they are verified by decoding above instead.
+            forms = [
+                "push rbp", "mov rbp, rsp", "push rbx",
+                "push r12", "push r13", "pop r13", "pop rbp",
+                "sub rsp, 112", "add rsp, 128", "mov r13, rsp",
+                "lea rbx, [rsp+8]", "xor r12, r12",
+                "mov rax, 20", "mov rax, 4660",
+                "mov rax, 305419896",
+                "movabs rcx, -9223372036854775808",
+                "mov qword ptr [rbx+r12*8], rax",
+                "mov rax, qword ptr [rbx+r12*8]",
+                "mov rcx, qword ptr [rbx+r12*8]",
+                "add r12, 1", "sub r12, 1", "mov rcx, rax",
+                "and rsp, -16", "sub rsp, 32",
+                "add rax, rcx", "sub rax, rcx",
+                "imul rax, rcx", "cqo", "idiv rcx", "neg rax",
+                "cmp rax, rcx", "cmp rax, 0", "cmp rcx, -1",
+                "setl al", "movzx eax, al",
+                "and rax, rcx", "or rax, rcx", "and rax, 1",
+                "xor rax, 1", "test rax, rax",
+                "movq xmm0, rax", "movq xmm1, rcx",
+                "addsd xmm0, xmm1", "subsd xmm0, xmm1",
+                "mulsd xmm0, xmm1", "divsd xmm0, xmm1",
+                "movq rax, xmm0", "cvtsi2sd xmm0, rax",
+                "cvttsd2si rax, xmm0", "comisd xmm0, xmm1",
+                "xor edx, edx", "div r8", "add dl, 48",
+                "mov byte ptr [rsi], dl",
+                "mov byte ptr [rsi], 45",
+                "lea rsi, [rsp+72]", "lea rdx, [rsp+72]",
+                "sub rdx, rsi", "mov rcx, rsi",
+                "mov r8d, -11", "mov r8d, -12", "mov ecx, r8d",
+                "mov qword ptr [rsp+32], 0", "lea r9, [rsp+56]",
+                "mov r8, qword ptr [rsp+48]",
+                "mov rdx, qword ptr [rsp+40]",
+                "mov qword ptr [rsp+40], rcx",
+                "movzx eax, byte ptr [rcx+rdx]",
+                "setge dl", "movzx edx, dl", "setle al",
+                "cmp r9, 0", "xor r9d, r9d", "mov r9d, 1",
+                "ret",
+            ]
+            missing = []
+            for form in forms:
+                asm = tmp / "win-form.s"
+                asm.write_text(".intel_syntax noprefix\n.text\n"
+                               ".globl f\nf:\n " + form + "\n")
+                got = subprocess.run(
+                    [clang, "-target", "x86_64-windows-msvc",
+                     "-c", str(asm), "-o", str(tmp / "win-form.obj")],
+                    capture_output=True, text=True)
+                encoded = b""
+                if got.returncode == 0:
+                    obj = (tmp / "win-form.obj").read_bytes()
+                    # COFF: 20 byte header, then section table.
+                    for i in range(
+                            _struct.unpack_from("<H", obj, 2)[0]):
+                        s = 20 + i * 40
+                        if obj[s:s + 5] == b".text":
+                            raw_size, raw_off = \
+                                _struct.unpack_from(
+                                    "<II", obj, s + 16)
+                            encoded = obj[raw_off:
+                                          raw_off + raw_size]
+                if not encoded or not any(
+                        encoded in text for text in win_texts):
+                    missing.append(form)
+            check("emit-bin windows encodings match clang",
+                  not missing, f"missing {missing}")
+        got = run(["emit-bin", "--target", "plan9-x64",
                    str(ROOT / "examples" / "hello.machina"),
-                   str(tmp / "hello-win.bin")])
-        check("emit-bin refuses windows target for now",
+                   str(tmp / "hello-plan9.bin")])
+        check("emit-bin refuses unknown target by name",
               got.returncode != 0 and "E302" in got.stderr
-              and "windows-x64" in got.stderr, got.stderr)
+              and "plan9-x64" in got.stderr, got.stderr)
 
         # Mach-O for macOS ARM64 with an ad-hoc code signature,
         # all written by Machina: no assembler, no linker, no

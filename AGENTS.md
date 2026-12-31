@@ -18,6 +18,11 @@ Rules that never change:
   no comments, no symbols.
 - The README stays human readable. Everything an agent needs to learn
   the language lives in Markdown docs.
+- The README opening is the maintainer's own wording and stays
+  exactly as written: the tagline "A programming language by AI,
+  for AI." and the heading "Nevertheless, Humans can make it!
+  Backwards! : `explain`". Never reword, retitle, or overwrite
+  them. Sync from the maintainer's commits before any job.
 - Every program is sealed with `machina seal` after any change, and
   verified with `machina check` before it is run or shared.
 - Iterate: check the language, write demo programs, look at the output,

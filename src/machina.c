@@ -1,5 +1,5 @@
 /*
- * Machina v0.11
+ * Machina v0.12
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -4997,7 +4997,8 @@ static int emit_asm(Program *prog, const char *out_path,
     bool linux = strcmp(target, "linux-arm64") == 0;
     if (!linux && strcmp(target, "macos-arm64") != 0) {
         return fail("E302: unknown target %s; use macos-arm64 or "
-                    "linux-arm64 (windows-x64 is planned)", target);
+                    "linux-arm64 (windows-x64 is emit-bin only)",
+                    target);
     }
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
@@ -5836,13 +5837,1152 @@ static const char *const bin_messages[] = {
     "machina: R023: value outside refined range\n",
 };
 
+/* ------------------------------------------------------------------ */
+/* Windows x86-64: a second numeric encoder plus a PE32+ writer.      */
+/* Windows has no stable raw syscall surface for console output, so   */
+/* the honest route is a hand-written import table for three          */
+/* kernel32 functions: GetStdHandle, WriteFile, ExitProcess. Every    */
+/* address in the code is RIP-relative, so the image needs no         */
+/* relocation fixups and can load at any base under ASLR.             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint8_t *bytes;
+    size_t count;
+    size_t cap;
+    int64_t *labels;
+    size_t label_count;
+    size_t label_cap;
+    struct { size_t at; int kind; size_t label; } *fixups;
+    size_t fixup_count;
+    size_t fixup_cap;
+} X64Code;
+
+/* Fixup kinds: 0 rel32 code label, 1 rip-relative data,
+   2 rip-relative import slot. at is the disp32 field offset. */
+enum { X_RAX = 0, X_RCX = 1, X_RDX = 2, X_RBX = 3, X_RSP = 4,
+       X_RBP = 5, X_RSI = 6, X_RDI = 7, X_R8 = 8, X_R9 = 9,
+       X_R10 = 10, X_R11 = 11, X_R12 = 12, X_R13 = 13 };
+enum { XCC_O = 0, XCC_B = 2, XCC_AE = 3, XCC_E = 4, XCC_NE = 5,
+       XCC_BE = 6, XCC_A = 7, XCC_P = 0xA, XCC_NP = 0xB,
+       XCC_L = 0xC, XCC_GE = 0xD, XCC_LE = 0xE, XCC_G = 0xF };
+enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE = 1,
+       XIMP_EXIT_PROCESS = 2 };
+
+static void x_byte(X64Code *c, uint8_t b) {
+    if (c->count == c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 1024;
+        c->bytes = xrealloc(c->bytes, c->cap);
+    }
+    c->bytes[c->count++] = b;
+}
+
+static void x_u32(X64Code *c, uint32_t v) {
+    for (int i = 0; i < 4; i++) x_byte(c, (uint8_t)(v >> (8 * i)));
+}
+
+static void x_u64(X64Code *c, uint64_t v) {
+    for (int i = 0; i < 8; i++) x_byte(c, (uint8_t)(v >> (8 * i)));
+}
+
+static size_t x_new_label(X64Code *c) {
+    if (c->label_count == c->label_cap) {
+        c->label_cap = c->label_cap ? c->label_cap * 2 : 64;
+        c->labels = xrealloc(c->labels,
+                             c->label_cap * sizeof(int64_t));
+    }
+    c->labels[c->label_count] = -1;
+    return c->label_count++;
+}
+
+static void x_set_label(X64Code *c, size_t label) {
+    c->labels[label] = (int64_t)c->count;
+}
+
+static void x_fixup(X64Code *c, int kind, size_t label) {
+    if (c->fixup_count == c->fixup_cap) {
+        c->fixup_cap = c->fixup_cap ? c->fixup_cap * 2 : 64;
+        c->fixups = xrealloc(c->fixups,
+                             c->fixup_cap * sizeof(*c->fixups));
+    }
+    c->fixups[c->fixup_count].at = c->count;
+    c->fixups[c->fixup_count].kind = kind;
+    c->fixups[c->fixup_count].label = label;
+    c->fixup_count++;
+    x_u32(c, 0);
+}
+
+static void x_rex(X64Code *c, int w, int r, int x, int b) {
+    x_byte(c, (uint8_t)(0x40 | (w << 3) | (r << 2) | (x << 1) | b));
+}
+
+static uint8_t x_modrm(int mod, int reg, int rm) {
+    return (uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+/* mov dst, src (64-bit) */
+static void x_mov_rr(X64Code *c, int dst, int src) {
+    x_rex(c, 1, src >= 8, 0, dst >= 8);
+    x_byte(c, 0x89);
+    x_byte(c, x_modrm(3, src, dst));
+}
+
+/* mov reg, imm (sign-extended imm32 when it fits, else imm64) */
+static void x_mov_ri(X64Code *c, int reg, uint64_t imm) {
+    int64_t s = (int64_t)imm;
+    if (imm == 0) {
+        x_rex(c, 1, reg >= 8, 0, reg >= 8);
+        x_byte(c, 0x31);
+        x_byte(c, x_modrm(3, reg, reg));
+    } else if (s >= INT32_MIN && s <= INT32_MAX) {
+        x_rex(c, 1, 0, 0, reg >= 8);
+        x_byte(c, 0xC7);
+        x_byte(c, x_modrm(3, 0, reg));
+        x_u32(c, (uint32_t)imm);
+    } else {
+        x_rex(c, 1, 0, 0, reg >= 8);
+        x_byte(c, (uint8_t)(0xB8 + (reg & 7)));
+        x_u64(c, imm);
+    }
+}
+
+/* group1: add /0, or /1, and /4, sub /5, xor /6, cmp /7 */
+static void x_alu_ri(X64Code *c, int ext, int reg, int64_t imm) {
+    x_rex(c, 1, 0, 0, reg >= 8);
+    if (imm >= -128 && imm <= 127) {
+        x_byte(c, 0x83);
+        x_byte(c, x_modrm(3, ext, reg));
+        x_byte(c, (uint8_t)imm);
+    } else {
+        x_byte(c, 0x81);
+        x_byte(c, x_modrm(3, ext, reg));
+        x_u32(c, (uint32_t)imm);
+    }
+}
+
+/* add 01, or 09, and 21, sub 29, xor 31, cmp 39, test 85:
+   opcode dst, src */
+static void x_alu_rr(X64Code *c, uint8_t op, int dst, int src) {
+    x_rex(c, 1, src >= 8, 0, dst >= 8);
+    x_byte(c, op);
+    x_byte(c, x_modrm(3, src, dst));
+}
+
+static void x_push(X64Code *c, int reg) {
+    if (reg >= 8) x_byte(c, 0x41);
+    x_byte(c, (uint8_t)(0x50 + (reg & 7)));
+}
+
+static void x_pop(X64Code *c, int reg) {
+    if (reg >= 8) x_byte(c, 0x41);
+    x_byte(c, (uint8_t)(0x58 + (reg & 7)));
+}
+
+static void x_ret(X64Code *c) { x_byte(c, 0xC3); }
+
+static void x_jcc(X64Code *c, int cond, size_t label) {
+    x_byte(c, 0x0F);
+    x_byte(c, (uint8_t)(0x80 + cond));
+    x_fixup(c, 0, label);
+}
+
+static void x_jmp(X64Code *c, size_t label) {
+    x_byte(c, 0xE9);
+    x_fixup(c, 0, label);
+}
+
+static void x_call(X64Code *c, size_t label) {
+    x_byte(c, 0xE8);
+    x_fixup(c, 0, label);
+}
+
+/* call qword ptr [rip + disp32] through the import slot */
+static void x_call_iat(X64Code *c, int import_index) {
+    x_byte(c, 0xFF);
+    x_byte(c, 0x15);
+    x_fixup(c, 2, (size_t)import_index);
+}
+
+/* lea reg, [rip + disp32] to a data label */
+static void x_lea_data(X64Code *c, int reg, size_t data_label) {
+    x_rex(c, 1, reg >= 8, 0, 0);
+    x_byte(c, 0x8D);
+    x_byte(c, x_modrm(0, reg, 5));
+    x_fixup(c, 1, data_label);
+}
+
+/* lea reg, [rsp + disp] */
+static void x_lea_rsp(X64Code *c, int reg, int32_t disp) {
+    x_rex(c, 1, reg >= 8, 0, 0);
+    x_byte(c, 0x8D);
+    if (disp >= -128 && disp <= 127) {
+        x_byte(c, x_modrm(1, reg, 4));
+        x_byte(c, 0x24);
+        x_byte(c, (uint8_t)disp);
+    } else {
+        x_byte(c, x_modrm(2, reg, 4));
+        x_byte(c, 0x24);
+        x_u32(c, (uint32_t)disp);
+    }
+}
+
+/* mov reg, [rbx + index*8] : value stack slot */
+static void x_load_stack(X64Code *c, int reg, int index) {
+    x_rex(c, 1, reg >= 8, index >= 8, 0);
+    x_byte(c, 0x8B);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)(0xC0 | ((index & 7) << 3) | X_RBX));
+}
+
+/* mov [rbx + index*8], reg */
+static void x_store_stack(X64Code *c, int reg, int index) {
+    x_rex(c, 1, reg >= 8, index >= 8, 0);
+    x_byte(c, 0x89);
+    x_byte(c, x_modrm(0, reg, 4));
+    x_byte(c, (uint8_t)(0xC0 | ((index & 7) << 3) | X_RBX));
+}
+
+/* mov reg, [r13 + disp32] : local slot */
+static void x_load_local(X64Code *c, int reg, uint64_t offset) {
+    x_rex(c, 1, reg >= 8, 0, 1);
+    x_byte(c, 0x8B);
+    x_byte(c, x_modrm(2, reg, X_R13));
+    x_u32(c, (uint32_t)offset);
+}
+
+/* mov [r13 + disp32], reg */
+static void x_store_local(X64Code *c, int reg, uint64_t offset) {
+    x_rex(c, 1, reg >= 8, 0, 1);
+    x_byte(c, 0x89);
+    x_byte(c, x_modrm(2, reg, X_R13));
+    x_u32(c, (uint32_t)offset);
+}
+
+/* Value stack discipline, mirroring the ARM64 frame: rbx is the
+   stack base, r12 the count, r13 the locals base. All three are
+   callee-saved in the Windows ABI, so kernel32 calls keep them. */
+static void x_push_val(X64Code *c, int reg) {
+    x_store_stack(c, reg, X_R12);
+    x_alu_ri(c, 0, X_R12, 1);
+}
+
+static void x_pop_val(X64Code *c, int reg) {
+    x_alu_ri(c, 5, X_R12, 1);
+    x_load_stack(c, reg, X_R12);
+}
+
+static void x_top_val(X64Code *c, int reg) {
+    x_mov_rr(c, X_R10, X_R12);
+    x_alu_ri(c, 5, X_R10, 1);
+    x_load_stack(c, reg, X_R10);
+}
+
+static void x_store_top(X64Code *c, int reg) {
+    x_mov_rr(c, X_R10, X_R12);
+    x_alu_ri(c, 5, X_R10, 1);
+    x_store_stack(c, reg, X_R10);
+}
+
+/* setcc byte in al or cl, then zero-extend the 32-bit register */
+static void x_setcc(X64Code *c, int cond, int byte_reg) {
+    x_byte(c, 0x0F);
+    x_byte(c, (uint8_t)(0x90 + cond));
+    x_byte(c, x_modrm(3, 0, byte_reg));
+    x_byte(c, 0x0F);
+    x_byte(c, 0xB6);
+    x_byte(c, x_modrm(3, byte_reg, byte_reg));
+}
+
+/* Align rsp to 16 and reserve the 32 byte shadow space the
+   Windows ABI requires before a call. Destroys the frame, so it
+   is used only on exit paths and inside helpers that keep their
+   return state in rbp. */
+static void x_align_for_call(X64Code *c) {
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);                    /* and rsp, -16 */
+    x_alu_ri(c, 5, X_RSP, 32);          /* sub rsp, 32 */
+}
+
+static void x_exit_with(X64Code *c, int reg) {
+    if (reg != X_RCX) x_mov_rr(c, X_RCX, reg);
+    x_align_for_call(c);
+    x_call_iat(c, XIMP_EXIT_PROCESS);
+    x_byte(c, 0xCC);                    /* unreachable */
+}
+
+static int emit_bin_windows(Program *prog, const char *out_path) {
+    X64Code c;
+    memset(&c, 0, sizeof c);
+    size_t lbl_trap = x_new_label(&c);
+    size_t lbl_write = x_new_label(&c);
+    size_t lbl_write_to = x_new_label(&c);
+    size_t lbl_print_int = x_new_label(&c);
+    size_t lbl_trap_stub[6];
+    for (int i = 0; i < 6; i++) lbl_trap_stub[i] = x_new_label(&c);
+    size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
+    size_t **lbl_instr = xmalloc(prog->func_count * sizeof(size_t *));
+    for (size_t i = 0; i < prog->func_count; i++) {
+        lbl_fn[i] = x_new_label(&c);
+        lbl_instr[i] = xmalloc(prog->funcs[i].instr_count *
+                               sizeof(size_t));
+        for (size_t pc = 0; pc < prog->funcs[i].instr_count; pc++) {
+            lbl_instr[i][pc] = x_new_label(&c);
+        }
+    }
+    size_t string_count = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        for (size_t pc = 0; pc < prog->funcs[i].instr_count; pc++) {
+            if (prog->funcs[i].instrs[pc].op == OP_PUSH_STRING) {
+                string_count++;
+            }
+        }
+    }
+    size_t *string_label = xmalloc((string_count ? string_count : 1) *
+                                   sizeof(size_t));
+    for (size_t i = 0; i < string_count; i++) {
+        string_label[i] = DATA_FIXED_COUNT + i;
+    }
+
+    /* Entry: call the entry function, exit with its return value
+       as the exit code (void entry returns 0). */
+    size_t entry_index = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        if (prog->funcs[i].id == prog->entry_id) entry_index = i;
+    }
+    x_call(&c, lbl_fn[entry_index]);
+    x_exit_with(&c, X_RAX);
+
+    /* Write helper: rcx buffer, rdx length, r8d standard handle
+       id (-11 stdout, -12 stderr). GetStdHandle then WriteFile.
+       The frame is rebuilt from rbp, so alignment is exact no
+       matter what state the caller stack was in. */
+    x_set_label(&c, lbl_write_to);
+    x_push(&c, X_RBP);
+    x_mov_rr(&c, X_RBP, X_RSP);
+    x_byte(&c, 0x48); x_byte(&c, 0x83); x_byte(&c, 0xE4);
+    x_byte(&c, 0xF0);                    /* and rsp, -16 */
+    x_alu_ri(&c, 5, X_RSP, 64);
+    /* mov [rsp+40], rcx ; mov [rsp+48], rdx */
+    x_byte(&c, 0x48); x_byte(&c, 0x89); x_byte(&c, 0x4C);
+    x_byte(&c, 0x24); x_byte(&c, 40);
+    x_byte(&c, 0x48); x_byte(&c, 0x89); x_byte(&c, 0x54);
+    x_byte(&c, 0x24); x_byte(&c, 48);
+    /* mov ecx, r8d */
+    x_byte(&c, 0x44); x_byte(&c, 0x89); x_byte(&c, 0xC1);
+    x_call_iat(&c, XIMP_GET_STD_HANDLE);
+    x_mov_rr(&c, X_RCX, X_RAX);
+    /* mov rdx, [rsp+40] ; mov r8, [rsp+48] ; lea r9, [rsp+56] */
+    x_byte(&c, 0x48); x_byte(&c, 0x8B); x_byte(&c, 0x54);
+    x_byte(&c, 0x24); x_byte(&c, 40);
+    x_byte(&c, 0x4C); x_byte(&c, 0x8B); x_byte(&c, 0x44);
+    x_byte(&c, 0x24); x_byte(&c, 48);
+    x_byte(&c, 0x4C); x_byte(&c, 0x8D); x_byte(&c, 0x4C);
+    x_byte(&c, 0x24); x_byte(&c, 56);
+    /* mov qword [rsp+32], 0 : the overlapped argument */
+    x_byte(&c, 0x48); x_byte(&c, 0xC7); x_byte(&c, 0x44);
+    x_byte(&c, 0x24); x_byte(&c, 32); x_u32(&c, 0);
+    x_call_iat(&c, XIMP_WRITE_FILE);
+    x_mov_rr(&c, X_RSP, X_RBP);
+    x_pop(&c, X_RBP);
+    x_ret(&c);
+
+    /* Write to stdout: rcx buffer, rdx length. */
+    x_set_label(&c, lbl_write);
+    x_byte(&c, 0x41); x_byte(&c, 0xB8); x_u32(&c, (uint32_t)-11);
+    x_jmp(&c, lbl_write_to);
+
+    /* Trap helper: rcx message, rdx length. Write to stderr,
+       exit 1. */
+    x_set_label(&c, lbl_trap);
+    x_byte(&c, 0x41); x_byte(&c, 0xB8); x_u32(&c, (uint32_t)-12);
+    x_call(&c, lbl_write_to);
+    x_mov_ri(&c, X_RAX, 1);
+    x_exit_with(&c, X_RAX);
+
+    /* Print int helper: rax value, decimal, no newline. Digits
+       are built backwards in a stack buffer. INT64_MIN negates
+       to itself, which read unsigned is the right magnitude. */
+    x_set_label(&c, lbl_print_int);
+    size_t pi_pos = x_new_label(&c);
+    size_t pi_digits = x_new_label(&c);
+    size_t pi_loop = x_new_label(&c);
+    size_t pi_write = x_new_label(&c);
+    x_push(&c, X_RBP);
+    x_mov_rr(&c, X_RBP, X_RSP);
+    x_byte(&c, 0x48); x_byte(&c, 0x83); x_byte(&c, 0xE4);
+    x_byte(&c, 0xF0);                    /* and rsp, -16 */
+    x_alu_ri(&c, 5, X_RSP, 80);
+    x_lea_rsp(&c, X_RSI, 72);            /* cursor at buffer end */
+    x_alu_ri(&c, 7, X_RAX, 0);           /* cmp rax, 0 */
+    x_jcc(&c, XCC_GE, pi_pos);
+    x_rex(&c, 1, 0, 0, 0); x_byte(&c, 0xF7);
+    x_byte(&c, x_modrm(3, 3, X_RAX));    /* neg rax */
+    x_byte(&c, 0x41); x_byte(&c, 0xB9); x_u32(&c, 1);
+    x_jmp(&c, pi_digits);
+    x_set_label(&c, pi_pos);
+    x_byte(&c, 0x45); x_byte(&c, 0x31); x_byte(&c, 0xC9);
+    x_set_label(&c, pi_digits);
+    x_mov_ri(&c, X_R8, 10);
+    x_set_label(&c, pi_loop);
+    x_byte(&c, 0x31); x_byte(&c, 0xD2);  /* xor edx, edx */
+    x_byte(&c, 0x49); x_byte(&c, 0xF7); x_byte(&c, 0xF0);
+    /* div r8: quotient rax, remainder rdx */
+    x_byte(&c, 0x80); x_byte(&c, 0xC2); x_byte(&c, 48);
+    x_alu_ri(&c, 5, X_RSI, 1);
+    x_byte(&c, 0x88); x_byte(&c, 0x16);  /* mov [rsi], dl */
+    x_alu_rr(&c, 0x85, X_RAX, X_RAX);    /* test rax, rax */
+    x_jcc(&c, XCC_NE, pi_loop);
+    x_alu_ri(&c, 7, X_R9, 0);           /* cmp r9, 0 */
+    x_jcc(&c, XCC_E, pi_write);
+    x_alu_ri(&c, 5, X_RSI, 1);
+    x_byte(&c, 0xC6); x_byte(&c, 0x06); x_byte(&c, 45);
+    x_set_label(&c, pi_write);
+    x_lea_rsp(&c, X_RDX, 72);
+    x_alu_rr(&c, 0x29, X_RDX, X_RSI);    /* length */
+    x_mov_rr(&c, X_RCX, X_RSI);
+    x_call(&c, lbl_write);
+    x_mov_rr(&c, X_RSP, X_RBP);
+    x_pop(&c, X_RBP);
+    x_ret(&c);
+
+    /* One numeric function per Machina function. Internal calling
+       convention: arguments in rcx, rdx, r8, r9, r10, r11, rsi,
+       rdi; result in rax. This is our own convention between
+       Machina functions; only kernel32 calls follow the Windows
+       ABI, and those happen inside the helpers above. */
+    static const int arg_regs[8] = { X_RCX, X_RDX, X_R8, X_R9,
+                                     X_R10, X_R11, X_RSI, X_RDI };
+    size_t string_seen = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        int slots = fn->total_slots;
+        int depth_cap = fn->max_depth + 8;
+        int frame = (slots + depth_cap + 4) * 8;
+        frame = (frame + 15) & ~15;
+        x_set_label(&c, lbl_fn[i]);
+        x_push(&c, X_RBP);
+        x_mov_rr(&c, X_RBP, X_RSP);
+        x_push(&c, X_RBX);
+        x_push(&c, X_R12);
+        x_push(&c, X_R13);
+        x_alu_ri(&c, 5, X_RSP, frame);
+        x_mov_rr(&c, X_R13, X_RSP);
+        x_lea_rsp(&c, X_RBX, slots * 8);
+        x_mov_ri(&c, X_R12, 0);
+        for (int p = 0; p < fn->param_count; p++) {
+            x_store_local(&c, arg_regs[p], (uint64_t)p * 8);
+        }
+        /* Stack types per instruction, propagated like the
+           checker and the ARM64 emitter. */
+        size_t n = fn->instr_count;
+        int *depths = xmalloc(n * sizeof(int));
+        uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
+        for (size_t pc = 0; pc < n; pc++) depths[pc] = -1;
+        depths[0] = 0;
+        for (int iter = 0; iter < 10000; iter++) {
+            bool changed = false;
+            for (size_t pc = 0; pc < n; pc++) {
+                if (depths[pc] < 0) continue;
+                Instr *in = &fn->instrs[pc];
+                uint8_t cur[1024];
+                int d = depths[pc];
+                memcpy(cur, types + pc * (size_t)depth_cap, (size_t)d);
+                int succ[2]; int nsucc = 0; bool fall = true;
+                switch (in->op) {
+                    case OP_PUSH_INT: cur[d++] = T_INT; break;
+                    case OP_PUSH_FLOAT: cur[d++] = T_FLOAT; break;
+                    case OP_PUSH_BOOL: cur[d++] = T_BOOL; break;
+                    case OP_PUSH_STRING: cur[d++] = T_STRING; break;
+                    case OP_POP: d--; break;
+                    case OP_DUP: cur[d] = cur[d - 1]; d++; break;
+                    case OP_SWAP: {
+                        uint8_t t = cur[d - 1];
+                        cur[d - 1] = cur[d - 2]; cur[d - 2] = t;
+                        break;
+                    }
+                    case OP_ADD: case OP_SUB: case OP_MUL:
+                    case OP_DIV: case OP_MOD: d--; break;
+                    case OP_NEG: break;
+                    case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+                    case OP_GT: case OP_GE: case OP_AND: case OP_OR:
+                        d--; cur[d - 1] = T_BOOL; break;
+                    case OP_NOT: break;
+                    case OP_LOAD: {
+                        int slot = (int)in->ops[0];
+                        cur[d++] = (uint8_t)(slot < fn->param_count
+                            ? fn->param_types[slot] : T_INT);
+                        break;
+                    }
+                    case OP_STORE: d--; break;
+                    case OP_DROP_LOCAL: break;
+                    case OP_JMP:
+                        succ[nsucc++] = (int)in->ops[0]; fall = false;
+                        break;
+                    case OP_JMP_IF_FALSE:
+                        d--; succ[nsucc++] = (int)in->ops[0]; break;
+                    case OP_CALL: {
+                        Function *callee =
+                            find_function(prog, in->ops[0]);
+                        d -= (int)in->ops[1];
+                        if (callee && callee->return_type != T_VOID)
+                            cur[d++] = (uint8_t)callee->return_type;
+                        break;
+                    }
+                    case OP_RETURN: case OP_HALT: fall = false; break;
+                    case OP_PRINT_INT: case OP_PRINT_BOOL: d--; break;
+                    case OP_PRINT_STRING: case OP_PRINT_NEWLINE: break;
+                    case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
+                    case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
+                    case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
+                        d--; break;
+                    case OP_REFINE_RANGE: break;
+                    case OP_CHECK_RANGE: cur[d++] = T_BOOL; break;
+                    default: break;
+                }
+                if (fall && pc + 1 < n) succ[nsucc++] = (int)pc + 1;
+                for (int k = 0; k < nsucc; k++) {
+                    int s = succ[k];
+                    if (depths[s] < 0) {
+                        depths[s] = d;
+                        memcpy(types + (size_t)s * depth_cap, cur,
+                               (size_t)d);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        for (size_t pc = 0; pc < n; pc++) {
+            Instr *in = &fn->instrs[pc];
+            int d = depths[pc] < 0 ? 0 : depths[pc];
+            uint8_t *cur = types + pc * (size_t)depth_cap;
+            int top = d > 0 ? cur[d - 1] : T_INT;
+            x_set_label(&c, lbl_instr[i][pc]);
+            switch (in->op) {
+                case OP_PUSH_INT:
+                    x_mov_ri(&c, X_RAX, in->ops[0]
+                        ? (uint64_t)(-(int64_t)in->ops[1])
+                        : in->ops[1]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_PUSH_FLOAT: {
+                    double v = (double)in->ops[1];
+                    for (uint64_t k = 0; k < in->ops[2]; k++) v /= 10.0;
+                    if (in->ops[0]) v = -v;
+                    uint64_t bits;
+                    memcpy(&bits, &v, 8);
+                    x_mov_ri(&c, X_RAX, bits);
+                    x_push_val(&c, X_RAX);
+                    break;
+                }
+                case OP_PUSH_BOOL:
+                    x_mov_ri(&c, X_RAX, in->ops[0]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_PUSH_STRING:
+                    x_lea_data(&c, X_RAX, string_label[string_seen++]);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_POP:
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    break;
+                case OP_DUP:
+                    x_top_val(&c, X_RAX);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_SWAP:
+                    x_mov_rr(&c, X_R10, X_R12);
+                    x_alu_ri(&c, 5, X_R10, 1);
+                    x_load_stack(&c, X_RAX, X_R10);
+                    x_mov_rr(&c, X_R11, X_R12);
+                    x_alu_ri(&c, 5, X_R11, 2);
+                    x_load_stack(&c, X_RCX, X_R11);
+                    x_store_stack(&c, X_RCX, X_R10);
+                    x_store_stack(&c, X_RAX, X_R11);
+                    break;
+                case OP_ADD: case OP_SUB: case OP_MUL:
+                case OP_DIV: case OP_MOD:
+                    x_pop_val(&c, X_RCX);
+                    x_top_val(&c, X_RAX);
+                    if (top == T_FLOAT) {
+                        uint8_t op = in->op == OP_ADD ? 0x58 :
+                            in->op == OP_SUB ? 0x5C :
+                            in->op == OP_MUL ? 0x59 : 0x5E;
+                        /* movq xmm0, rax ; movq xmm1, rcx */
+                        x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                        x_byte(&c, x_modrm(3, 0, X_RAX));
+                        x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                        x_byte(&c, x_modrm(3, 1, X_RCX));
+                        /* addsd/subsd/mulsd/divsd xmm0, xmm1 */
+                        x_byte(&c, 0xF2); x_byte(&c, 0x0F);
+                        x_byte(&c, op); x_byte(&c, 0xC1);
+                        /* movq rax, xmm0 */
+                        x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0x7E);
+                        x_byte(&c, x_modrm(3, 0, X_RAX));
+                    } else if (in->op == OP_ADD) {
+                        x_alu_rr(&c, 0x01, X_RAX, X_RCX);
+                        x_jcc(&c, XCC_O, lbl_trap_stub[0]);
+                    } else if (in->op == OP_SUB) {
+                        x_alu_rr(&c, 0x29, X_RAX, X_RCX);
+                        x_jcc(&c, XCC_O, lbl_trap_stub[0]);
+                    } else if (in->op == OP_MUL) {
+                        x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0xAF);
+                        x_byte(&c, x_modrm(3, X_RAX, X_RCX));
+                        x_jcc(&c, XCC_O, lbl_trap_stub[0]);
+                    } else {
+                        x_alu_ri(&c, 7, X_RCX, 0);
+                        x_jcc(&c, XCC_E, lbl_trap_stub[1]);
+                        size_t ok = x_new_label(&c);
+                        x_alu_ri(&c, 7, X_RCX, -1);
+                        x_jcc(&c, XCC_NE, ok);
+                        x_mov_ri(&c, X_RDX,
+                                 0x8000000000000000ULL);
+                        x_alu_rr(&c, 0x39, X_RAX, X_RDX);
+                        x_jcc(&c, XCC_E, lbl_trap_stub[0]);
+                        x_set_label(&c, ok);
+                        x_byte(&c, 0x48); x_byte(&c, 0x99);
+                        /* cqo */
+                        x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0xF7);
+                        x_byte(&c, x_modrm(3, 7, X_RCX));
+                        /* idiv rcx */
+                        if (in->op == OP_MOD) {
+                            x_mov_rr(&c, X_RAX, X_RDX);
+                        }
+                    }
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_NEG:
+                    x_top_val(&c, X_RAX);
+                    if (top == T_FLOAT) {
+                        x_mov_ri(&c, X_RCX,
+                                 0x8000000000000000ULL);
+                        x_alu_rr(&c, 0x31, X_RAX, X_RCX);
+                    } else {
+                        x_mov_ri(&c, X_RCX,
+                                 0x8000000000000000ULL);
+                        x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                        x_jcc(&c, XCC_E, lbl_trap_stub[0]);
+                        x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0xF7);
+                        x_byte(&c, x_modrm(3, 3, X_RAX));
+                    }
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+                case OP_GT: case OP_GE: {
+                    x_pop_val(&c, X_RCX);
+                    x_top_val(&c, X_RAX);
+                    if (top == T_FLOAT) {
+                        /* comisd sets EFLAGS like an unsigned
+                           compare, with PF set when unordered.
+                           Ordered results must mask NaN out to
+                           match the interpreter. */
+                        x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                        x_byte(&c, x_modrm(3, 0, X_RAX));
+                        x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                        x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                        x_byte(&c, x_modrm(3, 1, X_RCX));
+                        x_byte(&c, 0x66); x_byte(&c, 0x0F);
+                        x_byte(&c, 0x2F); x_byte(&c, 0xC1);
+                        int cond = in->op == OP_EQ ? XCC_E :
+                            in->op == OP_NE ? XCC_NE :
+                            in->op == OP_LT ? XCC_B :
+                            in->op == OP_LE ? XCC_BE :
+                            in->op == OP_GT ? XCC_A : XCC_AE;
+                        x_setcc(&c, cond, X_RAX);
+                        if (in->op == OP_EQ || in->op == OP_LT ||
+                            in->op == OP_LE) {
+                            x_setcc(&c, XCC_NP, X_RCX);
+                            x_alu_rr(&c, 0x21, X_RAX, X_RCX);
+                        } else if (in->op == OP_NE) {
+                            x_setcc(&c, XCC_P, X_RCX);
+                            x_alu_rr(&c, 0x09, X_RAX, X_RCX);
+                        }
+                    } else {
+                        x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                        int cond = in->op == OP_EQ ? XCC_E :
+                            in->op == OP_NE ? XCC_NE :
+                            in->op == OP_LT ? XCC_L :
+                            in->op == OP_LE ? XCC_LE :
+                            in->op == OP_GT ? XCC_G : XCC_GE;
+                        x_setcc(&c, cond, X_RAX);
+                    }
+                    x_store_top(&c, X_RAX);
+                    break;
+                }
+                case OP_AND: case OP_OR:
+                    x_pop_val(&c, X_RCX);
+                    x_top_val(&c, X_RAX);
+                    x_alu_rr(&c, in->op == OP_AND ? 0x21 : 0x09,
+                             X_RAX, X_RCX);
+                    x_alu_ri(&c, 4, X_RAX, 1);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_NOT:
+                    x_top_val(&c, X_RAX);
+                    x_alu_ri(&c, 6, X_RAX, 1);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_LOAD:
+                    x_load_local(&c, X_RAX, in->ops[0] * 8);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STORE:
+                    x_pop_val(&c, X_RAX);
+                    x_store_local(&c, X_RAX, in->ops[0] * 8);
+                    break;
+                case OP_DROP_LOCAL:
+                    /* mov qword [r13 + disp32], 0 */
+                    x_byte(&c, 0x49); x_byte(&c, 0xC7);
+                    x_byte(&c, x_modrm(2, 0, X_R13));
+                    x_u32(&c, (uint32_t)(in->ops[0] * 8));
+                    x_u32(&c, 0);
+                    break;
+                case OP_JMP:
+                    x_jmp(&c, lbl_instr[i][in->ops[0]]);
+                    break;
+                case OP_JMP_IF_FALSE:
+                    x_pop_val(&c, X_RAX);
+                    x_alu_ri(&c, 7, X_RAX, 0);
+                    x_jcc(&c, XCC_E, lbl_instr[i][in->ops[0]]);
+                    break;
+                case OP_CALL: {
+                    Function *callee =
+                        find_function(prog, in->ops[0]);
+                    int argc_ = (int)in->ops[1];
+                    size_t callee_index =
+                        (size_t)(callee - prog->funcs);
+                    for (int k = 0; k < argc_; k++) {
+                        x_mov_rr(&c, X_RAX, X_R12);
+                        x_alu_ri(&c, 5, X_RAX, argc_ - k);
+                        x_load_stack(&c, arg_regs[k], X_RAX);
+                    }
+                    x_alu_ri(&c, 5, X_R12, argc_);
+                    x_call(&c, lbl_fn[callee_index]);
+                    if (callee->return_type != T_VOID) {
+                        x_push_val(&c, X_RAX);
+                    }
+                    break;
+                }
+                case OP_RETURN:
+                    if (fn->return_type != T_VOID) {
+                        x_top_val(&c, X_RAX);
+                    } else {
+                        x_mov_ri(&c, X_RAX, 0);
+                    }
+                    x_alu_ri(&c, 0, X_RSP, frame);
+                    x_pop(&c, X_R13);
+                    x_pop(&c, X_R12);
+                    x_pop(&c, X_RBX);
+                    x_pop(&c, X_RBP);
+                    x_ret(&c);
+                    break;
+                case OP_HALT:
+                    x_mov_ri(&c, X_RAX, 0);
+                    x_exit_with(&c, X_RAX);
+                    break;
+                case OP_PRINT_INT:
+                    x_pop_val(&c, X_RAX);
+                    x_call(&c, lbl_print_int);
+                    break;
+                case OP_PRINT_BOOL: {
+                    size_t is_false = x_new_label(&c);
+                    size_t done = x_new_label(&c);
+                    x_pop_val(&c, X_RAX);
+                    x_alu_ri(&c, 7, X_RAX, 0);
+                    x_jcc(&c, XCC_E, is_false);
+                    x_lea_data(&c, X_RCX, DATA_TRUE);
+                    x_mov_ri(&c, X_RDX, 4);
+                    x_jmp(&c, done);
+                    x_set_label(&c, is_false);
+                    x_lea_data(&c, X_RCX, DATA_FALSE);
+                    x_mov_ri(&c, X_RDX, 5);
+                    x_set_label(&c, done);
+                    x_call(&c, lbl_write);
+                    break;
+                }
+                case OP_PRINT_STRING: {
+                    size_t loop = x_new_label(&c);
+                    size_t done = x_new_label(&c);
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, 0);
+                    x_set_label(&c, loop);
+                    /* movzx eax, byte [rcx + rdx] */
+                    x_byte(&c, 0x0F); x_byte(&c, 0xB6);
+                    x_byte(&c, 0x04); x_byte(&c, 0x11);
+                    x_alu_rr(&c, 0x85, X_RAX, X_RAX);
+                    x_jcc(&c, XCC_E, done);
+                    x_alu_ri(&c, 0, X_RDX, 1);
+                    x_jmp(&c, loop);
+                    x_set_label(&c, done);
+                    x_call(&c, lbl_write);
+                    break;
+                }
+                case OP_PRINT_NEWLINE:
+                    x_lea_data(&c, X_RCX, DATA_NEWLINE);
+                    x_mov_ri(&c, X_RDX, 1);
+                    x_call(&c, lbl_write);
+                    break;
+                case OP_INT_TO_FLOAT:
+                    x_top_val(&c, X_RAX);
+                    /* cvtsi2sd xmm0, rax ; movq rax, xmm0 */
+                    x_byte(&c, 0xF2); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x2A);
+                    x_byte(&c, x_modrm(3, 0, X_RAX));
+                    x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x7E);
+                    x_byte(&c, x_modrm(3, 0, X_RAX));
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_FLOAT_TO_INT:
+                    x_top_val(&c, X_RAX);
+                    /* movq xmm0, rax ; cvttsd2si rax, xmm0.
+                       Out of range gives the x86 indefinite
+                       value; the interpreter and ARM64 differ
+                       there, noted in SECURITY.md. */
+                    x_byte(&c, 0x66); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x6E);
+                    x_byte(&c, x_modrm(3, 0, X_RAX));
+                    x_byte(&c, 0xF2); x_rex(&c, 1, 0, 0, 0);
+                    x_byte(&c, 0x0F); x_byte(&c, 0x2C);
+                    x_byte(&c, x_modrm(3, X_RAX, 0));
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE: {
+                    size_t stub = in->op == OP_ASSERT
+                        ? lbl_trap_stub[2] : in->op == OP_REQUIRE
+                        ? lbl_trap_stub[3] : lbl_trap_stub[4];
+                    x_pop_val(&c, X_RAX);
+                    x_alu_ri(&c, 7, X_RAX, 0);
+                    x_jcc(&c, XCC_E, stub);
+                    break;
+                }
+                case OP_REFINE_RANGE: case OP_CHECK_RANGE: {
+                    uint64_t lo = in->ops[0]
+                        ? (uint64_t)(-(int64_t)in->ops[1])
+                        : in->ops[1];
+                    uint64_t hi = in->ops[2]
+                        ? (uint64_t)(-(int64_t)in->ops[3])
+                        : in->ops[3];
+                    x_top_val(&c, X_RAX);
+                    x_mov_ri(&c, X_RCX, lo);
+                    x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                    if (in->op == OP_REFINE_RANGE) {
+                        x_jcc(&c, XCC_L, lbl_trap_stub[5]);
+                        x_mov_ri(&c, X_RCX, hi);
+                        x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                        x_jcc(&c, XCC_G, lbl_trap_stub[5]);
+                    } else {
+                        x_setcc(&c, XCC_GE, X_RDX);
+                        x_mov_ri(&c, X_RCX, hi);
+                        x_alu_rr(&c, 0x39, X_RAX, X_RCX);
+                        x_setcc(&c, XCC_LE, X_RAX);
+                        x_alu_rr(&c, 0x21, X_RAX, X_RDX);
+                        x_push_val(&c, X_RAX);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        free(depths); free(types);
+        /* Fall-off-the-end return, like the ARM64 emitter. */
+        x_mov_ri(&c, X_RAX, 0);
+        x_alu_ri(&c, 0, X_RSP, frame);
+        x_pop(&c, X_R13);
+        x_pop(&c, X_R12);
+        x_pop(&c, X_RBX);
+        x_pop(&c, X_RBP);
+        x_ret(&c);
+    }
+
+    /* Trap stubs: load message and length, branch to trap. */
+    for (int i = 0; i < 6; i++) {
+        x_set_label(&c, lbl_trap_stub[i]);
+        x_lea_data(&c, X_RCX, DATA_MSG_OVERFLOW + (size_t)i);
+        x_mov_ri(&c, X_RDX,
+                 strlen(bin_messages[DATA_MSG_OVERFLOW + i]));
+        x_jmp(&c, lbl_trap);
+    }
+
+    /* Data bytes: fixed strings, then program string literals. */
+    size_t data_cap = 256, data_len = 0;
+    uint8_t *data = xmalloc(data_cap);
+    size_t data_total = DATA_FIXED_COUNT + string_count;
+    size_t *data_offset = xmalloc(data_total * sizeof(size_t));
+    #define XDATA_PUSH(byte) do { \
+        if (data_len == data_cap) { \
+            data_cap *= 2; data = xrealloc(data, data_cap); \
+        } \
+        data[data_len++] = (uint8_t)(byte); \
+    } while (0)
+    for (int i = 0; i < DATA_FIXED_COUNT; i++) {
+        data_offset[i] = data_len;
+        for (const char *p = bin_messages[i]; *p; p++) {
+            XDATA_PUSH(*p);
+        }
+        XDATA_PUSH(0);
+    }
+    size_t string_index = 0;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            if (in->op != OP_PUSH_STRING) continue;
+            data_offset[DATA_FIXED_COUNT + string_index++] =
+                data_len;
+            for (size_t k = 0; k < in->str_len; k++) {
+                char buf[8];
+                int len = encode_utf8(in->str[k], buf);
+                for (int j = 0; j < len; j++) XDATA_PUSH(buf[j]);
+            }
+            XDATA_PUSH(0);
+        }
+    }
+    #undef XDATA_PUSH
+
+    /* PE32+ layout. Headers in the first 512 bytes, then .text,
+       .rdata (imports first, then strings), and .reloc. Section
+       alignment 4096, file alignment 512, the smallest PE file
+       alignment Windows accepts. The .reloc block carries one
+       ABSOLUTE padding entry and no fixups: every address in the
+       code is RIP-relative, so the loader can place the image at
+       any base and nothing needs patching. That is what makes
+       DYNAMIC_BASE honest here. */
+    const uint32_t sect_align = 0x1000;
+    const uint32_t file_align = 0x200;
+    const uint32_t text_rva = 0x1000;
+    uint32_t text_raw_size =
+        (uint32_t)((c.count + file_align - 1) & ~(file_align - 1));
+    uint32_t rdata_rva = text_rva +
+        (uint32_t)((c.count + sect_align - 1) & ~(sect_align - 1));
+    /* Import layout inside .rdata. */
+    const uint32_t imp_desc_off = 0;          /* 2 descriptors */
+    const uint32_t imp_ilt_off = 40;          /* 4 entries */
+    const uint32_t imp_iat_off = 72;          /* 4 entries */
+    static const char *const imp_names[3] = {
+        "GetStdHandle", "WriteFile", "ExitProcess"
+    };
+    uint32_t imp_name_off[3];
+    uint32_t cursor = 104;
+    for (int i = 0; i < 3; i++) {
+        imp_name_off[i] = cursor;
+        cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
+        cursor = (cursor + 1) & ~1u;
+    }
+    uint32_t imp_dll_off = cursor;
+    cursor += 13;                             /* kernel32.dll + nul */
+    uint32_t imports_size = (cursor + 7) & ~7u;
+    uint32_t rdata_size = imports_size + (uint32_t)data_len;
+    uint32_t rdata_raw_size =
+        (rdata_size + file_align - 1) & ~(file_align - 1);
+    uint32_t reloc_rva = rdata_rva +
+        ((rdata_size + sect_align - 1) & ~(sect_align - 1));
+    uint32_t size_of_image = reloc_rva + sect_align;
+    uint32_t text_file_off = file_align;
+    uint32_t rdata_file_off = text_file_off + text_raw_size;
+    uint32_t reloc_file_off = rdata_file_off + rdata_raw_size;
+    size_t total_size = reloc_file_off + file_align;
+
+    /* Resolve fixups. rel32 and RIP-relative displacements are
+       measured from the end of the disp32 field. */
+    int rc = 0;
+    for (size_t i = 0; i < c.fixup_count && rc == 0; i++) {
+        size_t at = c.fixups[i].at;
+        int kind = c.fixups[i].kind;
+        size_t label = c.fixups[i].label;
+        int64_t disp;
+        if (kind == 0) {
+            if (c.labels[label] < 0) {
+                rc = fail("E303: emit-bin internal label missing");
+                break;
+            }
+            disp = c.labels[label] - (int64_t)(at + 4);
+        } else if (kind == 1) {
+            int64_t target_rva = (int64_t)rdata_rva + imports_size +
+                                 (int64_t)data_offset[label];
+            disp = target_rva - ((int64_t)text_rva + (int64_t)at + 4);
+        } else {
+            int64_t target_rva = (int64_t)rdata_rva + imp_iat_off +
+                                 (int64_t)label * 8;
+            disp = target_rva - ((int64_t)text_rva + (int64_t)at + 4);
+        }
+        if (disp < INT32_MIN || disp > INT32_MAX) {
+            rc = fail("E303: emit-bin program too large for "
+                      "relative addressing; the interpreter runs it");
+            break;
+        }
+        uint32_t v = (uint32_t)(int32_t)disp;
+        for (int b = 0; b < 4; b++) {
+            c.bytes[at + b] = (uint8_t)(v >> (8 * b));
+        }
+    }
+
+    if (rc == 0) {
+        uint8_t *image = xcalloc(total_size, 1);
+        #define XPUT16(off, v) do { \
+            image[off] = (uint8_t)((v) & 0xff); \
+            image[(off) + 1] = (uint8_t)(((v) >> 8) & 0xff); \
+        } while (0)
+        #define XPUT32(off, v) do { \
+            for (int b = 0; b < 4; b++) \
+                image[(off) + b] = \
+                    (uint8_t)(((uint64_t)(v) >> (8 * b)) & 0xff); \
+        } while (0)
+        #define XPUT64(off, v) do { \
+            for (int b = 0; b < 8; b++) \
+                image[(off) + b] = \
+                    (uint8_t)(((uint64_t)(v) >> (8 * b)) & 0xff); \
+        } while (0)
+        /* DOS header and stub: enough for the loader to find the
+           PE header at 0x80. The stub program is the classic
+           "cannot run in DOS mode" shape, kept minimal. */
+        image[0] = 'M'; image[1] = 'Z';
+        XPUT16(0x3C, 0);         /* e_lfanew low half below */
+        XPUT32(0x3C, 0x80);
+        const uint8_t dos_stub[] = {
+            0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD,
+            0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21,
+        };
+        memcpy(image + 0x40, dos_stub, sizeof dos_stub);
+        memcpy(image + 0x4E, "This program cannot be run in DOS "
+                             "mode.\r\r\n$", 40);
+        /* PE signature and COFF header. */
+        size_t pe = 0x80;
+        memcpy(image + pe, "PE\0\0", 4);
+        XPUT16(pe + 4, 0x8664);          /* IMAGE_FILE_MACHINE_AMD64 */
+        XPUT16(pe + 6, 3);               /* sections */
+        XPUT32(pe + 8, 0);               /* timestamp: deterministic */
+        XPUT32(pe + 12, 0);              /* symbol table */
+        XPUT32(pe + 16, 0);              /* symbols */
+        XPUT16(pe + 20, 240);            /* optional header size */
+        XPUT16(pe + 22, 0x0022);         /* executable, large addr */
+        /* Optional header, PE32+. */
+        size_t opt = pe + 24;
+        XPUT16(opt, 0x20B);              /* PE32+ magic */
+        XPUT32(opt + 4, text_raw_size);  /* SizeOfCode */
+        XPUT32(opt + 8, rdata_raw_size + file_align);
+        XPUT32(opt + 12, 0);             /* SizeOfUninitializedData */
+        XPUT32(opt + 16, text_rva);      /* AddressOfEntryPoint */
+        XPUT32(opt + 20, text_rva);      /* BaseOfCode */
+        XPUT64(opt + 24, 0x140000000ULL);/* ImageBase */
+        XPUT32(opt + 32, sect_align);
+        XPUT32(opt + 36, file_align);
+        XPUT16(opt + 40, 6);             /* OS version 6.0 */
+        XPUT16(opt + 42, 0);
+        XPUT16(opt + 44, 0);             /* image version */
+        XPUT16(opt + 46, 0);
+        XPUT16(opt + 48, 6);             /* subsystem version 6.0 */
+        XPUT16(opt + 50, 0);
+        XPUT32(opt + 56, size_of_image);
+        XPUT32(opt + 60, file_align);    /* SizeOfHeaders */
+        XPUT32(opt + 64, 0);             /* checksum: not required */
+        XPUT16(opt + 68, 3);             /* console subsystem */
+        /* DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE */
+        XPUT16(opt + 70, 0x8140);
+        XPUT64(opt + 72, 0x100000);      /* stack reserve */
+        XPUT64(opt + 80, 0x1000);        /* stack commit */
+        XPUT64(opt + 88, 0x100000);      /* heap reserve */
+        XPUT64(opt + 96, 0x1000);        /* heap commit */
+        XPUT32(opt + 104, 0);            /* loader flags */
+        XPUT32(opt + 108, 16);           /* data directories */
+        /* Directory 1: imports. Directory 5: base relocations.
+           Directory 12: import address table. */
+        XPUT32(opt + 112 + 1 * 8, rdata_rva + imp_desc_off);
+        XPUT32(opt + 112 + 1 * 8 + 4, 40);
+        XPUT32(opt + 112 + 5 * 8, reloc_rva);
+        XPUT32(opt + 112 + 5 * 8 + 4, 10);
+        XPUT32(opt + 112 + 12 * 8, rdata_rva + imp_iat_off);
+        XPUT32(opt + 112 + 12 * 8 + 4, 32);
+        /* Section headers. */
+        size_t sect = opt + 240;
+        struct { const char *name; uint32_t vsize; uint32_t rva;
+                 uint32_t raw_size; uint32_t raw_off;
+                 uint32_t chars; } sections[3] = {
+            { ".text", (uint32_t)c.count, text_rva,
+              text_raw_size, text_file_off, 0x60000020u },
+            { ".rdata", rdata_size, rdata_rva,
+              rdata_raw_size, rdata_file_off, 0x40000040u },
+            { ".reloc", 10, reloc_rva,
+              file_align, reloc_file_off, 0x42000040u },
+        };
+        for (int i = 0; i < 3; i++) {
+            size_t s = sect + (size_t)i * 40;
+            memcpy(image + s, sections[i].name,
+                   strlen(sections[i].name));
+            XPUT32(s + 8, sections[i].vsize);
+            XPUT32(s + 12, sections[i].rva);
+            XPUT32(s + 16, sections[i].raw_size);
+            XPUT32(s + 20, sections[i].raw_off);
+            XPUT32(s + 36, sections[i].chars);
+        }
+        /* Code and data. */
+        memcpy(image + text_file_off, c.bytes, c.count);
+        memcpy(image + rdata_file_off + imports_size, data,
+               data_len);
+        /* Import directory: one descriptor for kernel32.dll plus
+           the null descriptor. ILT and IAT start identical; the
+           loader overwrites the IAT with real addresses. */
+        size_t rd = rdata_file_off;
+        XPUT32(rd + imp_desc_off, rdata_rva + imp_ilt_off);
+        XPUT32(rd + imp_desc_off + 12, rdata_rva + imp_dll_off);
+        XPUT32(rd + imp_desc_off + 16, rdata_rva + imp_iat_off);
+        for (int i = 0; i < 3; i++) {
+            uint64_t entry = rdata_rva + imp_name_off[i];
+            XPUT64(rd + imp_ilt_off + (size_t)i * 8, entry);
+            XPUT64(rd + imp_iat_off + (size_t)i * 8, entry);
+            /* Hint 0, then the name. The loader searches by name
+               when the hint misses, so 0 is always correct. */
+            memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
+                   strlen(imp_names[i]) + 1);
+        }
+        memcpy(image + rd + imp_dll_off, "kernel32.dll", 13);
+        /* Relocation block: one ABSOLUTE entry, zero fixups. */
+        XPUT32(reloc_file_off, text_rva);
+        XPUT32(reloc_file_off + 4, 10);
+        XPUT16(reloc_file_off + 8, 0);
+        #undef XPUT16
+        #undef XPUT32
+        #undef XPUT64
+        FILE *out = fopen(out_path, "wb");
+        if (!out) {
+            rc = fail("cannot write %s", out_path);
+        } else {
+            if (fwrite(image, 1, total_size, out) != total_size) {
+                rc = fail("cannot write %s", out_path);
+            }
+            fclose(out);
+            if (rc == 0) chmod(out_path, 0755);
+        }
+        free(image);
+    }
+    free(data);
+    free(data_offset);
+    free(string_label);
+    for (size_t i = 0; i < prog->func_count; i++) free(lbl_instr[i]);
+    free(lbl_instr);
+    free(lbl_fn);
+    free(c.bytes);
+    free(c.labels);
+    free(c.fixups);
+    return rc;
+}
+
 static int emit_bin(Program *prog, const char *out_path,
                     const char *target) {
     bool macos = strcmp(target, "macos-arm64") == 0;
-    if (!macos && strcmp(target, "linux-arm64") != 0) {
+    bool windows = strcmp(target, "windows-x64") == 0;
+    if (!macos && !windows && strcmp(target, "linux-arm64") != 0) {
         return fail("E302: emit-bin target %s is not built yet; "
-                    "linux-arm64 and macos-arm64 work now, "
-                    "windows-x64 is planned", target);
+                    "linux-arm64, macos-arm64, and windows-x64 "
+                    "work now", target);
     }
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
@@ -5858,6 +6998,8 @@ static int emit_bin(Program *prog, const char *out_path,
             }
         }
     }
+
+    if (windows) return emit_bin_windows(prog, out_path);
 
     BinCode c;
     memset(&c, 0, sizeof c);
@@ -6944,7 +8086,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.11, a programming language in full numbers,\n"
+    printf("Machina 0.12, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -6958,7 +8100,8 @@ static void usage(void) {
            "  machina verify  <file.machina>  one gate, one verdict\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
            "                   <file.machina> <file.s>  no C\n"
-           "  machina emit-bin [--target linux-arm64|macos-arm64]\n"
+           "  machina emit-bin [--target linux-arm64|macos-arm64|\n"
+           "                   windows-x64]\n"
            "                   <file.machina> <program>  no letters,\n"
            "                   no assembler, no linker\n"
            "  machina unpack  <file.machbin> <file.machina>\n"
@@ -6975,7 +8118,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.11 (language version 3)\n");
+        printf("machina 0.12 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -7068,7 +8211,7 @@ int main(int argc, char **argv) {
         }
         if (native) {
             printf("  native parity    PASS  emit-bin ready for "
-                   "linux-arm64 and macos-arm64\n");
+                   "linux-arm64, macos-arm64, and windows-x64\n");
         } else {
             printf("  native parity    NOTE  %s (%" PRIu64 ") runs in "
                    "the interpreter only, for now\n",
@@ -7099,10 +8242,16 @@ int main(int argc, char **argv) {
         }
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
-        printf("numeric ARM64 %s, no assembler, no linker%s\n",
-               strcmp(target, "macos-arm64") == 0 ? "Mach-O" : "ELF",
-               strcmp(target, "macos-arm64") == 0
-                   ? ", ad-hoc signed by Machina" : "");
+        if (strcmp(target, "windows-x64") == 0) {
+            printf("numeric x86-64 PE32+, no assembler, no linker, "
+                   "kernel32 imports written by Machina\n");
+        } else {
+            printf("numeric ARM64 %s, no assembler, no linker%s\n",
+                   strcmp(target, "macos-arm64") == 0 ? "Mach-O"
+                                                      : "ELF",
+                   strcmp(target, "macos-arm64") == 0
+                       ? ", ad-hoc signed by Machina" : "");
+        }
         return 0;
     }
     if (strcmp(cmd, "emit-asm") == 0) {

@@ -132,7 +132,7 @@ disassembly with `--raw`. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.11 is a working reference implementation: lexer, parser,
+Version 0.12 is a working reference implementation: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
 arrays, records with numbered fields, a string builder, functions,
@@ -149,16 +149,20 @@ stated plainly in [SECURITY.md](SECURITY.md).
 
 Native output now exists in two forms. emit-asm writes ARM64
 assembly for macOS and Linux. emit-bin goes further: Machina
-computes every ARM64 instruction word itself and writes the whole
+computes every instruction itself and writes the whole
 executable itself, no assembly letters, no assembler, no linker.
 For Linux it writes ELF; the hello program is an 825 byte
 executable. For the Mac it writes Mach-O with an ad-hoc code
 signature computed by Machina itself, no codesign tool, because
-Apple Silicon will not run an unsigned binary. Native run is not
-yet verified on ARM64 hardware or a Mac; the encodings are
-verified word by word against clang's assembler in the test
-suite, and every signature page hash is recomputed and checked.
-PE for Windows is later. Fast, memory efficient, lightweight is the
+Apple Silicon will not run an unsigned binary. For Windows it
+writes a PE32+ x86-64 executable with a hand-written import
+table for three kernel32 functions, GetStdHandle, WriteFile,
+and ExitProcess; hello is 2048 bytes, most of it PE section
+padding. Native run is not yet verified on ARM64 hardware, a
+Mac, or Windows; the encodings are verified against clang's
+assembler in the test suite, every Mac signature page hash is
+recomputed and checked, and the PE headers, imports, and
+RIP-relative targets are parsed back and checked. Fast, memory efficient, lightweight is the
 direction; the roadmap in
 [docs/roadmap.md](docs/roadmap.md) says how Machina gets there,
 ending with the final proof: a beautiful car racing game as a Mac

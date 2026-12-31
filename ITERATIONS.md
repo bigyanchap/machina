@@ -443,3 +443,72 @@ Verification:
 - Tests grew to 122, passing under AddressSanitizer and
   UndefinedBehaviorSanitizer. Tool is 0.11, language stays
   version 3. Not pushed; Bigyan judges readability himself first.
+
+## Iteration 13: 2026-12-31, Windows PE numeric binary
+
+The third operating system. `machina emit-bin --target
+windows-x64` writes a complete PE32+ x86-64 executable itself.
+No assembler, no linker. Tool 0.12, language stays version 3.
+
+- A second numeric encoder: x86-64 this time, same core subset
+  as the ARM64 emitter, same E300 refusal by name. Checked
+  integer arithmetic traps on overflow (add, sub, imul set the
+  overflow flag; division checks zero and INT64_MIN / -1),
+  float arithmetic and comparison through SSE2 with NaN masked
+  to match the interpreter, contracts and refinement trap with
+  blame, print helpers for int, bool, string, and newline.
+  Value stack frame mirrors ARM64: rbx stack base, r12 count,
+  r13 locals, all callee-saved in the Windows ABI. Machina
+  functions use their own register convention between
+  themselves; only kernel32 calls follow the Windows ABI, and
+  those happen inside helpers that rebuild alignment from rbp
+  and reserve the 32 byte shadow space.
+- Windows has no stable raw syscall surface for console
+  output, so the honest route is imports: a hand-written PE
+  import directory, lookup and address tables, and hint/name
+  entries for exactly three kernel32 functions, GetStdHandle,
+  WriteFile, and ExitProcess. That is the whole surface. Trust
+  in kernel32 is stated in SECURITY.md.
+- PE32+ headers written byte by byte: DOS stub, PE signature,
+  COFF header, optional header, .text, .rdata, and .reloc
+  sections, console subsystem, DYNAMIC_BASE and NX_COMPAT set.
+  Every address in the code is RIP-relative, so the image
+  needs no relocation fixups and loads at any base under ASLR;
+  the .reloc block carries one ABSOLUTE padding entry and zero
+  fixups, which is what makes DYNAMIC_BASE honest.
+- Sizes: hello 2048 bytes, fib, loop, contracts, and squares
+  2560 bytes each. Most of it is PE section padding at 512
+  byte file alignment; the code itself is under a kilobyte.
+  The format tax is stated, not hidden.
+- One known numeric difference: converting an out-of-range
+  float to int gives the x86 indefinite value on Windows,
+  where the interpreter and ARM64 behave differently. Noted
+  in SECURITY.md; that corner is not yet parity.
+
+Verification:
+
+- Tests emit hello, fib, loop, contracts, and squares for
+  windows-x64 and parse the PE back: MZ, PE signature, machine
+  0x8664, three sections, entry point inside .text, console
+  subsystem, DYNAMIC_BASE and NX_COMPAT, import directory
+  naming kernel32.dll with GetStdHandle, WriteFile, and
+  ExitProcess, null descriptor, relocation block with zero
+  fixups, entry call landing inside .text, every IAT call
+  landing on an import slot, and a RIP-relative lea in hello
+  landing exactly on the greeting bytes.
+- Instruction forms assembled by clang for x86_64-windows-msvc,
+  one at a time, each encoding required verbatim in an emitted
+  binary; relative and RIP-relative forms verified by decoding.
+  The coverage program grew swap and int and float comparisons
+  so both encoders are exercised on them.
+- The system file command recognizes the output as PE32+
+  executable (console) x86-64, and objdump disassembles it
+  cleanly, entry, helpers, recursion, and traps.
+- Honest limit: the binary has not run on Windows. There is no
+  Windows machine and no wine here. Structure proof and
+  encoding proof are not run proof. Exact test steps for a
+  Windows machine are in docs/AGENT-GUIDE.md, expected output
+  6765 for fib, with the SmartScreen note for downloaded
+  unsigned executables.
+- Tests grew to 129, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer. Not pushed.

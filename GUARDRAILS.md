@@ -46,11 +46,12 @@ stranger test.
   identical output natively, on Mac, Linux, and Windows. Verify
   reports native readiness by name; interpreter-only operations
   are a NOTE, never a silent difference. emit-bin encodings are
-  checked against clang's assembler word by word in the test
-  suite, and every Mac signature page hash is recomputed and
-  checked; until the binary runs on ARM64 and on a Mac and
-  matches interpreter output, parity is a target with partial
-  proof, not a claim.
+  checked against clang's assembler in the test suite, every
+  Mac signature page hash is recomputed and checked, and the
+  Windows PE headers, kernel32 imports, and RIP-relative
+  targets are parsed back and checked; until the binary runs
+  on ARM64, on a Mac, and on Windows and matches interpreter
+  output, parity is a target with partial proof, not a claim.
 - **Stranger test.** A fresh agent, given only the guide and the
   dictionary, writes a working sealed program. Iteration 9 passed
   on the first attempt: sum of squares, printed 385. Its
