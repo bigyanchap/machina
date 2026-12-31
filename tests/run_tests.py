@@ -2027,29 +2027,314 @@ def main():
             win_program(open_ok + [[620, 1], [105], [105],
                                    [505]],
                         shapes=((1, (11,)),)), "E228")
-        # Window demo: verify names interpreter-only opcodes, emit
-        # refuses by name, explain speaks plainly, headless run
+        # Window demo: verify names the per-target truth, the Mac
+        # binary binds only dlopen and dlsym, linux and windows
+        # refuse by name, explain speaks plainly, headless run
         # prints false and exits cleanly. On macOS the demo would
         # animate until ESC, so it is not run there.
         win_demo = ROOT / "examples" / "window.machina"
         got = run(["verify", str(win_demo)])
-        check("verify window interpreter only note",
+        check("verify window per-target note",
               got.returncode == 0 and "verify: PASS" in got.stdout
+              and "window native on macos-arm64 only" in got.stdout
+              and "interpreter-only on linux-arm64 and "
+                  "windows-x64" in got.stdout
               and "GFX_WINDOW_OPEN (912)" in got.stdout
               and "GFX_PRESENT (913)" in got.stdout
               and "GFX_POLL_KEY (914)" in got.stdout
               and "GFX_WINDOW_CLOSE (915)" in got.stdout
               and "GFX_SLEEP_MS (916)" in got.stdout,
               got.stdout + got.stderr)
+        win_mac = tmp / "win-mac.bin"
         got = run(["emit-bin", "--target", "macos-arm64",
-                   str(win_demo), str(tmp / "win.bin")])
-        check("emit-bin window refused by name",
-              got.returncode != 0 and "E300" in got.stderr
-              and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
+                   str(win_demo), str(win_mac)])
+        check("emit-bin window macos succeeds",
+              got.returncode == 0 and win_mac.exists()
+              and "window binding for dlopen and dlsym only"
+                  in got.stdout,
+              got.stdout + got.stderr)
+        win_mac2 = tmp / "win-mac2.bin"
+        run(["emit-bin", "--target", "macos-arm64",
+             str(win_demo), str(win_mac2)])
+        check("emit-bin window macos deterministic",
+              win_mac.read_bytes() == win_mac2.read_bytes())
+        # Parse the window Mach-O: load commands, __DATA
+        # protections, GOT section, dyld bind stream decoded by
+        # hand, signature page hashes recomputed.
+        import hashlib as _hashlib
+        img = win_mac.read_bytes()
+        magic, cpu, sub, ftype, ncmds, sizeofcmds, flags, _r = \
+            _struct.unpack_from("<8I", img, 0)
+        cmds = []
+        off = 32
+        for _i in range(ncmds):
+            cmd, size = _struct.unpack_from("<II", img, off)
+            cmds.append((cmd, size, off))
+            off += size
+        segments = {}
+        dyld_info = None
+        dylib_path = None
+        entryoff = None
+        sig_off = sig_size = None
+        seg_index = {}
+        for cmd, size, coff in cmds:
+            if cmd == 0x19:
+                name = img[coff + 8:coff + 24].split(b"\0")[0]
+                seg_index[name] = len(seg_index)
+                vmaddr, vmsize, fileoff, filesize = \
+                    _struct.unpack_from("<4Q", img, coff + 24)
+                maxp, initp, nsects, sflags = \
+                    _struct.unpack_from("<4I", img, coff + 56)
+                sects = []
+                for s in range(nsects):
+                    so = coff + 72 + s * 80
+                    sects.append((
+                        img[so:so + 16].split(b"\0")[0],
+                        _struct.unpack_from("<2Q", img, so + 32),
+                        _struct.unpack_from("<5I", img, so + 48)))
+                segments[name] = (vmaddr, vmsize, fileoff, filesize,
+                                  maxp, initp, sects)
+            elif cmd == 0x22:
+                dyld_info = _struct.unpack_from("<10I", img,
+                                                coff + 8)
+            elif cmd == 0xC:
+                dylib_path = img[coff + 24:coff + size] \
+                    .split(b"\0")[0]
+            elif cmd == 0x80000028:
+                entryoff = _struct.unpack_from("<Q", img,
+                                               coff + 8)[0]
+            elif cmd == 0x1D:
+                sig_off, sig_size = _struct.unpack_from(
+                    "<2I", img, coff + 8)
+        text = segments.get(b"__TEXT", (0,) * 7)
+        data_seg = segments.get(b"__DATA", (0,) * 7)
+        linkedit = segments.get(b"__LINKEDIT", (0,) * 7)
+        check("window Mach-O load commands",
+              magic == 0xFEEDFACF and ncmds == 10
+              and sizeofcmds == 680 and off == 712
+              and not flags & 1  # MH_NOUNDEFS cleared: bound
+              and [c for c, _s, _o in cmds] ==
+                  [0x19, 0x19, 0x19, 0x22, 0xC, 0xE, 0x1B, 0x32,
+                   0x80000028, 0x1D]
+              and dylib_path == b"/usr/lib/libSystem.B.dylib"
+              and entryoff == 712
+              and text[4] == 5 and text[5] == 5,
+              f"ncmds {ncmds} sizeofcmds {sizeofcmds} "
+              f"flags {flags:#x} dylib {dylib_path}")
+        got_sect = data_seg[6][0] if data_seg[6] else None
+        data_sect = data_seg[6][1] if len(data_seg[6]) > 1 else None
+        check("window Mach-O DATA segment and GOT",
+              data_seg[2] == text[3] and data_seg[3] == 16384
+              and data_seg[4] == 3 and data_seg[5] == 3
+              and got_sect is not None
+              and got_sect[0] == b"__got"
+              and got_sect[1][1] == 16
+              and got_sect[2][4] == 6
+              and data_sect is not None
+              and data_sect[0] == b"__data"
+              and data_sect[1][1] == 768
+              and img[data_seg[2]:data_seg[2] + 16] == b"\0" * 16,
+              f"data {data_seg}")
+        # Decode the bind opcode stream exactly as dyld would.
+        bind_off, bind_size = dyld_info[2], dyld_info[3]
+        stream = img[bind_off:bind_off + bind_size]
+        bound = []
+        ordinal = seg = offset = typ = None
+        pos = 0
+        done_seen = False
+        symbol = None
+        while pos < len(stream):
+            byte = stream[pos]
+            pos += 1
+            opcode, imm = byte & 0xF0, byte & 0x0F
+            if opcode == 0x00:
+                done_seen = True
+                break
+            elif opcode == 0x10:
+                ordinal = imm
+            elif opcode == 0x40:
+                end = stream.index(b"\0", pos)
+                symbol = stream[pos:end].decode()
+                pos = end + 1
+            elif opcode == 0x50:
+                typ = imm
+            elif opcode == 0x70:
+                seg = imm
+                shift = 0
+                offset = 0
+                while True:
+                    b = stream[pos]
+                    pos += 1
+                    offset |= (b & 0x7F) << shift
+                    shift += 7
+                    if not b & 0x80:
+                        break
+            elif opcode == 0x90:
+                bound.append((symbol, ordinal, typ, seg, offset))
+                offset += 8
+            else:
+                bound.append(("bad opcode", opcode))
+                break
+        check("window Mach-O bind stream binds dlopen and dlsym",
+              done_seen and pos == len(stream)
+              and bound == [("_dlopen", 1, 1,
+                             seg_index[b"__DATA"], 0),
+                            ("_dlsym", 1, 1,
+                             seg_index[b"__DATA"], 8)]
+              and dyld_info[0] == 0 and dyld_info[1] == 0
+              and dyld_info[4:] == (0, 0, 0, 0, 0, 0)
+              and linkedit[2] <= bind_off
+              and bind_off + bind_size <= sig_off
+              and sig_off + sig_size == len(img),
+              f"bound {bound} dyld {dyld_info}")
+        # Signature: codeLimit covers bind data, execSegLimit is
+        # __TEXT only, every page hash recomputes.
+        cd = sig_off + 20
+        cd_len = _struct.unpack_from(">I", img, cd + 4)[0]
+        hash_off = _struct.unpack_from(">I", img, cd + 16)[0]
+        slots = _struct.unpack_from(">I", img, cd + 28)[0]
+        code_limit = _struct.unpack_from(">I", img, cd + 32)[0]
+        exec_limit = _struct.unpack_from(">Q", img, cd + 72)[0]
+        hashes_ok = all(
+            _hashlib.sha256(
+                img[pg * 16384:min((pg + 1) * 16384,
+                                   code_limit)]).digest()
+            == img[cd + hash_off + pg * 32:
+                   cd + hash_off + (pg + 1) * 32]
+            for pg in range(slots))
+        check("window Mach-O signature covers bind data",
+              code_limit == sig_off and exec_limit == text[3]
+              and slots == (code_limit + 16383) // 16384
+              and cd_len == hash_off + slots * 32 and hashes_ok,
+              f"codeLimit {code_limit} sig {sig_off} "
+              f"execLimit {exec_limit} text {text[3]}")
+        check("window Mach-O runtime strings present",
+              all(s in img for s in (
+                  b"/System/Library/Frameworks/AppKit.framework/"
+                  b"AppKit",
+                  b"/System/Library/Frameworks/CoreGraphics."
+                  b"framework/CoreGraphics",
+                  b"/usr/lib/libobjc.A.dylib", b"objc_msgSend",
+                  b"objc_allocateClassPair", b"drawRect:",
+                  b"windowShouldClose:", b"CGImageCreate",
+                  b"MachinaWindowView", b"usleep")))
+        # Non-window Mac programs keep the exact old shape: seven
+        # load commands, no dylib, no DATA, no dyld info.
+        fib_mac = tmp / "fib-mac.bin"
+        run(["emit-bin", "--target", "macos-arm64",
+             str(ROOT / "examples" / "fib.machina"), str(fib_mac)])
+        fib = fib_mac.read_bytes()
+        f_ncmds, f_sizeof = _struct.unpack_from("<2I", fib, 16)
+        f_cmds = []
+        foff = 32
+        for _i in range(f_ncmds):
+            cmd, size = _struct.unpack_from("<II", fib, foff)
+            f_cmds.append(cmd)
+            foff += size
+        check("non-window Mach-O unchanged shape",
+              f_ncmds == 7 and f_sizeof == 344 and foff == 376
+              and 0xC not in f_cmds and 0x22 not in f_cmds
+              and f_cmds.count(0x19) == 2
+              and len(fib) == 16540,
+              f"ncmds {f_ncmds} sizeof {f_sizeof} len {len(fib)}")
+        for target in ("linux-arm64", "windows-x64"):
+            got = run(["emit-bin", "--target", target,
+                       str(win_demo), str(tmp / "win-other.bin")])
+            check(f"emit-bin window {target} refused by name",
+                  got.returncode != 0 and "E300" in got.stderr
+                  and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
         got = run(["emit-asm", str(win_demo), str(tmp / "win.s")])
         check("emit-asm window refused by name",
               got.returncode != 0 and "E300" in got.stderr
               and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
+        # A record holding a window, dropped through the record,
+        # emits for the Mac and refuses elsewhere. Sleep alone
+        # also brings the binding, and refuses elsewhere by name.
+        record_body = open_ok + [[620, 1], [402, 0], [105],
+                                 [404, 0], [505]]
+        record_path = tmp / "win-record.machina"
+        record_path.write_text(win_program(
+            record_body, locals_=1, shapes=((1, (11,)),)))
+        run(["seal", str(record_path)])
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(record_path), str(tmp / "win-record.bin")])
+        check("emit-bin record holding window macos",
+              got.returncode == 0, got.stdout + got.stderr)
+        got = run(["emit-bin", "--target", "linux-arm64",
+                   str(record_path), str(tmp / "win-record.bin")])
+        check("emit-bin record holding window linux refused",
+              got.returncode != 0 and "E300" in got.stderr,
+              got.stderr)
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(sleep_path), str(tmp / "win-sleep.bin")])
+        check("emit-bin sleep only macos",
+              got.returncode == 0, got.stdout + got.stderr)
+        got = run(["emit-bin", "--target", "windows-x64",
+                   str(sleep_path), str(tmp / "win-sleep.exe")])
+        check("emit-bin sleep only windows refused by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "GFX_SLEEP_MS" in got.stderr, got.stderr)
+        # New ARM64 forms against the clang assembler, verbatim in
+        # the emitted window binary. ADRP is checked by decoding:
+        # every ADRP in the code must target the __DATA page.
+        if clang:
+            win_forms = ["blr x16", "scvtf d0, x9", "scvtf d2, x9",
+                         "str d0, [sp, #48]", "ldr d0, [sp, #80]",
+                         "fcmp d2, #0.0", "sxtb x0, w0",
+                         "uxth x0, w0", "and w0, w0, #0xff",
+                         "sdiv x0, x0, x1", "ldr x16, [x16, #8]",
+                         "mov x0, #-2"]
+            asm = tmp / "win-enc-check.s"
+            asm.write_text(".text\n.globl _main\n_main:\n"
+                           + "\n".join(win_forms) + "\n")
+            got = subprocess.run(
+                [clang, "-target", "arm64-apple-darwin", "-c",
+                 str(asm), "-o", str(tmp / "win-enc-check.o")],
+                capture_output=True, text=True)
+            words = []
+            if got.returncode == 0:
+                obj = (tmp / "win-enc-check.o").read_bytes()
+                o_ncmds = _struct.unpack_from("<I", obj, 16)[0]
+                o_off = 32
+                for _i in range(o_ncmds):
+                    cmd, size = _struct.unpack_from("<II", obj,
+                                                    o_off)
+                    if cmd == 0x19:
+                        nsects = _struct.unpack_from(
+                            "<I", obj, o_off + 64)[0]
+                        for s in range(nsects):
+                            so = o_off + 72 + s * 80
+                            if obj[so:so + 16].split(b"\0")[0] \
+                                    == b"__text":
+                                sz = _struct.unpack_from(
+                                    "<Q", obj, so + 40)[0]
+                                offset = _struct.unpack_from(
+                                    "<I", obj, so + 48)[0]
+                                words = list(_struct.unpack_from(
+                                    f"<{sz // 4}I", obj, offset))
+                    o_off += size
+            img_words = {_struct.unpack_from("<I", img, i)[0]
+                         for i in range(712, text[3] - 3, 4)}
+            missing = [t for t, w in zip(win_forms, words)
+                       if w not in img_words]
+            adrp_bad = 0
+            adrp_count = 0
+            for i in range(712, text[3] - 3, 4):
+                w = _struct.unpack_from("<I", img, i)[0]
+                if w & 0x9F000000 == 0x90000000:
+                    adrp_count += 1
+                    imm = (((w >> 5) & 0x7FFFF) << 2) | \
+                        ((w >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    if (i & ~0xFFF) + (imm << 12) != text[3]:
+                        adrp_bad += 1
+            check("emit-bin window ARM64 forms match clang",
+                  got.returncode == 0
+                  and len(words) == len(win_forms) and not missing
+                  and adrp_count > 0 and adrp_bad == 0,
+                  f"missing {missing} adrp {adrp_count} "
+                  f"bad {adrp_bad} {got.stderr}")
         got = run(["explain", str(win_demo)])
         check("explain window in words",
               got.returncode == 0

@@ -54,9 +54,12 @@ stranger test.
   since iteration 15, input, files, clock, and random
   since iteration 16, and the graphics framebuffer since
   iteration 17. The interpreter opens a real macOS window
-  since iteration 18; window opcodes are named
-  interpreter-only by verify and refused by name in native
-  emit, never faked. Float printing is still named
+  since iteration 18, and a native macos-arm64 binary opens
+  it too since iteration 19, binding only dlopen and dlsym
+  from libSystem. Verify names window opcodes native on
+  macos-arm64 only and interpreter-only on linux-arm64 and
+  windows-x64, where emit refuses them by name, never
+  faked. Float printing is still named
   interpreter-only by verify. Two differences are documented,
   never silent: native files are confined to the current
   directory subtree always, stricter than a wider interpreter

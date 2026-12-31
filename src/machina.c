@@ -6194,11 +6194,15 @@ static bool emit_supported(uint64_t op) {
    refused by name (E300), because the interpreter prints with
    %.15g and a native formatter with exact parity is not built
    yet; a wrong digit would be worse than an honest refusal.
-   Window opcodes (912 to 916) are interpreter-only too: the
-   interpreter opens a real macOS window, and native window
-   binding inside hand-written binaries is a later iteration.
-   Verify names them; emit-bin and emit-asm refuse by name. */
-static bool emit_bin_supported(uint64_t op) {
+   Window opcodes (912 to 916) are native on macos-arm64 only
+   (iteration 19): the hand-written Mach-O binds dlopen and dlsym
+   from libSystem and mirrors the interpreter window runtime.
+   On linux-arm64 and windows-x64 they refuse by name until those
+   window bindings exist; emit-asm refuses them everywhere.
+   Verify names the per-target truth. */
+static bool emit_bin_supported_target(uint64_t op, bool macos) {
+    if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
+        return macos;
     if (emit_supported(op)) return true;
     switch (op) {
         case OP_CLONE:
@@ -6236,7 +6240,8 @@ static bool emit_bin_supported(uint64_t op) {
 static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
-           t == T_FRAMEBUFFER || t >= RECORD_TYPE_BASE;
+           t == T_FRAMEBUFFER || t == T_WINDOW ||
+           t >= RECORD_TYPE_BASE;
 }
 
 /* Which host services a program needs natively. Imports and
@@ -6322,6 +6327,32 @@ static bool prog_uses_io(Program *prog) {
            prog_uses_clock(prog) || prog_uses_random(prog);
 }
 
+/* Window opcodes, or a window value in a signature, slot, or
+   shape field. On macos-arm64 this brings the dyld binding and
+   the AppKit runtime into the binary; elsewhere emit-bin refuses
+   the opcodes by name first. */
+static bool prog_uses_window(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (fn->return_type == T_WINDOW) return true;
+        for (int p = 0; p < fn->param_count; p++)
+            if (fn->param_types[p] == T_WINDOW) return true;
+        if (fn->slot_types)
+            for (int s = 0; s < fn->total_slots; s++)
+                if (fn->slot_types[s] == T_WINDOW) return true;
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
+                return true;
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++)
+        for (int f = 0; f < prog->shapes[i].field_count; f++)
+            if (prog->shapes[i].field_types[f] == T_WINDOW)
+                return true;
+    return false;
+}
+
 /* Map hashing needs a per-process seed. A program needs the seed
    source only when it can hash a key. */
 static bool prog_uses_maps(Program *prog) {
@@ -6381,6 +6412,9 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_GFX_GET: case OP_GFX_WIDTH:
                 case OP_GFX_HEIGHT: case OP_GFX_SAVE_PPM:
                 case OP_GFX_BLIT:
+                case OP_GFX_WINDOW_OPEN: case OP_GFX_PRESENT:
+                case OP_GFX_POLL_KEY: case OP_GFX_WINDOW_CLOSE:
+                case OP_GFX_SLEEP_MS:
                 case OP_PRINT_STRING:
                     return true;
                 default:
@@ -6560,6 +6594,17 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     cur[d++] = T_INT; break;
                 case OP_GFX_SAVE_PPM: cur[d++] = T_BOOL; break;
                 case OP_GFX_BLIT: d -= 2; break;
+                case OP_GFX_WINDOW_OPEN:
+                    /* title stays; width, height become window,
+                       ok. */
+                    cur[d - 2] = T_WINDOW; cur[d - 1] = T_BOOL;
+                    break;
+                case OP_GFX_PRESENT: cur[d++] = T_BOOL; break;
+                case OP_GFX_POLL_KEY:
+                    cur[d++] = T_INT; cur[d++] = T_BOOL; break;
+                case OP_GFX_WINDOW_CLOSE:
+                    cur[d - 1] = T_BOOL; break;
+                case OP_GFX_SLEEP_MS: d--; break;
                 case OP_INT_TO_FLOAT: cur[d - 1] = T_FLOAT; break;
                 case OP_FLOAT_TO_INT: cur[d - 1] = T_INT; break;
                 case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
@@ -7432,6 +7477,52 @@ static void bin_cbnz(BinCode *c, int rt, size_t label) {
     bin_word(c, 0xB5000000u | (uint32_t)rt);
 }
 
+/* Window binding helpers (iteration 19). Fixup kind 5 is an
+   adrp to the __DATA globals page of a window Mach-O; kind 6 is
+   an adr to a code label, for the drawRect and delegate method
+   implementations handed to class_addMethod. External calls go
+   through blr on a pointer loaded from the globals, so the
+   caller-saved registers are the only ones an outside call can
+   clobber; x19 to x22 and the value stack survive. */
+static void bin_adrp_globals(BinCode *c, int rd) {
+    bin_fixup(c, 5, 0);
+    bin_word(c, 0x90000000u | (uint32_t)rd);
+}
+static void bin_adr_code(BinCode *c, int rd, size_t label) {
+    bin_fixup(c, 6, label);
+    bin_word(c, 0x10000000u | (uint32_t)rd);
+}
+static void bin_blr(BinCode *c, int rn) {
+    bin_word(c, 0xD63F0000u | ((uint32_t)rn << 5));
+}
+static void bin_scvtf(BinCode *c, int dd, int xn) {
+    /* scvtf dd, xn: signed int to double, NSRect fields. */
+    bin_word(c, 0x9E620000u | ((uint32_t)xn << 5) | (uint32_t)dd);
+}
+static void bin_str_d_off(BinCode *c, int dt, int rn, int off) {
+    bin_word(c, 0xFD000000u | ((uint32_t)(off / 8) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)dt);
+}
+static void bin_ldr_d_off(BinCode *c, int dt, int rn, int off) {
+    bin_word(c, 0xFD400000u | ((uint32_t)(off / 8) << 10) |
+             ((uint32_t)rn << 5) | (uint32_t)dt);
+}
+static void bin_fcmp_d_zero(BinCode *c, int dn) {
+    bin_word(c, 0x1E602008u | ((uint32_t)dn << 5));
+}
+static void bin_sxtb(BinCode *c, int rd, int rn) {
+    /* sxtb rd, wn: BOOL returns as a signed char. */
+    bin_word(c, 0x93401C00u | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_uxth(BinCode *c, int rd, int rn) {
+    /* uxth rd, wn: keyCode returns as an unsigned short. */
+    bin_word(c, 0x53003C00u | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_sdiv_reg(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9AC00C00u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
 /* Condition codes. */
 enum { CC_EQ = 0, CC_NE = 1, CC_HS = 2, CC_LO = 3, CC_VS = 6,
        CC_HI = 8, CC_LS = 9, CC_GE = 10, CC_LT = 11,
@@ -7529,6 +7620,14 @@ enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
 /* Emit the ARM64 heap runtime. Helpers take arguments in x0-x2,
    return in x0, clobber x0-x15, and preserve x19-x22, x29, and
    the value stack. trap_stub holds the trap label indexes. */
+/* Window runtime labels (iteration 19, macos-arm64 only). */
+enum { WIN_SEL = 0, WIN_MSG_ID, WIN_MSG_VOID, WIN_MSG_VOID_ID,
+       WIN_MSG_VOID_BOOL, WIN_MSG_BOOL, WIN_STRING, WIN_POOL_NEW,
+       WIN_POOL_DRAIN, WIN_LOAD_API, WIN_MAP_KEY, WIN_ENQUEUE,
+       WIN_PUMP, WIN_REFRESH, WIN_DESTROY_NS, WIN_DROP, WIN_OPEN,
+       WIN_PRESENT, WIN_POLL, WIN_CLOSE, WIN_SLEEP, WIN_DRAW_RECT,
+       WIN_SHOULD_CLOSE, WIN_COUNT };
+
 enum { IO_STR_FROM = 0, IO_READ_READER, IO_READ_STDIN,
        IO_READ_INT, IO_FILE_OPEN, IO_FILE_READ, IO_FILE_WRITE,
        IO_FILE_CLOSE, IO_DROP_FILE, IO_CLOCK, IO_RANDOM,
@@ -7537,7 +7636,8 @@ enum { IO_STR_FROM = 0, IO_READ_READER, IO_READ_STDIN,
 static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
                           size_t shape_meta_label, bool uses_maps,
-                          const size_t *io, bool uses_files) {
+                          const size_t *io, bool uses_files,
+                          const size_t *win, bool uses_window) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -8659,6 +8759,21 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_b(c, drop_done);
         bin_set_label(c, drop_not_file);
     }
+    if (uses_window) {
+        /* A window closes exactly once on drop, like a file,
+           including nested inside a record. */
+        bin_cmp_imm(c, 1, T_WINDOW);
+        size_t drop_window = bin_new_label(c);
+        bin_bcond(c, CC_EQ, drop_window);
+        size_t drop_not_window = bin_new_label(c);
+        bin_b(c, drop_not_window);
+        bin_set_label(c, drop_window);
+        bin_bl(c, win[WIN_DROP]);
+        bin_b(c, drop_done);
+        bin_set_label(c, drop_not_window);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);         /* kind again */
+    }
     bin_cmp_imm(c, 1, T_MAP);
     size_t drop_map = bin_new_label(c);
     bin_bcond(c, CC_EQ, drop_map);
@@ -8726,6 +8841,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, T_FARRAY);
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, drop_field_owned);
+    bin_cmp_imm(c, 3, T_WINDOW);
     bin_bcond(c, CC_EQ, drop_field_owned);
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     bin_bcond(c, CC_LO, drop_field_next);
@@ -10848,6 +10965,1096 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 192);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
+}
+
+
+
+/* ------------------------------------------------------------------ */
+/* Native Mac window binding (iteration 19).                          */
+/*                                                                    */
+/* A window-using macos-arm64 binary is the only Mach-O Machina       */
+/* writes with a library binding: LC_LOAD_DYLIB libSystem, a __DATA   */
+/* segment holding two GOT slots and the window globals, and an       */
+/* LC_DYLD_INFO_ONLY bind stream that binds exactly _dlopen and       */
+/* _dlsym. The emitted runtime below mirrors the interpreter window   */
+/* code: it dlopens AppKit, CoreGraphics, and libobjc from fixed      */
+/* system paths, resolves every symbol with a check, builds a         */
+/* runtime NSView subclass whose drawRect is emitted code, pumps      */
+/* events, queues keys with the same mapping, and returns a dummy     */
+/* window with ok false on any failure. It never crashes on a         */
+/* missing framework or symbol.                                       */
+/*                                                                    */
+/* ABI care: objc_msgSend is called with the exact argument shape     */
+/* of each message. NSRect travels in d0-d3, BOOL is a signed char    */
+/* in the low byte of its register, keyCode is an unsigned short.     */
+/* Every helper keeps the stack 16-byte aligned at external calls     */
+/* and preserves x19-x22, x29, and the value stack; an outside call   */
+/* clobbers caller-saved registers only.                              */
+/*                                                                    */
+/* The window value is a heap object: [width][height][dummy][kind     */
+/* 11], then ns_window, ns_view, closed, and the RGBX pixel buffer    */
+/* inline. Dropping it closes exactly once, including inside a        */
+/* record, through the heap drop dispatch.                            */
+/* ------------------------------------------------------------------ */
+
+/* __DATA globals offsets. The first two slots are the GOT entries
+   dyld binds; the rest start zero and hold resolved pointers,
+   classes, the app, the delegate, the one open window, and the
+   64-key queue. */
+enum { WG_GOT_DLOPEN = 0, WG_GOT_DLSYM = 8, WG_TRIED = 16,
+       WG_OK = 24, WG_GET_CLASS = 32, WG_SEL = 40, WG_MSG = 48,
+       WG_ALLOC_PAIR = 56, WG_ADD_METHOD = 64,
+       WG_REGISTER_PAIR = 72, WG_CG_SPACE = 80,
+       WG_CG_PROVIDER = 88, WG_CG_IMAGE = 96,
+       WG_CG_IMAGE_REL = 104, WG_CG_PROVIDER_REL = 112,
+       WG_CG_SPACE_REL = 120, WG_CG_DRAW = 128, WG_USLEEP = 136,
+       WG_CLS_APP = 144, WG_CLS_WIN = 152, WG_CLS_VIEW = 160,
+       WG_CLS_OBJ = 168, WG_CLS_STR = 176, WG_CLS_DATE = 184,
+       WG_CLS_GCTX = 192, WG_CLS_POOL = 200, WG_CLS_MVIEW = 208,
+       WG_CLS_MDELEGATE = 216, WG_APP = 224, WG_DELEGATE = 232,
+       WG_LAUNCHED = 240, WG_OPEN_WIN = 248, WG_KEY_HEAD = 256,
+       WG_KEY_TAIL = 264, WG_KEYS = 272,
+       WG_GLOBALS_SIZE = 272 + 64 * 8 };
+
+/* Read-only strings for the window runtime, appended to the data
+   labels only for window-using Mac binaries, so non-window Mac
+   programs keep their exact byte layout. */
+enum { WS_PATH_APPKIT = 0, WS_PATH_CG, WS_PATH_OBJC,
+       WS_SYM_GET_CLASS, WS_SYM_SEL, WS_SYM_MSG_SEND,
+       WS_SYM_ALLOC_PAIR, WS_SYM_ADD_METHOD, WS_SYM_REGISTER_PAIR,
+       WS_SYM_CG_SPACE, WS_SYM_CG_PROVIDER, WS_SYM_CG_IMAGE,
+       WS_SYM_CG_IMAGE_REL, WS_SYM_CG_PROVIDER_REL,
+       WS_SYM_CG_SPACE_REL, WS_SYM_CG_DRAW, WS_SYM_USLEEP,
+       WS_CLS_NSAPP, WS_CLS_NSWIN, WS_CLS_NSVIEW, WS_CLS_NSOBJ,
+       WS_CLS_NSSTR, WS_CLS_NSDATE, WS_CLS_NSGCTX, WS_CLS_NSPOOL,
+       WS_CLS_MVIEW, WS_CLS_MDELEGATE,
+       WS_SEL_DRAWRECT, WS_SEL_SHOULD_CLOSE, WS_SEL_SHARED_APP,
+       WS_SEL_SET_POLICY, WS_SEL_FINISH_LAUNCH, WS_SEL_ACTIVATE,
+       WS_SEL_ALLOC, WS_SEL_INIT, WS_SEL_DRAIN, WS_SEL_STRING_UTF8,
+       WS_SEL_DISTANT_PAST, WS_SEL_NEXT_EVENT, WS_SEL_TYPE,
+       WS_SEL_KEYCODE, WS_SEL_SEND_EVENT, WS_SEL_INIT_RECT,
+       WS_SEL_SET_RELEASED, WS_SEL_SET_TITLE, WS_SEL_SET_DELEGATE,
+       WS_SEL_INIT_FRAME, WS_SEL_SET_CONTENT, WS_SEL_RELEASE,
+       WS_SEL_MAKE_KEY, WS_SEL_ORDER_OUT, WS_SEL_IS_VISIBLE,
+       WS_SEL_IS_MINI, WS_SEL_BOUNDS, WS_SEL_CURRENT_CONTEXT,
+       WS_SEL_CGCONTEXT, WS_SEL_SET_NEEDS_DISPLAY,
+       WS_SEL_DISPLAY_IF_NEEDED,
+       WS_RUNLOOP_MODE, WS_TYPE_DRAWRECT, WS_TYPE_SHOULD_CLOSE,
+       WS_COUNT };
+static const char *const win_strings[WS_COUNT] = {
+    "/System/Library/Frameworks/AppKit.framework/AppKit",
+    "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+    "/usr/lib/libobjc.A.dylib",
+    "objc_getClass", "sel_registerName", "objc_msgSend",
+    "objc_allocateClassPair", "class_addMethod",
+    "objc_registerClassPair",
+    "CGColorSpaceCreateDeviceRGB", "CGDataProviderCreateWithData",
+    "CGImageCreate", "CGImageRelease", "CGDataProviderRelease",
+    "CGColorSpaceRelease", "CGContextDrawImage", "usleep",
+    "NSApplication", "NSWindow", "NSView", "NSObject", "NSString",
+    "NSDate", "NSGraphicsContext", "NSAutoreleasePool",
+    "MachinaWindowView", "MachinaWindowDelegate",
+    "drawRect:", "windowShouldClose:", "sharedApplication",
+    "setActivationPolicy:", "finishLaunching",
+    "activateIgnoringOtherApps:", "alloc", "init", "drain",
+    "stringWithUTF8String:", "distantPast",
+    "nextEventMatchingMask:untilDate:inMode:dequeue:", "type",
+    "keyCode", "sendEvent:",
+    "initWithContentRect:styleMask:backing:defer:",
+    "setReleasedWhenClosed:", "setTitle:", "setDelegate:",
+    "initWithFrame:", "setContentView:", "release",
+    "makeKeyAndOrderFront:", "orderOut:", "isVisible",
+    "isMiniaturized", "bounds", "currentContext", "CGContext",
+    "setNeedsDisplay:", "displayIfNeeded",
+    "kCFRunLoopDefaultMode",
+    "v@:{CGRect={CGPoint=dd}{CGSize=dd}}", "c@:@"
+};
+
+static void bin_emit_window(BinCode *c, const size_t *heap,
+                            const size_t *win, size_t win_str_base) {
+#define WSTR(rd, idx) bin_adr_data(c, rd, win_str_base + (idx))
+#define WLOAD(rd, off) do { bin_adrp_globals(c, 16); \
+    bin_ldr_off(c, rd, 16, off); } while (0)
+#define WSTORE(rs, off) do { bin_adrp_globals(c, 16); \
+    bin_str_off(c, rs, 16, off); } while (0)
+#define WCALL(off) do { bin_adrp_globals(c, 16); \
+    bin_ldr_off(c, 16, 16, off); bin_blr(c, 16); } while (0)
+#define WFRAME(n) do { bin_stp_pre(c, 29, 30); \
+    bin_mov_reg(c, 29, 31); bin_sub_imm(c, 31, 31, n); } while (0)
+#define WRET(n) do { bin_add_imm(c, 31, 31, n); \
+    bin_ldp_post(c, 29, 30); bin_ret(c); } while (0)
+
+    /* sel(x0 name) -> selector. */
+    bin_set_label(c, win[WIN_SEL]);
+    WFRAME(16);
+    WCALL(WG_SEL);
+    WRET(16);
+
+    /* msg_id(x0 object, x1 selector name) -> id. The void form is
+       the same code; callers ignore the result. */
+    bin_set_label(c, win[WIN_MSG_ID]);
+    bin_set_label(c, win[WIN_MSG_VOID]);
+    WFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    bin_ldr_off(c, 0, 31, 0);
+    WCALL(WG_MSG);
+    WRET(32);
+
+    /* msg_void_id(x0 object, x1 selector name, x2 argument) -> id.
+       A BOOL argument rides in the low byte of x2, same shape. */
+    bin_set_label(c, win[WIN_MSG_VOID_ID]);
+    bin_set_label(c, win[WIN_MSG_VOID_BOOL]);
+    WFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 31, 16);
+    WCALL(WG_MSG);
+    WRET(32);
+
+    /* msg_bool(x0 object, x1 selector name) -> 0 or 1. BOOL is a
+       signed char, so sign-extend before testing. */
+    bin_set_label(c, win[WIN_MSG_BOOL]);
+    WFRAME(16);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_sxtb(c, 0, 0);
+    bin_cmp_imm0(c, 0);
+    bin_cset(c, 0, CC_NE);
+    WRET(16);
+
+    /* string(x0 utf8) -> NSString. */
+    bin_set_label(c, win[WIN_STRING]);
+    WFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    WLOAD(0, WG_CLS_STR);
+    WSTR(1, WS_SEL_STRING_UTF8);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    WRET(32);
+
+    /* pool_new() -> NSAutoreleasePool or null. */
+    bin_set_label(c, win[WIN_POOL_NEW]);
+    WFRAME(32);
+    WLOAD(0, WG_CLS_POOL);
+    WSTR(1, WS_SEL_ALLOC);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_str_off(c, 0, 31, 0);
+    size_t pool_done = bin_new_label(c);
+    bin_cbz(c, 0, pool_done);
+    WSTR(1, WS_SEL_INIT);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_str_off(c, 0, 31, 0);
+    bin_set_label(c, pool_done);
+    bin_ldr_off(c, 0, 31, 0);
+    WRET(32);
+
+    /* pool_drain(x0 pool). Null is a no-op. */
+    bin_set_label(c, win[WIN_POOL_DRAIN]);
+    size_t drain_done = bin_new_label(c);
+    bin_cbz(c, 0, drain_done);
+    WFRAME(16);
+    WSTR(1, WS_SEL_DRAIN);
+    bin_bl(c, win[WIN_MSG_VOID]);
+    WRET(16);
+    bin_set_label(c, drain_done);
+    bin_ret(c);
+
+    /* enqueue(x0 key): the 64-key ring drops the newest key when
+       full, exactly like the interpreter. Leaf, no calls. */
+    bin_set_label(c, win[WIN_ENQUEUE]);
+    bin_adrp_globals(c, 16);
+    bin_ldr_off(c, 1, 16, WG_KEY_HEAD);
+    bin_ldr_off(c, 2, 16, WG_KEY_TAIL);
+    bin_add_imm(c, 3, 2, 1);
+    bin_and_mask(c, 3, 3, 6);
+    bin_cmp_reg(c, 3, 1);
+    size_t enq_done = bin_new_label(c);
+    bin_bcond(c, CC_EQ, enq_done);
+    bin_add_imm(c, 4, 16, WG_KEYS);
+    bin_lsl_imm(c, 5, 2, 3);
+    bin_add_reg(c, 4, 4, 5);
+    bin_str_off(c, 0, 4, 0);
+    bin_str_off(c, 3, 16, WG_KEY_TAIL);
+    bin_set_label(c, enq_done);
+    bin_ret(c);
+
+    /* map_key(x0 macOS keyCode) -> Machina key number. Same table
+       as the interpreter: escape 27, return 13, tab 9, backspace
+       8, space 32, arrows 1001 to 1004, letters and digits as
+       lowercase ASCII, anything else 0. */
+    bin_set_label(c, win[WIN_MAP_KEY]);
+    {
+        static const struct { int code; int key; } key_map[] = {
+            {53, 27}, {36, 13}, {76, 13}, {48, 9}, {51, 8},
+            {49, 32}, {123, 1001}, {124, 1002}, {126, 1003},
+            {125, 1004},
+            {0, 'a'}, {11, 'b'}, {8, 'c'}, {2, 'd'}, {14, 'e'},
+            {3, 'f'}, {5, 'g'}, {4, 'h'}, {34, 'i'}, {38, 'j'},
+            {40, 'k'}, {37, 'l'}, {46, 'm'}, {45, 'n'}, {31, 'o'},
+            {35, 'p'}, {12, 'q'}, {15, 'r'}, {1, 's'}, {17, 't'},
+            {32, 'u'}, {9, 'v'}, {13, 'w'}, {7, 'x'}, {16, 'y'},
+            {6, 'z'},
+            {18, '1'}, {19, '2'}, {20, '3'}, {21, '4'}, {23, '5'},
+            {22, '6'}, {26, '7'}, {28, '8'}, {25, '9'}, {29, '0'}
+        };
+        for (size_t i = 0; i < sizeof(key_map) / sizeof(key_map[0]);
+             i++) {
+            size_t next = bin_new_label(c);
+            bin_cmp_imm(c, 0, key_map[i].code);
+            bin_bcond(c, CC_NE, next);
+            bin_imm(c, 0, (uint64_t)key_map[i].key);
+            bin_ret(c);
+            bin_set_label(c, next);
+        }
+        bin_movz(c, 0, 0, 0);
+        bin_ret(c);
+    }
+
+    /* windowShouldClose: (self, _cmd, sender) -> BOOL true. The
+       delegate only records the close; present and poll report
+       it, and close or drop tears the window down. */
+    bin_set_label(c, win[WIN_SHOULD_CLOSE]);
+    WLOAD(1, WG_OPEN_WIN);
+    size_t should_done = bin_new_label(c);
+    bin_cbz(c, 1, should_done);
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 1, 56);             /* closed */
+    bin_set_label(c, should_done);
+    bin_movz(c, 0, 1, 0);
+    bin_ret(c);
+
+    /* drawRect: (self, _cmd, dirty NSRect in d0-d3). Draws the
+       open window pixel buffer as a CGImage into the view bounds,
+       row 0 at the top, scaled by AppKit including Retina. */
+    bin_set_label(c, win[WIN_DRAW_RECT]);
+    WFRAME(192);
+    bin_str_off(c, 0, 31, 32);            /* self */
+    bin_str_off(c, 31, 31, 112);
+    bin_str_off(c, 31, 31, 120);
+    bin_str_off(c, 31, 31, 128);
+    bin_str_off(c, 31, 31, 136);
+    bin_str_d_off(c, 0, 31, 48);          /* dirty rect */
+    bin_str_d_off(c, 1, 31, 56);
+    bin_str_d_off(c, 2, 31, 64);
+    bin_str_d_off(c, 3, 31, 72);
+    size_t draw_done = bin_new_label(c);
+    WLOAD(1, WG_OPEN_WIN);
+    bin_str_off(c, 1, 31, 40);            /* win */
+    bin_cbz(c, 1, draw_done);
+    bin_ldr_off(c, 2, 1, 16);             /* dummy */
+    bin_cbnz(c, 2, draw_done);
+    bin_ldr_off(c, 2, 1, 0);              /* width */
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, draw_done);
+    bin_ldr_off(c, 2, 1, 8);              /* height */
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, draw_done);
+    /* bounds = [self bounds], returned in d0-d3. */
+    WSTR(0, WS_SEL_BOUNDS);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    bin_ldr_off(c, 0, 31, 32);
+    WCALL(WG_MSG);
+    bin_str_d_off(c, 0, 31, 80);          /* bounds */
+    bin_str_d_off(c, 1, 31, 88);
+    bin_str_d_off(c, 2, 31, 96);
+    bin_str_d_off(c, 3, 31, 104);
+    size_t draw_bounds_ok = bin_new_label(c);
+    size_t draw_bounds_fallback = bin_new_label(c);
+    bin_fcmp_d_zero(c, 2);
+    bin_bcond(c, CC_LE, draw_bounds_fallback);
+    bin_fcmp_d_zero(c, 3);
+    bin_bcond(c, CC_GT, draw_bounds_ok);
+    bin_set_label(c, draw_bounds_fallback);
+    /* Empty bounds: fall back to the dirty rect. */
+    bin_ldr_d_off(c, 0, 31, 48);
+    bin_ldr_d_off(c, 1, 31, 56);
+    bin_ldr_d_off(c, 2, 31, 64);
+    bin_ldr_d_off(c, 3, 31, 72);
+    bin_str_d_off(c, 0, 31, 80);
+    bin_str_d_off(c, 1, 31, 88);
+    bin_str_d_off(c, 2, 31, 96);
+    bin_str_d_off(c, 3, 31, 104);
+    bin_set_label(c, draw_bounds_ok);
+    bin_ldr_d_off(c, 2, 31, 96);
+    bin_fcmp_d_zero(c, 2);
+    bin_bcond(c, CC_LE, draw_done);
+    bin_ldr_d_off(c, 3, 31, 104);
+    bin_fcmp_d_zero(c, 3);
+    bin_bcond(c, CC_LE, draw_done);
+    /* cg = [[NSGraphicsContext currentContext] CGContext] */
+    WLOAD(0, WG_CLS_GCTX);
+    WSTR(1, WS_SEL_CURRENT_CONTEXT);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, draw_done);
+    WSTR(1, WS_SEL_CGCONTEXT);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, draw_done);
+    bin_str_off(c, 0, 31, 112);           /* cg */
+    WCALL(WG_CG_SPACE);
+    bin_str_off(c, 0, 31, 120);           /* space */
+    bin_movz(c, 0, 0, 0);
+    bin_ldr_off(c, 1, 31, 40);
+    bin_add_imm(c, 1, 1, 64);             /* pixels */
+    bin_ldr_off(c, 2, 31, 40);
+    bin_ldr_off(c, 3, 2, 8);
+    bin_ldr_off(c, 2, 2, 0);
+    bin_mul_reg(c, 2, 2, 3);
+    bin_lsl_imm(c, 2, 2, 2);              /* width*height*4 */
+    bin_movz(c, 3, 0, 0);
+    WCALL(WG_CG_PROVIDER);
+    bin_str_off(c, 0, 31, 128);           /* provider */
+    size_t draw_release = bin_new_label(c);
+    bin_ldr_off(c, 1, 31, 120);
+    bin_cbz(c, 1, draw_release);
+    bin_cbz(c, 0, draw_release);
+    /* CGImageCreate(width, height, 8, 32, width*4, space,
+       kCGImageAlphaNoneSkipLast=5, provider, NULL, true, 0).
+       The last three arguments ride on the stack. */
+    bin_ldr_off(c, 9, 31, 40);
+    bin_ldr_off(c, 0, 9, 0);
+    bin_ldr_off(c, 1, 9, 8);
+    bin_movz(c, 2, 8, 0);
+    bin_movz(c, 3, 32, 0);
+    bin_lsl_imm(c, 4, 0, 2);
+    bin_ldr_off(c, 5, 31, 120);
+    bin_movz(c, 6, 5, 0);
+    bin_ldr_off(c, 7, 31, 128);
+    bin_str_off(c, 31, 31, 0);
+    bin_movz(c, 9, 1, 0);
+    bin_str_off(c, 9, 31, 8);
+    bin_str_off(c, 31, 31, 16);
+    WCALL(WG_CG_IMAGE);
+    bin_str_off(c, 0, 31, 136);           /* image */
+    bin_cbz(c, 0, draw_release);
+    bin_ldr_off(c, 0, 31, 112);
+    bin_ldr_d_off(c, 0, 31, 80);
+    bin_ldr_d_off(c, 1, 31, 88);
+    bin_ldr_d_off(c, 2, 31, 96);
+    bin_ldr_d_off(c, 3, 31, 104);
+    bin_ldr_off(c, 2, 31, 136);
+    WCALL(WG_CG_DRAW);
+    bin_set_label(c, draw_release);
+    bin_ldr_off(c, 0, 31, 136);
+    size_t draw_rel_provider = bin_new_label(c);
+    bin_cbz(c, 0, draw_rel_provider);
+    WCALL(WG_CG_IMAGE_REL);
+    bin_set_label(c, draw_rel_provider);
+    bin_ldr_off(c, 0, 31, 128);
+    size_t draw_rel_space = bin_new_label(c);
+    bin_cbz(c, 0, draw_rel_space);
+    WCALL(WG_CG_PROVIDER_REL);
+    bin_set_label(c, draw_rel_space);
+    bin_ldr_off(c, 0, 31, 120);
+    bin_cbz(c, 0, draw_done);
+    WCALL(WG_CG_SPACE_REL);
+    bin_set_label(c, draw_done);
+    WRET(192);
+
+    /* load_api() -> ok. dlopens the three frameworks from fixed
+       system paths and resolves every symbol and class with a
+       check. Any failure returns false and open gives a dummy. */
+    bin_set_label(c, win[WIN_LOAD_API]);
+    WFRAME(96);
+    size_t api_done = bin_new_label(c);
+    size_t api_fail = bin_new_label(c);
+    WLOAD(1, WG_TRIED);
+    size_t api_load = bin_new_label(c);
+    bin_cbz(c, 1, api_load);
+    WLOAD(0, WG_OK);
+    bin_b(c, api_done);
+    bin_set_label(c, api_load);
+    bin_movz(c, 1, 1, 0);
+    WSTORE(1, WG_TRIED);
+    /* dlopen(path, RTLD_NOW|RTLD_GLOBAL = 2|8) for each. */
+    {
+        static const int paths[3] = {
+            WS_PATH_APPKIT, WS_PATH_CG, WS_PATH_OBJC
+        };
+        for (int i = 0; i < 3; i++) {
+            WSTR(0, paths[i]);
+            bin_movz(c, 1, 10, 0);
+            WCALL(WG_GOT_DLOPEN);
+            bin_str_off(c, 0, 31, i * 8);
+            bin_cbz(c, 0, api_fail);
+        }
+    }
+    /* Resolve symbols: handle local 16 is libobjc, 8 is
+       CoreGraphics. */
+    {
+        static const struct { int handle; int str; int global; }
+        syms[] = {
+            {16, WS_SYM_GET_CLASS, WG_GET_CLASS},
+            {16, WS_SYM_SEL, WG_SEL},
+            {16, WS_SYM_MSG_SEND, WG_MSG},
+            {16, WS_SYM_ALLOC_PAIR, WG_ALLOC_PAIR},
+            {16, WS_SYM_ADD_METHOD, WG_ADD_METHOD},
+            {16, WS_SYM_REGISTER_PAIR, WG_REGISTER_PAIR},
+            {8, WS_SYM_CG_SPACE, WG_CG_SPACE},
+            {8, WS_SYM_CG_PROVIDER, WG_CG_PROVIDER},
+            {8, WS_SYM_CG_IMAGE, WG_CG_IMAGE},
+            {8, WS_SYM_CG_IMAGE_REL, WG_CG_IMAGE_REL},
+            {8, WS_SYM_CG_PROVIDER_REL, WG_CG_PROVIDER_REL},
+            {8, WS_SYM_CG_SPACE_REL, WG_CG_SPACE_REL},
+            {8, WS_SYM_CG_DRAW, WG_CG_DRAW}
+        };
+        for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+            bin_ldr_off(c, 0, 31, syms[i].handle);
+            WSTR(1, syms[i].str);
+            WCALL(WG_GOT_DLSYM);
+            WSTORE(0, syms[i].global);
+            bin_cbz(c, 0, api_fail);
+        }
+    }
+    {
+        static const struct { int str; int global; } classes[] = {
+            {WS_CLS_NSAPP, WG_CLS_APP}, {WS_CLS_NSWIN, WG_CLS_WIN},
+            {WS_CLS_NSVIEW, WG_CLS_VIEW}, {WS_CLS_NSOBJ, WG_CLS_OBJ},
+            {WS_CLS_NSSTR, WG_CLS_STR}, {WS_CLS_NSDATE, WG_CLS_DATE},
+            {WS_CLS_NSGCTX, WG_CLS_GCTX},
+            {WS_CLS_NSPOOL, WG_CLS_POOL}
+        };
+        for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]);
+             i++) {
+            WSTR(0, classes[i].str);
+            WCALL(WG_GET_CLASS);
+            WSTORE(0, classes[i].global);
+            bin_cbz(c, 0, api_fail);
+        }
+    }
+    /* Runtime subclasses, created once and reused. The method
+       implementations are emitted code in this binary; adr takes
+       their address position-independently. */
+    {
+        static const struct {
+            int name; int super_global; int class_global;
+            int sel; int imp; int type;
+        } subs[2] = {
+            {WS_CLS_MVIEW, WG_CLS_VIEW, WG_CLS_MVIEW,
+             WS_SEL_DRAWRECT, WIN_DRAW_RECT, WS_TYPE_DRAWRECT},
+            {WS_CLS_MDELEGATE, WG_CLS_OBJ, WG_CLS_MDELEGATE,
+             WS_SEL_SHOULD_CLOSE, WIN_SHOULD_CLOSE,
+             WS_TYPE_SHOULD_CLOSE}
+        };
+        for (int i = 0; i < 2; i++) {
+            size_t have = bin_new_label(c);
+            size_t create = bin_new_label(c);
+            WSTR(0, subs[i].name);
+            WCALL(WG_GET_CLASS);
+            bin_str_off(c, 0, 31, 24);
+            bin_cbz(c, 0, create);
+            bin_b(c, have);
+            bin_set_label(c, create);
+            WLOAD(0, subs[i].super_global);
+            WSTR(1, subs[i].name);
+            bin_movz(c, 2, 0, 0);
+            WCALL(WG_ALLOC_PAIR);
+            bin_str_off(c, 0, 31, 24);
+            bin_cbz(c, 0, api_fail);
+            WSTR(0, subs[i].sel);
+            bin_bl(c, win[WIN_SEL]);
+            bin_mov_reg(c, 1, 0);
+            bin_ldr_off(c, 0, 31, 24);
+            bin_adr_code(c, 2, win[subs[i].imp]);
+            WSTR(3, subs[i].type);
+            WCALL(WG_ADD_METHOD);
+            /* class_addMethod returns BOOL, a signed char. */
+            bin_word(c, 0x12001C00u);     /* and w0, w0, #0xff */
+            bin_cbz(c, 0, api_fail);
+            bin_ldr_off(c, 0, 31, 24);
+            WCALL(WG_REGISTER_PAIR);
+            bin_set_label(c, have);
+            bin_ldr_off(c, 1, 31, 24);
+            WSTORE(1, subs[i].class_global);
+        }
+    }
+    bin_movz(c, 1, 1, 0);
+    WSTORE(1, WG_OK);
+    bin_movz(c, 0, 1, 0);
+    bin_b(c, api_done);
+    bin_set_label(c, api_fail);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, api_done);
+    WRET(96);
+
+    /* pump(x0 win): drain pending AppKit events without blocking.
+       Key-down events queue their mapped key and are consumed;
+       every other event goes to the application. */
+    bin_set_label(c, win[WIN_PUMP]);
+    WFRAME(96);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 31, 31, 8);            /* pool */
+    size_t pump_done = bin_new_label(c);
+    WLOAD(1, WG_APP);
+    bin_cbz(c, 1, pump_done);
+    bin_bl(c, win[WIN_POOL_NEW]);
+    bin_str_off(c, 0, 31, 8);             /* pool */
+    WSTR(0, WS_RUNLOOP_MODE);
+    bin_bl(c, win[WIN_STRING]);
+    bin_str_off(c, 0, 31, 16);            /* mode */
+    bin_str_off(c, 31, 31, 32);           /* i */
+    size_t pump_loop = bin_new_label(c);
+    bin_set_label(c, pump_loop);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_cmp_imm(c, 1, 64);
+    bin_bcond(c, CC_HS, pump_done);
+    WLOAD(0, WG_CLS_DATE);
+    WSTR(1, WS_SEL_DISTANT_PAST);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_str_off(c, 0, 31, 40);            /* past */
+    WSTR(0, WS_SEL_NEXT_EVENT);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    WLOAD(0, WG_APP);
+    bin_word(c, 0x92800002u);             /* mov x2, #-1: any mask */
+    bin_ldr_off(c, 3, 31, 40);
+    bin_ldr_off(c, 4, 31, 16);
+    bin_movz(c, 5, 1, 0);                 /* dequeue */
+    WCALL(WG_MSG);
+    bin_str_off(c, 0, 31, 24);            /* event */
+    bin_cbz(c, 0, pump_done);
+    WSTR(1, WS_SEL_TYPE);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cmp_imm(c, 0, 10);                /* keyDown */
+    size_t pump_send = bin_new_label(c);
+    bin_bcond(c, CC_NE, pump_send);
+    bin_ldr_off(c, 0, 31, 24);
+    WSTR(1, WS_SEL_KEYCODE);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_uxth(c, 0, 0);
+    bin_bl(c, win[WIN_MAP_KEY]);
+    bin_bl(c, win[WIN_ENQUEUE]);
+    size_t pump_next = bin_new_label(c);
+    bin_b(c, pump_next);
+    bin_set_label(c, pump_send);
+    WLOAD(0, WG_APP);
+    WSTR(1, WS_SEL_SEND_EVENT);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_set_label(c, pump_next);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, pump_loop);
+    bin_set_label(c, pump_done);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_bl(c, win[WIN_POOL_DRAIN]);
+    WRET(96);
+
+    /* refresh(x0 win): the user closing the window also shows as
+       neither visible nor miniaturized. */
+    bin_set_label(c, win[WIN_REFRESH]);
+    WFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    size_t refresh_done = bin_new_label(c);
+    bin_cbz(c, 0, refresh_done);
+    bin_ldr_off(c, 1, 0, 32);             /* ns_window */
+    bin_cbz(c, 1, refresh_done);
+    bin_ldr_off(c, 1, 0, 56);             /* closed */
+    bin_cbnz(c, 1, refresh_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 32);
+    WSTR(1, WS_SEL_IS_VISIBLE);
+    bin_bl(c, win[WIN_MSG_BOOL]);
+    bin_str_off(c, 0, 31, 8);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 32);
+    WSTR(1, WS_SEL_IS_MINI);
+    bin_bl(c, win[WIN_MSG_BOOL]);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_orr_reg(c, 0, 0, 1);
+    bin_cbnz(c, 0, refresh_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 1, 1, 0);
+    bin_str_off(c, 1, 0, 56);
+    bin_set_label(c, refresh_done);
+    WRET(64);
+
+    /* destroy_ns(x0 win): tear down the AppKit window exactly
+       once. The heap object itself is freed by the caller. */
+    bin_set_label(c, win[WIN_DESTROY_NS]);
+    WFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 31, 31, 8);            /* pool */
+    size_t destroy_done = bin_new_label(c);
+    bin_cbz(c, 0, destroy_done);
+    bin_ldr_off(c, 1, 0, 32);
+    bin_cbz(c, 1, destroy_done);
+    bin_str_off(c, 1, 31, 16);            /* ns */
+    bin_bl(c, win[WIN_POOL_NEW]);
+    bin_str_off(c, 0, 31, 8);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_str_off(c, 31, 0, 32);
+    bin_str_off(c, 31, 0, 40);
+    WLOAD(1, WG_OPEN_WIN);
+    bin_cmp_reg(c, 1, 0);
+    size_t destroy_keep = bin_new_label(c);
+    bin_bcond(c, CC_NE, destroy_keep);
+    bin_movz(c, 1, 0, 0);
+    WSTORE(1, WG_OPEN_WIN);
+    bin_set_label(c, destroy_keep);
+    bin_ldr_off(c, 0, 31, 16);
+    WSTR(1, WS_SEL_SET_DELEGATE);
+    bin_movz(c, 2, 0, 0);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_ldr_off(c, 0, 31, 16);
+    WSTR(1, WS_SEL_ORDER_OUT);
+    bin_movz(c, 2, 0, 0);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_ldr_off(c, 0, 31, 16);
+    WSTR(1, WS_SEL_RELEASE);
+    bin_bl(c, win[WIN_MSG_VOID]);
+    bin_set_label(c, destroy_done);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_bl(c, win[WIN_POOL_DRAIN]);
+    WRET(64);
+
+    /* drop(x0 window): close exactly once, then free. Reached
+       from the heap drop dispatch, records included. */
+    bin_set_label(c, win[WIN_DROP]);
+    WFRAME(32);
+    bin_str_off(c, 0, 31, 0);
+    size_t drop_done = bin_new_label(c);
+    bin_cbz(c, 0, drop_done);
+    bin_bl(c, win[WIN_DESTROY_NS]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_set_label(c, drop_done);
+    WRET(32);
+
+    /* close(x0 window) -> true. Closing a dummy succeeds. */
+    bin_set_label(c, win[WIN_CLOSE]);
+    WFRAME(16);
+    bin_bl(c, win[WIN_DROP]);
+    bin_movz(c, 0, 1, 0);
+    WRET(16);
+
+    /* open(x0 title string, x1 width, x2 height) -> x0 window,
+       x1 ok. One window at a time; a refused size, a second
+       window, or any AppKit failure returns a dummy and false.
+       The allocation counts once, like the interpreter. */
+    bin_set_label(c, win[WIN_OPEN]);
+    WFRAME(192);
+    bin_str_off(c, 0, 31, 0);             /* title */
+    bin_str_off(c, 1, 31, 8);             /* width */
+    bin_str_off(c, 2, 31, 16);            /* height */
+    bin_str_off(c, 31, 31, 32);           /* pool */
+    bin_str_off(c, 31, 31, 56);           /* ok */
+    size_t open_dummy_alloc = bin_new_label(c);
+    size_t open_fail = bin_new_label(c);
+    size_t open_dummyize = bin_new_label(c);
+    size_t open_done = bin_new_label(c);
+    WLOAD(3, WG_OPEN_WIN);
+    bin_cbnz(c, 3, open_dummy_alloc);
+    bin_cmp_imm(c, 1, 64);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_imm(c, 3, 4096);
+    bin_cmp_reg(c, 1, 3);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_cmp_imm(c, 2, 64);
+    bin_bcond(c, CC_LT, open_dummy_alloc);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_mul_reg(c, 3, 1, 2);
+    bin_imm(c, 4, 16777216);
+    bin_cmp_reg(c, 3, 4);
+    bin_bcond(c, CC_GT, open_dummy_alloc);
+    bin_lsl_imm(c, 3, 3, 2);
+    bin_add_imm(c, 3, 3, 64);             /* size */
+    bin_str_off(c, 3, 31, 64);
+    bin_mov_reg(c, 0, 3);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 24);            /* win */
+    bin_ldr_off(c, 1, 31, 64);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_str_off(c, 1, 0, 0);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_str_off(c, 1, 0, 8);
+    bin_movz(c, 1, T_WINDOW, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_bl(c, win[WIN_LOAD_API]);
+    bin_cbz(c, 0, open_fail);
+    bin_bl(c, win[WIN_POOL_NEW]);
+    bin_str_off(c, 0, 31, 32);
+    WLOAD(1, WG_APP);
+    size_t open_have_app = bin_new_label(c);
+    bin_cbnz(c, 1, open_have_app);
+    WLOAD(0, WG_CLS_APP);
+    WSTR(1, WS_SEL_SHARED_APP);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, open_fail);
+    WSTORE(0, WG_APP);
+    WLOAD(0, WG_APP);
+    WSTR(1, WS_SEL_SET_POLICY);
+    bin_movz(c, 2, 0, 0);                 /* regular app */
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_set_label(c, open_have_app);
+    WLOAD(1, WG_LAUNCHED);
+    size_t open_launched = bin_new_label(c);
+    bin_cbnz(c, 1, open_launched);
+    WLOAD(0, WG_APP);
+    WSTR(1, WS_SEL_FINISH_LAUNCH);
+    bin_bl(c, win[WIN_MSG_VOID]);
+    bin_movz(c, 1, 1, 0);
+    WSTORE(1, WG_LAUNCHED);
+    bin_set_label(c, open_launched);
+    WLOAD(0, WG_APP);
+    WSTR(1, WS_SEL_ACTIVATE);
+    bin_movz(c, 2, 1, 0);
+    bin_bl(c, win[WIN_MSG_VOID_BOOL]);
+    WLOAD(0, WG_CLS_WIN);
+    WSTR(1, WS_SEL_ALLOC);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, open_fail);
+    bin_str_off(c, 0, 31, 40);            /* ns */
+    /* initWithContentRect: origin 100,100, size width x height,
+       styleMask 15, backing 2, defer NO. NSRect in d0-d3. */
+    WSTR(0, WS_SEL_INIT_RECT);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_movz(c, 9, 100, 0);
+    bin_scvtf(c, 0, 9);
+    bin_scvtf(c, 1, 9);
+    bin_ldr_off(c, 9, 31, 8);
+    bin_scvtf(c, 2, 9);
+    bin_ldr_off(c, 9, 31, 16);
+    bin_scvtf(c, 3, 9);
+    bin_movz(c, 2, 15, 0);
+    bin_movz(c, 3, 2, 0);
+    bin_movz(c, 4, 0, 0);
+    WCALL(WG_MSG);
+    bin_str_off(c, 0, 31, 40);
+    bin_cbz(c, 0, open_fail);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, 32);             /* win ns_window */
+    WSTR(1, WS_SEL_SET_RELEASED);
+    bin_movz(c, 2, 0, 0);
+    bin_bl(c, win[WIN_MSG_VOID_BOOL]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 0, 0, 32);             /* title bytes */
+    bin_bl(c, win[WIN_STRING]);
+    bin_mov_reg(c, 2, 0);
+    bin_ldr_off(c, 0, 31, 40);
+    WSTR(1, WS_SEL_SET_TITLE);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    WLOAD(1, WG_DELEGATE);
+    size_t open_have_delegate = bin_new_label(c);
+    bin_cbnz(c, 1, open_have_delegate);
+    WLOAD(0, WG_CLS_MDELEGATE);
+    WSTR(1, WS_SEL_ALLOC);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, open_have_delegate);
+    WSTR(1, WS_SEL_INIT);
+    bin_bl(c, win[WIN_MSG_ID]);
+    WSTORE(0, WG_DELEGATE);
+    bin_set_label(c, open_have_delegate);
+    WLOAD(2, WG_DELEGATE);
+    size_t open_skip_delegate = bin_new_label(c);
+    bin_cbz(c, 2, open_skip_delegate);
+    bin_ldr_off(c, 0, 31, 40);
+    WSTR(1, WS_SEL_SET_DELEGATE);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_set_label(c, open_skip_delegate);
+    WLOAD(0, WG_CLS_MVIEW);
+    WSTR(1, WS_SEL_ALLOC);
+    bin_bl(c, win[WIN_MSG_ID]);
+    bin_cbz(c, 0, open_fail);
+    bin_str_off(c, 0, 31, 48);            /* view */
+    WSTR(0, WS_SEL_INIT_FRAME);
+    bin_bl(c, win[WIN_SEL]);
+    bin_mov_reg(c, 1, 0);
+    bin_ldr_off(c, 0, 31, 48);
+    bin_movz(c, 9, 0, 0);
+    bin_scvtf(c, 0, 9);
+    bin_scvtf(c, 1, 9);
+    bin_ldr_off(c, 9, 31, 8);
+    bin_scvtf(c, 2, 9);
+    bin_ldr_off(c, 9, 31, 16);
+    bin_scvtf(c, 3, 9);
+    WCALL(WG_MSG);
+    bin_str_off(c, 0, 31, 48);
+    bin_cbz(c, 0, open_fail);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_str_off(c, 0, 1, 40);             /* win ns_view */
+    bin_mov_reg(c, 2, 0);
+    bin_ldr_off(c, 0, 31, 40);
+    WSTR(1, WS_SEL_SET_CONTENT);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_ldr_off(c, 0, 31, 48);
+    WSTR(1, WS_SEL_RELEASE);
+    bin_bl(c, win[WIN_MSG_VOID]);
+    bin_ldr_off(c, 1, 31, 24);
+    WSTORE(1, WG_OPEN_WIN);
+    bin_ldr_off(c, 0, 31, 40);
+    WSTR(1, WS_SEL_MAKE_KEY);
+    bin_movz(c, 2, 0, 0);
+    bin_bl(c, win[WIN_MSG_VOID_ID]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 0, 0, 56);             /* closed */
+    bin_cmp_imm0(c, 0);
+    bin_cset(c, 0, CC_EQ);
+    bin_str_off(c, 0, 31, 56);            /* ok */
+    bin_cbnz(c, 0, open_done);
+    bin_b(c, open_fail);
+    bin_set_label(c, open_fail);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_bl(c, win[WIN_DESTROY_NS]);
+    bin_set_label(c, open_dummyize);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_str_off(c, 31, 0, 0);
+    bin_str_off(c, 31, 0, 8);
+    bin_movz(c, 1, 1, 0);
+    bin_str_off(c, 1, 0, 16);             /* dummy */
+    bin_str_off(c, 1, 0, 56);             /* closed */
+    bin_movz(c, 1, T_WINDOW, 0);
+    bin_str_off(c, 1, 0, 24);
+    bin_str_off(c, 31, 0, 32);
+    bin_str_off(c, 31, 0, 40);
+    bin_str_off(c, 31, 31, 56);           /* ok false */
+    bin_b(c, open_done);
+    bin_set_label(c, open_dummy_alloc);
+    bin_movz(c, 0, 64, 0);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 24);
+    bin_movz(c, 1, 64, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_b(c, open_dummyize);
+    bin_set_label(c, open_done);
+    bin_ldr_off(c, 0, 31, 32);
+    bin_bl(c, win[WIN_POOL_DRAIN]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 56);
+    WRET(192);
+
+    /* present(x0 win, x1 framebuffer) -> ok. Pumps events, copies
+       the picture scaled nearest-neighbor into the window buffer,
+       asks the view to display, pumps again. False for a dummy,
+       a closed window, or the user closing it. */
+    bin_set_label(c, win[WIN_PRESENT]);
+    WFRAME(128);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 31, 31, 32);           /* pool */
+    size_t present_false = bin_new_label(c);
+    bin_cbz(c, 0, present_false);
+    bin_ldr_off(c, 2, 0, 16);
+    bin_cbnz(c, 2, present_false);
+    bin_ldr_off(c, 2, 0, 56);
+    bin_cbnz(c, 2, present_false);
+    bin_cbz(c, 1, present_false);
+    bin_ldr_off(c, 2, 1, 8);              /* fb width */
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, present_false);
+    bin_ldr_off(c, 2, 1, 16);             /* fb height */
+    bin_cmp_imm0(c, 2);
+    bin_bcond(c, CC_LE, present_false);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, win[WIN_REFRESH]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 0, 56);
+    bin_cbnz(c, 2, present_false);
+    bin_str_off(c, 31, 31, 16);           /* y */
+    size_t present_y = bin_new_label(c);
+    size_t present_copy_done = bin_new_label(c);
+    bin_set_label(c, present_y);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 8);              /* win height */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, present_copy_done);
+    /* sy = y * fb_height / win_height */
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 16);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_sdiv_reg(c, 0, 0, 1);
+    bin_str_off(c, 0, 31, 40);            /* sy */
+    bin_str_off(c, 31, 31, 24);           /* x */
+    size_t present_x = bin_new_label(c);
+    size_t present_x_done = bin_new_label(c);
+    bin_set_label(c, present_x);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 0);              /* win width */
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, present_x_done);
+    /* sx = x * fb_width / win_width */
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_ldr_off(c, 1, 1, 0);
+    bin_sdiv_reg(c, 0, 0, 1);
+    bin_str_off(c, 0, 31, 48);            /* sx */
+    /* src = fb + 32 + (sy * fb_width + sx) * 3 */
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 1, 1, 8);
+    bin_mul_reg(c, 0, 0, 1);
+    bin_ldr_off(c, 1, 31, 48);
+    bin_add_reg(c, 0, 0, 1);
+    bin_movz(c, 2, 3, 0);
+    bin_mul_reg(c, 0, 0, 2);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_reg(c, 0, 0, 1);
+    bin_add_imm(c, 0, 0, 32);
+    /* dst = win + 64 + (y * win_width + x) * 4 */
+    bin_ldr_off(c, 1, 31, 16);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 0);
+    bin_mul_reg(c, 1, 1, 2);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_add_reg(c, 1, 1, 2);
+    bin_lsl_imm(c, 1, 1, 2);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_add_reg(c, 1, 1, 2);
+    bin_add_imm(c, 1, 1, 64);
+    bin_ldrb_off(c, 2, 0, 0);
+    bin_strb_off(c, 2, 1, 0);
+    bin_ldrb_off(c, 2, 0, 1);
+    bin_strb_off(c, 2, 1, 1);
+    bin_ldrb_off(c, 2, 0, 2);
+    bin_strb_off(c, 2, 1, 2);
+    bin_movz(c, 2, 255, 0);
+    bin_strb_off(c, 2, 1, 3);
+    bin_ldr_off(c, 1, 31, 24);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 24);
+    bin_b(c, present_x);
+    bin_set_label(c, present_x_done);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 16);
+    bin_b(c, present_y);
+    bin_set_label(c, present_copy_done);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 40);             /* ns_view */
+    size_t present_pump = bin_new_label(c);
+    bin_cbz(c, 0, present_pump);
+    bin_str_off(c, 0, 31, 56);            /* view */
+    bin_bl(c, win[WIN_POOL_NEW]);
+    bin_str_off(c, 0, 31, 32);
+    bin_ldr_off(c, 0, 31, 56);
+    WSTR(1, WS_SEL_SET_NEEDS_DISPLAY);
+    bin_movz(c, 2, 1, 0);
+    bin_bl(c, win[WIN_MSG_VOID_BOOL]);
+    bin_ldr_off(c, 0, 31, 56);
+    WSTR(1, WS_SEL_DISPLAY_IF_NEEDED);
+    bin_bl(c, win[WIN_MSG_VOID]);
+    bin_ldr_off(c, 0, 31, 32);
+    bin_bl(c, win[WIN_POOL_DRAIN]);
+    bin_set_label(c, present_pump);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 56);
+    bin_cmp_imm0(c, 0);
+    bin_cset(c, 0, CC_EQ);
+    size_t present_done = bin_new_label(c);
+    bin_b(c, present_done);
+    bin_set_label(c, present_false);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, present_done);
+    WRET(128);
+
+    /* poll(x0 win) -> x0 key, x1 ok. Non-blocking; -1 and false
+       when no key waits, or the window is a dummy or closed. */
+    bin_set_label(c, win[WIN_POLL]);
+    WFRAME(64);
+    bin_str_off(c, 0, 31, 0);
+    size_t poll_false = bin_new_label(c);
+    bin_cbz(c, 0, poll_false);
+    bin_ldr_off(c, 2, 0, 16);
+    bin_cbnz(c, 2, poll_false);
+    bin_ldr_off(c, 2, 0, 56);
+    bin_cbnz(c, 2, poll_false);
+    bin_bl(c, win[WIN_PUMP]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_bl(c, win[WIN_REFRESH]);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 2, 0, 56);
+    bin_cbnz(c, 2, poll_false);
+    bin_adrp_globals(c, 16);
+    bin_ldr_off(c, 1, 16, WG_KEY_HEAD);
+    bin_ldr_off(c, 2, 16, WG_KEY_TAIL);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_EQ, poll_false);
+    bin_add_imm(c, 3, 16, WG_KEYS);
+    bin_lsl_imm(c, 4, 1, 3);
+    bin_add_reg(c, 3, 3, 4);
+    bin_ldr_off(c, 0, 3, 0);
+    bin_str_off(c, 0, 31, 8);             /* key */
+    bin_add_imm(c, 1, 1, 1);
+    bin_and_mask(c, 1, 1, 6);
+    bin_str_off(c, 1, 16, WG_KEY_HEAD);
+    bin_ldr_off(c, 0, 31, 8);
+    bin_movz(c, 1, 1, 0);
+    size_t poll_done = bin_new_label(c);
+    bin_b(c, poll_done);
+    bin_set_label(c, poll_false);
+    bin_word(c, 0x92800000u);             /* mov x0, #-1 */
+    bin_movz(c, 1, 0, 0);
+    bin_set_label(c, poll_done);
+    WRET(64);
+
+    /* sleep(x0 milliseconds), clamped 0 to 60000, through usleep
+       resolved from libSystem. If resolution fails the sleep is
+       skipped rather than crashing; pacing only. */
+    bin_set_label(c, win[WIN_SLEEP]);
+    WFRAME(48);
+    bin_cmp_imm0(c, 0);
+    size_t sleep_clamp_hi = bin_new_label(c);
+    bin_bcond(c, CC_GE, sleep_clamp_hi);
+    bin_movz(c, 0, 0, 0);
+    bin_set_label(c, sleep_clamp_hi);
+    bin_imm(c, 1, 60000);
+    bin_cmp_reg(c, 0, 1);
+    size_t sleep_store = bin_new_label(c);
+    bin_bcond(c, CC_LE, sleep_store);
+    bin_mov_reg(c, 0, 1);
+    bin_set_label(c, sleep_store);
+    bin_str_off(c, 0, 31, 0);
+    size_t sleep_done = bin_new_label(c);
+    bin_cbz(c, 0, sleep_done);
+    WLOAD(1, WG_USLEEP);
+    size_t sleep_have = bin_new_label(c);
+    bin_cbnz(c, 1, sleep_have);
+    bin_word(c, 0x92800020u);             /* mov x0, #-2 RTLD_DEFAULT */
+    WSTR(1, WS_SYM_USLEEP);
+    WCALL(WG_GOT_DLSYM);
+    WSTORE(0, WG_USLEEP);
+    bin_cbz(c, 0, sleep_done);
+    bin_set_label(c, sleep_have);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_imm(c, 1, 1000);
+    bin_mul_reg(c, 0, 0, 1);
+    WCALL(WG_USLEEP);
+    bin_set_label(c, sleep_done);
+    WRET(48);
+
+#undef WSTR
+#undef WLOAD
+#undef WSTORE
+#undef WCALL
+#undef WFRAME
+#undef WRET
 }
 
 
@@ -16373,7 +17580,7 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
-            if (!emit_bin_supported(op)) {
+            if (!emit_bin_supported_target(op, macos)) {
                 return fail("E300: emit-bin does not support %s (%"
                             PRIu64 ") yet; the interpreter runs it",
                             opcode_name(op), op);
@@ -16386,6 +17593,10 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
     bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog);
+    /* Window binding exists only in the macos-arm64 Mach-O. The
+       support check above already refused window opcodes for the
+       other targets by name. */
+    bool uses_window = macos && prog_uses_window(prog);
     BinCode c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = bin_new_label(&c);
@@ -16397,6 +17608,8 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < IO_COUNT; i++) io[i] = bin_new_label(&c);
     size_t gfx[GFX_COUNT];
     for (int i = 0; i < GFX_COUNT; i++) gfx[i] = bin_new_label(&c);
+    size_t win[WIN_COUNT];
+    for (int i = 0; i < WIN_COUNT; i++) win[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -16501,18 +17714,25 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Heap runtime, only when the program uses heap types, so
        scalar programs stay as small as before. */
     size_t shape_meta_label = DATA_FIXED_COUNT + string_count;
+    size_t win_str_base = shape_meta_label + 1;
     if (uses_heap) {
         bin_emit_heap(&c, macos, lbl_trap_stub, heap,
                       shape_meta_label, prog_uses_maps(prog),
-                      io, prog_uses_files(prog));
+                      io, prog_uses_files(prog),
+                      win, uses_window);
     }
     /* Input, files, clock, and random helpers, only when used.
-       Input and files imply the heap runtime above. */
-    if (prog_uses_io(prog)) {
+       Input and files imply the heap runtime above. The graphics
+       save helper also calls the file helpers, so a framebuffer
+       program without file use still needs this runtime. */
+    if (prog_uses_io(prog) || prog_uses_gfx(prog)) {
         bin_emit_io(&c, macos, lbl_trap_stub, heap, io);
     }
     if (prog_uses_gfx(prog)) {
         bin_emit_gfx(&c, macos, heap, io, gfx);
+    }
+    if (uses_window) {
+        bin_emit_window(&c, heap, win, win_str_base);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -17386,6 +18606,53 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
+                case OP_GFX_WINDOW_OPEN:
+                    /* Title stays; width and height slots become
+                       window and ok. macos-arm64 only; the support
+                       check refused the other targets. */
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_bl(&c, win[WIN_OPEN]);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 1, 19, 9);
+                    break;
+                case OP_GFX_PRESENT:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, win[WIN_PRESENT]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_GFX_POLL_KEY:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, win[WIN_POLL]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_GFX_WINDOW_CLOSE:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, win[WIN_CLOSE]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_GFX_SLEEP_MS:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, win[WIN_SLEEP]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    break;
                 default:
                     break;
             }
@@ -17412,7 +18679,8 @@ static int emit_bin(Program *prog, const char *out_path,
        UTF-8 with a zero terminator, in the same scan order. */
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
-    size_t data_total = DATA_FIXED_COUNT + string_count + 1;
+    size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
+                        (uses_window ? WS_COUNT : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -17453,33 +18721,57 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         for (int f = 0; f < 7; f++) DATA_PUSH(0);
     }
+    /* Window runtime strings, only in window-using Mac binaries,
+       so every other program keeps its exact data layout. */
+    if (uses_window) {
+        for (int i = 0; i < WS_COUNT; i++) {
+            data_offset[win_str_base + (size_t)i] = data_len;
+            for (const char *p = win_strings[i]; *p; p++)
+                DATA_PUSH(*p);
+            DATA_PUSH(0);
+        }
+    }
     #undef DATA_PUSH
 
     /* Layout. ELF: header 64, program header 56, code, padding to
        8, data; one PT_LOAD covers the file at 0x400000.
-       Mach-O: header 32 plus 344 bytes of load commands, code,
-       padding to 8, data, padding to a 16384 byte page (the Apple
-       Silicon page size), then the ad-hoc code signature in
-       __LINKEDIT. The signature hashes every page before it. */
+       Mach-O without a window: header 32 plus 344 bytes of load
+       commands, code, padding to 8, data, padding to a 16384
+       byte page (the Apple Silicon page size), then the ad-hoc
+       code signature in __LINKEDIT, exactly as before.
+       Mach-O with a window (iteration 19): 680 bytes of load
+       commands, __TEXT as above, then one __DATA page (GOT slots
+       and window globals, read-write, never executable), then
+       __LINKEDIT holding the 24 byte dyld bind stream and the
+       signature. The signature hashes every page before it,
+       including the bind stream, so codeLimit is the signature
+       offset; execSegLimit stays the __TEXT size. */
     const uint64_t base = 0x400000;
-    const size_t header_size = macos ? 376 : 64 + 56;
+    const size_t header_size = macos ? (uses_window ? 712 : 376)
+                                     : 64 + 56;
     size_t code_offset = header_size;
     size_t code_bytes = c.count * 4;
     size_t data_file_offset = (code_offset + code_bytes + 7) & ~(size_t)7;
     size_t content_end = data_file_offset + data_len;
     /* Mach-O signature geometry, fixed before hashing: the
        CodeDirectory header is 96 bytes (version 0x20400), then the
-       identifier, then one SHA-256 hash per 16384 byte page. */
+       identifier, then one SHA-256 hash per 16384 byte page. The
+       last page may be partial when bind data precedes the
+       signature; its hash covers the bytes up to codeLimit. */
     const size_t macho_page = 16384;
     size_t text_size = (content_end + macho_page - 1) &
                        ~(macho_page - 1);
-    size_t code_slots = text_size / macho_page;
+    size_t data_seg_size = uses_window ? macho_page : 0;
+    size_t linkedit_off = text_size + data_seg_size;
+    size_t bind_len = uses_window ? 24 : 0;
+    size_t sig_offset = (linkedit_off + bind_len + 15) & ~(size_t)15;
+    size_t code_slots = (sig_offset + macho_page - 1) / macho_page;
     const char *sign_ident = "machina";
     size_t ident_len = strlen(sign_ident) + 1;
     size_t hash_offset = 96 + ident_len;
     size_t cd_length = hash_offset + code_slots * 32;
     size_t sig_size = 20 + cd_length;   /* superblob header+index+CD */
-    size_t total_size = macos ? text_size + sig_size : content_end;
+    size_t total_size = macos ? sig_offset + sig_size : content_end;
 
     /* Resolve every fixup numerically. Branch offsets are in
        instruction units from the branch itself. ADR offset is a
@@ -17489,7 +18781,41 @@ static int emit_bin(Program *prog, const char *out_path,
         size_t at = c.fixups[i].at;
         int kind = c.fixups[i].kind;
         size_t label = c.fixups[i].label;
-        if (kind == 3) {
+        if (kind == 5) {
+            /* adrp to the __DATA globals page: the page of
+               text_size, where the GOT slots and globals live.
+               The segment is page aligned in file and memory, so
+               file offsets give the page distance directly. */
+            int64_t target = (int64_t)text_size;
+            int64_t here = (int64_t)(code_offset + at * 4);
+            int64_t pages = (target >> 12) - (here >> 12);
+            if (pages < -(1 << 20) || pages >= (1 << 20)) {
+                rc = fail("E303: emit-bin program too large for "
+                          "ADRP addressing; the interpreter runs it");
+                break;
+            }
+            uint64_t u = (uint64_t)pages & 0x1FFFFF;
+            c.words[at] |= (uint32_t)((u & 3) << 29) |
+                           (uint32_t)(((u >> 2) & 0x7FFFF) << 5);
+        } else if (kind == 6) {
+            /* adr to a code label: the drawRect and delegate
+               method implementations. */
+            int64_t target = c.labels[label];
+            if (target < 0) {
+                rc = fail("E303: emit-bin internal label missing");
+                break;
+            }
+            int64_t off = (int64_t)(code_offset + (size_t)target * 4) -
+                          (int64_t)(code_offset + at * 4);
+            if (off < -(1 << 20) || off >= (1 << 20)) {
+                rc = fail("E303: emit-bin program too large for ADR "
+                          "addressing; the interpreter runs it");
+                break;
+            }
+            uint64_t u = (uint64_t)off & 0x1FFFFF;
+            c.words[at] |= (uint32_t)((u & 3) << 29) |
+                           (uint32_t)(((u >> 2) & 0x7FFFF) << 5);
+        } else if (kind == 3) {
             int64_t target = (int64_t)(data_file_offset +
                                        data_offset[label]);
             int64_t here = (int64_t)(code_offset + at * 4);
@@ -17553,51 +18879,139 @@ static int emit_bin(Program *prog, const char *out_path,
         }
         memcpy(image + data_file_offset, data, data_len);
         if (macos) {
-            /* Mach-O 64, ARM64, written byte by byte. No imports:
-               the program talks to the kernel with syscalls, so
-               dyld only has to load __TEXT and call LC_MAIN. */
+            /* Mach-O 64, ARM64, written byte by byte. Without a
+               window there are no imports: the program talks to
+               the kernel with syscalls, so dyld only has to load
+               __TEXT and call LC_MAIN. With a window, exactly two
+               symbols are bound from libSystem, _dlopen and
+               _dlsym, into GOT slots in __DATA; AppKit,
+               CoreGraphics, and libobjc are dlopened from fixed
+               system paths by the emitted runtime. Nothing else
+               is bound, and the bind stream is 24 bytes. */
             const uint64_t vm_base = 0x100000000ULL;
             PUT32(0, 0xFEEDFACFu);       /* MH_MAGIC_64 */
             PUT32(4, 0x0100000Cu);       /* CPU_TYPE_ARM64 */
             PUT32(8, 0);                 /* CPU_SUBTYPE_ARM64_ALL */
             PUT32(12, 2);                /* MH_EXECUTE */
-            PUT32(16, 7);                /* load commands */
-            PUT32(20, 344);              /* size of load commands */
-            PUT32(24, 0x200085u);        /* NOUNDEFS|DYLDLINK|TWOLEVEL|PIE */
+            PUT32(16, uses_window ? 10 : 7);   /* load commands */
+            PUT32(20, uses_window ? 680 : 344);
+            /* NOUNDEFS only when nothing is bound. */
+            PUT32(24, uses_window ? 0x200084u : 0x200085u);
             PUT32(28, 0);                /* reserved */
+            size_t lc = 32;              /* load command cursor */
             /* LC_SEGMENT_64 __TEXT with one __text section. */
-            PUT32(32, 0x19); PUT32(36, 152);
-            memcpy(image + 40, "__TEXT", 7);
-            PUT64(56, vm_base);
-            PUT64(64, text_size);        /* vmsize */
-            PUT64(72, 0);                /* fileoff */
-            PUT64(80, text_size);        /* filesize */
-            PUT32(88, 5); PUT32(92, 5);  /* maxprot, initprot: r-x */
-            PUT32(96, 1);                /* nsects */
-            PUT32(100, 0);               /* flags */
-            memcpy(image + 104, "__text", 7);
-            memcpy(image + 120, "__TEXT", 7);
-            PUT64(136, vm_base + code_offset);
-            PUT64(144, content_end - code_offset);
-            PUT32(152, code_offset);
-            PUT32(156, 2);               /* align 2^2 */
-            PUT32(160, 0); PUT32(164, 0);    /* reloff, nreloc */
-            PUT32(168, 0x80000400u);     /* pure + some instructions */
-            /* LC_SEGMENT_64 __LINKEDIT: only the signature. */
-            PUT32(184, 0x19); PUT32(188, 72);
-            memcpy(image + 192, "__LINKEDIT", 11);
-            PUT64(208, vm_base + text_size);
-            PUT64(216, macho_page);      /* vmsize */
-            PUT64(224, text_size);       /* fileoff */
-            PUT64(232, sig_size);        /* filesize */
-            PUT32(240, 1); PUT32(244, 1);    /* read only */
-            PUT32(248, 0); PUT32(252, 0);
+            PUT32(lc, 0x19); PUT32(lc + 4, 152);
+            memcpy(image + lc + 8, "__TEXT", 7);
+            PUT64(lc + 24, vm_base);
+            PUT64(lc + 32, text_size);   /* vmsize */
+            PUT64(lc + 40, 0);           /* fileoff */
+            PUT64(lc + 48, text_size);   /* filesize */
+            PUT32(lc + 56, 5); PUT32(lc + 60, 5);  /* r-x */
+            PUT32(lc + 64, 1);           /* nsects */
+            PUT32(lc + 68, 0);           /* flags */
+            memcpy(image + lc + 72, "__text", 7);
+            memcpy(image + lc + 88, "__TEXT", 7);
+            PUT64(lc + 104, vm_base + code_offset);
+            PUT64(lc + 112, content_end - code_offset);
+            PUT32(lc + 120, code_offset);
+            PUT32(lc + 124, 2);          /* align 2^2 */
+            PUT32(lc + 128, 0); PUT32(lc + 132, 0);
+            PUT32(lc + 136, 0x80000400u);
+            lc += 152;
+            if (uses_window) {
+                /* LC_SEGMENT_64 __DATA: GOT slots then window
+                   globals. Read-write, never executable. One
+                   page in file and memory, starting zero except
+                   the two GOT slots dyld fills. */
+                PUT32(lc, 0x19); PUT32(lc + 4, 232);
+                memcpy(image + lc + 8, "__DATA", 7);
+                PUT64(lc + 24, vm_base + text_size);
+                PUT64(lc + 32, macho_page);
+                PUT64(lc + 40, text_size);
+                PUT64(lc + 48, macho_page);
+                PUT32(lc + 56, 3); PUT32(lc + 60, 3);  /* rw- */
+                PUT32(lc + 64, 2);       /* nsects */
+                PUT32(lc + 68, 0);
+                memcpy(image + lc + 72, "__got", 6);
+                memcpy(image + lc + 88, "__DATA", 7);
+                PUT64(lc + 104, vm_base + text_size);
+                PUT64(lc + 112, 16);     /* two GOT slots */
+                PUT32(lc + 120, text_size);
+                PUT32(lc + 124, 3);      /* align 2^3 */
+                PUT32(lc + 128, 0); PUT32(lc + 132, 0);
+                PUT32(lc + 136, 6);      /* S_NON_LAZY_SYMBOL_POINTERS */
+                memcpy(image + lc + 152, "__data", 7);
+                memcpy(image + lc + 168, "__DATA", 7);
+                PUT64(lc + 184, vm_base + text_size + 16);
+                PUT64(lc + 192, WG_GLOBALS_SIZE - 16);
+                PUT32(lc + 200, text_size + 16);
+                PUT32(lc + 204, 3);
+                PUT32(lc + 208, 0); PUT32(lc + 212, 0);
+                PUT32(lc + 216, 0);
+                lc += 232;
+            }
+            /* LC_SEGMENT_64 __LINKEDIT: the bind stream when a
+               window is used, then the signature. */
+            PUT32(lc, 0x19); PUT32(lc + 4, 72);
+            memcpy(image + lc + 8, "__LINKEDIT", 11);
+            PUT64(lc + 24, vm_base + linkedit_off);
+            PUT64(lc + 32, macho_page);  /* vmsize */
+            PUT64(lc + 40, linkedit_off);
+            PUT64(lc + 48, sig_offset + sig_size - linkedit_off);
+            PUT32(lc + 56, 1); PUT32(lc + 60, 1);  /* read only */
+            PUT32(lc + 64, 0); PUT32(lc + 68, 0);
+            lc += 72;
+            if (uses_window) {
+                /* LC_DYLD_INFO_ONLY: bind opcodes only, no
+                   rebase, weak, lazy, or export data. The
+                   stream, byte by byte:
+                     0x11  SET_DYLIB_ORDINAL_IMM, library 1
+                     0x40  SET_SYMBOL_TRAILING_FLAGS_IMM, flags 0
+                     "_dlopen\0"
+                     0x51  SET_TYPE_IMM, BIND_TYPE_POINTER
+                     0x71  SET_SEGMENT_AND_OFFSET_ULEB, segment 1
+                           (__DATA, the second segment command)
+                     0x00  offset ULEB 0, the first GOT slot
+                     0x90  DO_BIND, offset advances 8
+                     0x40  SET_SYMBOL_TRAILING_FLAGS_IMM, flags 0
+                     "_dlsym\0"
+                     0x90  DO_BIND at offset 8, the second slot
+                     0x00  DONE
+                   Library ordinal 1 is libSystem, the first and
+                   only dylib load command, in two-level
+                   namespace binding. No other symbol is bound. */
+                static const uint8_t bind_stream[24] = {
+                    0x11, 0x40, '_', 'd', 'l', 'o', 'p', 'e', 'n', 0,
+                    0x51, 0x71, 0x00, 0x90,
+                    0x40, '_', 'd', 'l', 's', 'y', 'm', 0,
+                    0x90, 0x00
+                };
+                memcpy(image + linkedit_off, bind_stream, 24);
+                PUT32(lc, 0x22); PUT32(lc + 4, 48);
+                PUT32(lc + 8, 0); PUT32(lc + 12, 0);    /* rebase */
+                PUT32(lc + 16, linkedit_off);
+                PUT32(lc + 20, 24);                     /* bind */
+                PUT32(lc + 24, 0); PUT32(lc + 28, 0);   /* weak */
+                PUT32(lc + 32, 0); PUT32(lc + 36, 0);   /* lazy */
+                PUT32(lc + 40, 0); PUT32(lc + 44, 0);   /* export */
+                lc += 48;
+                /* LC_LOAD_DYLIB libSystem, the only library. */
+                PUT32(lc, 0xC); PUT32(lc + 4, 56);
+                PUT32(lc + 8, 24);       /* name offset */
+                PUT32(lc + 12, 2);       /* timestamp */
+                PUT32(lc + 16, 0x00010000u);  /* current 1.0.0 */
+                PUT32(lc + 20, 0x00010000u);  /* compat 1.0.0 */
+                memcpy(image + lc + 24, "/usr/lib/libSystem.B.dylib",
+                       27);
+                lc += 56;
+            }
             /* LC_LOAD_DYLINKER */
-            PUT32(256, 0xE); PUT32(260, 32); PUT32(264, 12);
-            memcpy(image + 268, "/usr/lib/dyld", 14);
+            PUT32(lc, 0xE); PUT32(lc + 4, 32); PUT32(lc + 8, 12);
+            memcpy(image + lc + 12, "/usr/lib/dyld", 14);
+            lc += 32;
             /* LC_UUID, derived from the code and data bytes so the
                same program always gets the same identity. */
-            PUT32(288, 0x1B); PUT32(292, 24);
+            PUT32(lc, 0x1B); PUT32(lc + 4, 24);
             {
                 Sha256 hs;
                 unsigned char digest[32];
@@ -17605,26 +19019,32 @@ static int emit_bin(Program *prog, const char *out_path,
                 sha256_update(&hs, image + code_offset,
                               content_end - code_offset);
                 sha256_final(&hs, digest);
-                memcpy(image + 296, digest, 16);
-                image[296 + 6] = (uint8_t)((image[296 + 6] & 0x0F) | 0x40);
-                image[296 + 8] = (uint8_t)((image[296 + 8] & 0x3F) | 0x80);
+                memcpy(image + lc + 8, digest, 16);
+                image[lc + 8 + 6] =
+                    (uint8_t)((image[lc + 8 + 6] & 0x0F) | 0x40);
+                image[lc + 8 + 8] =
+                    (uint8_t)((image[lc + 8 + 8] & 0x3F) | 0x80);
             }
+            lc += 24;
             /* LC_BUILD_VERSION: macOS 11 is the first Apple
                Silicon release, so it is the honest minimum. */
-            PUT32(312, 0x32); PUT32(316, 24);
-            PUT32(320, 1);               /* PLATFORM_MACOS */
-            PUT32(324, 0x000B0000u);     /* minos 11.0 */
-            PUT32(328, 0x000B0000u);     /* sdk 11.0 */
-            PUT32(332, 0);               /* ntools */
+            PUT32(lc, 0x32); PUT32(lc + 4, 24);
+            PUT32(lc + 8, 1);            /* PLATFORM_MACOS */
+            PUT32(lc + 12, 0x000B0000u); /* minos 11.0 */
+            PUT32(lc + 16, 0x000B0000u); /* sdk 11.0 */
+            PUT32(lc + 20, 0);           /* ntools */
+            lc += 24;
             /* LC_MAIN: dyld calls the entry like main; our stub
                exits by syscall with the entry return as exit code. */
-            PUT32(336, 0x80000028u); PUT32(340, 24);
-            PUT64(344, code_offset);     /* entryoff */
-            PUT64(352, 0);               /* stacksize: default */
+            PUT32(lc, 0x80000028u); PUT32(lc + 4, 24);
+            PUT64(lc + 8, code_offset);  /* entryoff */
+            PUT64(lc + 16, 0);           /* stacksize: default */
+            lc += 24;
             /* LC_CODE_SIGNATURE */
-            PUT32(360, 0x1D); PUT32(364, 16);
-            PUT32(368, text_size);       /* dataoff */
-            PUT32(372, sig_size);        /* datasize */
+            PUT32(lc, 0x1D); PUT32(lc + 4, 16);
+            PUT32(lc + 8, sig_offset);   /* dataoff */
+            PUT32(lc + 12, sig_size);    /* datasize */
+            lc += 16;
             /* Ad-hoc signature, written by Machina: an embedded
                signature superblob holding one CodeDirectory with
                SHA-256 hashes of every 16384 byte page before it.
@@ -17632,8 +19052,10 @@ static int emit_bin(Program *prog, const char *out_path,
                pages match the pages the kernel maps. Ad-hoc means
                no identity and no CMS blob: enough for a locally
                built binary to run, not Developer ID signing and
-               not notarization. */
-            size_t sig = text_size;
+               not notarization. With a window, codeLimit covers
+               __TEXT, the __DATA page as written, and the bind
+               stream; execSegLimit stays the executable __TEXT. */
+            size_t sig = sig_offset;
             size_t cd = sig + 20;
             PUT32BE(sig, 0xFADE0CC0u);   /* CSMAGIC_EMBEDDED_SIGNATURE */
             PUT32BE(sig + 4, sig_size);
@@ -17648,7 +19070,7 @@ static int emit_bin(Program *prog, const char *out_path,
             PUT32BE(cd + 20, 96);        /* identOffset */
             PUT32BE(cd + 24, 0);         /* nSpecialSlots */
             PUT32BE(cd + 28, code_slots);
-            PUT32BE(cd + 32, text_size); /* codeLimit */
+            PUT32BE(cd + 32, sig_offset); /* codeLimit */
             image[cd + 36] = 32;         /* hashSize */
             image[cd + 37] = 2;          /* CS_HASHTYPE_SHA256 */
             image[cd + 38] = 0;          /* platform */
@@ -17662,10 +19084,12 @@ static int emit_bin(Program *prog, const char *out_path,
                runtime claim is made. */
             memcpy(image + cd + 96, sign_ident, ident_len);
             for (size_t pg = 0; pg < code_slots; pg++) {
+                size_t page_off = pg * macho_page;
+                size_t page_len = sig_offset - page_off;
+                if (page_len > macho_page) page_len = macho_page;
                 Sha256 hs;
                 sha256_init(&hs);
-                sha256_update(&hs, image + pg * macho_page,
-                              macho_page);
+                sha256_update(&hs, image + page_off, page_len);
                 sha256_final(&hs,
                              image + cd + hash_offset + pg * 32);
             }
@@ -18073,32 +19497,54 @@ int main(int argc, char **argv) {
         }
         /* Native parity is about emit-bin, which now covers the
            heap types too. Name every distinct instruction that
-           still runs in the interpreter only. */
+           still runs in the interpreter only. Window opcodes are
+           native on macos-arm64 and interpreter-only on the
+           other targets, so they are named separately. */
         uint64_t blocked_ops[64];
         size_t blocked_count = 0;
+        uint64_t window_ops[8];
+        size_t window_count = 0;
         for (size_t i = 0; i < prog.func_count; i++) {
             for (size_t pc = 0; pc < prog.funcs[i].instr_count; pc++) {
                 uint64_t op = prog.funcs[i].instrs[pc].op;
-                if (emit_bin_supported(op)) continue;
+                if (emit_bin_supported_target(op, false)) continue;
+                bool is_window = op >= OP_GFX_WINDOW_OPEN &&
+                                 op <= OP_GFX_SLEEP_MS;
+                uint64_t *list = is_window ? window_ops : blocked_ops;
+                size_t *count = is_window ? &window_count
+                                          : &blocked_count;
+                size_t cap = is_window ? 8 : 64;
                 bool seen = false;
-                for (size_t k = 0; k < blocked_count; k++) {
-                    if (blocked_ops[k] == op) seen = true;
+                for (size_t k = 0; k < *count; k++) {
+                    if (list[k] == op) seen = true;
                 }
-                if (!seen && blocked_count < 64) {
-                    blocked_ops[blocked_count++] = op;
-                }
+                if (!seen && *count < cap) list[(*count)++] = op;
             }
         }
-        if (blocked_count == 0) {
+        if (blocked_count == 0 && window_count == 0) {
             printf("  native parity    PASS  emit-bin ready for "
                    "linux-arm64, macos-arm64, and windows-x64\n");
         } else {
-            printf("  native parity    NOTE  interpreter only, "
-                   "for now:");
-            for (size_t k = 0; k < blocked_count; k++) {
-                printf(" %s (%" PRIu64 ")%s",
-                       opcode_name(blocked_ops[k]), blocked_ops[k],
-                       k + 1 < blocked_count ? "," : "");
+            printf("  native parity    NOTE ");
+            if (blocked_count > 0) {
+                printf(" interpreter only, for now:");
+                for (size_t k = 0; k < blocked_count; k++) {
+                    printf(" %s (%" PRIu64 ")%s",
+                           opcode_name(blocked_ops[k]),
+                           blocked_ops[k],
+                           k + 1 < blocked_count ? "," : "");
+                }
+            }
+            if (window_count > 0) {
+                printf("%s window native on macos-arm64 only, "
+                       "interpreter-only on linux-arm64 and "
+                       "windows-x64:",
+                       blocked_count > 0 ? ";" : "");
+                for (size_t k = 0; k < window_count; k++) {
+                    printf(" %s (%" PRIu64 ")%s",
+                           opcode_name(window_ops[k]), window_ops[k],
+                           k + 1 < window_count ? "," : "");
+                }
             }
             printf("\n");
         }
@@ -18126,6 +19572,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         bool uses_maps = prog_uses_maps(&prog);
+        bool uses_window = prog_uses_window(&prog);
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
         if (strcmp(target, "windows-x64") == 0) {
@@ -18139,7 +19586,12 @@ int main(int argc, char **argv) {
                    strcmp(target, "macos-arm64") == 0 ? "Mach-O"
                                                       : "ELF",
                    strcmp(target, "macos-arm64") == 0
-                       ? ", ad-hoc signed by Machina" : "");
+                       ? (uses_window
+                              ? ", ad-hoc signed by Machina, "
+                                "window binding for dlopen and "
+                                "dlsym only"
+                              : ", ad-hoc signed by Machina")
+                       : "");
         }
         return 0;
     }

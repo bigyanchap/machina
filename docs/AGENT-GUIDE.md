@@ -248,8 +248,14 @@ that returns an int exit code.
   operating system except saving a PPM, which goes through
   the same confined file open, so native saves stay inside
   the current directory subtree. Window opcodes (912-916) are
-  interpreter-only for now and refused by name (E300) in
-  emit-bin and emit-asm; verify names them. Native files are confined to the current directory
+  native on macos-arm64 only: a window-using Mac binary binds
+  exactly _dlopen and _dlsym from libSystem through a hand-written
+  dyld bind stream, and the emitted runtime dlopens AppKit,
+  CoreGraphics, and libobjc from fixed system paths, mirroring
+  the interpreter window. On linux-arm64 and windows-x64 they
+  are refused by name (E300), as in emit-asm; verify names the
+  per-target truth. A Mac program without window opcodes keeps
+  the exact old layout: no dylib, no __DATA segment. Native files are confined to the current directory
   subtree always; there is no grant and the program cannot
   widen it. On Linux and macOS every path component is
   opened with openat and O_NOFOLLOW, so any symlink in the
@@ -379,9 +385,10 @@ that returns an int exit code.
   GFX_WINDOW_CLOSE (915) consumes the window exactly once;
   never POP or CLONE it, including inside a record.
   GFX_SLEEP_MS (916) sleeps, clamped to 0 to 60000. All five
-  need the graphics effect (32) declared and granted. Native
-  emit-bin and emit-asm refuse them by name (E300) for now;
-  native window binding is a later iteration. See
+  need the graphics effect (32) declared, and granted in the
+  interpreter. Native emit-bin supports them on macos-arm64
+  only; linux-arm64, windows-x64, and emit-asm refuse them by
+  name (E300) for now. See
   `examples/window.machina`. Exact steps on Bigyan's MacBook.
   If a step is done, you can skip it. One idea per step:
   1. Open Terminal.
@@ -401,6 +408,25 @@ that returns an int exit code.
   any error message. That message is the verdict this
   iteration is waiting for. On Linux the same command prints
   `false` and exits, because no Linux window exists yet.
+  Native window on the Mac, no interpreter. Exact steps. If a
+  step is done, you can skip it. One idea per step:
+  1. Open Terminal.
+  2. Go to the machina folder: `cd path/to/machina`.
+  3. Build the tool: `make`.
+  4. Emit the native window binary:
+     `./machina emit-bin --target macos-arm64 examples/window.machina window`
+  5. Make it executable: `chmod +x window`.
+  6. Run it: `./window`.
+  7. Expected: it prints `true` and a window titled Machina
+     Window opens with the animated sunset highway and the
+     lime supercar, with no interpreter involved.
+  8. Press left and right arrow keys, or A and D. The car
+     steers.
+  9. Press ESC, or click the window close button. The program
+     exits cleanly.
+  If it prints `false`, or macOS refuses to run it, or it
+  crashes, copy the exact output, refusal, or crash message.
+  That message is the verdict this iteration is waiting for.
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

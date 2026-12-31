@@ -215,10 +215,27 @@ source is a security bug, not a cosmetic bug.
   trust in the operating system libraries, stated plainly:
   AppKit code runs in the interpreter process. The build
   links no framework; plain make works on Mac and Linux.
-  On other platforms open returns a dummy today. Native
-  binaries cannot open a window yet: window opcodes are
-  refused by name (E300) in emit-bin and emit-asm, and
-  verify names them interpreter-only.
+  On other platforms open returns a dummy today. A native
+  macos-arm64 binary can open a window since iteration 19,
+  and its trust surface is stated plainly: dyld binds exactly
+  two symbols, _dlopen and _dlsym, from libSystem, through a
+  hand-written bind stream in __LINKEDIT; the emitted
+  runtime then dlopens AppKit, CoreGraphics, and libobjc
+  from the same fixed system paths as the interpreter and
+  checks every resolved symbol, so a failure means a dummy
+  window and ok false, never a crash and never another
+  library. AppKit code runs in the program process, as in
+  the interpreter. The __DATA segment holding the GOT slots
+  and window globals is read-write and never executable;
+  the signature page hashes cover it as written and cover
+  the bind stream, and execSegLimit stays the __TEXT size.
+  A Mac program without window opcodes binds nothing and
+  keeps the exact old layout. On linux-arm64 and
+  windows-x64, window opcodes are refused by name (E300),
+  as in emit-asm, and verify names the per-target truth.
+  A native binary has no runner grant, so the declared
+  graphics effect and the explain output are the gate a
+  human reads before running it.
 - **Native clock and random differ, stated plainly.** The
   clock is monotonic milliseconds on every backend, but the
   epoch differs: the interpreter uses CLOCK_MONOTONIC, Linux

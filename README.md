@@ -161,8 +161,11 @@ memory, clipped always, and save it as a PPM image through
 the same file confinement. The interpreter also opens a real
 window on macOS and presents frames in it, with keyboard
 polling; the window example animates a sunset highway and
-steers with the arrow keys. Native binaries cannot open a
-window yet and refuse those instructions by name. The race
+steers with the arrow keys. A native Mac binary opens that
+window too, with no interpreter: it binds only dlopen and
+dlsym from libSystem and loads AppKit from its fixed system
+path. Linux and Windows native binaries refuse window
+instructions by name for now. The race
 example draws a road and a car and saves race.ppm.
 Native files are confined to the current directory subtree,
 always; the interpreter can be pointed at a narrower folder

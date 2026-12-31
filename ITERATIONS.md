@@ -980,3 +980,89 @@ Verification:
   The verdict waits on Bigyan's MacBook: exact steps are in
   docs/AGENT-GUIDE.md. Linux and Windows windows, and
   native window binding, are next. Not pushed.
+
+## Iteration 19: native Mac window binding
+
+- Goal: the animated window with no interpreter.
+  `machina emit-bin --target macos-arm64 examples/window.machina
+  window` now writes a hand-written Mach-O that opens the same
+  window on a Mac. Linux and Windows window opcodes still
+  refuse by name (E300). Verify wording is per-target honest:
+  window native on macos-arm64 only, interpreter-only on
+  linux-arm64 and windows-x64.
+- Smallest bind surface. Only a window-using Mac binary
+  changes shape: LC_LOAD_DYLIB for /usr/lib/libSystem.B.dylib,
+  a __DATA segment (read-write, never executable) with a
+  two-slot __got section and the window globals, and an
+  LC_DYLD_INFO_ONLY bind stream in __LINKEDIT before the
+  signature. The stream is 24 bytes and binds exactly
+  _dlopen and _dlsym into the GOT slots: set library ordinal
+  1, set symbol, set type pointer, set segment __DATA offset
+  0, do bind, set symbol, do bind, done. No other symbol is
+  bound. A Mac program without window opcodes keeps the exact
+  old layout, seven load commands, no dylib, no __DATA, and
+  fib is byte-identical to before this iteration, proved in
+  tests by shape and size.
+- The emitted ARM64 runtime mirrors the interpreter window:
+  dlopen AppKit, CoreGraphics, and libobjc from fixed system
+  paths, every symbol and class resolved with a check, a
+  runtime NSView subclass whose drawRect implementation is
+  emitted code, a delegate that records the user close,
+  event pumping in present and poll, the same 64-key queue
+  and key mapping, present copying the framebuffer scaled
+  nearest-neighbor, and sleep through usleep resolved from
+  libSystem. Any dlopen, dlsym, or class failure returns a
+  dummy window and ok false, never a crash. One window at a
+  time; dummy close succeeds; present and poll on a dummy
+  answer false and -1, exactly as the interpreter.
+- ABI care in emitted code: objc_msgSend called with the
+  exact shape of each message, NSRect in d0-d3, BOOL as a
+  signed char, keyCode as an unsigned short, stack 16-byte
+  aligned at every external call, x19 to x22 and the value
+  stack preserved across calls. Globals are reached with
+  ADRP to the __DATA page, so the binary stays position
+  independent with no rebase data. The drawRect and delegate
+  method addresses are taken with ADR to emitted code.
+- Heap integration: the window is a native heap object with
+  kind 11, pixel buffer inline, and dropping it closes
+  exactly once through the heap drop dispatch, including
+  nested inside a record. Clone and POP stay checker-refused.
+  Allocation counting matches the interpreter: open counts
+  one, present, poll, and sleep count none.
+- Signature: page hashes recomputed over the new layout.
+  codeLimit is the signature offset, covering __TEXT, the
+  __DATA page as written, and the bind stream; the last
+  page hash covers the partial page up to codeLimit.
+  execSegLimit stays the __TEXT size. Output is
+  deterministic: emitting twice gives identical bytes,
+  checked in tests.
+- Sizes: the window demo native Mac binary is 82268 bytes,
+  most of it the whole heap, io, graphics, and window
+  runtimes plus the demo itself, padded to pages. Splitting
+  runtimes by feature stays on the roadmap. A framebuffer
+  program now also emits the io runtime, because the
+  graphics save helper calls the file helpers; before this
+  iteration a framebuffer program without file use would
+  have failed to emit.
+- Tests grew from 240 to 254, passing under AddressSanitizer
+  and UndefinedBehaviorSanitizer: the window Mach-O parsed
+  back (load commands, __DATA protections, GOT section),
+  the bind stream decoded by hand in Python asserting
+  exactly _dlopen and _dlsym at GOT offsets 0 and 8 in
+  __DATA, dyld info offsets inside the file before the
+  signature, signature page hashes recomputed, entry inside
+  __text, runtime strings present, non-window fib unchanged
+  in shape, linux and windows refusal by name, a record
+  holding a window emitting for the Mac, sleep alone
+  emitting for the Mac and refusing on Windows by name,
+  determinism, and new ARM64 forms (blr, scvtf, double
+  load and store, fcmp, sxtb, uxth, sdiv, GOT load) checked
+  verbatim against clang's assembler, with every ADRP
+  decoded to the __DATA page.
+- Honest limit: the native window binary has not run on a
+  Mac yet. This machine is Linux, with no Apple SDK and no
+  dyld. Structure, bind stream, encodings, and signature
+  hashes are verified here; that is not run proof. The
+  verdict waits on Bigyan's MacBook: exact steps are in
+  docs/AGENT-GUIDE.md. Linux and Windows window binding is
+  next. Not pushed.

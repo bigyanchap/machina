@@ -61,6 +61,23 @@ blueprint is in [blueprint.md](blueprint.md).
   path checks on Windows. Native random is seeded by the
   operating system; the interpreter stays deterministic.
   Float printing remains interpreter only, refused by name.
+- Graphics framebuffer (iteration 17): owned framebuffer,
+  clipped drawing, PPM save through file confinement, native
+  on all three emit-bin targets. The race demo draws a sleek
+  supercar on a detailed sunset highway.
+- Mac window presentation (iteration 18): linear window
+  type, open, present, poll key, close, sleep. The
+  interpreter opens a real macOS AppKit window; the demo
+  animates the highway and steers with the arrow keys.
+- Native Mac window binding (iteration 19): a window-using
+  macos-arm64 binary binds exactly _dlopen and _dlsym from
+  libSystem through a hand-written dyld bind stream, with a
+  __DATA segment for GOT slots and window globals, and the
+  emitted runtime mirrors the interpreter window. Non-window
+  Mac programs keep the exact old layout. Linux and Windows
+  window opcodes still refuse by name. Structure, bind
+  stream, and signature hashes verified in tests; run
+  verdict pending Bigyan's MacBook.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -82,13 +99,11 @@ blueprint is in [blueprint.md](blueprint.md).
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.
 3. **Window presentation, keyboard, and audio.** The
-   framebuffer core landed in iteration 17, and the
-   interpreter opens a real macOS window with keyboard
-   polling since iteration 18. Next: native window binding
-   inside hand-written binaries, dyld binding to AppKit and
-   libobjc in the Mach-O writer first, then Linux and
-   Windows windows in the interpreter and native code, then
-   audio.
+   framebuffer core landed in iteration 17, the interpreter
+   opens a real macOS window with keyboard polling since
+   iteration 18, and a native macos-arm64 binary opens it
+   too since iteration 19. Next: Linux and Windows windows
+   in the interpreter and native code, then audio.
    Network comes later, after graphics and the racing game,
    and never as a general unrestricted socket like Node or
    Go. Network is a locked capability: the program declares
@@ -103,10 +118,11 @@ blueprint is in [blueprint.md](blueprint.md).
    heap types compile on all three (iteration 14), records
    and maps compile on all three (iteration 15), and input,
    files, clock, and random compile on all three
-   (iteration 16), and the graphics framebuffer compiles on
-   all three (iteration 17). Window opcodes are
-   interpreter-only since iteration 18, refused by name in
-   native emit. Next: native window binding, run all three on real hardware and
+   (iteration 16), the graphics framebuffer compiles on
+   all three (iteration 17), and window opcodes compile
+   native on macos-arm64 only (iteration 19), refused by
+   name on linux-arm64 and windows-x64. Next: Linux and
+   Windows window binding, run all three on real hardware and
    prove parity with the interpreter, then float printing
    with exact formatting parity. Split the heap
    runtime by feature so a string program does not carry map
@@ -116,9 +132,9 @@ blueprint is in [blueprint.md](blueprint.md).
    languages on the same demo programs.
 5. **Window, audio, and the racing game.** Graphics draws
    into a framebuffer, saves PPM frames, and presents in a
-   real macOS interpreter window with keyboard polling
-   today. Native window binding, Linux and Windows
-   windows, and audio instructions come next. Final proof: a beautiful car
+   real macOS window with keyboard polling today, in the
+   interpreter and in a native Mac binary. Linux and
+   Windows windows and audio instructions come next. Final proof: a beautiful car
    racing game as a Mac desktop app, written in Machina numbers,
    in its own separate GitHub repository, never in this repo,
    sealed, checked, and shipped.
