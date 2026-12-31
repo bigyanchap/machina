@@ -43,6 +43,27 @@ stranger test.
 - **Release gate.** No version ships unless the full test suite,
   the demo programs, and verify on every example pass together.
 
+## The goal is not done until it is met
+
+An agent working on Machina keeps going until the whole goal is
+met, not until one task feels finished. The goal, from Bigyan's
+blueprint: a numeric language only AI understands, fast, memory
+efficient, lightweight, checking like Blood, working on Mac,
+Linux, and Windows, iterated at least 100 times with demo
+programs proving each step, ending with a beautiful car racing
+game built in Machina on a MacBook.
+
+- One iteration done is not the goal done. Record it, then take
+  the next one.
+- Verify PASS on one program is not the goal done. It is one
+  gate inside the loop.
+- Stop only when the goal is met, when Bigyan says stop, or when
+  a real blocker needs his decision. Name the blocker plainly.
+  Never stop silently, and never call partial work complete.
+- This rule lives here and in AGENTS.md, not in the language.
+  A programming language cannot make an agent persistent. The
+  rulebook the agent reads before working can.
+
 ## What the guardrails do not claim
 
 - The seal is integrity, not author authenticity. Anyone can
