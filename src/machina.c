@@ -13950,23 +13950,6 @@ static bool prog_uses_string_power(Program *prog) {
     }
     return false;
 }
-static bool prog_uses_sets(Program *prog) {
-    for (size_t i = 0; i < prog->func_count; i++) {
-        Function *fn = &prog->funcs[i];
-        for (size_t pc = 0; pc < fn->instr_count; pc++) {
-            uint64_t op = fn->instrs[pc].op;
-            if (op >= OP_SET_NEW && op <= OP_SET_CLEAR)
-                return true;
-        }
-    }
-    for (size_t i = 0; i < prog->shape_count; i++) {
-        for (int f = 0; f < prog->shapes[i].field_count; f++) {
-            if (prog->shapes[i].field_types[f] == T_SET)
-                return true;
-        }
-    }
-    return false;
-}
 /* Files: any file instruction, or a file value crossing a
    boundary or sitting in a record, because dropping it must
    close the handle. */
@@ -16132,6 +16115,339 @@ static const char *const bin_messages[] = {
     "machina: R030: channel capacity out of range 1 to 1024\n",
 };
 
+/* Native runtime splitting (iteration 31). A program carries
+   only the runtime helpers it can reach. This scan reads the
+   checked program once: opcodes present, heap types present in
+   signatures, slots, and shape fields. Dependency closure is
+   conservative: when another runtime can call a helper, the
+   helper stays. The emitters gate each helper section on these
+   flags, so a string program carries no map, record, network,
+   or thread helpers, and a scalar program carries no heap
+   runtime at all. Trap stubs and their messages are gated the
+   same way: only reachable traps are emitted. */
+typedef struct {
+    bool print_int, print_bool, print_newline;
+    bool trap[TRAP_COUNT];
+    /* heap helpers */
+    bool utf8, int_format, str_from, concat, str_push, int_str;
+    bool builder_new, builder_push_str, builder_push_int;
+    bool builder_push_cp, clone, array_new, array_push;
+    bool array_sort, string_get, str_eq, drop;
+    bool map_new, map_put, map_get, map_remove;
+    bool str_slice, str_find, str_affix, str_trim, str_case;
+    bool parse_int, parse_float, str_repeat, str_replace;
+    bool set_new, set_add, set_remove, set_has;
+    /* heap types that can exist at run time, for clone and
+       drop dispatch simplification */
+    bool type_map, type_set, type_record, type_framebuffer;
+    /* math helpers */
+    bool m_abs, m_min, m_max, m_trunc, m_floor, m_ceil, m_round;
+    bool m_sqrt, m_sin_cos, m_exp, m_log, m_atan2, m_pow;
+    /* io helpers */
+    bool io_read, io_stdin, io_read_int;
+    bool io_file_open, io_file_read, io_file_write, io_file_close;
+    bool io_clock, io_random;
+    /* cli mode groups */
+    bool cli_args, cli_env, cli_stderr, cli_dir, cli_json;
+    bool cli_escape, cli_dates, cli_unix;
+    /* graphics helpers */
+    bool gfx_new, gfx_put, gfx_clear, gfx_rect, gfx_line;
+    bool gfx_disc, gfx_get, gfx_blit, gfx_save;
+    /* statistics mode groups */
+    bool stats_sum, stats_minmax, stats_var, stats_sorted;
+    bool stats_corr, stats_int_sum, stats_int_minmax;
+} NativeFeatures;
+
+static void native_features(Program *prog, NativeFeatures *f) {
+    memset(f, 0, sizeof *f);
+    bool heap = prog_uses_heap(prog) || prog_uses_io(prog) ||
+                prog_uses_concurrency(prog) ||
+                prog_uses_network(prog);
+    bool owned_slot = false;
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        int types[300];
+        int nt = 0;
+        types[nt++] = fn->return_type;
+        for (int p = 0; p < fn->param_count; p++)
+            types[nt++] = fn->param_types[p];
+        if (fn->slot_types)
+            for (int s = 0; s < fn->total_slots && nt < 300; s++)
+                types[nt++] = fn->slot_types[s];
+        for (int t = 0; t < nt; t++) {
+            int ty = types[t];
+            if (is_native_heap(ty)) owned_slot = true;
+            if (ty == T_MAP) f->type_map = true;
+            if (ty == T_SET) f->type_set = true;
+            if (ty >= RECORD_TYPE_BASE && ty < T_THREAD_BASE)
+                f->type_record = true;
+            if (ty == T_FRAMEBUFFER) f->type_framebuffer = true;
+        }
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_FARRAY_SUM && op <= OP_ARRAY_RANGE) {
+                if (op <= OP_FARRAY_MEAN) f->stats_sum = true;
+                else if (op <= OP_FARRAY_RANGE)
+                    f->stats_minmax = true;
+                else if (op <= OP_FARRAY_STD_SAMPLE)
+                    f->stats_var = true;
+                else if (op <= OP_FARRAY_MODE)
+                    f->stats_sorted = true;
+                else if (op <= OP_FARRAY_REGRESSION)
+                    f->stats_corr = true;
+                else if (op <= OP_ARRAY_MEAN)
+                    f->stats_int_sum = true;
+                else f->stats_int_minmax = true;
+            }
+            switch (op) {
+                case OP_PRINT_INT: f->print_int = true; break;
+                case OP_PRINT_BOOL: f->print_bool = true; break;
+                case OP_PRINT_NEWLINE:
+                    f->print_newline = true; break;
+                case OP_PUSH_STRING: f->str_from = true; break;
+                case OP_POP: f->drop = true; break;
+                case OP_CLONE: f->clone = true; break;
+                case OP_DROP_LOCAL: f->drop = true; break;
+                case OP_ADD: case OP_SUB: case OP_MUL:
+                case OP_NEG: case OP_ABS_INT:
+                    f->trap[TRAP_OVERFLOW] = true; break;
+                case OP_DIV: case OP_MOD:
+                    f->trap[TRAP_OVERFLOW] = true;
+                    f->trap[TRAP_DIVZERO] = true; break;
+                case OP_ASSERT:
+                    f->trap[TRAP_ASSERT] = true; break;
+                case OP_REQUIRE:
+                    f->trap[TRAP_REQUIRE] = true; break;
+                case OP_ENSURE:
+                    f->trap[TRAP_ENSURE] = true; break;
+                case OP_REFINE_RANGE:
+                    f->trap[TRAP_REFINE] = true; break;
+                case OP_ARRAY_NEW: case OP_FARRAY_NEW:
+                    f->array_new = true;
+                    f->trap[TRAP_ARRAY_LEN] = true; break;
+                case OP_ARRAY_GET: case OP_ARRAY_SET:
+                case OP_FARRAY_GET: case OP_FARRAY_SET:
+                case OP_ARRAY_POP: case OP_FARRAY_POP:
+                    f->trap[TRAP_ARRAY_INDEX] = true; break;
+                case OP_ARRAY_PUSH: case OP_FARRAY_PUSH:
+                    f->array_push = true; break;
+                case OP_ARRAY_SORT: f->array_sort = true; break;
+                case OP_STRING_GET:
+                    f->string_get = true;
+                    f->trap[TRAP_STRING_INDEX] = true; break;
+                case OP_EQ: case OP_NE:
+                    /* String equality uses str_eq; scalar
+                       equality does not. The scan cannot see
+                       stack types, so stay conservative only
+                       when a string can exist. */
+                    if (prog_uses_op(prog, OP_PUSH_STRING,
+                                     OP_STRING_CONCAT,
+                                     OP_INT_TO_STRING,
+                                     OP_BUILDER_FINISH) ||
+                        prog_uses_string_power(prog) ||
+                        prog_uses_input(prog) ||
+                        prog_uses_files(prog) ||
+                        prog_uses_cli(prog) ||
+                        prog_uses_network(prog))
+                        f->str_eq = true;
+                    break;
+                case OP_STRING_CONCAT: f->concat = true; break;
+                case OP_STRING_PUSH:
+                    f->str_push = true;
+                    f->trap[TRAP_BAD_CP] = true; break;
+                case OP_INT_TO_STRING: f->int_str = true; break;
+                case OP_BUILDER_NEW:
+                    f->builder_new = true;
+                    f->trap[TRAP_BUILDER_CAP] = true; break;
+                case OP_BUILDER_PUSH_STRING:
+                    f->builder_push_str = true; break;
+                case OP_BUILDER_PUSH_INT:
+                    f->builder_push_int = true; break;
+                case OP_BUILDER_PUSH_CP:
+                    f->builder_push_cp = true;
+                    f->trap[TRAP_BAD_CP] = true; break;
+                case OP_RECORD_NEW:
+                    f->trap[TRAP_RECORD_DEPTH] = true;
+                    f->type_record = true; break;
+                case OP_RECORD_SET: f->drop = true; break;
+                case OP_MAP_NEW:
+                    f->map_new = true; f->type_map = true;
+                    f->trap[TRAP_MAP_CAP] = true; break;
+                case OP_MAP_PUT:
+                    f->map_put = true; f->type_map = true;
+                    f->clone = true; break;
+                case OP_MAP_GET:
+                    f->map_get = true; f->type_map = true;
+                    break;
+                case OP_MAP_REMOVE:
+                    f->map_remove = true; f->type_map = true;
+                    break;
+                case OP_MAP_LEN: f->type_map = true; break;
+                case OP_STRING_SLICE: f->str_slice = true; break;
+                case OP_STRING_FIND: f->str_find = true; break;
+                case OP_STRING_STARTS_WITH:
+                case OP_STRING_ENDS_WITH:
+                    f->str_affix = true; break;
+                case OP_STRING_TRIM: f->str_trim = true; break;
+                case OP_STRING_UPPER: case OP_STRING_LOWER:
+                    f->str_case = true; break;
+                case OP_STRING_PARSE_INT:
+                    f->parse_int = true; break;
+                case OP_STRING_PARSE_FLOAT:
+                    f->parse_float = true; break;
+                case OP_STRING_REPEAT:
+                    f->str_repeat = true;
+                    f->trap[TRAP_STRING_SIZE] = true; break;
+                case OP_STRING_REPLACE:
+                    f->str_replace = true;
+                    f->trap[TRAP_STRING_SIZE] = true; break;
+                case OP_SET_NEW:
+                    f->set_new = true; f->type_set = true;
+                    f->trap[TRAP_SET_CAP] = true; break;
+                case OP_SET_ADD:
+                    f->set_add = true; f->type_set = true;
+                    break;
+                case OP_SET_REMOVE:
+                    f->set_remove = true; f->type_set = true;
+                    break;
+                case OP_SET_HAS:
+                    f->set_has = true; f->type_set = true;
+                    break;
+                case OP_SET_LEN: case OP_SET_CLEAR:
+                    f->type_set = true; break;
+                case OP_FLOAT_TO_INT:
+                    f->trap[TRAP_FLOAT_RANGE] = true; break;
+                case OP_ABS_FLOAT: f->m_abs = true; break;
+                case OP_MIN_FLOAT: f->m_min = true; break;
+                case OP_MAX_FLOAT: f->m_max = true; break;
+                case OP_FLOOR: f->m_floor = true; break;
+                case OP_CEIL: f->m_ceil = true; break;
+                case OP_ROUND: f->m_round = true; break;
+                case OP_TRUNC: f->m_trunc = true; break;
+                case OP_SQRT: f->m_sqrt = true; break;
+                case OP_SIN: case OP_COS:
+                    f->m_sin_cos = true; break;
+                case OP_ATAN2: f->m_atan2 = true; break;
+                case OP_EXP: f->m_exp = true; break;
+                case OP_LOG: f->m_log = true; break;
+                case OP_POW: f->m_pow = true; break;
+                case OP_FARRAY_MEDIAN: case OP_FARRAY_PERCENTILE:
+                case OP_FARRAY_MODE:
+                    f->clone = true; break;
+                case OP_PARTIAL: case OP_GRADIENT:
+                    f->clone = true;
+                    if (op == OP_GRADIENT) f->array_new = true;
+                    break;
+                case OP_GFX_NEW:
+                    f->type_framebuffer = true; f->gfx_new = true;
+                    break;
+                case OP_GFX_SET: f->gfx_put = true; break;
+                case OP_GFX_CLEAR: f->gfx_clear = true; break;
+                case OP_GFX_RECT:
+                    f->gfx_rect = true; f->gfx_put = true; break;
+                case OP_GFX_LINE:
+                    f->gfx_line = true; f->gfx_put = true; break;
+                case OP_GFX_DISC:
+                    f->gfx_disc = true; f->gfx_put = true; break;
+                case OP_GFX_GET: f->gfx_get = true; break;
+                case OP_GFX_BLIT:
+                    f->gfx_blit = true; f->gfx_put = true; break;
+                case OP_CLOCK_MS: f->io_clock = true; break;
+                case OP_RANDOM_INT:
+                    f->io_random = true;
+                    f->trap[TRAP_RANDOM_BOUND] = true; break;
+                case OP_READ_LINE:
+                    f->io_stdin = true; f->io_read = true;
+                    break;
+                case OP_READ_INT:
+                    f->io_read_int = true; f->io_stdin = true;
+                    f->io_read = true; break;
+                case OP_FILE_OPEN: f->io_file_open = true; break;
+                case OP_FILE_READ_LINE:
+                    f->io_file_read = true; f->io_read = true;
+                    break;
+                case OP_FILE_WRITE_STRING:
+                    f->io_file_write = true; break;
+                case OP_FILE_CLOSE:
+                    f->io_file_close = true; break;
+                case OP_GFX_SAVE_PPM:
+                    f->gfx_save = true;
+                    f->io_file_open = true;
+                    f->io_file_write = true;
+                    f->io_file_close = true;
+                    f->int_format = true; break;
+                case OP_ARG_COUNT: case OP_ARG_GET:
+                    f->cli_args = true; break;
+                case OP_ENV_GET: f->cli_env = true; break;
+                case OP_PRINT_ERR_STRING: case OP_PRINT_ERR_INT:
+                    f->cli_stderr = true; break;
+                case OP_DIR_LIST: case OP_FILE_EXISTS:
+                case OP_FILE_IS_DIR: case OP_FILE_SIZE:
+                case OP_MKDIR: case OP_REMOVE_FILE:
+                case OP_RENAME_FILE:
+                    f->cli_dir = true; break;
+                case OP_JSON_VALID: case OP_JSON_GET_STRING:
+                case OP_JSON_GET_NUMBER: case OP_JSON_GET_BOOL:
+                case OP_JSON_GET_RAW: case OP_JSON_ARRAY_LEN:
+                case OP_JSON_ARRAY_GET_STRING:
+                case OP_JSON_ARRAY_GET_NUMBER:
+                case OP_JSON_ARRAY_GET_RAW:
+                    f->cli_json = true; break;
+                case OP_JSON_ESCAPE: f->cli_escape = true; break;
+                case OP_DATE_FORMAT_MS: case OP_DATE_PARSE_MS:
+                case OP_DATE_WEEKDAY: case OP_DATE_DAYS_BETWEEN:
+                    f->cli_dates = true; break;
+                case OP_UNIX_TIME_S: f->cli_unix = true; break;
+                case OP_CHAN_NEW:
+                    f->trap[TRAP_CHAN_CAP] = true; break;
+                default: break;
+            }
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++) {
+        f->type_record = true;
+        for (int fld = 0; fld < prog->shapes[i].field_count;
+             fld++) {
+            int ty = prog->shapes[i].field_types[fld];
+            if (is_native_heap(ty)) owned_slot = true;
+            if (ty == T_MAP) f->type_map = true;
+            if (ty == T_SET) f->type_set = true;
+            if (ty == T_FRAMEBUFFER) f->type_framebuffer = true;
+        }
+    }
+    /* Dependency closure. */
+    if (owned_slot) f->drop = true;
+    if (prog_uses_concurrency(prog)) f->drop = true;
+    if (prog_uses_files(prog)) f->io_file_close = true;
+    if (f->str_push || f->builder_push_cp) f->utf8 = true;
+    if (f->int_str || f->builder_push_int || f->cli_stderr)
+        f->int_format = true;
+    if (f->concat || f->str_push || f->int_str ||
+        f->str_slice || f->str_trim || f->str_case ||
+        f->str_repeat || f->str_replace || f->cli_args ||
+        f->cli_env || f->cli_json || f->cli_escape ||
+        f->cli_dates || f->cli_dir ||
+        prog_uses_network(prog))
+        f->str_from = true;
+    if (f->cli_json) {
+        f->io_read = true;      /* io str_from for json text */
+        f->parse_float = true;  /* json number access */
+        f->utf8 = true;         /* json string decode */
+    }
+    if (f->map_put || f->map_get || f->map_remove)
+        f->str_eq = true;
+    if (heap) {
+        f->trap[TRAP_ALLOC_BUDGET] = true;
+        f->trap[TRAP_ALLOC_FAIL] = true;
+    }
+    /* Call depth is checked in every function frame. The assert
+       stub is the dead-code target for graphics without files
+       and for unreachable float MOD. */
+    f->trap[TRAP_CALL_DEPTH] = true;
+    if (prog_uses_gfx(prog) && !prog_uses_files(prog))
+        f->trap[TRAP_ASSERT] = true;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Native heap runtime, written in emitted instructions. One object  */
@@ -16792,7 +17108,8 @@ static void bin_math_poly(BinCode *c, const uint64_t *coeffs,
     }
 }
 
-static void bin_emit_math(BinCode *c, size_t *math) {
+static void bin_emit_math(BinCode *c, size_t *math,
+                          const NativeFeatures *feat) {
     static const uint64_t sin_coeffs[] = {
         0x3ce952c77030ad4aULL, 0xbd6ae7f3e733b81fULL,
         0x3de6124613a86d09ULL, 0xbe5ae64567f544e4ULL,
@@ -16831,6 +17148,7 @@ static void bin_emit_math(BinCode *c, size_t *math) {
     };
 
     /* abs_float(x0) */
+    if (feat->m_abs || feat->m_atan2) {
     bin_set_label(c, math[MATH_ABS_FLOAT]);
     {
         size_t nan = bin_new_label(c);
@@ -16841,8 +17159,10 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* min_float(x0, x1) and max_float(x0, x1) */
     for (int which = 0; which < 2; which++) {
+        if (which ? !feat->m_max : !feat->m_min) continue;
         bin_set_label(c, math[which ? MATH_MAX_FLOAT
                                     : MATH_MIN_FLOAT]);
         size_t nan = bin_new_label(c);
@@ -16868,6 +17188,7 @@ static void bin_emit_math(BinCode *c, size_t *math) {
     }
 
     /* trunc(x0) */
+    if (feat->m_trunc || feat->m_floor || feat->m_ceil || feat->m_round || feat->m_sin_cos || feat->m_exp || feat->m_pow) {
     bin_set_label(c, math[MATH_TRUNC]);
     {
         size_t nan = bin_new_label(c);
@@ -16888,8 +17209,10 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* floor, ceil, round: build on trunc exactly as in C. */
     for (int which = 0; which < 3; which++) {
+        if (which == 0 ? !feat->m_floor : which == 1 ? !feat->m_ceil : !(feat->m_round || feat->m_sin_cos || feat->m_exp || feat->m_pow)) continue;
         bin_set_label(c, math[which == 0 ? MATH_FLOOR
                               : which == 1 ? MATH_CEIL
                                            : MATH_ROUND]);
@@ -16963,6 +17286,7 @@ static void bin_emit_math(BinCode *c, size_t *math) {
     }
 
     /* sqrt(x0): hardware root, negative gives NaN. */
+    if (feat->m_sqrt) {
     bin_set_label(c, math[MATH_SQRT]);
     {
         size_t nan = bin_new_label(c);
@@ -16977,20 +17301,26 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* sin_poly(d0 = r) -> d0, cos_poly(d0 = r) -> d0.
        Internal register convention, called only from sin_cos. */
+    if (feat->m_sin_cos) {
     bin_set_label(c, math[MATH_SIN_POLY]);
     bin_fmov_d_d(c, 3, 0);                   /* r */
     bin_fmul(c, 2, 0, 0);                    /* z */
     bin_math_poly(c, sin_coeffs, 9, 2);
     bin_fmul(c, 0, 3, 0);
     bin_ret(c);
+    }
+    if (feat->m_sin_cos) {
     bin_set_label(c, math[MATH_COS_POLY]);
     bin_fmul(c, 2, 0, 0);
     bin_math_poly(c, cos_coeffs, 10, 2);
     bin_ret(c);
 
+    }
     /* sin_cos(x0 bits, x1 want_cos) */
+    if (feat->m_sin_cos) {
     bin_set_label(c, math[MATH_SIN_COS]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17098,13 +17428,17 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* exp_poly(d0 = r) -> d0, internal. */
+    if (feat->m_exp || feat->m_pow) {
     bin_set_label(c, math[MATH_EXP_POLY]);
     bin_fmov_d_d(c, 2, 0);                   /* r */
     bin_math_poly(c, exp_coeffs, 14, 2);
     bin_ret(c);
 
+    }
     /* exp(x0) */
+    if (feat->m_exp || feat->m_pow) {
     bin_set_label(c, math[MATH_EXP]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17191,7 +17525,9 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* log(x0) */
+    if (feat->m_log || feat->m_pow) {
     bin_set_label(c, math[MATH_LOG]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17285,7 +17621,9 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* atan_abs(x0 bits, z >= 0) -> bits */
+    if (feat->m_atan2) {
     bin_set_label(c, math[MATH_ATAN_ABS]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17346,7 +17684,9 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_ret(c);
     }
 
+    }
     /* atan2(x0 y bits, x1 x bits) */
+    if (feat->m_atan2) {
     bin_set_label(c, math[MATH_ATAN2]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17518,7 +17858,9 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_math_return_nan(c);
     }
 
+    }
     /* pow(x0 base bits, x1 exponent bits) */
+    if (feat->m_pow) {
     bin_set_label(c, math[MATH_POW]);
     {
         bin_stp_pre(c, 29, 30);
@@ -17718,6 +18060,7 @@ static void bin_emit_math(BinCode *c, size_t *math) {
         bin_ldp_post(c, 29, 30);
         bin_math_return_nan(c);
     }
+    }
 }
 
 
@@ -17745,7 +18088,8 @@ static void bin_stats_store_result(BinCode *c) {
     bin_str_off(c, 9, 31, 64);
 }
 static void bin_emit_stats(BinCode *c, size_t lbl_stats,
-                           const size_t *heap) {
+                           const size_t *heap,
+                           const NativeFeatures *feat) {
     size_t done = bin_new_label(c);
     size_t mode_label[19];
     for (int i = 0; i < 19; i++) mode_label[i] = bin_new_label(c);
@@ -17900,6 +18244,7 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
     }
     bin_b(c, done);
 
+    if (feat->stats_sum) {
     /* Modes 0 sum and 1 mean: sequential sum in index order. */
     bin_set_label(c, mode_label[0]);
     bin_set_label(c, mode_label[1]);
@@ -17930,6 +18275,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_stats_store_result(c);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[0]); bin_b(c, done); bin_set_label(c, mode_label[1]); bin_b(c, done); }
+    if (feat->stats_minmax) {
     /* Modes 2 min, 3 max, 4 range: one pass, d0 min, d2 max. */
     bin_set_label(c, mode_label[2]);
     bin_set_label(c, mode_label[3]);
@@ -17977,6 +18324,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_stats_store_result(c);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[2]); bin_b(c, done); bin_set_label(c, mode_label[3]); bin_b(c, done); bin_set_label(c, mode_label[4]); bin_b(c, done); }
+    if (feat->stats_var) {
     /* Modes 5 to 8 variance and standard deviation, two-pass:
        mean first in d3, then squared deviations in index
        order, then divide by len or len minus 1. */
@@ -18038,6 +18387,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_stats_store_result(c);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[5]); bin_b(c, done); bin_set_label(c, mode_label[6]); bin_b(c, done); bin_set_label(c, mode_label[7]); bin_b(c, done); bin_set_label(c, mode_label[8]); bin_b(c, done); }
+    if (feat->stats_sorted) {
     /* Modes 9 median, 10 percentile, 11 mode: clone the array
        (one counted allocation), insertion-sort the copy, read
        the answer, free the copy. The caller array never moves. */
@@ -18178,6 +18529,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_bl(c, heap[HEAP_FREE]);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[9]); bin_b(c, done); bin_set_label(c, mode_label[10]); bin_b(c, done); bin_set_label(c, mode_label[11]); bin_b(c, done); }
+    if (feat->stats_corr) {
     /* Modes 12 correlation and 13 regression, two-pass.
        d5 mean x, d6 mean y, d0 sxx, d2 syy, d3 sxy.
        x9 data x, x16 data y, x11 index, x12 len. */
@@ -18255,6 +18608,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_stats_store_result(c);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[12]); bin_b(c, done); bin_set_label(c, mode_label[13]); bin_b(c, done); }
+    if (feat->stats_int_sum) {
     /* Mode 14 int sum with checked overflow: overflow answers
        ok false and value 0, never a trap. */
     bin_set_label(c, mode_label[14]);
@@ -18280,6 +18635,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_str_off(c, 9, 31, 64);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[14]); bin_b(c, done); }
+    if (feat->stats_int_sum) {
     /* Mode 15 int mean as float: each element converted and
        added in index order, then divided by the length. */
     bin_set_label(c, mode_label[15]);
@@ -18304,6 +18661,8 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_stats_store_result(c);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[15]); bin_b(c, done); }
+    if (feat->stats_int_minmax) {
     /* Modes 16 int min, 17 int max, 18 int range. Range
        subtraction overflow answers ok false and value 0. */
     bin_set_label(c, mode_label[16]);
@@ -18353,6 +18712,7 @@ static void bin_emit_stats(BinCode *c, size_t lbl_stats,
         bin_str_off(c, 9, 31, 64);
         bin_stats_done(c, done);
     }
+    } else { bin_set_label(c, mode_label[16]); bin_b(c, done); bin_set_label(c, mode_label[17]); bin_b(c, done); bin_set_label(c, mode_label[18]); bin_b(c, done); }
     bin_set_label(c, done);
     bin_ldr_off(c, 0, 31, 56);
     bin_ldr_off(c, 1, 31, 64);
@@ -20291,7 +20651,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *io, bool uses_files,
                           const size_t *win, bool uses_window,
                           const size_t *aud, bool uses_audio,
-                          bool uses_string_power, bool uses_sets,
+                          const NativeFeatures *feat,
                           const size_t *conc,
                           bool uses_concurrency,
                           const size_t *net, bool uses_network) {
@@ -20562,6 +20922,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     /* grow(x0 old, x1 new size, x2 copy bytes) -> new pointer.
        Counts as one allocation, like the interpreter counting a
        growth. The old block is freed exactly once. */
+    if (feat->builder_push_str || feat->builder_push_int || feat->builder_push_cp || feat->array_push) {
     bin_set_label(c, heap[HEAP_GROW]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -20582,7 +20943,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* utf8(x0 codepoint, x1 dst) -> width. Caller validates. */
+    if (feat->utf8) {
     bin_set_label(c, heap[HEAP_UTF8]);
     size_t utf8_w1 = bin_new_label(c);
     size_t utf8_w2 = bin_new_label(c);
@@ -20644,9 +21007,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_movz(c, 0, 1, 0);
     bin_ret(c);
 
+    }
     /* int_format(x0 value, x1 dst) -> length. Decimal, like the
        interpreter snprintf. INT64_MIN negates to itself, which
        read unsigned is the right magnitude. */
+    if (feat->int_format) {
     bin_set_label(c, heap[HEAP_INT_FORMAT]);
     bin_sub_imm(c, 31, 31, 64);
     bin_str_off(c, 1, 31, 56);
@@ -20696,7 +21061,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 64);
     bin_ret(c);
 
+    }
     /* str_from(x0 src, x1 byte_len, x2 cp_len) -> string object */
+    if (feat->str_from) {
     bin_set_label(c, heap[HEAP_STR_FROM]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -20727,7 +21094,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* concat(x0 a, x1 b) -> new string; frees both inputs */
+    if (feat->concat) {
     bin_set_label(c, heap[HEAP_CONCAT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -20785,7 +21154,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* str_push(x0 string, x1 codepoint) -> new string; frees old */
+    if (feat->str_push) {
     bin_set_label(c, heap[HEAP_STR_PUSH]);
     bin_imm(c, 2, 0x10FFFF);
     bin_cmp_reg(c, 1, 2);
@@ -20847,7 +21218,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* int_str(x0 value) -> string object */
+    if (feat->int_str) {
     bin_set_label(c, heap[HEAP_INT_STR]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -20877,7 +21250,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* builder_new(x0 capacity) -> builder object */
+    if (feat->builder_new) {
     bin_set_label(c, heap[HEAP_BUILDER_NEW]);
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LT, trap_stub[TRAP_BUILDER_CAP]);
@@ -20902,9 +21277,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* builder_reserve(x0 builder, x1 extra) -> builder, grown if
        needed. Growth doubles capacity from 16, like the
        interpreter, and counts one allocation only when it grows. */
+    if (feat->builder_push_str || feat->builder_push_int || feat->builder_push_cp) {
     bin_set_label(c, heap[HEAP_BUILDER_RESERVE]);
     bin_ldr_off(c, 2, 0, 0);
     bin_add_reg(c, 2, 2, 1);              /* needed */
@@ -20945,8 +21322,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* builder_push_str(x0 builder, x1 string) -> builder.
        Both stay owned by the caller; the string is borrowed. */
+    if (feat->builder_push_str) {
     bin_set_label(c, heap[HEAP_BUILDER_PUSH_STR]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -20979,7 +21358,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* builder_push_int(x0 builder, x1 value) -> builder */
+    if (feat->builder_push_int) {
     bin_set_label(c, heap[HEAP_BUILDER_PUSH_INT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -21015,7 +21396,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* builder_push_cp(x0 builder, x1 codepoint) -> builder */
+    if (feat->builder_push_cp) {
     bin_set_label(c, heap[HEAP_BUILDER_PUSH_CP]);
     bin_imm(c, 2, 0x10FFFF);
     bin_cmp_reg(c, 1, 2);
@@ -21058,6 +21441,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* clone(x0 object, x1 kind) -> deep copy. The top copy
        counts one allocation, matching the interpreter. Nested
        record fields and map keys use clone_raw, so a deep clone
@@ -21066,6 +21450,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
        capacity is length. Map copy keeps capacity, drops
        tombstones, and deep-copies keys. Record copy walks the
        shape metadata and deep-copies owned fields. */
+    if (feat->clone) {
     bin_set_label(c, heap[HEAP_CLONE]);
     bin_movz(c, 2, 0, 0);
     size_t clone_body = bin_new_label(c);
@@ -21120,37 +21505,45 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 3, 0, 24);
     }
-    bin_cmp_imm(c, 3, T_MAP);
-    size_t clone_not_map = bin_new_label(c);
-    size_t clone_table_size = bin_new_label(c);
-    bin_bcond(c, CC_EQ, clone_table_size);
-    bin_cmp_imm(c, 3, T_SET);
-    bin_bcond(c, CC_NE, clone_not_map);
-    bin_set_label(c, clone_table_size);
-    bin_ldr_off(c, 2, 0, 8);              /* table capacity */
-    bin_lsl_imm(c, 2, 2, 4);
-    bin_add_imm(c, 2, 2, 32);
     size_t clone_have_size = bin_new_label(c);
-    bin_b(c, clone_have_size);
-    bin_set_label(c, clone_not_map);
+    if (feat->type_map || feat->type_set) {
+        bin_cmp_imm(c, 3, T_MAP);
+        size_t clone_not_map = bin_new_label(c);
+        size_t clone_table_size = bin_new_label(c);
+        bin_bcond(c, CC_EQ, clone_table_size);
+        bin_cmp_imm(c, 3, T_SET);
+        bin_bcond(c, CC_NE, clone_not_map);
+        bin_set_label(c, clone_table_size);
+        bin_ldr_off(c, 2, 0, 8);          /* table capacity */
+        bin_lsl_imm(c, 2, 2, 4);
+        bin_add_imm(c, 2, 2, 32);
+        bin_b(c, clone_have_size);
+        bin_set_label(c, clone_not_map);
+    }
     bin_ldr_off(c, 2, 0, 0);              /* len */
     bin_cmp_imm(c, 3, T_ARRAY);
     size_t clone_slots = bin_new_label(c);
     bin_bcond(c, CC_EQ, clone_slots);
     bin_cmp_imm(c, 3, T_FARRAY);
     bin_bcond(c, CC_EQ, clone_slots);
-    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
-    bin_bcond(c, CC_HS, clone_slots);
-    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    if (feat->type_record) {
+        bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+        bin_bcond(c, CC_HS, clone_slots);
+    }
     size_t clone_fb = bin_new_label(c);
-    bin_bcond(c, CC_EQ, clone_fb);
+    if (feat->type_framebuffer) {
+        bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+        bin_bcond(c, CC_EQ, clone_fb);
+    }
     bin_add_imm(c, 2, 2, 33);             /* text plus terminator */
     bin_b(c, clone_have_size);
-    bin_set_label(c, clone_fb);
-    bin_movz(c, 4, 3, 0);
-    bin_mul_reg(c, 2, 2, 4);
-    bin_add_imm(c, 2, 2, 32);
-    bin_b(c, clone_have_size);
+    if (feat->type_framebuffer) {
+        bin_set_label(c, clone_fb);
+        bin_movz(c, 4, 3, 0);
+        bin_mul_reg(c, 2, 2, 4);
+        bin_add_imm(c, 2, 2, 32);
+        bin_b(c, clone_have_size);
+    }
     bin_set_label(c, clone_slots);
     bin_lsl_imm(c, 2, 2, 3);
     bin_add_imm(c, 2, 2, 32);
@@ -21179,21 +21572,30 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bl(c, heap[HEAP_MEMCPY]);
     bin_ldr_off(c, 0, 31, 16);
     bin_ldr_off(c, 3, 0, 24);             /* kind */
-    bin_cmp_imm(c, 3, T_SET);
     size_t clone_set = bin_new_label(c);
-    bin_bcond(c, CC_EQ, clone_set);
-    bin_cmp_imm(c, 3, T_MAP);
     size_t clone_map = bin_new_label(c);
-    bin_bcond(c, CC_EQ, clone_map);
-    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
     size_t clone_record = bin_new_label(c);
-    bin_bcond(c, CC_HS, clone_record);
     size_t clone_done = bin_new_label(c);
-    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
-    bin_bcond(c, CC_EQ, clone_done);      /* width stays in cap */
+    if (feat->type_set) {
+        bin_cmp_imm(c, 3, T_SET);
+        bin_bcond(c, CC_EQ, clone_set);
+    }
+    if (feat->type_map) {
+        bin_cmp_imm(c, 3, T_MAP);
+        bin_bcond(c, CC_EQ, clone_map);
+    }
+    if (feat->type_record) {
+        bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+        bin_bcond(c, CC_HS, clone_record);
+    }
+    if (feat->type_framebuffer) {
+        bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+        bin_bcond(c, CC_EQ, clone_done);  /* width stays in cap */
+    }
     bin_ldr_off(c, 1, 0, 0);
     bin_str_off(c, 1, 0, 8);              /* cap = len */
     bin_b(c, clone_done);
+    if (feat->type_set) {
     bin_set_label(c, clone_set);
     bin_ldr_off(c, 1, 0, 0);              /* live count */
     bin_str_off(c, 1, 0, 16);             /* used = count */
@@ -21219,6 +21621,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 32);
     bin_b(c, clone_set_loop);
+    }
+    if (feat->type_map) {
     bin_set_label(c, clone_map);
     bin_ldr_off(c, 1, 0, 0);              /* live count */
     bin_str_off(c, 1, 0, 16);             /* used = count */
@@ -21253,6 +21657,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 32);
     bin_b(c, clone_map_loop);
+    }
+    if (feat->type_record) {
     bin_set_label(c, clone_record);
     bin_sub_imm(c, 3, 3, RECORD_TYPE_BASE);
     bin_lsl_imm(c, 4, 3, 6);
@@ -21308,13 +21714,16 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 32);
     bin_b(c, clone_record_loop);
+    }
     bin_set_label(c, clone_done);
     bin_ldr_off(c, 0, 31, 16);
     bin_add_imm(c, 31, 31, 96);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* array_new(x0 length, x1 kind) -> zeroed array object */
+    if (feat->array_new) {
     bin_set_label(c, heap[HEAP_ARRAY_NEW]);
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LT, trap_stub[TRAP_ARRAY_LEN]);
@@ -21345,9 +21754,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* array_push(x0 array, x1 value bits) -> array. Growth
        doubles capacity from 8 and counts one allocation, like
        the interpreter. Works for int and float arrays. */
+    if (feat->array_push) {
     bin_set_label(c, heap[HEAP_ARRAY_PUSH]);
     bin_ldr_off(c, 2, 0, 0);
     bin_ldr_off(c, 3, 0, 8);
@@ -21398,9 +21809,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* array_sort(x0 array): insertion sort, ascending, in place.
        Same result as the interpreter sort; slower on large
        arrays, which the docs state plainly. */
+    if (feat->array_sort) {
     bin_set_label(c, heap[HEAP_ARRAY_SORT]);
     bin_ldr_off(c, 1, 0, 0);              /* len */
     bin_add_imm(c, 2, 0, 32);             /* data */
@@ -21437,7 +21850,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_set_label(c, sort_done);
     bin_ret(c);
 
+    }
     /* string_get(x0 string, x1 index) -> codepoint */
+    if (feat->string_get) {
     bin_set_label(c, heap[HEAP_STRING_GET]);
     bin_ldr_off(c, 2, 0, 16);
     bin_cmp_reg(c, 1, 2);
@@ -21497,7 +21912,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 4, 4, 1);
     bin_b(c, sget_loop);
 
+    }
     /* str_eq(x0 a, x1 b) -> 0 or 1. Frees neither. */
+    if (feat->str_eq) {
     bin_set_label(c, heap[HEAP_STR_EQ]);
     bin_ldr_off(c, 2, 0, 0);
     bin_ldr_off(c, 3, 1, 0);
@@ -21525,9 +21942,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_movz(c, 0, 0, 0);
     bin_ret(c);
 
+    }
     /* drop(x0 object): free an owned value exactly once, walking
        record fields and map keys through any nesting. Null is a
        no-op for a moved-from local. */
+    if (feat->drop) {
     bin_set_label(c, heap[HEAP_DROP]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -21620,14 +22039,19 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 1, 0, 24);
     }
-    bin_cmp_imm(c, 1, T_MAP);
     size_t drop_map = bin_new_label(c);
-    bin_bcond(c, CC_EQ, drop_map);
-    bin_cmp_imm(c, 1, RECORD_TYPE_BASE);
     size_t drop_record = bin_new_label(c);
-    bin_bcond(c, CC_HS, drop_record);
     size_t drop_free = bin_new_label(c);
+    if (feat->type_map) {
+        bin_cmp_imm(c, 1, T_MAP);
+        bin_bcond(c, CC_EQ, drop_map);
+    }
+    if (feat->type_record) {
+        bin_cmp_imm(c, 1, RECORD_TYPE_BASE);
+        bin_bcond(c, CC_HS, drop_record);
+    }
     bin_b(c, drop_free);
+    if (feat->type_map) {
     bin_set_label(c, drop_map);
     bin_movz(c, 1, 0, 0);
     bin_str_off(c, 1, 31, 8);             /* index */
@@ -21652,6 +22076,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 8);
     bin_b(c, drop_map_loop);
+    }
+    if (feat->type_record) {
     bin_set_label(c, drop_record);
     bin_sub_imm(c, 1, 1, RECORD_TYPE_BASE);
     bin_lsl_imm(c, 2, 1, 6);
@@ -21716,6 +22142,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 8);
     bin_b(c, drop_record_loop);
+    }
     bin_set_label(c, drop_free);
     bin_ldr_off(c, 0, 31, 0);
     bin_bl(c, heap[HEAP_FREE]);
@@ -21724,8 +22151,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_new(x0 capacity hint) -> map. Internal capacity is a
        power of two, at least 16, at least twice the hint. */
+    if (feat->map_new) {
     bin_set_label(c, heap[HEAP_MAP_NEW]);
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LT, trap_stub[TRAP_MAP_CAP]);
@@ -21764,9 +22193,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_hash(x0 key string) -> keyed hash. Same byte loop and
        finalizer as the interpreter, with the operating system
        seed from allocator state. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     bin_set_label(c, heap[HEAP_MAP_HASH]);
     bin_ldr_off(c, 1, 0, 0);              /* byte length */
     bin_add_imm(c, 2, 0, 32);             /* bytes */
@@ -21798,8 +22229,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_eor_reg(c, 0, 0, 1);
     bin_ret(c);
 
+    }
     /* map_slot(x0 map, x1 key) -> x0 slot, x1 found. Linear
        probing, first tombstone is reused for an absent key. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     bin_set_label(c, heap[HEAP_MAP_SLOT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -21865,8 +22298,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_grow(x0 old) -> new map with twice the capacity.
        Live keys move without copying, tombstones vanish. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     bin_set_label(c, heap[HEAP_MAP_GROW]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -21935,9 +22370,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_put(x0 map, x1 key, x2 value) -> x0 found, x1 map.
        Growth happens before lookup at 70 percent used, even for
        a replacement, matching the interpreter order. */
+    if (feat->map_put) {
     bin_set_label(c, heap[HEAP_MAP_PUT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22003,7 +22440,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_get(x0 map, x1 key) -> x0 value, x1 found */
+    if (feat->map_get) {
     bin_set_label(c, heap[HEAP_MAP_GET]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22028,8 +22467,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* map_remove(x0 map, x1 key) -> found. The key is freed and
        the slot becomes a tombstone. */
+    if (feat->map_remove) {
     bin_set_label(c, heap[HEAP_MAP_REMOVE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22058,7 +22499,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 64);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
-    if (uses_string_power) {
+    }
     /* String power helpers (iteration 25). Borrowed owners are
        never freed; every owned result is one counted allocation
        through str_from or the counted allocator, matching the
@@ -22070,6 +22511,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
 
     /* cp_offset(x0 string, x1 codepoint) -> byte offset.
        The codepoint is already clamped to the string. */
+    if (feat->str_slice) {
     bin_set_label(c, str_cp_offset);
     bin_add_imm(c, 2, 0, 32);                /* bytes */
     bin_movz(c, 3, 0, 0);                    /* pos */
@@ -22110,9 +22552,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_mov_reg(c, 0, 3);
     bin_ret(c);
 
+    }
     /* find_from(x0 string, x1 needle, x2 start byte)
        -> byte index or -1. Byte search is exact for UTF-8:
        a match always starts on a codepoint boundary. */
+    if (feat->str_find || feat->str_replace) {
     bin_set_label(c, str_find_from);
     bin_ldr_off(c, 3, 0, 0);                 /* string bytes */
     bin_ldr_off(c, 4, 1, 0);                 /* needle bytes */
@@ -22161,7 +22605,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_imm(c, 0, UINT64_MAX);
     bin_ret(c);
 
+    }
     /* memcmp_bytes(x0 ptr, x1 ptr, x2 length) -> 1 equal, 0 not */
+    if (feat->str_affix) {
     bin_set_label(c, str_memcmp);
     bin_movz(c, 3, 0, 0);
     {
@@ -22185,8 +22631,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_movz(c, 0, 0, 0);
     bin_ret(c);
 
+    }
     /* slice(x0 string, x1 start cp, x2 end cp) -> new string.
        Both ends clamp to the string; a reversed range is empty. */
+    if (feat->str_slice) {
     bin_set_label(c, heap[HEAP_STR_SLICE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22244,7 +22692,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* find(x0 string, x1 needle) -> codepoint index or -1 */
+    if (feat->str_find) {
     bin_set_label(c, heap[HEAP_STR_FIND]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22286,7 +22736,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* affix(x0 string, x1 needle, x2 ends) -> bool */
+    if (feat->str_affix) {
     bin_set_label(c, heap[HEAP_STR_AFFIX]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22324,7 +22776,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* trim(x0 string) -> new string, ASCII whitespace only */
+    if (feat->str_trim) {
     bin_set_label(c, heap[HEAP_STR_TRIM]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22397,7 +22851,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* case(x0 string, x1 lower) -> new string, ASCII only */
+    if (feat->str_case) {
     bin_set_label(c, heap[HEAP_STR_CASE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -22451,8 +22907,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* parse_int(x0 string) -> x0 value, x1 ok. Whole string,
        optional sign, decimal digits, no spaces. */
+    if (feat->parse_int) {
     bin_set_label(c, heap[HEAP_PARSE_INT]);
     bin_ldr_off(c, 3, 0, 0);                 /* length */
     bin_add_imm(c, 2, 0, 32);                /* bytes */
@@ -22526,9 +22984,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_movz(c, 1, 0, 0);
     bin_ret(c);
 
+    }
     /* repeat(x0 string, x1 count) -> new string.
        Negative count or a result over 100000000 bytes traps
        R017 before allocating. */
+    if (feat->str_repeat) {
     bin_set_label(c, heap[HEAP_STR_REPEAT]);
     bin_cmp_imm0(c, 1);
     bin_bcond(c, CC_LT, trap_stub[TRAP_STRING_SIZE]);
@@ -22618,10 +23078,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* parse_float(x0 string) -> x0 bits, x1 ok. Decimal syntax
        only, plus exact inf, -inf, nan so float_to_string output
        parses back. Same definition as the interpreter: first
        16 significant digits, binary power-of-ten scaling. */
+    if (feat->parse_float) {
     bin_set_label(c, heap[HEAP_PARSE_FLOAT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23022,9 +23484,11 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* replace(x0 string, x1 old, x2 new) -> new string.
        Non-overlapping, left to right. Empty old copies the
        original. A result over 100000000 bytes traps R017. */
+    if (feat->str_replace) {
     bin_set_label(c, heap[HEAP_STR_REPLACE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23197,12 +23661,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ret(c);
 
     }
-    if (uses_sets) {
     /* Integer set helpers (iteration 25). Same object shape as
        maps: [count][cap][used][kind][entries of value, state].
        Open addressing, linear probing, keyed splitmix64 hash,
        growth before lookup at 70 percent used so tombstones
        can never fill the table. */
+    if (feat->set_new) {
     bin_set_label(c, heap[HEAP_SET_NEW]);
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LT, trap_stub[TRAP_SET_CAP]);
@@ -23243,7 +23707,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* set_hash(x0 value) -> hash, keyed with the seed slot */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     bin_set_label(c, heap[HEAP_SET_HASH]);
     bin_ldr_off(c, 9, 22, 32);
     bin_eor_reg(c, 0, 0, 9);
@@ -23261,7 +23727,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_eor_reg(c, 0, 0, 9);
     bin_ret(c);
 
+    }
     /* set_slot(x0 set, x1 value) -> x0 slot, x1 found */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     bin_set_label(c, heap[HEAP_SET_SLOT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23331,7 +23799,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* set_grow(x0 set) -> new set, double capacity */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     bin_set_label(c, heap[HEAP_SET_GROW]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23403,7 +23873,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* set_add(x0 set, x1 value) -> x0 inserted, x1 set */
+    if (feat->set_add) {
     bin_set_label(c, heap[HEAP_SET_ADD]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23465,7 +23937,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* set_remove(x0 set, x1 value) -> found */
+    if (feat->set_remove) {
     bin_set_label(c, heap[HEAP_SET_REMOVE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23496,7 +23970,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* set_has(x0 set, x1 value) -> found */
+    if (feat->set_has) {
     bin_set_label(c, heap[HEAP_SET_HAS]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23564,11 +24040,12 @@ static void bin_syscall_eintr(BinCode *c, bool macos, size_t retry) {
 
 static void bin_emit_io(BinCode *c, bool macos,
                         const size_t *trap_stub, const size_t *heap,
-                        size_t *io) {
+                        size_t *io, const NativeFeatures *feat) {
     /* str_from(x0 src, x1 byte_len, x2 cp_len, x3 mode) -> string.
        Mode 0 counts soft, like the interpreter counting a read
        line without checking the budget. Mode 1 is raw, for the
        temporary string READ_INT parses and frees. */
+    if (feat->io_read) {
     bin_set_label(c, io[IO_STR_FROM]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23608,6 +24085,7 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* read_reader(x0 reader, x1 mode) -> x0 string, x1 ok.
        Interpreter semantics exactly: strip the newline and one
        trailing carriage return, cap the stored line at the same
@@ -23615,6 +24093,7 @@ static void bin_emit_io(BinCode *c, bool macos,
        byte consumed and discarded), sanitize invalid UTF-8 to
        the replacement character, empty string and ok false only
        when end of input comes before any byte. */
+    if (feat->io_stdin || feat->io_file_read) {
     bin_set_label(c, io[IO_READ_READER]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23908,7 +24387,9 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* read_stdin(x0 mode) -> string, ok. */
+    if (feat->io_stdin) {
     bin_set_label(c, io[IO_READ_STDIN]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -23927,9 +24408,11 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_b(c, io[IO_READ_READER]);
 
+    }
     /* read_int() -> x0 value, x1 ok. Same parse as the
        interpreter strtoll over the whole line: leading blanks,
        optional sign, digits, nothing after, overflow clamped. */
+    if (feat->io_read_int) {
     bin_set_label(c, io[IO_READ_INT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24074,8 +24557,10 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* file_open(x0 path string, x1 mode) -> x0 file, x1 ok.
        Consumes the path string. Confined component walk. */
+    if (feat->io_file_open) {
     bin_set_label(c, io[IO_FILE_OPEN]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24367,7 +24852,9 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* file_read(x0 file) -> string, ok. Borrowed file. */
+    if (feat->io_file_read) {
     bin_set_label(c, io[IO_FILE_READ]);
     bin_ldr_off(c, 1, 0, 0);
     bin_cmp_imm0(c, 1);
@@ -24390,7 +24877,9 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_movz(c, 1, 0, 0);
     bin_b(c, io[IO_READ_READER]);
 
+    }
     /* file_write(x0 file, x1 string) -> ok. Borrows both. */
+    if (feat->io_file_write) {
     bin_set_label(c, io[IO_FILE_WRITE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24435,7 +24924,9 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* file_close(x0 file) -> ok. Consumes the linear file. */
+    if (feat->io_file_close) {
     bin_set_label(c, io[IO_FILE_CLOSE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24464,7 +24955,9 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* drop_file(x0 file): close if open, then free. */
+    if (feat->io_file_close) {
     bin_set_label(c, io[IO_DROP_FILE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24482,11 +24975,13 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* clock() -> monotonic milliseconds. Linux clock_gettime
        with CLOCK_MONOTONIC. macOS has no clock_gettime syscall,
        so read the ARM counter registers directly. The epoch
        differs from the interpreter; the dictionary only
        promises monotonic milliseconds. */
+    if (feat->io_clock) {
     bin_set_label(c, io[IO_CLOCK]);
     if (macos) {
         bin_word(c, 0xD53BE040u);
@@ -24520,11 +25015,13 @@ static void bin_emit_io(BinCode *c, bool macos,
         bin_ret(c);
     }
 
+    }
     /* random(x0 bound) -> value in [0, bound). Seeded from the
        operating system on every call: getrandom on Linux,
        getentropy on macOS. The interpreter is deterministic by
        design so demos reproduce; native values differ run to
        run. That difference is documented, never silent. */
+    if (feat->io_random) {
     bin_set_label(c, io[IO_RANDOM]);
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LE, trap_stub[TRAP_RANDOM_BOUND]);
@@ -24589,6 +25086,7 @@ static void bin_emit_io(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 64);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
+    }
 }
 
 /* Native graphics runtime, written in emitted instructions.
@@ -24620,9 +25118,10 @@ static void bin_gfx_clamp(BinCode *c, int reg) {
 
 static void bin_emit_gfx(BinCode *c, bool macos,
                          const size_t *heap, const size_t *io,
-                         size_t *gfx) {
+                         size_t *gfx, const NativeFeatures *feat) {
     /* new(x0 width, x1 height) -> x0 framebuffer, x1 ok.
        Refused sizes return a zero dummy, like the interpreter. */
+    if (feat->gfx_new) {
     bin_set_label(c, gfx[GFX_NEW]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24678,7 +25177,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* put(x0 fb, x1 x, x2 y, x3 color): clipped pixel write. */
+    if (feat->gfx_put) {
     bin_set_label(c, gfx[GFX_PUT]);
     size_t put_done = bin_new_label(c);
     bin_cmp_imm0(c, 1);
@@ -24705,7 +25206,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_set_label(c, put_done);
     bin_ret(c);
 
+    }
     /* clear(x0 fb, x1 color) */
+    if (feat->gfx_clear) {
     bin_set_label(c, gfx[GFX_CLEAR]);
     bin_ldr_off(c, 2, 0, 0);              /* pixels */
     bin_add_imm(c, 3, 0, 32);
@@ -24726,7 +25229,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_set_label(c, clear_done);
     bin_ret(c);
 
+    }
     /* rect(x0 fb, x1 x, x2 y, x3 w, x4 h, x5 color) */
+    if (feat->gfx_rect) {
     bin_set_label(c, gfx[GFX_RECT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24836,8 +25341,10 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* line(x0 fb, x1 x0, x2 y0, x3 x1, x4 y1, x5 color):
        Bresenham, same integer steps as the interpreter. */
+    if (feat->gfx_line) {
     bin_set_label(c, gfx[GFX_LINE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -24945,7 +25452,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* disc(x0 fb, x1 cx, x2 cy, x3 r, x4 color) */
+    if (feat->gfx_disc) {
     bin_set_label(c, gfx[GFX_DISC]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -25057,7 +25566,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* get(x0 fb, x1 x, x2 y) -> color or -1 outside */
+    if (feat->gfx_get) {
     bin_set_label(c, gfx[GFX_GET]);
     size_t get_out = bin_new_label(c);
     bin_cmp_imm0(c, 1);
@@ -25088,7 +25599,9 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_word(c, 0x92800000u | 0u);        /* mov x0, #-1 */
     bin_ret(c);
 
+    }
     /* blit(x0 dst, x1 src, x2 dx, x3 dy): borrow source. */
+    if (feat->gfx_blit) {
     bin_set_label(c, gfx[GFX_BLIT]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -25154,9 +25667,11 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
 
+    }
     /* save(x0 fb, x1 path string) -> ok. Opens through the
        confined file open, writes the PPM header and pixels,
        closes exactly once. Dummy framebuffers fail. */
+    if (feat->gfx_save) {
     bin_set_label(c, gfx[GFX_SAVE]);
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
@@ -25271,6 +25786,7 @@ static void bin_emit_gfx(BinCode *c, bool macos,
     bin_add_imm(c, 31, 31, 192);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
+    }
 }
 
 
@@ -31074,7 +31590,8 @@ static void x_math_unframe(X64Code *c) {
     x_pop(c, X_RBP);
 }
 
-static void x_emit_math(X64Code *c, size_t *math) {
+static void x_emit_math(X64Code *c, size_t *math,
+                        const NativeFeatures *feat) {
     static const uint64_t sin_coeffs[] = {
         0x3ce952c77030ad4aULL, 0xbd6ae7f3e733b81fULL,
         0x3de6124613a86d09ULL, 0xbe5ae64567f544e4ULL,
@@ -31113,6 +31630,7 @@ static void x_emit_math(X64Code *c, size_t *math) {
     };
 
     /* abs_float(rcx) */
+    if (feat->m_abs || feat->m_atan2) {
     x_set_label(c, math[MATH_ABS_FLOAT]);
     {
         size_t nan = x_new_label(c);
@@ -31126,8 +31644,10 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* min_float(rcx, rdx) and max_float(rcx, rdx) */
     for (int which = 0; which < 2; which++) {
+        if (which ? !feat->m_max : !feat->m_min) continue;
         x_set_label(c, math[which ? MATH_MAX_FLOAT
                                   : MATH_MIN_FLOAT]);
         size_t nan = x_new_label(c);
@@ -31154,6 +31674,7 @@ static void x_emit_math(X64Code *c, size_t *math) {
     }
 
     /* trunc(rcx) */
+    if (feat->m_trunc || feat->m_floor || feat->m_ceil || feat->m_round || feat->m_sin_cos || feat->m_exp || feat->m_pow) {
     x_set_label(c, math[MATH_TRUNC]);
     {
         size_t nan = x_new_label(c);
@@ -31179,8 +31700,10 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* floor, ceil, round on trunc, exactly as in C. */
     for (int which = 0; which < 3; which++) {
+        if (which == 0 ? !feat->m_floor : which == 1 ? !feat->m_ceil : !(feat->m_round || feat->m_sin_cos || feat->m_exp || feat->m_pow)) continue;
         x_set_label(c, math[which == 0 ? MATH_FLOOR
                             : which == 1 ? MATH_CEIL
                                          : MATH_ROUND]);
@@ -31259,6 +31782,7 @@ static void x_emit_math(X64Code *c, size_t *math) {
     }
 
     /* sqrt(rcx) */
+    if (feat->m_sqrt) {
     x_set_label(c, math[MATH_SQRT]);
     {
         size_t nan = x_new_label(c);
@@ -31275,7 +31799,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* sin_poly(xmm0 = r) -> xmm0, cos_poly likewise. Internal. */
+    if (feat->m_sin_cos) {
     x_set_label(c, math[MATH_SIN_POLY]);
     x_movq_r_xmm(c, X_RAX, 0);
     x_movq_xmm_r(c, 3, X_RAX);               /* r */
@@ -31288,6 +31814,8 @@ static void x_emit_math(X64Code *c, size_t *math) {
     x_movq_r_xmm(c, X_RAX, 3);
     x_movq_xmm_r(c, 0, X_RAX);
     x_ret(c);
+    }
+    if (feat->m_sin_cos) {
     x_set_label(c, math[MATH_COS_POLY]);
     x_movq_r_xmm(c, X_RAX, 0);
     x_movq_xmm_r(c, 2, X_RAX);
@@ -31295,7 +31823,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
     x_math_poly(c, cos_coeffs, 10, 2);
     x_ret(c);
 
+    }
     /* sin_cos(rcx bits, rdx want_cos) */
+    if (feat->m_sin_cos) {
     x_set_label(c, math[MATH_SIN_COS]);
     {
         x_math_frame(c, 96);
@@ -31414,14 +31944,18 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* exp_poly(xmm0 = r) -> xmm0, internal. */
+    if (feat->m_exp || feat->m_pow) {
     x_set_label(c, math[MATH_EXP_POLY]);
     x_movq_r_xmm(c, X_RAX, 0);
     x_movq_xmm_r(c, 2, X_RAX);
     x_math_poly(c, exp_coeffs, 14, 2);
     x_ret(c);
 
+    }
     /* exp(rcx) */
+    if (feat->m_exp || feat->m_pow) {
     x_set_label(c, math[MATH_EXP]);
     {
         x_math_frame(c, 64);
@@ -31515,7 +32049,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* log(rcx) */
+    if (feat->m_log || feat->m_pow) {
     x_set_label(c, math[MATH_LOG]);
     {
         x_math_frame(c, 64);
@@ -31622,7 +32158,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* atan_abs(rcx bits, z >= 0) */
+    if (feat->m_atan2) {
     x_set_label(c, math[MATH_ATAN_ABS]);
     {
         x_math_frame(c, 64);
@@ -31696,7 +32234,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* atan2(rcx y bits, rdx x bits) */
+    if (feat->m_atan2) {
     x_set_label(c, math[MATH_ATAN2]);
     {
         x_math_frame(c, 96);
@@ -31889,7 +32429,9 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_ret(c);
     }
 
+    }
     /* pow(rcx base bits, rdx exponent bits) */
+    if (feat->m_pow) {
     x_set_label(c, math[MATH_POW]);
     {
         x_math_frame(c, 96);
@@ -32116,6 +32658,7 @@ static void x_emit_math(X64Code *c, size_t *math) {
         x_mov_ri(c, X_RAX, 0x7ff8000000000000ULL);
         x_ret(c);
     }
+    }
 }
 
 
@@ -32150,7 +32693,8 @@ static void x_stats_store_result(X64Code *c) {
     x_store_mem(c, X_RAX, X_RSP, 64);
 }
 static void x_emit_stats(X64Code *c, size_t lbl_stats,
-                         const size_t *heap) {
+                         const size_t *heap,
+                         const NativeFeatures *feat) {
     size_t done = x_new_label(c);
     size_t mode_label[19];
     for (int i = 0; i < 19; i++) mode_label[i] = x_new_label(c);
@@ -32298,6 +32842,7 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
     }
     x_jmp(c, done);
 
+    if (feat->stats_sum) {
     /* Modes 0 sum and 1 mean. */
     x_set_label(c, mode_label[0]);
     x_set_label(c, mode_label[1]);
@@ -32328,6 +32873,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_stats_store_result(c);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[0]); x_jmp(c, done); x_set_label(c, mode_label[1]); x_jmp(c, done); }
+    if (feat->stats_minmax) {
     /* Modes 2 min, 3 max, 4 range. xmm0 min, xmm2 max. */
     x_set_label(c, mode_label[2]);
     x_set_label(c, mode_label[3]);
@@ -32380,6 +32927,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_stats_store_result(c);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[2]); x_jmp(c, done); x_set_label(c, mode_label[3]); x_jmp(c, done); x_set_label(c, mode_label[4]); x_jmp(c, done); }
+    if (feat->stats_var) {
     /* Modes 5 to 8 variance and standard deviation, two-pass.
        xmm3 mean. */
     x_set_label(c, mode_label[5]);
@@ -32442,6 +32991,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_stats_store_result(c);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[5]); x_jmp(c, done); x_set_label(c, mode_label[6]); x_jmp(c, done); x_set_label(c, mode_label[7]); x_jmp(c, done); x_set_label(c, mode_label[8]); x_jmp(c, done); }
+    if (feat->stats_sorted) {
     /* Modes 9 median, 10 percentile, 11 mode: sorted clone. */
     x_set_label(c, mode_label[9]);
     x_set_label(c, mode_label[10]);
@@ -32589,6 +33140,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_call(c, heap[HEAP_FREE]);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[9]); x_jmp(c, done); x_set_label(c, mode_label[10]); x_jmp(c, done); x_set_label(c, mode_label[11]); x_jmp(c, done); }
+    if (feat->stats_corr) {
     /* Modes 12 correlation and 13 regression, two-pass.
        xmm5 mean x, xmm6 mean y, xmm0 sxx, xmm2 syy, xmm3 sxy.
        rsi data x, r8 data y, rdi index, r9 len. */
@@ -32680,6 +33233,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_stats_store_result(c);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[12]); x_jmp(c, done); x_set_label(c, mode_label[13]); x_jmp(c, done); }
+    if (feat->stats_int_sum) {
     /* Mode 14 int sum, checked overflow answers ok false. */
     x_set_label(c, mode_label[14]);
     {
@@ -32703,6 +33258,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_store_mem(c, X_RAX, X_RSP, 64);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[14]); x_jmp(c, done); }
+    if (feat->stats_int_sum) {
     /* Mode 15 int mean as float. */
     x_set_label(c, mode_label[15]);
     {
@@ -32726,6 +33283,8 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_stats_store_result(c);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[15]); x_jmp(c, done); }
+    if (feat->stats_int_minmax) {
     /* Modes 16 int min, 17 int max, 18 int range. */
     x_set_label(c, mode_label[16]);
     x_set_label(c, mode_label[17]);
@@ -32774,6 +33333,7 @@ static void x_emit_stats(X64Code *c, size_t lbl_stats,
         x_store_mem(c, X_RAX, X_RSP, 64);
         x_jmp(c, done);
     }
+    } else { x_set_label(c, mode_label[16]); x_jmp(c, done); x_set_label(c, mode_label[17]); x_jmp(c, done); x_set_label(c, mode_label[18]); x_jmp(c, done); }
     x_set_label(c, done);
     x_load_mem(c, X_RAX, X_RSP, 56);
     x_load_mem(c, X_RDX, X_RSP, 64);
@@ -34658,8 +35218,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         bool uses_maps, const size_t *io,
                         bool uses_files, const size_t *win,
                         bool uses_window, const size_t *aud,
-                        bool uses_audio, bool uses_string_power,
-                        bool uses_sets, const size_t *conc,
+                        bool uses_audio, const NativeFeatures *feat,
+                        const size_t *conc,
                         bool uses_concurrency,
                         const size_t *net, bool uses_network) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
@@ -35043,6 +35603,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_ret(c);
 
     /* grow(rcx old, rdx new size, r8 copy bytes) -> rax new */
+    if (feat->builder_push_str || feat->builder_push_int || feat->builder_push_cp || feat->array_push) {
     x_set_label(c, heap[HEAP_GROW]);
     x_push(c, X_RCX);
     x_push(c, X_R8);
@@ -35060,7 +35621,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 16);
     x_ret(c);
 
+    }
     /* utf8(rcx codepoint, rdx dst) -> rax width */
+    if (feat->utf8) {
     x_set_label(c, heap[HEAP_UTF8]);
     size_t utf8_w1 = x_new_label(c);
     size_t utf8_w2 = x_new_label(c);
@@ -35125,7 +35688,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RAX, 1);
     x_ret(c);
 
+    }
     /* int_format(rcx value, rdx dst) -> rax length */
+    if (feat->int_format) {
     x_set_label(c, heap[HEAP_INT_FORMAT]);
     x_push(c, X_RDX);
     x_alu_ri(c, 5, X_RSP, 48);
@@ -35177,7 +35742,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 56);
     x_ret(c);
 
+    }
     /* str_from(rcx src, rdx byte_len, r8 cp_len) -> rax string */
+    if (feat->str_from) {
     x_set_label(c, heap[HEAP_STR_FROM]);
     x_push(c, X_RCX);
     x_push(c, X_RDX);
@@ -35205,7 +35772,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 24);
     x_ret(c);
 
+    }
     /* concat(rcx a, rdx b) -> rax new string; frees both */
+    if (feat->concat) {
     x_set_label(c, heap[HEAP_CONCAT]);
     x_push(c, X_RCX);
     x_push(c, X_RDX);
@@ -35263,7 +35832,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 16);
     x_ret(c);
 
+    }
     /* str_push(rcx string, rdx codepoint) -> rax new; frees old */
+    if (feat->str_push) {
     x_set_label(c, heap[HEAP_STR_PUSH]);
     x_mov_ri(c, X_R8, 0x10FFFF);
     x_alu_rr(c, 0x39, X_RDX, X_R8);
@@ -35321,7 +35892,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 48);
     x_ret(c);
 
+    }
     /* int_str(rcx value) -> rax string */
+    if (feat->int_str) {
     x_set_label(c, heap[HEAP_INT_STR]);
     x_alu_ri(c, 5, X_RSP, 64);
     x_lea_mem(c, X_RDX, X_RSP, 32);
@@ -35349,7 +35922,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 64);
     x_ret(c);
 
+    }
     /* builder_new(rcx capacity) -> rax builder */
+    if (feat->builder_new) {
     x_set_label(c, heap[HEAP_BUILDER_NEW]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_BUILDER_CAP]);
@@ -35369,7 +35944,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_byte_imm(c, X_RAX, 32, X_R8);
     x_ret(c);
 
+    }
     /* builder_reserve(rcx builder, rdx extra) -> rax builder */
+    if (feat->builder_push_str || feat->builder_push_int || feat->builder_push_cp) {
     x_set_label(c, heap[HEAP_BUILDER_RESERVE]);
     x_load_mem(c, X_R8, X_RCX, 0);
     x_alu_rr(c, 0x01, X_R8, X_RDX);     /* needed */
@@ -35409,7 +35986,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 16);
     x_ret(c);
 
+    }
     /* builder_push_str(rcx builder, rdx string) -> rax builder */
+    if (feat->builder_push_str) {
     x_set_label(c, heap[HEAP_BUILDER_PUSH_STR]);
     x_push(c, X_RCX);
     x_push(c, X_RDX);
@@ -35440,7 +36019,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 16);
     x_ret(c);
 
+    }
     /* builder_push_int(rcx builder, rdx value) -> rax builder */
+    if (feat->builder_push_int) {
     x_set_label(c, heap[HEAP_BUILDER_PUSH_INT]);
     x_push(c, X_RCX);
     x_alu_ri(c, 5, X_RSP, 64);
@@ -35473,7 +36054,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 72);
     x_ret(c);
 
+    }
     /* builder_push_cp(rcx builder, rdx codepoint) -> rax builder */
+    if (feat->builder_push_cp) {
     x_set_label(c, heap[HEAP_BUILDER_PUSH_CP]);
     x_mov_ri(c, X_R8, 0x10FFFF);
     x_alu_rr(c, 0x39, X_RDX, X_R8);
@@ -35513,6 +36096,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 72);
     x_ret(c);
 
+    }
     /* clone(rcx object, rdx kind) -> rax deep copy. The top copy
        counts one allocation, matching the interpreter. Nested
        record fields and map keys use clone_raw, so a deep clone
@@ -35521,6 +36105,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
        capacity is length. Map copy keeps capacity, drops
        tombstones, and deep-copies keys. Record copy walks the
        shape metadata and deep-copies owned fields. */
+    if (feat->clone) {
     x_set_label(c, heap[HEAP_CLONE]);
     x_mov_ri(c, X_R8, 0);
     size_t clone_body = x_new_label(c);
@@ -35561,38 +36146,46 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_RCX, X_RSP, 0);
         x_load_mem(c, X_R9, X_RCX, 24);
     }
-    x_alu_ri(c, 7, X_R9, T_MAP);
-    size_t clone_not_map = x_new_label(c);
-    size_t clone_table_size = x_new_label(c);
-    x_jcc(c, XCC_E, clone_table_size);
-    x_alu_ri(c, 7, X_R9, T_SET);
-    x_jcc(c, XCC_NE, clone_not_map);
-    x_set_label(c, clone_table_size);
-    x_load_mem(c, X_R8, X_RCX, 8);        /* table capacity */
-    x_shl_imm(c, X_R8, 4);
-    x_alu_ri(c, 0, X_R8, 32);
     size_t clone_have_size = x_new_label(c);
-    x_jmp(c, clone_have_size);
-    x_set_label(c, clone_not_map);
+    if (feat->type_map || feat->type_set) {
+        x_alu_ri(c, 7, X_R9, T_MAP);
+        size_t clone_not_map = x_new_label(c);
+        size_t clone_table_size = x_new_label(c);
+        x_jcc(c, XCC_E, clone_table_size);
+        x_alu_ri(c, 7, X_R9, T_SET);
+        x_jcc(c, XCC_NE, clone_not_map);
+        x_set_label(c, clone_table_size);
+        x_load_mem(c, X_R8, X_RCX, 8);    /* table capacity */
+        x_shl_imm(c, X_R8, 4);
+        x_alu_ri(c, 0, X_R8, 32);
+        x_jmp(c, clone_have_size);
+        x_set_label(c, clone_not_map);
+    }
     x_load_mem(c, X_R8, X_RCX, 0);        /* len */
     x_alu_ri(c, 7, X_R9, T_ARRAY);
     size_t clone_slots = x_new_label(c);
     x_jcc(c, XCC_E, clone_slots);
     x_alu_ri(c, 7, X_R9, T_FARRAY);
     x_jcc(c, XCC_E, clone_slots);
-    x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
-    x_jcc(c, XCC_AE, clone_slots);
-    x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
+    if (feat->type_record) {
+        x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
+        x_jcc(c, XCC_AE, clone_slots);
+    }
     size_t clone_fb = x_new_label(c);
-    x_jcc(c, XCC_E, clone_fb);
+    if (feat->type_framebuffer) {
+        x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
+        x_jcc(c, XCC_E, clone_fb);
+    }
     x_alu_ri(c, 0, X_R8, 33);             /* text plus terminator */
     x_jmp(c, clone_have_size);
-    x_set_label(c, clone_fb);
-    x_mov_rr(c, X_R10, X_R8);
-    x_shl_imm(c, X_R8, 1);
-    x_alu_rr(c, 0x01, X_R8, X_R10);       /* pixels times 3 */
-    x_alu_ri(c, 0, X_R8, 32);
-    x_jmp(c, clone_have_size);
+    if (feat->type_framebuffer) {
+        x_set_label(c, clone_fb);
+        x_mov_rr(c, X_R10, X_R8);
+        x_shl_imm(c, X_R8, 1);
+        x_alu_rr(c, 0x01, X_R8, X_R10);   /* pixels times 3 */
+        x_alu_ri(c, 0, X_R8, 32);
+        x_jmp(c, clone_have_size);
+    }
     x_set_label(c, clone_slots);
     x_shl_imm(c, X_R8, 3);
     x_alu_ri(c, 0, X_R8, 32);
@@ -35622,29 +36215,38 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_call(c, heap[HEAP_MEMCPY]);
     x_load_mem(c, X_RAX, X_RSP, 16);
     x_load_mem(c, X_R9, X_RAX, 24);       /* kind */
-    x_alu_ri(c, 7, X_R9, T_SET);
     size_t clone_set = x_new_label(c);
-    x_jcc(c, XCC_E, clone_set);
-    x_alu_ri(c, 7, X_R9, T_MAP);
     size_t clone_map = x_new_label(c);
-    x_jcc(c, XCC_E, clone_map);
+    size_t clone_record = x_new_label(c);
+    size_t clone_done = x_new_label(c);
+    if (feat->type_set) {
+        x_alu_ri(c, 7, X_R9, T_SET);
+        x_jcc(c, XCC_E, clone_set);
+    }
+    if (feat->type_map) {
+        x_alu_ri(c, 7, X_R9, T_MAP);
+        x_jcc(c, XCC_E, clone_map);
+    }
     x_alu_ri(c, 7, X_R9, T_THREAD_BASE);
     size_t clone_param = x_new_label(c);
     x_jcc(c, XCC_AE, clone_param);
-    x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
-    size_t clone_record = x_new_label(c);
-    x_jcc(c, XCC_AE, clone_record);
-    size_t clone_done = x_new_label(c);
+    if (feat->type_record) {
+        x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
+        x_jcc(c, XCC_AE, clone_record);
+    }
     size_t clone_text = x_new_label(c);
     x_jmp(c, clone_text);
     x_set_label(c, clone_param);
     x_jmp(c, clone_done);
     x_set_label(c, clone_text);
-    x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
-    x_jcc(c, XCC_E, clone_done);          /* width stays in cap */
+    if (feat->type_framebuffer) {
+        x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
+        x_jcc(c, XCC_E, clone_done);      /* width stays in cap */
+    }
     x_load_mem(c, X_RDX, X_RAX, 0);
     x_store_mem(c, X_RDX, X_RAX, 8);      /* cap = len */
     x_jmp(c, clone_done);
+    if (feat->type_set) {
     x_set_label(c, clone_set);
     x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
     x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
@@ -35672,6 +36274,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 32);
     x_jmp(c, clone_set_loop);
+    }
+    if (feat->type_map) {
     x_set_label(c, clone_map);
     x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
     x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
@@ -35708,6 +36312,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 32);
     x_jmp(c, clone_map_loop);
+    }
+    if (feat->type_record) {
     x_set_label(c, clone_record);
     x_alu_ri(c, 5, X_R9, RECORD_TYPE_BASE);
     x_mov_rr(c, X_R10, X_R9);
@@ -35766,13 +36372,16 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 32);
     x_jmp(c, clone_record_loop);
+    }
     x_set_label(c, clone_done);
     x_load_mem(c, X_RAX, X_RSP, 16);
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* array_new(rcx length, rdx kind) -> rax zeroed array */
+    if (feat->array_new) {
     x_set_label(c, heap[HEAP_ARRAY_NEW]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_ARRAY_LEN]);
@@ -35800,7 +36409,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 24);
     x_ret(c);
 
+    }
     /* array_push(rcx array, rdx value bits) -> rax array */
+    if (feat->array_push) {
     x_set_label(c, heap[HEAP_ARRAY_PUSH]);
     x_load_mem(c, X_R8, X_RCX, 0);
     x_load_mem(c, X_R9, X_RCX, 8);
@@ -35851,7 +36462,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RSP, 16);
     x_ret(c);
 
+    }
     /* array_sort(rcx array): insertion sort, ascending */
+    if (feat->array_sort) {
     x_set_label(c, heap[HEAP_ARRAY_SORT]);
     x_load_mem(c, X_R8, X_RCX, 0);      /* len */
     x_lea_mem(c, X_RDX, X_RCX, 32);     /* data */
@@ -35892,7 +36505,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_set_label(c, sort_done);
     x_ret(c);
 
+    }
     /* string_get(rcx string, rdx index) -> rax codepoint */
+    if (feat->string_get) {
     x_set_label(c, heap[HEAP_STRING_GET]);
     x_load_mem(c, X_R8, X_RCX, 16);
     x_alu_rr(c, 0x39, X_RDX, X_R8);
@@ -35954,7 +36569,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_R9, 1);
     x_jmp(c, sget_loop);
 
+    }
     /* str_eq(rcx a, rdx b) -> rax 0 or 1. Frees neither. */
+    if (feat->str_eq) {
     x_set_label(c, heap[HEAP_STR_EQ]);
     x_load_mem(c, X_R8, X_RCX, 0);
     x_load_mem(c, X_R9, X_RDX, 0);
@@ -35984,9 +36601,11 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RAX, 0);
     x_ret(c);
 
+    }
     /* drop(rcx object): free an owned value exactly once, walking
        record fields and map keys through any nesting. Null is a
        no-op for a moved-from local. */
+    if (feat->drop) {
     x_set_label(c, heap[HEAP_DROP]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36088,14 +36707,19 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_R8, X_RSP, 0);
         x_load_mem(c, X_R8, X_R8, 24);
     }
-    x_alu_ri(c, 7, X_R8, T_MAP);
     size_t drop_map = x_new_label(c);
-    x_jcc(c, XCC_E, drop_map);
-    x_alu_ri(c, 7, X_R8, RECORD_TYPE_BASE);
     size_t drop_record = x_new_label(c);
-    x_jcc(c, XCC_AE, drop_record);
     size_t drop_free = x_new_label(c);
+    if (feat->type_map) {
+        x_alu_ri(c, 7, X_R8, T_MAP);
+        x_jcc(c, XCC_E, drop_map);
+    }
+    if (feat->type_record) {
+        x_alu_ri(c, 7, X_R8, RECORD_TYPE_BASE);
+        x_jcc(c, XCC_AE, drop_record);
+    }
     x_jmp(c, drop_free);
+    if (feat->type_map) {
     x_set_label(c, drop_map);
     x_mov_ri(c, X_RDX, 0);
     x_store_mem(c, X_RDX, X_RSP, 8);      /* index */
@@ -36121,6 +36745,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 8);
     x_jmp(c, drop_map_loop);
+    }
+    if (feat->type_record) {
     x_set_label(c, drop_record);
     x_alu_ri(c, 5, X_R8, RECORD_TYPE_BASE);
     x_mov_rr(c, X_R9, X_R8);
@@ -36190,6 +36816,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 8);
     x_jmp(c, drop_record_loop);
+    }
     x_set_label(c, drop_free);
     x_load_mem(c, X_RCX, X_RSP, 0);
     x_call(c, heap[HEAP_FREE]);
@@ -36198,8 +36825,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_new(rcx capacity hint) -> rax map. Internal capacity
        is a power of two, at least 16, at least twice the hint. */
+    if (feat->map_new) {
     x_set_label(c, heap[HEAP_MAP_NEW]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_MAP_CAP]);
@@ -36241,9 +36870,11 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_hash(rcx key string) -> rax keyed hash. Same byte loop
        and finalizer as the interpreter, with the operating
        system seed from allocator state. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     x_set_label(c, heap[HEAP_MAP_HASH]);
     x_load_mem(c, X_R8, X_RCX, 0);        /* byte length */
     x_lea_mem(c, X_R9, X_RCX, 32);        /* bytes */
@@ -36278,8 +36909,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_rr(c, 0x31, X_RAX, X_RDX);
     x_ret(c);
 
+    }
     /* map_slot(rcx map, rdx key) -> rax slot, rdx found. Linear
        probing, first tombstone is reused for an absent key. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     x_set_label(c, heap[HEAP_MAP_SLOT]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36348,8 +36981,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_grow(rcx old) -> rax new map, twice the capacity.
        Live keys move without copying, tombstones vanish. */
+    if (feat->map_put || feat->map_get || feat->map_remove) {
     x_set_label(c, heap[HEAP_MAP_GROW]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36421,9 +37056,11 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_put(rcx map, rdx key, r8 value) -> rax found, rdx map.
        Growth happens before lookup at 70 percent used, even for
        a replacement, matching the interpreter order. */
+    if (feat->map_put) {
     x_set_label(c, heap[HEAP_MAP_PUT]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36493,7 +37130,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_get(rcx map, rdx key) -> rax value, rdx found */
+    if (feat->map_get) {
     x_set_label(c, heap[HEAP_MAP_GET]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36519,8 +37158,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* map_remove(rcx map, rdx key) -> rax found. The key is
        freed and the slot becomes a tombstone. */
+    if (feat->map_remove) {
     x_set_label(c, heap[HEAP_MAP_REMOVE]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36550,7 +37191,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
-    if (uses_string_power) {
+    }
     /* String power helpers (iteration 25), mirroring ARM64.
        Borrowed owners are never freed; every owned result is
        one counted allocation. Indexes are codepoints; case
@@ -36560,6 +37201,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     size_t str_memcmp = x_new_label(c);
 
     /* cp_offset(rcx string, rdx codepoint) -> byte offset */
+    if (feat->str_slice) {
     x_set_label(c, str_cp_offset);
     x_lea_mem(c, X_R8, X_RCX, 32);
     x_mov_ri(c, X_R9, 0);                    /* pos */
@@ -36600,7 +37242,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_mov_rr(c, X_RAX, X_R9);
     x_ret(c);
 
+    }
     /* find_from(rcx string, rdx needle, r8 start) -> index/-1 */
+    if (feat->str_find || feat->str_replace) {
     x_set_label(c, str_find_from);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36681,7 +37325,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* memcmp_bytes(rcx ptr, rdx ptr, r8 length) -> 1/0 */
+    if (feat->str_affix) {
     x_set_label(c, str_memcmp);
     x_mov_ri(c, X_R9, 0);
     {
@@ -36707,7 +37353,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     }
     x_ret(c);
 
+    }
     /* slice(rcx string, rdx start cp, r8 end cp) -> new string */
+    if (feat->str_slice) {
     x_set_label(c, heap[HEAP_STR_SLICE]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36765,7 +37413,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* find(rcx string, rdx needle) -> codepoint index or -1 */
+    if (feat->str_find) {
     x_set_label(c, heap[HEAP_STR_FIND]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36819,7 +37469,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* affix(rcx string, rdx needle, r8 ends) -> bool */
+    if (feat->str_affix) {
     x_set_label(c, heap[HEAP_STR_AFFIX]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36858,7 +37510,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* trim(rcx string) -> new string, ASCII whitespace only */
+    if (feat->str_trim) {
     x_set_label(c, heap[HEAP_STR_TRIM]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36936,7 +37590,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* case(rcx string, rdx lower) -> new string, ASCII only */
+    if (feat->str_case) {
     x_set_label(c, heap[HEAP_STR_CASE]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -36992,7 +37648,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* parse_int(rcx string) -> rax value, rdx ok */
+    if (feat->parse_int) {
     x_set_label(c, heap[HEAP_PARSE_INT]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -37096,7 +37754,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* repeat(rcx string, rdx count) -> new string, R017 trap */
+    if (feat->str_repeat) {
     x_set_label(c, heap[HEAP_STR_REPEAT]);
     x_alu_ri(c, 7, X_RDX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_STRING_SIZE]);
@@ -37189,8 +37849,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* parse_float(rcx string) -> rax bits, rdx ok. Same
        definition as ARM64 and the interpreter. */
+    if (feat->parse_float) {
     x_set_label(c, heap[HEAP_PARSE_FLOAT]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -37600,7 +38262,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* replace(rcx string, rdx old, r8 new) -> new string */
+    if (feat->str_replace) {
     x_set_label(c, heap[HEAP_STR_REPLACE]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -37781,8 +38445,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_ret(c);
 
     }
-    if (uses_sets) {
     /* Integer set helpers (iteration 25), mirroring ARM64. */
+    if (feat->set_new) {
     x_set_label(c, heap[HEAP_SET_NEW]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_SET_CAP]);
@@ -37826,7 +38490,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* set_hash(rcx value) -> rax keyed splitmix64 */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     x_set_label(c, heap[HEAP_SET_HASH]);
     x_mov_rr(c, X_RAX, X_RCX);
     x_load_mem(c, X_RDX, X_R14, 32);
@@ -37848,7 +38514,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_rr(c, 0x31, X_RAX, X_RDX);
     x_ret(c);
 
+    }
     /* set_slot(rcx set, rdx value) -> rax slot, rdx found */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     x_set_label(c, heap[HEAP_SET_SLOT]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -37920,7 +38588,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* set_grow(rcx set) -> rax new set */
+    if (feat->set_add || feat->set_remove || feat->set_has) {
     x_set_label(c, heap[HEAP_SET_GROW]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -37993,7 +38663,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* set_add(rcx set, rdx value) -> rax inserted, rdx set */
+    if (feat->set_add) {
     x_set_label(c, heap[HEAP_SET_ADD]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -38056,7 +38728,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* set_remove(rcx set, rdx value) -> rax found */
+    if (feat->set_remove) {
     x_set_label(c, heap[HEAP_SET_REMOVE]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -38087,7 +38761,9 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_ret(c);
 
+    }
     /* set_has(rcx set, rdx value) -> rax found */
+    if (feat->set_has) {
     x_set_label(c, heap[HEAP_SET_HAS]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -38174,9 +38850,11 @@ static void x_store_word(X64Code *c, int reg, int base, int index) {
    keeps working and stdin is handle 1. A dummy file stores -1. */
 static void x_emit_io_linux_rest(X64Code *c,
                                  const size_t *trap_stub,
-                                 const size_t *heap, size_t *io) {
+                                 const size_t *heap, size_t *io,
+                                 const NativeFeatures *feat) {
     /* file_open(rcx path string, rdx mode) -> rax file, rdx ok.
        Consumes the path string. */
+    if (feat->io_file_open) {
     x_set_label(c, io[IO_FILE_OPEN]);
     x_io_prologue(c, 512);
     /* locals: 0 path, 1 mode, 2 file, 3 ok, 4 buf, 5 last_start,
@@ -38487,7 +39165,9 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_loc_load(c, X_RDX, 3);
     x_io_epilogue(c);
 
+    }
     /* file_read(rcx file) -> string, ok. Borrowed file. */
+    if (feat->io_file_read) {
     x_set_label(c, io[IO_FILE_READ]);
     x_load_mem(c, X_RAX, X_RCX, 0);
     x_alu_ri(c, 7, X_RAX, 0);
@@ -38506,7 +39186,9 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_mov_ri(c, X_RDX, 0);
     x_jmp(c, io[IO_READ_READER]);
 
+    }
     /* file_write(rcx file, rdx string) -> ok. Borrows both. */
+    if (feat->io_file_write) {
     x_set_label(c, io[IO_FILE_WRITE]);
     x_io_prologue(c, 192);
     /* locals: 0 file, 1 str, 2 offset */
@@ -38554,7 +39236,9 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_mov_ri(c, X_RAX, 0);
     x_io_epilogue(c);
 
+    }
     /* file_close(rcx file) -> ok. Consumes the linear file. */
+    if (feat->io_file_close) {
     x_set_label(c, io[IO_FILE_CLOSE]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -38577,7 +39261,9 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_loc_load(c, X_RAX, 1);
     x_io_epilogue(c);
 
+    }
     /* drop_file(rcx file): close if open, then free. */
+    if (feat->io_file_close) {
     x_set_label(c, io[IO_DROP_FILE]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -38598,7 +39284,9 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_set_label(c, df_done);
     x_io_epilogue(c);
 
+    }
     /* clock() -> monotonic milliseconds. */
+    if (feat->io_clock) {
     x_set_label(c, io[IO_CLOCK]);
     x_io_prologue(c, 128);
     x_mov_ri(c, X_RDI, 1);                /* CLOCK_MONOTONIC */
@@ -38615,8 +39303,10 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_alu_rr(c, 0x01, X_RAX, X_RDX);
     x_io_epilogue(c);
 
+    }
     /* random(rcx bound) -> [0, bound). getrandom per call,
        weaker mixing fallback only if that fails. */
+    if (feat->io_random) {
     x_set_label(c, io[IO_RANDOM]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_LE, trap_stub[TRAP_RANDOM_BOUND]);
@@ -38674,10 +39364,12 @@ static void x_emit_io_linux_rest(X64Code *c,
     x_udiv(c, X_RDX);                     /* remainder in rdx */
     x_mov_rr(c, X_RAX, X_RDX);
     x_io_epilogue(c);
+    }
 }
 
 static void x_emit_io(X64Code *c, const size_t *trap_stub,
-                      const size_t *heap, size_t *io) {
+                      const size_t *heap, size_t *io,
+                      const NativeFeatures *feat) {
     size_t lbl_conv = x_new_label(c);
     size_t lbl_validate = x_new_label(c);
     size_t lbl_final_inside = x_new_label(c);
@@ -38685,6 +39377,7 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
 
     /* str_from(rcx src, rdx byte_len, r8 cp_len, r9 mode).
        Mode 0 counts soft, mode 1 raw. See the ARM64 helper. */
+    if (feat->io_read) {
     x_set_label(c, io[IO_STR_FROM]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -38721,8 +39414,10 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_byte(c, 0xC6); x_byte(c, 0x01); x_byte(c, 0);
     x_io_epilogue(c);
 
+    }
     /* read_reader(rcx reader, rdx mode) -> rax string, rdx ok.
        Same line semantics as the ARM64 helper and interpreter. */
+    if (feat->io_stdin || feat->io_file_read) {
     x_set_label(c, io[IO_READ_READER]);
     x_io_prologue(c, 256);
     /* locals: 0 reader, 1 mode, 2 out, 3 len, 4 cap, 5 any,
@@ -39040,8 +39735,10 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RDX, 1);
     x_io_epilogue(c);
 
+    }
     /* read_stdin(rcx mode) -> string, ok. Reader in the state
        page at offset 128, handle cached from GetStdHandle. */
+    if (feat->io_stdin) {
     x_set_label(c, io[IO_READ_STDIN]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -39066,7 +39763,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_pop(c, X_RBP);
     x_jmp(c, io[IO_READ_READER]);
 
+    }
     /* read_int() -> rax value, rdx ok. Same parse as ARM64. */
+    if (feat->io_read_int) {
     x_set_label(c, io[IO_READ_INT]);
     x_io_prologue(c, 192);
     /* locals: 0 str, 1 i, 2 neg, 3 acc, 4 digits, 5 clamp,
@@ -39218,8 +39917,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_loc_load(c, X_RDX, 9);
     x_io_epilogue(c);
 
+    }
     if (g_x64_linux) {
-        x_emit_io_linux_rest(c, trap_stub, heap, io);
+        x_emit_io_linux_rest(c, trap_stub, heap, io, feat);
         return;
     }
 
@@ -39762,6 +40462,7 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
 
     /* file_open(rcx path string, rdx mode) -> rax file, rdx ok.
        Consumes the path string. Confined as described above. */
+    if (feat->io_file_open) {
     x_set_label(c, io[IO_FILE_OPEN]);
     x_io_prologue(c, 384);
     /* locals: 0 path, 1 mode, 2 file, 3 ok, 4 wide, 5 units,
@@ -39957,7 +40658,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_loc_load(c, X_RDX, 3);
     x_io_epilogue(c);
 
+    }
     /* file_read(rcx file) -> string, ok. Borrowed file. */
+    if (feat->io_file_read) {
     x_set_label(c, io[IO_FILE_READ]);
     x_load_mem(c, X_RAX, X_RCX, 0);
     x_alu_ri(c, 7, X_RAX, -1);
@@ -39976,7 +40679,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RDX, 0);
     x_jmp(c, io[IO_READ_READER]);
 
+    }
     /* file_write(rcx file, rdx string) -> ok. Borrows both. */
+    if (feat->io_file_write) {
     x_set_label(c, io[IO_FILE_WRITE]);
     x_io_prologue(c, 192);
     /* locals: 0 file, 1 str, 2 offset, 3 nwritten */
@@ -40025,7 +40730,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_mov_ri(c, X_RAX, 0);
     x_io_epilogue(c);
 
+    }
     /* file_close(rcx file) -> ok. Consumes the linear file. */
+    if (feat->io_file_close) {
     x_set_label(c, io[IO_FILE_CLOSE]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -40047,7 +40754,9 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_loc_load(c, X_RAX, 1);
     x_io_epilogue(c);
 
+    }
     /* drop_file(rcx file): close if open, then free. */
+    if (feat->io_file_close) {
     x_set_label(c, io[IO_DROP_FILE]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -40061,16 +40770,20 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_call(c, heap[HEAP_FREE]);
     x_io_epilogue(c);
 
+    }
     /* clock() -> monotonic milliseconds since system start. */
+    if (feat->io_clock) {
     x_set_label(c, io[IO_CLOCK]);
     x_io_prologue(c, 64);
     x_call_iat(c, XIMP_GET_TICK_COUNT64);
     x_io_epilogue(c);
 
+    }
     /* random(rcx bound) -> value in [0, bound). Seeded from the
        operating system on every call through BCryptGenRandom.
        The interpreter is deterministic by design; native values
        differ run to run. Documented, never silent. */
+    if (feat->io_random) {
     x_set_label(c, io[IO_RANDOM]);
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_LE, trap_stub[TRAP_RANDOM_BOUND]);
@@ -40111,6 +40824,7 @@ static void x_emit_io(X64Code *c, const size_t *trap_stub,
     x_byte(c, x_modrm(3, 6, X_RCX));      /* div rcx */
     x_mov_rr(c, X_RAX, X_RDX);
     x_io_epilogue(c);
+    }
 }
 
 /* Native graphics runtime for Windows, same framebuffer layout
@@ -40137,8 +40851,10 @@ static void x_gfx_neg(X64Code *c, int reg) {
 }
 
 static void x_emit_gfx(X64Code *c, const size_t *heap,
-                       const size_t *io, size_t *gfx) {
+                       const size_t *io, size_t *gfx,
+                       const NativeFeatures *feat) {
     /* new(rcx width, rdx height) -> rax framebuffer, rdx ok */
+    if (feat->gfx_new) {
     x_set_label(c, gfx[GFX_NEW]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -40191,7 +40907,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RDX, 2);
     x_io_epilogue(c);
 
+    }
     /* put(rcx fb, rdx x, r8 y, r9 color): clipped */
+    if (feat->gfx_put) {
     x_set_label(c, gfx[GFX_PUT]);
     size_t put_done = x_new_label(c);
     x_alu_ri(c, 7, X_RDX, 0);
@@ -40221,7 +40939,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, put_done);
     x_ret(c);
 
+    }
     /* clear(rcx fb, rdx color) */
+    if (feat->gfx_clear) {
     x_set_label(c, gfx[GFX_CLEAR]);
     x_load_mem(c, X_R8, X_RCX, 0);
     x_lea_mem(c, X_R9, X_RCX, 32);
@@ -40244,7 +40964,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, clear_done);
     x_ret(c);
 
+    }
     /* rect(rcx fb, rdx x, r8 y, r9 w, r10 h, r11 color) */
+    if (feat->gfx_rect) {
     x_set_label(c, gfx[GFX_RECT]);
     x_io_prologue(c, 192);
     x_loc_store(c, X_RCX, 0);
@@ -40349,7 +41071,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, rect_done);
     x_io_epilogue(c);
 
+    }
     /* line(rcx fb, rdx x0, r8 y0, r9 x1, r10 y1, r11 color) */
+    if (feat->gfx_line) {
     x_set_label(c, gfx[GFX_LINE]);
     x_io_prologue(c, 192);
     x_loc_store(c, X_RCX, 0);
@@ -40452,7 +41176,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, line_done);
     x_io_epilogue(c);
 
+    }
     /* disc(rcx fb, rdx cx, r8 cy, r9 r, r10 color) */
+    if (feat->gfx_disc) {
     x_set_label(c, gfx[GFX_DISC]);
     x_io_prologue(c, 192);
     x_loc_store(c, X_RCX, 0);
@@ -40562,7 +41288,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, disc_done);
     x_io_epilogue(c);
 
+    }
     /* get(rcx fb, rdx x, r8 y) -> color or -1 */
+    if (feat->gfx_get) {
     x_set_label(c, gfx[GFX_GET]);
     size_t get_out = x_new_label(c);
     x_alu_ri(c, 7, X_RDX, 0);
@@ -40595,7 +41323,9 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RAX, (uint64_t)-1);
     x_ret(c);
 
+    }
     /* blit(rcx dst, rdx src, r8 dx, r9 dy): borrow source */
+    if (feat->gfx_blit) {
     x_set_label(c, gfx[GFX_BLIT]);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
@@ -40659,9 +41389,11 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, blit_done);
     x_io_epilogue(c);
 
+    }
     /* save(rcx fb, rdx path string) -> ok. Confined open,
        PPM header and pixels through WriteFile, close once.
        Header buffer at rsp+192. */
+    if (feat->gfx_save) {
     x_set_label(c, gfx[GFX_SAVE]);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
@@ -40795,6 +41527,7 @@ static void x_emit_gfx(X64Code *c, const size_t *heap,
     x_set_label(c, save_done);
     x_loc_load(c, X_RAX, 2);
     x_io_epilogue(c);
+    }
 }
 
 
@@ -45748,7 +46481,8 @@ static void ce_emit_json_decode(Ce *e, const CeLabels *lb) {
 
 /* cli(A0 mode, A1 a, A2 b) -> RET, RET1. Mode is opcode - 714.
    Borrowed string owners are never freed here. */
-static void ce_emit_cli(Ce *e, const CeLabels *lb) {
+static void ce_emit_cli(Ce *e, const CeLabels *lb,
+                        const NativeFeatures *feat) {
     CE_LAB(lb->cli);
     ce_prologue(e, 96);
     CE_S(0, 0); CE_S(1, 1); CE_S(2, 2);
@@ -45760,6 +46494,7 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_L(0, 0); CE_CI(0, i); CE_J(CE_EQ, mode_lab[i]);
     }
     CE_JMP(finish);
+    if (feat->cli_args) {
     /* 714 ARG_COUNT */
     CE_LAB(mode_lab[0]);
     if (ce_is_win(e)) {
@@ -45779,6 +46514,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_S(3, CE_RET);
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[0]); CE_JMP(finish); }
+    if (feat->cli_args) {
     /* 715 ARG_GET: a index */
     CE_LAB(mode_lab[1]);
     if (ce_is_win(e)) ce_call(e, lb->win_args);
@@ -45809,6 +46546,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
     ce_call(e, lb->empty_str);
     CE_S(3, CE_RET);
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[1]); CE_JMP(finish); }
+    if (feat->cli_env) {
     /* 716 ENV_GET: a name string */
     CE_LAB(mode_lab[2]);
     CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
@@ -45877,6 +46616,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
     ce_call(e, lb->empty_str);
     CE_S(3, CE_RET);
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[2]); CE_JMP(finish); }
+    if (feat->cli_stderr) {
     /* 717 PRINT_ERR_STRING: a string borrowed */
     CE_LAB(mode_lab[3]);
     CE_L(0, 1); ce_load_mem(e, 1, 0, 0); CE_S(6, 1);
@@ -45908,6 +46649,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         bin_syscall(e->bin, ce_is_mac(e), 64, 4);
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[3]); CE_JMP(finish); }
+    if (feat->cli_stderr) {
     /* 718 PRINT_ERR_INT: a int. Format then write stderr. */
     CE_LAB(mode_lab[4]);
     {
@@ -45941,6 +46684,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         }
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[4]); CE_JMP(finish); }
+    if (feat->cli_unix) {
     /* 740 UNIX_TIME_S */
     CE_LAB(mode_lab[26]);
     if (ce_is_win(e)) {
@@ -45976,6 +46721,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_S(3, CE_RET);
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[26]); CE_JMP(finish); }
+    if (feat->cli_json) {
     /* JSON modes 726 to 735 share validation first.
        Slots: 5 json ptr, 6 json len, 7 pos, 8 start, 9 end,
        20 key string, 21 vstart, 22 vend, 23 found, 52 index. */
@@ -46216,6 +46963,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_I(0, 0); CE_S(4, 0);
         CE_JMP(finish);
     }
+    } else { for (int i = 12; i <= 20; i++) { CE_LAB(mode_lab[i]); CE_JMP(finish); } }
+    if (feat->cli_escape) {
     /* 735 JSON_ESCAPE: a string borrowed */
     CE_LAB(mode_lab[21]);
     {
@@ -46316,6 +47065,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
     /* Dates. Slots: 37 year, 38 month, 39 day, 40 hour,
        41 min, 42 sec, 43 ms, 44 days, 45 era, 46 yoe,
        47 doy, 48 doe, 49 mp, 50 z, 51 sign. */
+    } else { CE_LAB(mode_lab[21]); CE_JMP(finish); }
+    if (feat->cli_dates) {
     /* 738 DATE_WEEKDAY mode 24, 739 DAYS_BETWEEN mode 25 */
     CE_LAB(mode_lab[24]);
     {
@@ -46335,6 +47086,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_S(3, 0);
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[24]); CE_JMP(finish); }
+    if (feat->cli_dates) {
     CE_LAB(mode_lab[25]);
     {
         CE_L(0, 2); CE_L(1, 1); CE_SUB(0, 0, 1);
@@ -46347,6 +47100,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_LAB(db_done);
     }
     CE_JMP(finish);
+    } else { CE_LAB(mode_lab[25]); CE_JMP(finish); }
+    if (feat->cli_dates) {
     /* 736 DATE_FORMAT_MS mode 22 */
     CE_LAB(mode_lab[22]);
     {
@@ -46454,6 +47209,8 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_I(0, 0); CE_S(4, 0);
         CE_JMP(finish);
     }
+    } else { CE_LAB(mode_lab[22]); CE_JMP(finish); }
+    if (feat->cli_dates) {
     /* 737 DATE_PARSE_MS mode 23 */
     CE_LAB(mode_lab[23]);
     {
@@ -46604,6 +47361,9 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
         CE_JMP(finish);
     }
+    } else { CE_LAB(mode_lab[23]); CE_JMP(finish); }
+    if (!feat->cli_dir) { for (int i = 5; i <= 11; i++) { CE_LAB(mode_lab[i]); CE_JMP(finish); } }
+    if (feat->cli_dir) {
     /* Directory and metadata modes 5..11 (719..725).
        POSIX: component walk from cwd, no symlink component,
        final symlink not followed. Windows branch below. */
@@ -46936,6 +47696,7 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb) {
         CE_LAB(w_bad_list);
         CE_I(0, 0); CE_S(3, 0); CE_S(4, 0);
         CE_JMP(finish);
+    }
     }
     CE_LAB(finish);
     CE_L(CE_RET, 3);
@@ -47889,7 +48650,8 @@ static void ce_emit_win_env(Ce *e, const CeLabels *lb) {
     CE_I(CE_RET1, 0);
     ce_epilogue(e, 32);
 }
-static void ce_emit_all(Ce *e, size_t cli_label) {
+static void ce_emit_all(Ce *e, size_t cli_label,
+                        const NativeFeatures *feat) {
     CeLabels lb;
     lb.cli = cli_label;
     lb.sanitize = ce_label(e);
@@ -47904,19 +48666,26 @@ static void ce_emit_all(Ce *e, size_t cli_label) {
     lb.win_path = ce_label(e);
     lb.win_args = ce_label(e);
     lb.win_env = ce_label(e);
-    ce_emit_empty_str(e, lb.empty_str);
-    ce_emit_sanitize(e, lb.sanitize);
-    ce_emit_json_skip(e, lb.json_skip);
-    ce_emit_json_hex(e, lb.json_hex);
-    ce_emit_json_str_end(e, &lb);
-    ce_emit_json_value_end(e, &lb);
-    ce_emit_json_decode(e, &lb);
-    ce_emit_close_fd(e, lb.win_path);
-    ce_emit_walk_parent(e, &lb);
-    ce_emit_dir_list(e, &lb);
-    ce_emit_win_args(e, &lb);
-    ce_emit_win_env(e, &lb);
-    ce_emit_cli(e, &lb);
+    if (feat->cli_args || feat->cli_env || feat->cli_dir ||
+        feat->cli_json || feat->cli_escape || feat->cli_dates)
+        ce_emit_empty_str(e, lb.empty_str);
+    if (feat->cli_args || feat->cli_env || feat->cli_dir)
+        ce_emit_sanitize(e, lb.sanitize);
+    if (feat->cli_json) {
+        ce_emit_json_skip(e, lb.json_skip);
+        ce_emit_json_hex(e, lb.json_hex);
+        ce_emit_json_str_end(e, &lb);
+        ce_emit_json_value_end(e, &lb);
+        ce_emit_json_decode(e, &lb);
+    }
+    if (feat->cli_dir) {
+        ce_emit_close_fd(e, lb.win_path);
+        ce_emit_walk_parent(e, &lb);
+        ce_emit_dir_list(e, &lb);
+    }
+    if (feat->cli_args) ce_emit_win_args(e, &lb);
+    if (feat->cli_env) ce_emit_win_env(e, &lb);
+    ce_emit_cli(e, &lb, feat);
 }
 
 
@@ -49779,6 +50548,8 @@ static void x_emit_network(X64Code *c, const size_t *heap,
 static int emit_bin_x64(Program *prog, const char *out_path,
                         bool linux) {
     g_x64_linux = linux;
+    NativeFeatures feat;
+    native_features(prog, &feat);
     bool uses_maps = prog_uses_maps(prog);
     bool uses_input = prog_uses_input(prog);
     bool uses_files = prog_uses_files(prog);
@@ -50098,9 +50869,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_exit_with(&c, X_RAX);
     }
 
-    /* Print int helper: rax value, decimal, no newline. Digits
+    /* Print int helper, only when PRINT_INT is used: rax value,
+       decimal, no newline. Digits
        are built backwards in a stack buffer. INT64_MIN negates
        to itself, which read unsigned is the right magnitude. */
+    if (feat.print_int) {
     x_set_label(&c, lbl_print_int);
     size_t pi_pos = x_new_label(&c);
     size_t pi_digits = x_new_label(&c);
@@ -50144,8 +50917,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     x_pop(&c, X_RBP);
     x_ret(&c);
 
-    /* Print float helper, only when PRINT_FLOAT is used, so
-       programs without it keep their exact size and shape. */
+    }
+    /* Print float helper, only when PRINT_FLOAT is used. */
     if (prog_uses_print_float(prog)) {
         x_emit_print_float(&c, lbl_print_float, lbl_write,
                            lbl_float_to_string,
@@ -50154,7 +50927,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                                         0, 0, 0));
     }
     if (prog_uses_math(prog)) {
-        x_emit_math(&c, math);
+        x_emit_math(&c, math, &feat);
     }
 
     /* Heap runtime, only when the program uses heap types. */
@@ -50166,8 +50939,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
-                    aud, uses_audio, prog_uses_string_power(prog) || prog_uses_cli(prog),
-                    prog_uses_sets(prog), conc, uses_concurrency,
+                    aud, uses_audio, &feat, conc, uses_concurrency,
                     net, uses_network);
     }
     if (uses_concurrency) {
@@ -50178,10 +50950,10 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_emit_network(&c, heap, net);
     }
     if (prog_uses_stats(prog)) {
-        x_emit_stats(&c, lbl_stats, heap);
+        x_emit_stats(&c, lbl_stats, heap, &feat);
     }
     if (uses_io) {
-        x_emit_io(&c, lbl_trap_stub, heap, io);
+        x_emit_io(&c, lbl_trap_stub, heap, io, &feat);
     } else if (prog_uses_gfx(prog)) {
         /* The graphics save helper references the file helpers.
            A program that saves declares the file effect, which
@@ -50194,7 +50966,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         }
     }
     if (prog_uses_gfx(prog)) {
-        x_emit_gfx(&c, heap, io, gfx);
+        x_emit_gfx(&c, heap, io, gfx, &feat);
     }
     if (uses_window && linux) {
         x_emit_window_linux(&c, heap, win, win_str_base);
@@ -50207,7 +50979,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     if (prog_uses_cli(prog)) {
         Ce ce = { linux ? CE_X64_LINUX : CE_X64_WIN, NULL, &c,
                   heap, io, lbl_write, lbl_print_int };
-        ce_emit_all(&ce, lbl_cli);
+        ce_emit_all(&ce, lbl_cli, &feat);
     }
 
     /* One numeric function per Machina function. Internal calling
@@ -51636,6 +52408,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     /* Trap stubs: load message and length, branch to trap. */
     for (int i = 0; i < TRAP_COUNT; i++) {
         x_set_label(&c, lbl_trap_stub[i]);
+        if (!feat.trap[i]) continue;
         x_lea_data(&c, X_RCX, DATA_MSG_OVERFLOW + (size_t)i);
         x_mov_ri(&c, X_RDX,
                  strlen(bin_messages[DATA_MSG_OVERFLOW + i]));
@@ -51658,6 +52431,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     } while (0)
     for (int i = 0; i < DATA_FIXED_COUNT; i++) {
         data_offset[i] = data_len;
+        bool keep = i == DATA_TRUE || i == DATA_FALSE
+                        ? feat.print_bool
+                    : i == DATA_NEWLINE ? feat.print_newline
+                                        : feat.trap[i - 3];
+        if (!keep) continue;
         for (const char *p = bin_messages[i]; *p; p++) {
             XDATA_PUSH(*p);
         }
@@ -53620,6 +54398,8 @@ static int emit_bin(Program *prog, const char *out_path,
 
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
+    NativeFeatures feat;
+    native_features(prog, &feat);
     bool uses_concurrency = prog_uses_concurrency(prog);
     bool uses_network = prog_uses_network(prog);
     bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog) ||
@@ -53780,6 +54560,7 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Print int helper: x0 value, decimal, no newline. Digits are
        built backwards in a 48 byte stack buffer. INT64_MIN negates
        to itself, which read unsigned is the right magnitude. */
+    if (feat.print_int) {
     bin_set_label(&c, lbl_print_int);
     size_t pi_pos = bin_new_label(&c);
     size_t pi_digits = bin_new_label(&c);
@@ -53821,8 +54602,8 @@ static int emit_bin(Program *prog, const char *out_path,
     bin_add_imm(&c, 31, 31, 48);
     bin_ret(&c);
 
-    /* Print float helper, only when PRINT_FLOAT is used, so
-       programs without it keep their exact size and shape. */
+    }
+    /* Print float helper, only when PRINT_FLOAT is used. */
     if (prog_uses_print_float(prog)) {
         bin_emit_print_float(&c, macos, lbl_print_float,
                              lbl_float_to_string,
@@ -53831,7 +54612,7 @@ static int emit_bin(Program *prog, const char *out_path,
                                           0, 0, 0));
     }
     if (prog_uses_math(prog)) {
-        bin_emit_math(&c, math);
+        bin_emit_math(&c, math, &feat);
     }
 
     /* Heap runtime, only when the program uses heap types, so
@@ -53848,8 +54629,7 @@ static int emit_bin(Program *prog, const char *out_path,
                       shape_meta_label, prog_uses_maps(prog),
                       io, prog_uses_files(prog),
                       win, uses_window, aud, uses_audio,
-                      prog_uses_string_power(prog) || prog_uses_cli(prog),
-                      prog_uses_sets(prog), conc,
+                      &feat, conc,
                       uses_concurrency, net, uses_network);
     }
     /* Input, files, clock, and random helpers, only when used.
@@ -53857,13 +54637,13 @@ static int emit_bin(Program *prog, const char *out_path,
        save helper also calls the file helpers, so a framebuffer
        program without file use still needs this runtime. */
     if (prog_uses_stats(prog)) {
-        bin_emit_stats(&c, lbl_stats, heap);
+        bin_emit_stats(&c, lbl_stats, heap, &feat);
     }
     if (prog_uses_io(prog) || prog_uses_gfx(prog)) {
-        bin_emit_io(&c, macos, lbl_trap_stub, heap, io);
+        bin_emit_io(&c, macos, lbl_trap_stub, heap, io, &feat);
     }
     if (prog_uses_gfx(prog)) {
-        bin_emit_gfx(&c, macos, heap, io, gfx);
+        bin_emit_gfx(&c, macos, heap, io, gfx, &feat);
     }
     if (uses_window && macos) {
         bin_emit_window(&c, heap, win, win_str_base);
@@ -53886,7 +54666,7 @@ static int emit_bin(Program *prog, const char *out_path,
     if (prog_uses_cli(prog)) {
         Ce ce = { macos ? CE_ARM_MAC : CE_ARM_LINUX, &c, NULL,
                   heap, io, lbl_write, lbl_print_int };
-        ce_emit_all(&ce, lbl_cli);
+        ce_emit_all(&ce, lbl_cli, &feat);
     }
 
     /* One numeric function per Machina function. Value stack lives
@@ -55576,6 +56356,7 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Trap stubs: load message and length, branch to trap helper. */
     for (int i = 0; i < TRAP_COUNT; i++) {
         bin_set_label(&c, lbl_trap_stub[i]);
+        if (!feat.trap[i]) continue;
         bin_adr_data(&c, 0, DATA_MSG_OVERFLOW + (size_t)i);
         bin_movz(&c, 1, strlen(bin_messages[DATA_MSG_OVERFLOW + i]), 0);
         bin_b(&c, lbl_trap);
@@ -55601,6 +56382,11 @@ static int emit_bin(Program *prog, const char *out_path,
     } while (0)
     for (int i = 0; i < DATA_FIXED_COUNT; i++) {
         data_offset[i] = data_len;
+        bool keep = i == DATA_TRUE || i == DATA_FALSE
+                        ? feat.print_bool
+                    : i == DATA_NEWLINE ? feat.print_newline
+                                        : feat.trap[i - 3];
+        if (!keep) continue;
         for (const char *p = bin_messages[i]; *p; p++) DATA_PUSH(*p);
         DATA_PUSH(0);
     }

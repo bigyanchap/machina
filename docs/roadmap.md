@@ -276,14 +276,15 @@ iteration 28. Concurrency landed in iteration 29.
    all three (iteration 17), window opcodes compile native
    on all three (iterations 19 and 21), and float printing
    compiles on all three with exact %.15g parity
-   (iteration 20). Next: run all three on real hardware to
-   prove parity with the interpreter, and add linux-x64.
-   Split the heap
-   runtime by feature so a string program does not carry map
-   and record helpers. This is where fast,
-   memory efficient, lightweight becomes a measurement: binary size,
-   memory use, and speed against Python, Rust, and other modern
-   languages on the same demo programs.
+   (iteration 20), and linux-x64 runs natively with run proof
+   (iteration 23). Iteration 31 split the native runtime by
+   feature, so a string program carries no map or record
+   helpers and a scalar program carries no heap runtime, and
+   added a benchmark suite measuring binary size, memory use,
+   and speed against Python and C on the same workloads, plus
+   Rust when rustc is installed. Next: run the other targets
+   on real hardware to prove parity with the interpreter, and
+   optimizer work measured by that suite.
 5. **Window, audio, and the racing game.** Graphics draws
    into a framebuffer, saves PPM frames, and presents in a
    real window with keyboard polling on macOS, Linux, and

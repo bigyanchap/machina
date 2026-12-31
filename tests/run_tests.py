@@ -1250,14 +1250,17 @@ def main():
                                 "3\n1\ntrue3\n5\n2\ntrue2\n"
                                 "zz\nzz\n",
               got.stdout + got.stderr)
+        # Iteration 31: only reachable trap messages are
+        # emitted. The heap program reaches array, string,
+        # builder, and allocation traps, never record or map.
         trap_texts = [b"R005: array length", b"R006: array index",
                       b"R007: string index",
                       b"R011: allocation budget",
                       b"R012: bad codepoint",
                       b"R013: builder capacity",
-                      b"R014: record nesting",
-                      b"R015: map capacity",
                       b"R016: allocation failed"]
+        trap_absent = [b"R014: record nesting",
+                       b"R015: map capacity"]
         for name in ("ownership", "array", "records", "maps"):
             for target, magic in (("linux-arm64", b"\x7fELF"),
                                   ("macos-arm64", None),
@@ -1281,7 +1284,8 @@ def main():
                        str(heap_path), str(out)])
             data = out.read_bytes() if out.exists() else b""
             ok = got.returncode == 0 and all(
-                text in data for text in trap_texts)
+                text in data for text in trap_texts) and all(
+                text not in data for text in trap_absent)
             if target == "windows-x64":
                 ok = ok and b"VirtualAlloc" in data \
                     and b"VirtualFree" in data \
@@ -1347,13 +1351,23 @@ def main():
                                 "true\n44\n20\n43\n43\n2\n20\n"
                                 "in\n41\n",
               got.stdout + got.stderr)
+        nested_trap_texts = [b"R005: array length",
+                             b"R011: allocation budget",
+                             b"R014: record nesting",
+                             b"R015: map capacity",
+                             b"R016: allocation failed"]
+        nested_trap_absent = [b"R007: string index",
+                              b"R012: bad codepoint",
+                              b"R013: builder capacity"]
         for target in ("linux-arm64", "macos-arm64", "windows-x64"):
             out = tmp / f"nested-cover-{target}.bin"
             got = run(["emit-bin", "--target", target,
                        str(nested_path), str(out)])
             data = out.read_bytes() if out.exists() else b""
             ok = got.returncode == 0 and all(
-                text in data for text in trap_texts)
+                text in data for text in nested_trap_texts) \
+                and all(text not in data
+                        for text in nested_trap_absent)
             if target == "windows-x64":
                 ok = ok and b"BCryptGenRandom" in data \
                     and b"bcrypt.dll" in data
@@ -1485,7 +1499,7 @@ def main():
               and arm_word(0xD2800728) in linux_files)
         check("macos files binary walks with openat",
               arm_word(0xD28039F0) in mac_files
-              and arm_word(0xD2800060) in mac_files
+              and arm_word(0xD2800070) in mac_files
               and arm_word(0xD2800090) in mac_files
               and arm_word(0xD28000D0) in mac_files)
         # Windows imports grow only with the features used.
@@ -2310,7 +2324,7 @@ def main():
               and b"WM_PROTOCOLS" in elf
               and b"WM_DELETE_WINDOW" in elf
               and b"DISPLAY=" in elf
-              and len(elf) == 63896,
+              and len(elf) == 54512,
               got.stdout + got.stderr + f" ph {ph_types} "
               f"len {len(elf)}")
         win_linux2 = tmp / "win-linux2.bin"
@@ -2343,7 +2357,7 @@ def main():
                       "BeginPaint", "EndPaint",
                       "AdjustWindowRectEx"],
                   "gdi32.dll": ["StretchDIBits"]}
-              and win_exe.stat().st_size == 71168
+              and win_exe.stat().st_size == 65024
               and "MachinaWindow".encode("utf-16le")
                   in win_exe.read_bytes(),
               got.stdout + got.stderr + str(win_imports))
@@ -2818,7 +2832,7 @@ def main():
             for i in range(phnum)]
         check("emit-bin audio linux static OSS ELF",
               elf[:4] == b"\x7fELF" and ph_types == [1]
-              and b"/dev/dsp" in elf and len(elf) == 10418,
+              and b"/dev/dsp" in elf and len(elf) == 5370,
               f"ph {ph_types} len {len(elf)}")
         mac = aud_bins["macos-arm64"]
         ncmds, sizeofcmds = _struct.unpack_from("<2I", mac, 16)
@@ -2839,25 +2853,25 @@ def main():
                                 "waveOutWrite",
                                 "waveOutUnprepareHeader",
                                 "waveOutReset", "waveOutClose"]}
-              and len(aud_bins["windows-x64"]) == 15872,
+              and len(aud_bins["windows-x64"]) == 10752,
               str(aud_imports))
-        # Pins updated in iteration 29: the R030 channel
-        # capacity trap stub joined every native binary.
-        # Concurrency runtime code itself is emitted only in
-        # concurrency programs.
+        # Pins updated in iteration 31: native runtime helpers
+        # are split by feature, so scalar fib and string hello
+        # carry only the helpers they use. Mac sizes stay one
+        # page plus signature.
         pinned = {
-            ("fib", "linux-arm64"): (2040,
-                "4d78bd8ef94aa766dc27c9b4959ac96bc5d44b4a298353ccf1f527c1480d22fe"),
+            ("fib", "linux-arm64"): (952,
+                "f1c0942416c339fad69bc409a071ac846bf7753586d893e69efd4cf726494822"),
             ("fib", "macos-arm64"): (16540,
-                "52bb32aadbb0a7987bd43698de84ba22f1c86a8c89c2cb8e857c31fc0b0ca6d7"),
-            ("fib", "windows-x64"): (4096,
-                "9e2da548f54ddd4ae10e636cd602791807e9a73a3951e043f88bef43049d9a8f"),
-            ("hello", "linux-arm64"): (6624,
-                "10bb770daade003205b0dfdca7983cd2b21cf8c36c34ee17903e0fbbe02223fe"),
+                "6b03d3a652206bfc09fe42b1ee638d2d626484205d37458453d079ea779c1aa7"),
+            ("fib", "windows-x64"): (2560,
+                "a2fcbbca34f67650b29f2f0137881fb3181b816dcb2ca79747aebf64a0ae5ced"),
+            ("hello", "linux-arm64"): (1184,
+                "cc3f28255fe5ec2101e3a38088a3fc79faed8d6ff79984f198e102e2634dce43"),
             ("hello", "macos-arm64"): (16540,
-                "e455b1c6938b7f37b5ea97acd568493e03e5b8feddb964bd8f5cf9da656c0560"),
-            ("hello", "windows-x64"): (9216,
-                "7ab44ff5ab3bf0e2379a7a0e5dd50273d9855fd43bb136773f2735edb47199ec"),
+                "e522bdc9697fb71e6bae7f54fb0f0539ea038ff8a4c0336a8581eb3cdbaeeec4"),
+            ("hello", "windows-x64"): (3072,
+                "c44dab133937eb0a1c4a09cf606ef0b0181f6be2eb48f017208acb7ad90b5101"),
         }
         for (name, target), (size, digest) in pinned.items():
             out = tmp / f"pin-{name}-{target}.bin"
@@ -2865,7 +2879,7 @@ def main():
                  str(ROOT / "examples" / f"{name}.machina"),
                  str(out)])
             data = out.read_bytes() if out.exists() else b""
-            check(f"non-audio {name} {target} unchanged",
+            check(f"non-audio {name} {target} pinned",
                   len(data) == size
                   and _hashlib2.sha256(data).hexdigest() == digest,
                   f"len {len(data)}")
@@ -2992,7 +3006,7 @@ def main():
                     if obj[str_off + name:end] == b".text":
                         words = list(_struct.unpack_from(
                             f"<{size // 4}I", obj, offset))
-            race_linux = (tmp / "gfx-race-linux-arm64.bin") \
+            race_linux = (tmp / "gfx-gfx-cover-linux-arm64.bin") \
                 .read_bytes()
             race_words = {_struct.unpack_from("<I", race_linux, i)[0]
                           for i in range(0, len(race_linux) - 3, 4)}
@@ -3006,7 +3020,7 @@ def main():
                        "movzx r11d, byte ptr [rax+1]",
                        "neg rax", "cmp rdx, -8192",
                        "cmp rdx, 12288"]
-            race_exe = (tmp / "gfx-race-windows-x64.bin").read_bytes()
+            race_exe = (tmp / "gfx-gfx-cover-windows-x64.bin").read_bytes()
             pe = _struct.unpack_from("<I", race_exe, 0x3C)[0]
             s_off = pe + 24 + 240
             vsize, rva, raw_size, raw_off = \
@@ -3091,15 +3105,15 @@ def main():
               "1e+15\n999999999999999\n"
               "1e-05\n0.0001\n",
               got.stdout if got else "no run")
-        # The formatter is emitted only when PRINT_FLOAT is used:
-        # hello and fib keep their exact pre-iteration sizes.
+        # The formatter is emitted only when PRINT_FLOAT is used.
+        # Sizes pinned at iteration 31 feature splitting.
         pinned_sizes = {
-            ("hello", "linux-arm64"): 6624,
+            ("hello", "linux-arm64"): 1184,
             ("hello", "macos-arm64"): 16540,
-            ("hello", "windows-x64"): 9216,
-            ("fib", "linux-arm64"): 2040,
+            ("hello", "windows-x64"): 3072,
+            ("fib", "linux-arm64"): 952,
             ("fib", "macos-arm64"): 16540,
-            ("fib", "windows-x64"): 4096,
+            ("fib", "windows-x64"): 2560,
         }
         sizes_ok = True
         for (name, target), want in pinned_sizes.items():
@@ -5849,6 +5863,62 @@ def main():
               got.returncode == 0
               and b"ws2_32.dll" not in hello_win.read_bytes(),
               got.stderr)
+
+        # Feature-split native runtime (iteration 31): programs
+        # carry only the helpers they use. Scalar fib has no heap
+        # trap messages, string hello has no map or channel trap
+        # messages, a sin-only program is far smaller than the
+        # full power demo, and a date-only CLI program is far
+        # smaller than the full CLI demo.
+        def emit_size(name, source, target="linux-x64"):
+            out = tmp / f"split-{name}-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(source), str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            return got, data
+        got, hello_bin = emit_size(
+            "hello", ROOT / "examples" / "hello.machina")
+        check("split hello small, no map or channel traps",
+              got.returncode == 0 and len(hello_bin) < 2500
+              and b"R011: allocation budget" in hello_bin
+              and b"R015: map capacity" not in hello_bin
+              and b"R030: channel capacity" not in hello_bin,
+              f"len {len(hello_bin)} {got.stderr}")
+        got, fib_bin = emit_size(
+            "fib", ROOT / "examples" / "fib.machina")
+        check("split fib scalar, no heap traps",
+              got.returncode == 0 and len(fib_bin) < 1500
+              and b"R004: call depth" in fib_bin
+              and b"R011: allocation budget" not in fib_bin,
+              f"len {len(fib_bin)} {got.stderr}")
+        sin_path = tmp / "split-sin.machina"
+        sin_path.write_text(program(
+            [[102, 0, 1, 0], [831], [702], [705], [505]]))
+        run(["seal", str(sin_path)])
+        got, sin_bin = emit_size("sin", sin_path)
+        _, power_bin = emit_size(
+            "power", ROOT / "examples" / "power.machina")
+        check("split sin-only smaller than power demo",
+              got.returncode == 0
+              and len(sin_bin) < len(power_bin) // 2,
+              f"sin {len(sin_bin)} power {len(power_bin)}")
+        date_path = tmp / "split-date.machina"
+        date_path.write_text(program(
+            [push_int(0), [736], [703], [705], [704], [705],
+             [105], [505]]))
+        run(["seal", str(date_path)])
+        got, date_bin = emit_size("date", date_path)
+        _, cli_bin = emit_size(
+            "cli", ROOT / "examples" / "cli.machina")
+        check("split date-only smaller than cli demo",
+              got.returncode == 0
+              and len(date_bin) < len(cli_bin) // 2,
+              f"date {len(date_bin)} cli {len(cli_bin)}")
+        got, maps_bin = emit_size(
+            "maps", ROOT / "examples" / "maps.machina")
+        check("split hello smaller than maps",
+              len(hello_bin) < len(maps_bin),
+              f"hello {len(hello_bin)} maps {len(maps_bin)}")
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

@@ -53,6 +53,13 @@ subset. Override with `make fuzz FUZZ_ARGS="--seed 123 --valid
 its seed; minimize it, fix the root cause, and add a regression
 test to the suite.
 
+`make bench` runs the honest benchmark suite in tests/bench.py:
+same workloads in Machina native, Machina interpreter, Python,
+and C, plus Rust when rustc is installed. Native runtime
+helpers are split by feature, so a program carries only the
+helpers it uses. `make small` builds a smaller tool binary with
+-Os and stripping; the default build stays -O2.
+
 If you change even one number after sealing, the seal no longer
 matches and the checker rejects the program with error E100. Seal
 again after every change. That is the authenticity mechanism: the

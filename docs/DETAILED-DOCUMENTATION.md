@@ -6,7 +6,7 @@ agent or a human can learn all of Machina from this file alone.
 This manual covers everything built through iteration 30. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-209 opcodes.
+210 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -550,7 +550,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 209 opcodes. Stack effect is written as `before -> after`,
+All 210 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -1533,9 +1533,69 @@ allocation budget does apply. Call depth traps R004 above 256
 frames on every target. Native random is operating-system seeded;
 the interpreter is deterministic. Clock epochs differ. An emitter
 bug could corrupt memory; the interpreter is the safe default for
-untrusted programs. Runtime splitting by feature and a binary
-size pass are still owed, so heap, IO, graphics, window, and audio
-runtimes are emitted whole when used.
+untrusted programs.
+
+Runtime splitting by feature landed in iteration 31. Before
+emitting, the compiler scans the checked program once and records
+which helpers it can reach: heap helpers one by one, math helpers,
+IO helpers, CLI mode groups, statistics mode groups, graphics
+helpers, print helpers, and trap stubs with their messages. Clone
+and drop dispatch also shrink to the heap types that can exist.
+A string program carries no map, record, network, or thread
+helpers. A scalar program carries no heap runtime at all. Window,
+audio, concurrency, and network runtimes are still emitted whole
+when their feature is used, because each is one feature.
+
+Measured example sizes, before and after iteration 31, bytes.
+Mac sizes move in 16384 byte pages plus signature, so small
+programs stay 16540 there until a page boundary is crossed.
+Windows sizes move in section alignment steps.
+
+| example | linux-x64 | linux-arm64 | macos-arm64 | windows-x64 |
+|---|---:|---:|---:|---:|
+| hello | 7360 -> 1616 | 6624 -> 1184 | 16540 -> 16540 | 9216 -> 3072 |
+| fib | 2384 -> 1152 | 2040 -> 952 | 16540 -> 16540 | 4096 -> 2560 |
+| loop | 2208 -> 984 | 1872 -> 784 | 16540 -> 16540 | 4096 -> 2560 |
+| types | 9960 -> 4392 | 8528 -> 3264 | 16540 -> 16540 | 11776 -> 5632 |
+| maps | 8464 -> 5096 | 7552 -> 4352 | 16540 -> 16540 | 10240 -> 6656 |
+| records | 8208 -> 3976 | 7336 -> 3424 | 16540 -> 16540 | 9728 -> 5632 |
+| power | 25592 -> 17496 | 21312 -> 14048 | 32956 -> 16540 | 27136 -> 19456 |
+| stats | 15328 -> 9992 | 12768 -> 7816 | 16540 -> 16540 | 16896 -> 11264 |
+| calculus | 22272 -> 11864 | 18360 -> 9264 | 32956 -> 16540 | 24064 -> 13824 |
+| cli | 40464 -> 27056 | 32392 -> 21128 | 32956 -> 32956 | 45056 -> 32256 |
+| threads | 13448 -> 7856 | 11856 -> 6512 | 33020 -> 33020 | 14848 -> 9216 |
+| server | 16352 -> 10744 | 13976 -> 8680 | 16540 -> 16540 | 18432 -> 13312 |
+| race | 77312 -> 68776 | 62688 -> 55120 | 65788 -> 65788 | 80896 -> 72704 |
+| window | 78040 -> 71480 | 63896 -> 54512 | 82268 -> 82268 | 71168 -> 65024 |
+| audio | 12129 -> 6761 | 10418 -> 5370 | 33020 -> 33020 | 15872 -> 10752 |
+
+Benchmarks live in tests/bench.py, run with make bench. Same
+workloads in Machina native, Machina interpreter, Python, and C
+with cc -O2, plus Rust when rustc is installed. Every form must
+print the same answer first. Five runs round-robin, median wall
+time, process startup included, peak child memory measured.
+Measured on x86_64 Linux, Python 3.12.3. rustc was not installed
+on that machine, so no Rust numbers are claimed.
+
+| workload | native | interpreter | Python | C -O2 |
+|---|---:|---:|---:|---:|
+| loop sum 1..10,000,000 | 66.4 ms | 1798.8 ms | 1016.2 ms | 2.6 ms |
+| fib(27) recursive | 6.0 ms | 114.9 ms | 63.7 ms | 3.1 ms |
+| string build 200,000 pieces | 13.1 ms | 54.3 ms | 45.0 ms | 4.6 ms |
+| map 20,000 insert+lookup | 10.5 ms | 25.2 ms | 42.5 ms | 7.8 ms |
+| sort 20,000 values | 79.9 ms | 12.8 ms | 38.3 ms | 5.9 ms |
+
+Read honestly: native Machina beats Python on all five
+workloads here, and its binaries are far smaller than the C
+binaries, 984 bytes for the loop against 15984. Native code
+generation does little optimization, so a tight loop is about
+25 times slower than C -O2. Native sort is insertion sort and
+loses to the interpreter sort. Peak memory for native programs
+was 0.1 to 2.5 MB on these workloads, against 10 to 14 MB for
+Python. The tool itself is 1054848 bytes built with make on
+that machine. Make small builds it with -Os and stripping:
+907592 bytes, about 11 percent smaller, interpreter loop about
+6 percent slower, so the default build stays -O2.
 
 Run proof, claimed exactly: linux-x64 native binaries run on
 x86_64 Linux and are compared with the interpreter in the suite
@@ -1655,7 +1715,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 655 tests at iteration 30, including a
+Make test is the suite, 660 tests at iteration 31, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1802,9 +1862,11 @@ Next domains, toward everything Python and Rust are useful for:
   events.
 - Linux audio through ALSA. X11 authentication cookie support.
   Mac and Windows native run verdicts on real machines.
-- Optimizer and benchmarks: same-workload comparisons against
-  Python and Rust, interleaved, same answer. Binary size pass and
-  runtime splitting by feature.
+- Optimizer: native code generation does little optimization
+  today, and the benchmark suite in tests/bench.py measures the
+  gap against Python and C on the same workloads. Rust numbers
+  wait on a machine with rustc installed. Runtime splitting by
+  feature and the binary size pass landed in iteration 31.
 - Compiler in Rust at last, staged: checker beside the C checker
   with agreement required, then interpreter, then emitters,
   byte-identical native binaries, zero external crates. Timing is

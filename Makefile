@@ -35,7 +35,19 @@ fuzz: machina machina-asan
 	python3 tests/fuzz.py $(FUZZ_ARGS) --jobs 4 \
 		--asan-bin $(CURDIR)/machina-asan
 
-clean:
-	rm -f machina machina-asan
+# Honest benchmarks (iteration 31): same workloads in Machina
+# native, Machina interpreter, Python, and C, plus Rust when
+# rustc is installed. Not part of make test; it takes a minute.
+bench: machina
+	python3 tests/bench.py
 
-.PHONY: test test-asan fuzz clean
+# Smaller tool binary (iteration 31): -Os and stripped. About
+# 11 percent smaller on Linux, interpreter loop about 6 percent
+# slower in the bench workload, so the default stays -O2.
+small: src/machina.c
+	$(CC) -Os -std=c11 -Wall -Wextra -ffp-contract=off -pthread -s -o machina-small src/machina.c -lm $(DL_LIBS)
+
+clean:
+	rm -f machina machina-asan machina-small
+
+.PHONY: test test-asan fuzz bench small clean
