@@ -12,8 +12,9 @@ are useful for. The beautiful car racing game as a Mac desktop
 app is a proof demo, not the limit. Roadmap domains, named
 honestly as future work and not claimed as done: CLI and
 automation, data and text processing, servers under the locked
-network rule below, concurrency, modules and packages, JSON and
-dates, GUI, and systems programs.
+network rule below, concurrency, JSON and dates, GUI, and
+systems programs. Modules and local packages landed in
+iteration 28.
 
 ## Done so far
 
@@ -199,6 +200,21 @@ dates, GUI, and systems programs.
   Windows with documented quote rules. Native in emit-bin on
   all four targets; emit-asm refuses by name. Example cli,
   20 examples, 191 opcodes.
+- Modules and local packages (iteration 28): a module is a
+  numeric 1002 file with its own seal, exports, and imports by
+  placeholder number; a text manifest lists module files and
+  local package folders with exact version match. The linker
+  verifies module seals, refuses private imports by name,
+  renumbers functions and shapes, rewrites call, calculus, and
+  record references, checks the merged whole with effects
+  across boundaries, strips dead code, and seals one ordinary
+  program. Circular module imports work; circular package
+  dependencies refuse. Run, check, verify, explain, pack, and
+  emit-bin accept a manifest directly, and explain shows the
+  module structure. No registry and no downloading: hosting
+  and installation stay end work. Example
+  examples/modules/demo.manifest prints the greeting, 81, 42,
+  interpreter and linux-x64 native identical.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -215,10 +231,10 @@ dates, GUI, and systems programs.
 ## Next iterations
 
 1. **General-purpose power, continued.** Map values beyond int,
-   string split and join, modules and packages,
-   concurrency, data and text
+   string split and join, concurrency, data and text
    processing, GUI depth, systems programs, and servers only
-   under the locked network rule in item 3.
+   under the locked network rule in item 3. A package registry
+   and version ranges wait for the hosting end work.
 2. **Stronger checking, continued.** Property tests written in
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.

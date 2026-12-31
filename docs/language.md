@@ -33,6 +33,30 @@ Nothing may follow the last function.
 The entry function takes no parameters and returns void or int. An int
 return becomes the process exit code.
 
+## Module structure
+
+A module file starts with `1002` instead of `1001`:
+
+```text
+1002 3 <module id> <entry function id or 0> <function count>
+     <shape count> <seal: four numbers>
+     <export count> (<kind> <id>)...
+     <import count> (<kind> <local id> <module id> <export id>)...
+```
+
+Kind 1 is a function, kind 2 is a record shape. Shapes and
+functions then follow exactly as in a program. An import gives
+the imported function or shape a local placeholder number in
+this module; code calls the placeholder. An imported shape also
+needs a placeholder shape declaration, `3001 <local id> 1 1`,
+whose fields are ignored. Only exported numbers can be imported.
+A text manifest lists the module files and local package
+dependencies, and `machina link <file.manifest> <out.machina>`
+merges them into one sealed program, renumbering functions and
+shapes and rewriting call, calculus, and record references.
+Circular module imports are supported. The full rules are in
+the manual, chapter 23.
+
 ## Types
 
 | Number | Type | Notes |
@@ -690,6 +714,11 @@ same table bytes.
 - Default allocation budget 10000000 heap allocations per run, set
   with `--max-allocs N` (error R011). `--stats` reports steps,
   allocations, and bytes allocated for a run.
+- Modules: 64 modules and 32 manifests in one program, package
+  nesting depth 8, 1024 exports and 1024 imports per module,
+  manifest at most 65536 bytes and 512 lines, modules together
+  at most 2000000 numbers. The linked program stays inside the
+  function and shape limits above.
 
 ## Packed form
 

@@ -20,6 +20,7 @@
  *   machina explain [--raw] <file>   plain summary and pseudocode
  *   machina seal    <file.machina>   write the SHA-256 integrity seal
  *   machina pack    <in.machina> <out.machbin>   packed distribution form
+ *   machina link    <file.manifest> <out.machina>  modules and packages
  *   machina version
  */
 
@@ -1241,17 +1242,17 @@ static void sha256_final(Sha256 *s, unsigned char out[32]) {
    version, entry, and function count are covered too, so no header
    field can be changed without breaking the seal. Length framing
    means two different token streams cannot encode to the same bytes. */
-static void digest_tokens(const Tokens *t, uint64_t out[4]) {
+static void digest_tokens_ex(const Tokens *t, const char *domain,
+                             size_t seal_start, uint64_t out[4]) {
     Sha256 s;
     sha256_init(&s);
-    static const char domain[] = "machina-v3-seal";
-    sha256_update(&s, (const unsigned char *)domain, sizeof(domain));
-    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS + 5 : 0;
+    sha256_update(&s, (const unsigned char *)domain, strlen(domain) + 1);
+    uint64_t count = t->count > 4 ? t->count - 4 : 0;
     unsigned char buf[8];
     for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(count >> (b * 8));
     sha256_update(&s, buf, 8);
     for (size_t i = 0; i < t->count; i++) {
-        if (i >= 5 && i < HEADER_TOKENS) continue; /* the seal itself */
+        if (i >= seal_start && i < seal_start + 4) continue; /* the seal */
         uint64_t v = t->values[i];
         for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(v >> (b * 8));
         sha256_update(&s, buf, 8);
@@ -1263,6 +1264,10 @@ static void digest_tokens(const Tokens *t, uint64_t out[4]) {
         for (int b = 0; b < 8; b++) v = (v << 8) | digest[i * 8 + b];
         out[i] = v;
     }
+}
+
+static void digest_tokens(const Tokens *t, uint64_t out[4]) {
+    digest_tokens_ex(t, "machina-v3-seal", 5, out);
 }
 
 /* Packed form: the same numbers, varint encoded, for distribution.
@@ -11309,6 +11314,23 @@ static void x_render_range(XCtx *ctx, size_t start, size_t end,
     }
 }
 
+/* Module structure of the last linked manifest, for explain.
+   Empty for an ordinary single-file program. */
+static char g_module_info[16384];
+
+typedef struct {
+    size_t modules;
+    size_t manifests;
+    size_t functions_kept;
+    size_t functions_stripped;
+    size_t shapes_kept;
+    size_t unused_imports;
+} LinkStats;
+
+static int link_manifest_tokens(const char *manifest_path, Tokens *out,
+                                LinkStats *stats);
+static bool has_suffix(const char *path, const char *suffix);
+
 static bool *x_reachable_functions(Program *prog) {
     bool *reach = xcalloc(prog->func_count ? prog->func_count : 1,
                           sizeof(bool));
@@ -11400,6 +11422,7 @@ static void explain_program(Program *prog, const char *path) {
                prog->func_count - reach_funcs);
     }
     printf(".\n");
+    if (g_module_info[0]) printf("%s", g_module_info);
     printf("  It can:\n");
     {
         bool any = false;
@@ -11629,6 +11652,18 @@ static void explain_raw_program(Program *prog) {
 static int load_program(const char *path, Tokens *tokens, Program *prog) {
     memset(tokens, 0, sizeof(*tokens));
     memset(prog, 0, sizeof(*prog));
+    g_module_info[0] = '\0';
+    if (has_suffix(path, ".manifest")) {
+        /* A manifest links its modules in memory; every command
+           then works on the one sealed linked program. */
+        if (link_manifest_tokens(path, tokens, NULL) != 0) return -1;
+        if (parse_program(tokens, prog) != 0) {
+            free_program(prog);
+            free_tokens(tokens);
+            return -1;
+        }
+        return 0;
+    }
     size_t len;
     char *src = read_file(path, &len);
     if (!src) return -1;
@@ -46852,6 +46887,1477 @@ static int emit_bin(Program *prog, const char *out_path,
     return rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* Modules and local packages (iteration 28).                          */
+/*                                                                     */
+/* A module is a numeric file like a program, but it starts with     */
+/* 1002 instead of 1001:                                             */
+/*                                                                     */
+/*   1002 3 <module id> <entry function id or 0> <function count>    */
+/*        <shape count> <seal: four numbers>                         */
+/*        <export count> (<kind> <id>)...                            */
+/*        <import count> (<kind> <local id> <module id>              */
+/*                        <export id>)...                            */
+/*   then shapes and functions exactly as in a program.              */
+/*                                                                     */
+/* Kind 1 is a function, kind 2 is a record shape. An import gives   */
+/* the imported function or shape a local placeholder number in     */
+/* this module: code calls the placeholder, and the linker rewrites  */
+/* it to the real function. An imported shape also needs a           */
+/* placeholder shape declaration in this module (write               */
+/* "3001 <local id> 1 1"); its fields are ignored, the real fields   */
+/* come from the exporting module at link time. Only exported        */
+/* functions and shapes can be imported; private ones are refused    */
+/* by name. Circular imports between modules are supported: the     */
+/* linker merges everything first, then the checker proves the      */
+/* whole, so mutual recursion across modules just works.             */
+/*                                                                     */
+/* A manifest is a small text file, because paths and package names  */
+/* are letters and Machina source is numbers only. It lists the      */
+/* entry module, the other modules of the program or package, and    */
+/* local package dependencies by folder path and exact version.      */
+/* There is no registry and no downloading: a package is a folder    */
+/* on this machine with a machina.manifest inside it. Module paths   */
+/* in a manifest are confined to the manifest folder; a dependency   */
+/* path is the one explicit step outside, written by the user in     */
+/* their own manifest, and the package's own module paths are then   */
+/* confined to the package folder.                                   */
+/*                                                                     */
+/* Linking renumbers every function and shape so numbers from        */
+/* different modules never collide, rewrites CALL and calculus       */
+/* function operands and record shape references, checks the whole   */
+/* merged program (types, effects across module boundaries,          */
+/* ownership), strips functions unreachable from the entry point     */
+/* like pack does, and seals the result as one ordinary program.     */
+/* Each module file carries its own seal, verified at link time, so  */
+/* editing a module without resealing it is caught by name.          */
+/* ------------------------------------------------------------------ */
+
+#define MODULE_FORMAT 1002ULL
+#define MAX_MODULES 64
+#define MAX_MANIFESTS 32
+#define MAX_MANIFEST_MODULES 64
+#define MAX_MANIFEST_DEPS 32
+#define MAX_SURFACE 256
+#define MAX_EXPORTS 1024
+#define MAX_IMPORTS 1024
+#define MAX_PACKAGE_DEPTH 8
+#define MAX_REEXPORT_DEPTH 64
+#define MANIFEST_MAX_BYTES 65536
+
+typedef struct {
+    uint64_t kind;      /* 1 function, 2 shape */
+    uint64_t id;
+} ModExport;
+
+typedef struct {
+    uint64_t kind;
+    uint64_t local_id;  /* placeholder number in the importing module */
+    uint64_t module_id; /* module number in the owner's manifest scope */
+    uint64_t export_id; /* exported number in the target module */
+    bool used;          /* referenced from code, for the link report */
+} ModImport;
+
+typedef struct {
+    uint64_t module_id;
+    uint64_t entry_id;  /* 0 for a library module */
+    Program prog;
+    ModExport *exports;
+    size_t export_count;
+    ModImport *imports;
+    size_t import_count;
+    uint64_t digest[4];
+} ModuleFile;
+
+typedef struct Manifest Manifest;
+typedef struct LoadedModule LoadedModule;
+
+typedef struct {
+    uint64_t id;
+    char *rel;
+    LoadedModule *loaded;
+} ManifestModuleDecl;
+
+typedef struct {
+    uint64_t alias;
+    char *rel;
+    char *version;
+    Manifest *resolved;
+} ManifestDepend;
+
+struct Manifest {
+    char *path;         /* real path of the manifest file */
+    char *dir;          /* real path of its folder */
+    char *name;
+    char *version;
+    char *license;
+    char *entry_rel;
+    ManifestModuleDecl modules[MAX_MANIFEST_MODULES];
+    size_t module_count;
+    ManifestDepend deps[MAX_MANIFEST_DEPS];
+    size_t dep_count;
+    ModExport surface[MAX_SURFACE];
+    size_t surface_count;
+    bool surface_declared;
+    bool loading;
+    LoadedModule *entry_module;
+};
+
+struct LoadedModule {
+    Manifest *owner;
+    char *path;         /* real path */
+    char *base;         /* file name only, for reports */
+    ModuleFile mod;
+    uint64_t *fn_new;   /* linked function id per own function */
+    uint64_t *shape_new;/* linked shape id per own shape, 0 if imported */
+    bool *shape_placeholder;
+};
+
+typedef struct {
+    Manifest *manifests[MAX_MANIFESTS];
+    size_t manifest_count;
+    LoadedModule *modules[MAX_MODULES];
+    size_t module_count;
+    size_t total_tokens;
+} LinkCtx;
+
+static char *dup_str(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *copy = xmalloc(n);
+    memcpy(copy, s, n);
+    return copy;
+}
+
+static bool has_suffix(const char *path, const char *suffix) {
+    size_t a = strlen(path), b = strlen(suffix);
+    return a >= b && strcmp(path + a - b, suffix) == 0;
+}
+
+static char *join_path(const char *dir, const char *rel) {
+    size_t n = strlen(dir) + 1 + strlen(rel) + 1;
+    char *joined = xmalloc(n);
+    snprintf(joined, n, "%s/%s", dir, rel);
+    return joined;
+}
+
+static char *realpath_dup(const char *path) {
+    char buf[PATH_MAX];
+    if (!realpath(path, buf)) return NULL;
+    return dup_str(buf);
+}
+
+static void free_module_file(ModuleFile *m) {
+    free_program(&m->prog);
+    free(m->exports);
+    free(m->imports);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool module_has_export(ModuleFile *m, uint64_t kind, uint64_t id) {
+    for (size_t i = 0; i < m->export_count; i++) {
+        if (m->exports[i].kind == kind && m->exports[i].id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static ModImport *module_find_import(ModuleFile *m, uint64_t kind,
+                                     uint64_t local_id) {
+    for (size_t i = 0; i < m->import_count; i++) {
+        if (m->imports[i].kind == kind &&
+            m->imports[i].local_id == local_id) {
+            return &m->imports[i];
+        }
+    }
+    return NULL;
+}
+
+/* Parse and structurally validate one module file's tokens. This is
+   not the full check: imported functions have no signature until
+   link time, so types, effects, and ownership are proved on the
+   merged program by the ordinary checker. Sealing a module proves
+   only that these exact numbers are the numbers the author sealed. */
+static int parse_module_file(const Tokens *t, ModuleFile *out,
+                             const char *path) {
+    memset(out, 0, sizeof(*out));
+    if (t->count < 12 || t->values[0] != MODULE_FORMAT) {
+        return fail("E310: %s is not a Machina module; a module "
+                    "starts with 1002", path);
+    }
+    if (t->values[1] != MACHINA_VERSION) {
+        return fail("E310: module %s speaks version %" PRIu64
+                    "; this tool speaks version %" PRIu64,
+                    path, t->values[1], (uint64_t)MACHINA_VERSION);
+    }
+    out->module_id = t->values[2];
+    out->entry_id = t->values[3];
+    uint64_t func_count = t->values[4];
+    uint64_t shape_count = t->values[5];
+    for (int i = 0; i < 4; i++) out->digest[i] = t->values[6 + i];
+    if (out->module_id == 0) {
+        return fail("E310: module %s has module id 0; ids start at 1",
+                    path);
+    }
+    if (func_count == 0 || func_count > MAX_FUNCTIONS ||
+        shape_count > MAX_SHAPES) {
+        return fail("E311: module %s function or shape count out of "
+                    "range", path);
+    }
+    size_t pos = 10;
+    uint64_t export_count = t->values[pos++];
+    if (export_count > MAX_EXPORTS) {
+        return fail("E311: module %s exports too much", path);
+    }
+    if (pos + export_count * 2 + 1 > t->count) {
+        return fail("E310: module %s ended inside its export list",
+                    path);
+    }
+    out->export_count = (size_t)export_count;
+    out->exports = xcalloc(export_count ? (size_t)export_count : 1,
+                           sizeof(ModExport));
+    for (size_t i = 0; i < out->export_count; i++) {
+        out->exports[i].kind = t->values[pos++];
+        out->exports[i].id = t->values[pos++];
+        if ((out->exports[i].kind != 1 && out->exports[i].kind != 2) ||
+            out->exports[i].id == 0) {
+            free_module_file(out);
+            return fail("E310: module %s has a bad export; kind is "
+                        "1 for a function, 2 for a shape", path);
+        }
+        for (size_t k = 0; k < i; k++) {
+            if (out->exports[k].kind == out->exports[i].kind &&
+                out->exports[k].id == out->exports[i].id) {
+                uint64_t kind = out->exports[i].kind;
+                uint64_t id = out->exports[i].id;
+                free_module_file(out);
+                return fail("E312: module %s exports %" PRIu64
+                            " %" PRIu64 " twice", path, kind, id);
+            }
+        }
+    }
+    uint64_t import_count = t->values[pos++];
+    if (import_count > MAX_IMPORTS) {
+        free_module_file(out);
+        return fail("E311: module %s imports too much", path);
+    }
+    if (pos + import_count * 4 > t->count) {
+        free_module_file(out);
+        return fail("E310: module %s ended inside its import list",
+                    path);
+    }
+    out->import_count = (size_t)import_count;
+    out->imports = xcalloc(import_count ? (size_t)import_count : 1,
+                           sizeof(ModImport));
+    for (size_t i = 0; i < out->import_count; i++) {
+        ModImport *imp = &out->imports[i];
+        imp->kind = t->values[pos++];
+        imp->local_id = t->values[pos++];
+        imp->module_id = t->values[pos++];
+        imp->export_id = t->values[pos++];
+        imp->used = false;
+        if ((imp->kind != 1 && imp->kind != 2) || imp->local_id == 0 ||
+            imp->module_id == 0 || imp->export_id == 0) {
+            free_module_file(out);
+            return fail("E310: module %s has a bad import; an import "
+                        "is kind, local id, module id, export id",
+                        path);
+        }
+        for (size_t k = 0; k < i; k++) {
+            if (out->imports[k].kind == imp->kind &&
+                out->imports[k].local_id == imp->local_id) {
+                uint64_t kind = imp->kind, local_id = imp->local_id;
+                free_module_file(out);
+                return fail("E312: module %s imports local %" PRIu64
+                            " %" PRIu64 " twice", path,
+                            kind, local_id);
+            }
+        }
+    }
+    size_t body_start = pos;
+    /* Find the first function id, for a library module with no entry:
+       the synthetic program below needs an entry that exists. */
+    uint64_t synthetic_entry = out->entry_id;
+    if (synthetic_entry == 0) {
+        size_t scan = body_start;
+        for (uint64_t si = 0; si < shape_count; si++) {
+            if (scan + 2 >= t->count || t->values[scan + 2] > MAX_FIELDS) {
+                free_module_file(out);
+                return fail("E310: module %s has a bad shape list",
+                            path);
+            }
+            scan += 3 + (size_t)t->values[scan + 2];
+        }
+        if (scan + 1 >= t->count) {
+            free_module_file(out);
+            return fail("E310: module %s has no functions", path);
+        }
+        synthetic_entry = t->values[scan + 1];
+    }
+    /* Reuse the program parser on the body: shapes and functions in
+       a module are written exactly as in a program. */
+    Tokens synthetic;
+    memset(&synthetic, 0, sizeof(synthetic));
+    synthetic.count = HEADER_TOKENS + (t->count - body_start);
+    synthetic.cap = synthetic.count;
+    synthetic.values = xmalloc(synthetic.count * sizeof(uint64_t));
+    synthetic.values[0] = MACHINA_FORMAT;
+    synthetic.values[1] = MACHINA_VERSION;
+    synthetic.values[2] = synthetic_entry;
+    synthetic.values[3] = func_count;
+    synthetic.values[4] = shape_count;
+    synthetic.values[5] = synthetic.values[6] = 0;
+    synthetic.values[7] = synthetic.values[8] = 0;
+    memcpy(synthetic.values + HEADER_TOKENS, t->values + body_start,
+           (t->count - body_start) * sizeof(uint64_t));
+    int rc = parse_program(&synthetic, &out->prog);
+    free(synthetic.values);
+    if (rc != 0) {
+        char detail[512];
+        snprintf(detail, sizeof(detail), "%s", g_error);
+        free_module_file(out);
+        return fail("E310: module %s: %s", path, detail);
+    }
+    out->prog.entry_id = out->entry_id;
+    if (out->entry_id != 0 &&
+        !find_function(&out->prog, out->entry_id)) {
+        uint64_t entry_id = out->entry_id;
+        free_module_file(out);
+        return fail("E326: module %s entry function %" PRIu64
+                    " does not exist in the module",
+                    path, entry_id);
+    }
+    for (size_t i = 0; i < out->import_count; i++) {
+        ModImport *imp = &out->imports[i];
+        if (imp->kind == 1 &&
+            find_function(&out->prog, imp->local_id)) {
+            uint64_t local_id = imp->local_id;
+            free_module_file(out);
+            return fail("E312: module %s import placeholder function "
+                        "%" PRIu64 " collides with its own function "
+                        "of the same number", path, local_id);
+        }
+        if (imp->kind == 2 && !find_shape(&out->prog, imp->local_id)) {
+            uint64_t local_id = imp->local_id;
+            free_module_file(out);
+            return fail("E313: module %s imports shape %" PRIu64
+                        " but declares no placeholder shape for it; "
+                        "write 3001 %" PRIu64 " 1 1 with the shapes",
+                        path, local_id, local_id);
+        }
+    }
+    for (size_t i = 0; i < out->export_count; i++) {
+        ModExport *exp = &out->exports[i];
+        bool exists = exp->kind == 1
+            ? (find_function(&out->prog, exp->id) != NULL ||
+               module_find_import(out, 1, exp->id) != NULL)
+            : (find_shape(&out->prog, exp->id) != NULL);
+        if (!exists) {
+            uint64_t kind = exp->kind, id = exp->id;
+            free_module_file(out);
+            return fail("E313: module %s exports %s %" PRIu64
+                        " which it does not define or import",
+                        path, kind == 1 ? "function" : "shape", id);
+        }
+    }
+    return 0;
+}
+
+static void module_digest(const Tokens *t, uint64_t out[4]) {
+    digest_tokens_ex(t, "machina-v3-module-seal", 6, out);
+}
+
+/* ---- Manifest parsing: strict, small, and boring on purpose. ---- */
+
+static bool valid_name(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 64) return false;
+    if (!islower((unsigned char)s[0]) && !isdigit((unsigned char)s[0])) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!islower(c) && !isdigit(c) && c != '-' && c != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool valid_version(const char *s) {
+    int parts = 0;
+    const char *p = s;
+    while (*p) {
+        int digits = 0;
+        while (isdigit((unsigned char)*p)) { p++; digits++; }
+        if (digits == 0 || digits > 6) return false;
+        parts++;
+        if (*p == '.') { p++; continue; }
+        if (*p != '\0') return false;
+    }
+    return parts == 3;
+}
+
+/* A relative path with clean components. Module and entry paths
+   may not contain parent components at all, so they cannot leave
+   the manifest folder. A dependency path may, because stepping to
+   a sibling package folder is its whole job, and the user wrote
+   that step in their own manifest. */
+static bool valid_rel_path(const char *s, bool allow_dotdot) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 256) return false;
+    if (s[0] == '/' || s[n - 1] == '/') return false;
+    const char *p = s;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0) return false;
+        if (len == 1 && p[0] == '.') return false;
+        if (len == 2 && p[0] == '.' && p[1] == '.' && !allow_dotdot) {
+            return false;
+        }
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)p[i];
+            if (c == '\\' || c == ':' || c < 33 || c > 126) return false;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return true;
+}
+
+static bool parse_small_number(const char *s, uint64_t *out) {
+    if (!*s) return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return false;
+        v = v * 10 + (uint64_t)(*p - '0');
+        if (v > 1000000) return false;
+    }
+    if (v == 0) return false;
+    *out = v;
+    return true;
+}
+
+static void free_manifest(Manifest *m) {
+    if (!m) return;
+    free(m->path); free(m->dir); free(m->name); free(m->version);
+    free(m->license); free(m->entry_rel);
+    for (size_t i = 0; i < m->module_count; i++) free(m->modules[i].rel);
+    for (size_t i = 0; i < m->dep_count; i++) {
+        free(m->deps[i].rel);
+        free(m->deps[i].version);
+    }
+    free(m);
+}
+
+static int parse_manifest(const char *path_real, Manifest **out) {
+    *out = NULL;
+    size_t len;
+    char *src = read_file(path_real, &len);
+    if (!src) return -1;
+    if (len > MANIFEST_MAX_BYTES || memchr(src, '\0', len)) {
+        free(src);
+        return fail("E320: manifest %s is too large or not plain text",
+                    path_real);
+    }
+    Manifest *m = xcalloc(1, sizeof(Manifest));
+    m->path = dup_str(path_real);
+    const char *slash = strrchr(path_real, '/');
+    if (!slash) {
+        free(src); free_manifest(m);
+        return fail("E320: manifest %s has no folder", path_real);
+    }
+    size_t dir_len = (size_t)(slash - path_real);
+    m->dir = xmalloc(dir_len + 1);
+    memcpy(m->dir, path_real, dir_len);
+    m->dir[dir_len] = '\0';
+    if (dir_len == 0) { free(m->dir); m->dir = dup_str("/"); }
+
+    int lines = 0;
+    char *cursor = src;
+    while (*cursor) {
+        char *line_end = strchr(cursor, '\n');
+        if (line_end) *line_end = '\0';
+        char *line = cursor;
+        cursor = line_end ? line_end + 1 : cursor + strlen(cursor);
+        if (++lines > 512 || strlen(line) > 512) {
+            free(src); free_manifest(m);
+            return fail("E320: manifest %s has too many or too long "
+                        "lines", path_real);
+        }
+        size_t ll = strlen(line);
+        if (ll && line[ll - 1] == '\r') line[--ll] = '\0';
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line == '\0' || *line == '#') continue;
+        /* license takes the rest of the line as its note. */
+        if (strncmp(line, "license ", 8) == 0) {
+            if (m->license) goto duplicate;
+            char *note = line + 8;
+            while (*note == ' ' || *note == '\t') note++;
+            size_t nl = strlen(note);
+            while (nl && (note[nl - 1] == ' ' || note[nl - 1] == '\t')) {
+                note[--nl] = '\0';
+            }
+            if (nl == 0 || nl > 128) goto bad;
+            for (size_t i = 0; i < nl; i++) {
+                unsigned char c = (unsigned char)note[i];
+                if (c < 32 || c > 126) goto bad;
+            }
+            m->license = dup_str(note);
+            continue;
+        }
+        char *words[8];
+        int word_count = 0;
+        char *p = line;
+        while (*p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            if (word_count >= 8) goto bad;
+            words[word_count++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = '\0';
+        }
+        if (word_count == 0) continue;
+        if (strcmp(words[0], "name") == 0 && word_count == 2) {
+            if (m->name) goto duplicate;
+            if (!valid_name(words[1])) goto bad;
+            m->name = dup_str(words[1]);
+        } else if (strcmp(words[0], "version") == 0 && word_count == 2) {
+            if (m->version) goto duplicate;
+            if (!valid_version(words[1])) goto bad;
+            m->version = dup_str(words[1]);
+        } else if (strcmp(words[0], "entry") == 0 && word_count == 2) {
+            if (m->entry_rel) goto duplicate;
+            if (!valid_rel_path(words[1], false) ||
+                !has_suffix(words[1], ".machina")) goto bad;
+            m->entry_rel = dup_str(words[1]);
+        } else if (strcmp(words[0], "module") == 0 && word_count == 3) {
+            uint64_t id;
+            if (!parse_small_number(words[1], &id) ||
+                !valid_rel_path(words[2], false) ||
+                !has_suffix(words[2], ".machina")) goto bad;
+            if (m->module_count >= MAX_MANIFEST_MODULES) goto bad;
+            for (size_t i = 0; i < m->module_count; i++) {
+                if (m->modules[i].id == id) goto duplicate;
+            }
+            m->modules[m->module_count].id = id;
+            m->modules[m->module_count].rel = dup_str(words[2]);
+            m->modules[m->module_count].loaded = NULL;
+            m->module_count++;
+        } else if (strcmp(words[0], "depend") == 0 && word_count == 4) {
+            uint64_t alias;
+            if (!parse_small_number(words[1], &alias) ||
+                !valid_rel_path(words[2], true) ||
+                !valid_version(words[3])) goto bad;
+            if (m->dep_count >= MAX_MANIFEST_DEPS) goto bad;
+            for (size_t i = 0; i < m->dep_count; i++) {
+                if (m->deps[i].alias == alias) goto duplicate;
+            }
+            m->deps[m->dep_count].alias = alias;
+            m->deps[m->dep_count].rel = dup_str(words[2]);
+            m->deps[m->dep_count].version = dup_str(words[3]);
+            m->deps[m->dep_count].resolved = NULL;
+            m->dep_count++;
+        } else if (strcmp(words[0], "export") == 0 && word_count == 3) {
+            uint64_t id;
+            uint64_t kind = strcmp(words[1], "function") == 0 ? 1
+                          : strcmp(words[1], "shape") == 0 ? 2 : 0;
+            if (kind == 0 || !parse_small_number(words[2], &id)) {
+                goto bad;
+            }
+            if (m->surface_count >= MAX_SURFACE) goto bad;
+            for (size_t i = 0; i < m->surface_count; i++) {
+                if (m->surface[i].kind == kind &&
+                    m->surface[i].id == id) goto duplicate;
+            }
+            m->surface[m->surface_count].kind = kind;
+            m->surface[m->surface_count].id = id;
+            m->surface_count++;
+            m->surface_declared = true;
+        } else {
+            goto bad;
+        }
+        continue;
+    duplicate:
+        free(src); free_manifest(m);
+        return fail("E320: manifest %s repeats a line it may only "
+                    "say once", path_real);
+    bad:
+        free(src); free_manifest(m);
+        return fail("E320: manifest %s line %d is not understood; "
+                    "lines are name, version, license, entry, module, "
+                    "depend, export", path_real, lines);
+    }
+    free(src);
+    if (!m->name || !m->version || !m->license || !m->entry_rel) {
+        free_manifest(m);
+        return fail("E320: manifest %s must say name, version, "
+                    "license, and entry", path_real);
+    }
+    for (size_t i = 0; i < m->dep_count; i++) {
+        for (size_t k = 0; k < m->module_count; k++) {
+            if (m->deps[i].alias == m->modules[k].id) {
+                free_manifest(m);
+                return fail("E324: manifest %s uses number %" PRIu64
+                            " for both a module and a package",
+                            path_real, m->deps[i].alias);
+            }
+        }
+    }
+    *out = m;
+    return 0;
+}
+
+/* ---- Loading the module graph. ---- */
+
+static void free_link_ctx(LinkCtx *ctx) {
+    for (size_t i = 0; i < ctx->module_count; i++) {
+        LoadedModule *lm = ctx->modules[i];
+        free_module_file(&lm->mod);
+        free(lm->path); free(lm->base);
+        free(lm->fn_new); free(lm->shape_new);
+        free(lm->shape_placeholder);
+        free(lm);
+    }
+    for (size_t i = 0; i < ctx->manifest_count; i++) {
+        free_manifest(ctx->manifests[i]);
+    }
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static int load_one_module(LinkCtx *ctx, Manifest *owner,
+                           const char *rel, LoadedModule **out) {
+    *out = NULL;
+    char *joined = join_path(owner->dir, rel);
+    char *real = realpath_dup(joined);
+    free(joined);
+    if (!real) {
+        return fail("E321: module file %s in manifest %s cannot be "
+                    "found", rel, owner->path);
+    }
+    if (!under_root(owner->dir, real)) {
+        free(real);
+        return fail("E321: module file %s escapes the folder of "
+                    "manifest %s; module paths stay inside",
+                    rel, owner->path);
+    }
+    for (size_t i = 0; i < ctx->module_count; i++) {
+        if (strcmp(ctx->modules[i]->path, real) == 0) {
+            free(real);
+            return fail("E324: module file %s is listed twice; one "
+                        "file is one module", rel);
+        }
+    }
+    if (ctx->module_count >= MAX_MODULES) {
+        free(real);
+        return fail("E325: more than %d modules in one program; "
+                    "refusing", MAX_MODULES);
+    }
+    size_t len;
+    char *src = read_file(real, &len);
+    if (!src) { free(real); return -1; }
+    if (is_packed(src, len)) {
+        free(src); free(real);
+        return fail("E310: module %s is packed; modules are numeric "
+                    "source, pack the linked program instead", rel);
+    }
+    Tokens tokens;
+    int rc = lex(src, len, &tokens);
+    free(src);
+    if (rc != 0) { free(real); return -1; }
+    ctx->total_tokens += tokens.count;
+    if (ctx->total_tokens > MAX_TOKENS) {
+        free_tokens(&tokens); free(real);
+        return fail("E325: modules together hold more than %" PRIu64
+                    " numbers; refusing", (uint64_t)MAX_TOKENS);
+    }
+    LoadedModule *lm = xcalloc(1, sizeof(LoadedModule));
+    lm->owner = owner;
+    lm->path = real;
+    const char *base = strrchr(real, '/');
+    lm->base = dup_str(base ? base + 1 : real);
+    if (parse_module_file(&tokens, &lm->mod, rel) != 0) {
+        free_tokens(&tokens);
+        free(lm->path); free(lm->base); free(lm);
+        return -1;
+    }
+    uint64_t actual[4];
+    module_digest(&tokens, actual);
+    free_tokens(&tokens);
+    if (memcmp(actual, lm->mod.digest, sizeof(actual)) != 0) {
+        free_module_file(&lm->mod);
+        free(lm->path); free(lm->base); free(lm);
+        return fail("E314: module %s seal mismatch; it was changed "
+                    "after sealing, or never sealed. Run: machina "
+                    "seal %s", rel, rel);
+    }
+    lm->fn_new = xcalloc(lm->mod.prog.func_count, sizeof(uint64_t));
+    lm->shape_new = xcalloc(lm->mod.prog.shape_count ?
+                            lm->mod.prog.shape_count : 1,
+                            sizeof(uint64_t));
+    lm->shape_placeholder = xcalloc(lm->mod.prog.shape_count ?
+                                    lm->mod.prog.shape_count : 1,
+                                    sizeof(bool));
+    for (size_t i = 0; i < lm->mod.prog.shape_count; i++) {
+        lm->shape_placeholder[i] =
+            module_find_import(&lm->mod, 2,
+                               lm->mod.prog.shapes[i].id) != NULL;
+    }
+    ctx->modules[ctx->module_count++] = lm;
+    *out = lm;
+    return 0;
+}
+
+static int load_manifest_graph(LinkCtx *ctx, const char *path_real,
+                               int depth, Manifest **out) {
+    *out = NULL;
+    if (depth > MAX_PACKAGE_DEPTH) {
+        return fail("E325: package dependencies nest deeper than %d; "
+                    "refusing", MAX_PACKAGE_DEPTH);
+    }
+    for (size_t i = 0; i < ctx->manifest_count; i++) {
+        if (strcmp(ctx->manifests[i]->path, path_real) == 0) {
+            if (ctx->manifests[i]->loading) {
+                return fail("E323: circular package dependency "
+                            "through %s; packages may not depend on "
+                            "each other in a circle", path_real);
+            }
+            *out = ctx->manifests[i];
+            return 0;
+        }
+    }
+    if (ctx->manifest_count >= MAX_MANIFESTS) {
+        return fail("E325: more than %d manifests in one program; "
+                    "refusing", MAX_MANIFESTS);
+    }
+    Manifest *m;
+    if (parse_manifest(path_real, &m) != 0) return -1;
+    ctx->manifests[ctx->manifest_count++] = m;
+    m->loading = true;
+    if (load_one_module(ctx, m, m->entry_rel, &m->entry_module) != 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < m->module_count; i++) {
+        if (m->modules[i].id == m->entry_module->mod.module_id) {
+            return fail("E324: manifest %s lists module %" PRIu64
+                        " and its entry module is also %" PRIu64,
+                        m->path, m->modules[i].id,
+                        m->entry_module->mod.module_id);
+        }
+        LoadedModule *lm;
+        if (load_one_module(ctx, m, m->modules[i].rel, &lm) != 0) {
+            return -1;
+        }
+        if (lm->mod.module_id != m->modules[i].id) {
+            return fail("E327: manifest %s calls %s module %" PRIu64
+                        " but the file says module %" PRIu64,
+                        m->path, m->modules[i].rel, m->modules[i].id,
+                        lm->mod.module_id);
+        }
+        m->modules[i].loaded = lm;
+    }
+    for (size_t i = 0; i < m->dep_count; i++) {
+        ManifestDepend *dep = &m->deps[i];
+        char *joined = join_path(m->dir, dep->rel);
+        char *folder = realpath_dup(joined);
+        free(joined);
+        if (!folder) {
+            return fail("E328: package folder %s in manifest %s "
+                        "cannot be found", dep->rel, m->path);
+        }
+        struct stat st;
+        if (stat(folder, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            free(folder);
+            return fail("E328: dependency %s in manifest %s is not "
+                        "a folder", dep->rel, m->path);
+        }
+        char *dep_manifest_joined = join_path(folder,
+                                              "machina.manifest");
+        char *dep_manifest = realpath_dup(dep_manifest_joined);
+        free(dep_manifest_joined);
+        if (!dep_manifest || !under_root(folder, dep_manifest)) {
+            free(folder); free(dep_manifest);
+            return fail("E328: package folder %s has no "
+                        "machina.manifest inside it", dep->rel);
+        }
+        free(folder);
+        Manifest *resolved;
+        int rc = load_manifest_graph(ctx, dep_manifest, depth + 1,
+                                     &resolved);
+        free(dep_manifest);
+        if (rc != 0) return -1;
+        if (strcmp(resolved->version, dep->version) != 0) {
+            return fail("E322: manifest %s wants package %s version "
+                        "%s but the folder holds version %s; "
+                        "versions must match exactly",
+                        m->path, resolved->name, dep->version,
+                        resolved->version);
+        }
+        dep->resolved = resolved;
+    }
+    m->loading = false;
+    *out = m;
+    return 0;
+}
+
+/* ---- Resolving imports to real functions and shapes. ---- */
+
+static int resolve_import_target(LoadedModule *from, ModImport *imp,
+                                 LoadedModule **target,
+                                 Manifest **via_package) {
+    *target = NULL;
+    *via_package = NULL;
+    Manifest *owner = from->owner;
+    if (owner->entry_module &&
+        owner->entry_module->mod.module_id == imp->module_id) {
+        *target = owner->entry_module;
+        return 0;
+    }
+    for (size_t i = 0; i < owner->module_count; i++) {
+        if (owner->modules[i].id == imp->module_id) {
+            *target = owner->modules[i].loaded;
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < owner->dep_count; i++) {
+        if (owner->deps[i].alias == imp->module_id) {
+            *target = owner->deps[i].resolved->entry_module;
+            *via_package = owner->deps[i].resolved;
+            return 0;
+        }
+    }
+    return fail("E315: module %s imports from module %" PRIu64
+                " which its manifest does not list and no package "
+                "dependency provides", from->base, imp->module_id);
+}
+
+static int check_import_export(LoadedModule *from, ModImport *imp,
+                               LoadedModule *target,
+                               Manifest *via_package) {
+    if (!module_has_export(&target->mod, imp->kind, imp->export_id)) {
+        return fail("E316: module %s imports %s %" PRIu64 " from "
+                    "module %s, but that %s is private or does not "
+                    "exist; only exported numbers can be imported",
+                    from->base, imp->kind == 1 ? "function" : "shape",
+                    imp->export_id, target->base,
+                    imp->kind == 1 ? "function" : "shape");
+    }
+    if (via_package && via_package->surface_declared) {
+        bool in_surface = false;
+        for (size_t i = 0; i < via_package->surface_count; i++) {
+            if (via_package->surface[i].kind == imp->kind &&
+                via_package->surface[i].id == imp->export_id) {
+                in_surface = true;
+            }
+        }
+        if (!in_surface) {
+            return fail("E316: module %s imports %s %" PRIu64
+                        " from package %s, but the package manifest "
+                        "does not list it in its exported surface",
+                        from->base,
+                        imp->kind == 1 ? "function" : "shape",
+                        imp->export_id, via_package->name);
+        }
+    }
+    return 0;
+}
+
+/* Follow a function number in one module to the real function that
+   defines it, through import placeholders and re-exports. */
+static int resolve_function(LoadedModule *from, uint64_t local_id,
+                            int depth, bool mark_used,
+                            LoadedModule **out_module,
+                            size_t *out_index) {
+    if (depth > MAX_REEXPORT_DEPTH) {
+        return fail("E317: circular re-export of function %" PRIu64
+                    " through module %s; no module defines it",
+                    local_id, from->base);
+    }
+    Function *fn = find_function(&from->mod.prog, local_id);
+    if (fn) {
+        *out_module = from;
+        *out_index = (size_t)(fn - from->mod.prog.funcs);
+        return 0;
+    }
+    ModImport *imp = module_find_import(&from->mod, 1, local_id);
+    if (!imp) {
+        return fail("E318: module %s calls function %" PRIu64
+                    " which it neither defines nor imports; private "
+                    "functions of other modules are not reachable",
+                    from->base, local_id);
+    }
+    if (mark_used) imp->used = true;
+    LoadedModule *target;
+    Manifest *via;
+    if (resolve_import_target(from, imp, &target, &via) != 0) {
+        return -1;
+    }
+    if (check_import_export(from, imp, target, via) != 0) return -1;
+    return resolve_function(target, imp->export_id, depth + 1,
+                            mark_used, out_module, out_index);
+}
+
+static int resolve_shape(LoadedModule *from, uint64_t local_id,
+                         int depth, bool mark_used,
+                         LoadedModule **out_module, size_t *out_index) {
+    if (depth > MAX_REEXPORT_DEPTH) {
+        return fail("E317: circular re-export of shape %" PRIu64
+                    " through module %s; no module defines it",
+                    local_id, from->base);
+    }
+    Shape *shape = find_shape(&from->mod.prog, local_id);
+    if (!shape) {
+        return fail("E318: module %s uses shape %" PRIu64
+                    " which it neither defines nor imports",
+                    from->base, local_id);
+    }
+    size_t index = (size_t)(shape - from->mod.prog.shapes);
+    if (!from->shape_placeholder[index]) {
+        *out_module = from;
+        *out_index = index;
+        return 0;
+    }
+    ModImport *imp = module_find_import(&from->mod, 2, local_id);
+    if (mark_used) imp->used = true;
+    LoadedModule *target;
+    Manifest *via;
+    if (resolve_import_target(from, imp, &target, &via) != 0) {
+        return -1;
+    }
+    if (check_import_export(from, imp, target, via) != 0) return -1;
+    return resolve_shape(target, imp->export_id, depth + 1,
+                         mark_used, out_module, out_index);
+}
+
+/* ---- Merging, checking, stripping, sealing. ---- */
+
+typedef struct {
+    uint64_t *values;
+    size_t count;
+    size_t cap;
+} TokBuf;
+
+static void tok_emit(TokBuf *buf, uint64_t value) {
+    if (buf->count == buf->cap) {
+        buf->cap = buf->cap ? buf->cap * 2 : 1024;
+        buf->values = xrealloc(buf->values,
+                               buf->cap * sizeof(uint64_t));
+    }
+    buf->values[buf->count++] = value;
+}
+
+/* A type code inside one module, as a type token in the linked
+   program. Record types follow the shape to its real definition,
+   so the same imported shape is the same type everywhere, and two
+   look-alike shapes from different modules stay different types. */
+static int linked_type_token(LoadedModule *from, int code,
+                             uint64_t *out) {
+    if (code < RECORD_TYPE_BASE) {
+        *out = (uint64_t)code;
+        return 0;
+    }
+    uint64_t local_id =
+        from->mod.prog.shapes[code - RECORD_TYPE_BASE].id;
+    LoadedModule *origin;
+    size_t index;
+    if (resolve_shape(from, local_id, 0, true, &origin, &index) != 0) {
+        return -1;
+    }
+    *out = RECORD_TYPE_TOKEN + origin->shape_new[index];
+    return 0;
+}
+
+static void build_module_info(LinkCtx *ctx, Manifest *root) {
+    size_t off = 0;
+    g_module_info[0] = '\0';
+    off += (size_t)snprintf(
+        g_module_info + off, sizeof(g_module_info) - off,
+        "  Modules: %zu module(s) from %zu manifest(s), linked "
+        "into one sealed program.\n",
+        ctx->module_count, ctx->manifest_count);
+    for (size_t i = 0; i < ctx->manifest_count &&
+                        off < sizeof(g_module_info) - 512; i++) {
+        Manifest *m = ctx->manifests[i];
+        off += (size_t)snprintf(
+            g_module_info + off, sizeof(g_module_info) - off,
+            "    %s %s (%s)%s\n", m->name, m->version, m->license,
+            m == root ? ", the program" : ", a local package");
+    }
+    for (size_t i = 0; i < ctx->module_count &&
+                        off < sizeof(g_module_info) - 512; i++) {
+        LoadedModule *lm = ctx->modules[i];
+        uint64_t effects = 0;
+        for (size_t f = 0; f < lm->mod.prog.func_count; f++) {
+            effects |= lm->mod.prog.funcs[f].effects;
+        }
+        off += (size_t)snprintf(
+            g_module_info + off, sizeof(g_module_info) - off,
+            "    module %" PRIu64 " (%s, in %s): exports",
+            lm->mod.module_id, lm->base, lm->owner->name);
+        if (lm->mod.export_count == 0) {
+            off += (size_t)snprintf(g_module_info + off,
+                                    sizeof(g_module_info) - off,
+                                    " nothing");
+        }
+        size_t shown = lm->mod.export_count < 16
+                           ? lm->mod.export_count : 16;
+        for (size_t e = 0; e < shown; e++) {
+            off += (size_t)snprintf(
+                g_module_info + off, sizeof(g_module_info) - off,
+                "%s %s %" PRIu64, e ? "," : "",
+                lm->mod.exports[e].kind == 1 ? "function" : "shape",
+                lm->mod.exports[e].id);
+        }
+        if (lm->mod.export_count > shown) {
+            off += (size_t)snprintf(g_module_info + off,
+                                    sizeof(g_module_info) - off,
+                                    ", and %zu more",
+                                    lm->mod.export_count - shown);
+        }
+        off += (size_t)snprintf(g_module_info + off,
+                                sizeof(g_module_info) - off,
+                                "; declared effects %" PRIu64 "\n",
+                                effects);
+    }
+}
+
+static int link_manifest_tokens(const char *manifest_path, Tokens *out,
+                                LinkStats *stats) {
+    memset(out, 0, sizeof(*out));
+    if (stats) memset(stats, 0, sizeof(*stats));
+    g_module_info[0] = '\0';
+    char *manifest_real = realpath_dup(manifest_path);
+    if (!manifest_real) {
+        return fail("E320: cannot open manifest %s", manifest_path);
+    }
+    LinkCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    Manifest *root = NULL;
+    TokBuf merged = { NULL, 0, 0 };
+    TokBuf final = { NULL, 0, 0 };
+    Program merged_prog;
+    memset(&merged_prog, 0, sizeof(merged_prog));
+    bool have_merged_prog = false;
+    int rc = -1;
+
+    if (load_manifest_graph(&ctx, manifest_real, 0, &root) != 0) {
+        goto done;
+    }
+    if (root->entry_module->mod.entry_id == 0) {
+        fail("E326: entry module %s of manifest %s declares entry "
+             "function 0; a program needs an entry function",
+             root->entry_module->base, root->path);
+        goto done;
+    }
+    /* Every declared import and re-export must resolve to a real
+       exported definition, even one nobody calls. A dangling import
+       is a broken program, not dead code. */
+    for (size_t i = 0; i < ctx.module_count; i++) {
+        LoadedModule *lm = ctx.modules[i];
+        for (size_t k = 0; k < lm->mod.import_count; k++) {
+            ModImport *imp = &lm->mod.imports[k];
+            LoadedModule *origin;
+            size_t index;
+            int r = imp->kind == 1
+                ? resolve_function(lm, imp->local_id, 0, false,
+                                   &origin, &index)
+                : resolve_shape(lm, imp->local_id, 0, false,
+                                &origin, &index);
+            if (r != 0) goto done;
+        }
+        for (size_t k = 0; k < lm->mod.export_count; k++) {
+            ModExport *exp = &lm->mod.exports[k];
+            LoadedModule *origin;
+            size_t index;
+            int r = exp->kind == 1
+                ? resolve_function(lm, exp->id, 0, false,
+                                   &origin, &index)
+                : resolve_shape(lm, exp->id, 0, false,
+                                &origin, &index);
+            if (r != 0) goto done;
+        }
+    }
+    /* Renumber: linked ids are dense from 1, in load order, so the
+       same modules always link to the same numbers. */
+    uint64_t next_fn = 1, next_shape = 1;
+    for (size_t i = 0; i < ctx.module_count; i++) {
+        LoadedModule *lm = ctx.modules[i];
+        for (size_t f = 0; f < lm->mod.prog.func_count; f++) {
+            lm->fn_new[f] = next_fn++;
+        }
+        for (size_t s = 0; s < lm->mod.prog.shape_count; s++) {
+            if (!lm->shape_placeholder[s]) {
+                lm->shape_new[s] = next_shape++;
+            }
+        }
+    }
+    if (next_fn - 1 > MAX_FUNCTIONS || next_shape - 1 > MAX_SHAPES) {
+        fail("E325: linked program would hold %" PRIu64 " functions "
+             "and %" PRIu64 " shapes; the limits are %d and %d",
+             next_fn - 1, next_shape - 1, MAX_FUNCTIONS, MAX_SHAPES);
+        goto done;
+    }
+    LoadedModule *entry_module = root->entry_module;
+    Function *entry_fn = find_function(&entry_module->mod.prog,
+                                       entry_module->mod.entry_id);
+    uint64_t entry_new =
+        entry_module->fn_new[entry_fn - entry_module->mod.prog.funcs];
+
+    tok_emit(&merged, MACHINA_FORMAT);
+    tok_emit(&merged, MACHINA_VERSION);
+    tok_emit(&merged, entry_new);
+    tok_emit(&merged, next_fn - 1);
+    tok_emit(&merged, next_shape - 1);
+    tok_emit(&merged, 0); tok_emit(&merged, 0);
+    tok_emit(&merged, 0); tok_emit(&merged, 0);
+    for (size_t i = 0; i < ctx.module_count; i++) {
+        LoadedModule *lm = ctx.modules[i];
+        for (size_t s = 0; s < lm->mod.prog.shape_count; s++) {
+            if (lm->shape_placeholder[s]) continue;
+            Shape *shape = &lm->mod.prog.shapes[s];
+            tok_emit(&merged, SHAPE_BEGIN);
+            tok_emit(&merged, lm->shape_new[s]);
+            tok_emit(&merged, (uint64_t)shape->field_count);
+            for (int f = 0; f < shape->field_count; f++) {
+                uint64_t token;
+                if (linked_type_token(lm, shape->field_types[f],
+                                      &token) != 0) goto done;
+                tok_emit(&merged, token);
+            }
+        }
+    }
+    for (size_t i = 0; i < ctx.module_count; i++) {
+        LoadedModule *lm = ctx.modules[i];
+        for (size_t f = 0; f < lm->mod.prog.func_count; f++) {
+            Function *fn = &lm->mod.prog.funcs[f];
+            tok_emit(&merged, FUNC_BEGIN);
+            tok_emit(&merged, lm->fn_new[f]);
+            tok_emit(&merged, (uint64_t)fn->param_count);
+            for (int p = 0; p < fn->param_count; p++) {
+                uint64_t token;
+                if (linked_type_token(lm, fn->param_types[p],
+                                      &token) != 0) goto done;
+                tok_emit(&merged, token);
+            }
+            tok_emit(&merged, (uint64_t)fn->local_count);
+            uint64_t ret_token;
+            if (linked_type_token(lm, fn->return_type,
+                                  &ret_token) != 0) goto done;
+            tok_emit(&merged, ret_token);
+            tok_emit(&merged, fn->effects);
+            tok_emit(&merged, (uint64_t)fn->instr_count);
+            for (size_t pc = 0; pc < fn->instr_count; pc++) {
+                Instr *in = &fn->instrs[pc];
+                tok_emit(&merged, in->op);
+                if (in->op == OP_PUSH_STRING) {
+                    tok_emit(&merged, (uint64_t)in->str_len);
+                    for (size_t s = 0; s < in->str_len; s++) {
+                        tok_emit(&merged, in->str[s]);
+                    }
+                    continue;
+                }
+                int oc = operand_count(in->op);
+                for (int o = 0; o < oc; o++) {
+                    uint64_t operand = in->ops[o];
+                    if (o == 0 && (in->op == OP_CALL ||
+                                   (in->op >= OP_DERIVATIVE &&
+                                    in->op <= OP_MINIMIZE))) {
+                        LoadedModule *origin;
+                        size_t index;
+                        if (resolve_function(lm, operand, 0, true,
+                                             &origin, &index) != 0) {
+                            goto done;
+                        }
+                        operand = origin->fn_new[index];
+                    } else if (o == 0 && in->op == OP_RECORD_NEW) {
+                        LoadedModule *origin;
+                        size_t index;
+                        if (resolve_shape(lm, operand, 0, true,
+                                          &origin, &index) != 0) {
+                            goto done;
+                        }
+                        operand = origin->shape_new[index];
+                    }
+                    tok_emit(&merged, operand);
+                }
+            }
+            tok_emit(&merged, FUNC_END);
+        }
+    }
+    {
+        Tokens merged_tokens;
+        memset(&merged_tokens, 0, sizeof(merged_tokens));
+        merged_tokens.values = merged.values;
+        merged_tokens.count = merged.count;
+        merged_tokens.cap = merged.cap;
+        uint64_t digest[4];
+        digest_tokens(&merged_tokens, digest);
+        for (int i = 0; i < 4; i++) merged.values[5 + i] = digest[i];
+        if (parse_program(&merged_tokens, &merged_prog) != 0) {
+            char detail[512];
+            snprintf(detail, sizeof(detail), "%s", g_error);
+            fail("E319: linked program does not parse: %s", detail);
+            goto done;
+        }
+        have_merged_prog = true;
+        /* The whole merged program is checked before anything is
+           stripped, so broken dead code still refuses the link.
+           Effects count across module boundaries here: a caller
+           must declare every effect an imported callee uses. */
+        if (check_program(&merged_prog, &merged_tokens) != 0) {
+            char detail[512];
+            snprintf(detail, sizeof(detail), "%s", g_error);
+            fail("E319: linked program failed the checker: %s "
+                 "(function numbers are linked numbers)", detail);
+            goto done;
+        }
+    }
+    /* Strip unreachable functions and unused shapes, like pack. */
+    {
+        Program *prog = &merged_prog;
+        bool *reachable = xcalloc(prog->func_count, sizeof(bool));
+        size_t *work = xmalloc(prog->func_count * sizeof(size_t));
+        size_t work_count = 0;
+        Function *entry = find_function(prog, prog->entry_id);
+        reachable[entry - prog->funcs] = true;
+        work[work_count++] = (size_t)(entry - prog->funcs);
+        while (work_count > 0) {
+            Function *fn = &prog->funcs[work[--work_count]];
+            for (size_t pc = 0; pc < fn->instr_count; pc++) {
+                if (fn->instrs[pc].op != OP_CALL &&
+                    (fn->instrs[pc].op < OP_DERIVATIVE ||
+                     fn->instrs[pc].op > OP_MINIMIZE)) continue;
+                Function *callee =
+                    find_function(prog, fn->instrs[pc].ops[0]);
+                size_t ci = (size_t)(callee - prog->funcs);
+                if (!reachable[ci]) {
+                    reachable[ci] = true;
+                    work[work_count++] = ci;
+                }
+            }
+        }
+        free(work);
+        bool *shape_used = xcalloc(prog->shape_count ?
+                                   prog->shape_count : 1, sizeof(bool));
+        for (size_t i = 0; i < prog->func_count; i++) {
+            if (!reachable[i]) continue;
+            Function *fn = &prog->funcs[i];
+            for (int p = 0; p < fn->param_count; p++) {
+                if (fn->param_types[p] >= RECORD_TYPE_BASE) {
+                    shape_used[fn->param_types[p] -
+                               RECORD_TYPE_BASE] = true;
+                }
+            }
+            if (fn->return_type >= RECORD_TYPE_BASE) {
+                shape_used[fn->return_type - RECORD_TYPE_BASE] = true;
+            }
+            for (size_t pc = 0; pc < fn->instr_count; pc++) {
+                if (fn->instrs[pc].op == OP_RECORD_NEW) {
+                    Shape *shape =
+                        find_shape(prog, fn->instrs[pc].ops[0]);
+                    shape_used[shape - prog->shapes] = true;
+                }
+            }
+        }
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (size_t i = 0; i < prog->shape_count; i++) {
+                if (!shape_used[i]) continue;
+                for (int f = 0; f < prog->shapes[i].field_count; f++) {
+                    int code = prog->shapes[i].field_types[f];
+                    if (code >= RECORD_TYPE_BASE &&
+                        !shape_used[code - RECORD_TYPE_BASE]) {
+                        shape_used[code - RECORD_TYPE_BASE] = true;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        size_t kept = 0, shapes_kept = 0;
+        for (size_t i = 0; i < prog->func_count; i++) {
+            if (reachable[i]) kept++;
+        }
+        for (size_t i = 0; i < prog->shape_count; i++) {
+            if (shape_used[i]) shapes_kept++;
+        }
+        tok_emit(&final, MACHINA_FORMAT);
+        tok_emit(&final, MACHINA_VERSION);
+        tok_emit(&final, prog->entry_id);
+        tok_emit(&final, (uint64_t)kept);
+        tok_emit(&final, (uint64_t)shapes_kept);
+        tok_emit(&final, 0); tok_emit(&final, 0);
+        tok_emit(&final, 0); tok_emit(&final, 0);
+        for (size_t i = 0; i < prog->shape_count; i++) {
+            if (!shape_used[i]) continue;
+            Shape *shape = &prog->shapes[i];
+            tok_emit(&final, SHAPE_BEGIN);
+            tok_emit(&final, shape->id);
+            tok_emit(&final, (uint64_t)shape->field_count);
+            for (int f = 0; f < shape->field_count; f++) {
+                tok_emit(&final,
+                         type_token(prog, shape->field_types[f]));
+            }
+        }
+        for (size_t i = 0; i < prog->func_count; i++) {
+            if (!reachable[i]) continue;
+            Function *fn = &prog->funcs[i];
+            tok_emit(&final, FUNC_BEGIN);
+            tok_emit(&final, fn->id);
+            tok_emit(&final, (uint64_t)fn->param_count);
+            for (int p = 0; p < fn->param_count; p++) {
+                tok_emit(&final, type_token(prog, fn->param_types[p]));
+            }
+            tok_emit(&final, (uint64_t)fn->local_count);
+            tok_emit(&final, type_token(prog, fn->return_type));
+            tok_emit(&final, fn->effects);
+            tok_emit(&final, (uint64_t)fn->instr_count);
+            for (size_t pc = 0; pc < fn->instr_count; pc++) {
+                Instr *in = &fn->instrs[pc];
+                tok_emit(&final, in->op);
+                if (in->op == OP_PUSH_STRING) {
+                    tok_emit(&final, (uint64_t)in->str_len);
+                    for (size_t s = 0; s < in->str_len; s++) {
+                        tok_emit(&final, in->str[s]);
+                    }
+                } else {
+                    int oc = operand_count(in->op);
+                    for (int o = 0; o < oc; o++) {
+                        tok_emit(&final, in->ops[o]);
+                    }
+                }
+            }
+            tok_emit(&final, FUNC_END);
+        }
+        free(reachable);
+        free(shape_used);
+        if (stats) {
+            stats->modules = ctx.module_count;
+            stats->manifests = ctx.manifest_count;
+            stats->functions_kept = kept;
+            stats->functions_stripped = prog->func_count - kept;
+            stats->shapes_kept = shapes_kept;
+            size_t unused = 0;
+            for (size_t i = 0; i < ctx.module_count; i++) {
+                for (size_t k = 0; k < ctx.modules[i]->mod.import_count;
+                     k++) {
+                    if (!ctx.modules[i]->mod.imports[k].used) unused++;
+                }
+            }
+            stats->unused_imports = unused;
+        }
+    }
+    {
+        Tokens final_tokens;
+        memset(&final_tokens, 0, sizeof(final_tokens));
+        final_tokens.values = final.values;
+        final_tokens.count = final.count;
+        final_tokens.cap = final.cap;
+        uint64_t digest[4];
+        digest_tokens(&final_tokens, digest);
+        for (int i = 0; i < 4; i++) final.values[5 + i] = digest[i];
+        /* Prove the exact numbers being handed out, seal included. */
+        Program final_prog;
+        if (parse_program(&final_tokens, &final_prog) != 0 ||
+            check_program(&final_prog, &final_tokens) != 0) {
+            char detail[512];
+            snprintf(detail, sizeof(detail), "%s", g_error);
+            free_program(&final_prog);
+            fail("E319: linked program failed its final check: %s",
+                 detail);
+            goto done;
+        }
+        free_program(&final_prog);
+    }
+    build_module_info(&ctx, root);
+    out->values = final.values;
+    out->count = final.count;
+    out->cap = final.cap;
+    final.values = NULL;
+    rc = 0;
+done:
+    free(merged.values);
+    free(final.values);
+    if (have_merged_prog) free_program(&merged_prog);
+    free_link_ctx(&ctx);
+    free(manifest_real);
+    return rc;
+}
+
+static int cmd_link(const char *manifest_path, const char *out_path) {
+    if (!has_suffix(manifest_path, ".manifest")) {
+        return fail("E329: link takes a manifest file ending in "
+                    ".manifest, not %s", manifest_path);
+    }
+    Tokens tokens;
+    LinkStats stats;
+    if (link_manifest_tokens(manifest_path, &tokens, &stats) != 0) {
+        return -1;
+    }
+    Program prog;
+    if (parse_program(&tokens, &prog) != 0) {
+        free_tokens(&tokens);
+        return -1;
+    }
+    FILE *f = fopen(out_path, "wb");
+    if (!f) {
+        free_program(&prog);
+        free_tokens(&tokens);
+        return fail("cannot write %s", out_path);
+    }
+    for (int i = 0; i < HEADER_TOKENS; i++) {
+        fprintf(f, "%s%" PRIu64, i ? " " : "", tokens.values[i]);
+    }
+    fprintf(f, "\n");
+    for (size_t i = 0; i < prog.shape_count; i++) {
+        Shape *shape = &prog.shapes[i];
+        fprintf(f, "\n3001 %" PRIu64 " %d", shape->id,
+                shape->field_count);
+        for (int k = 0; k < shape->field_count; k++) {
+            fprintf(f, " %" PRIu64,
+                    type_token(&prog, shape->field_types[k]));
+        }
+        fprintf(f, "\n");
+    }
+    for (size_t i = 0; i < prog.func_count; i++) {
+        Function *fn = &prog.funcs[i];
+        fprintf(f, "\n2001 %" PRIu64 " %d", fn->id, fn->param_count);
+        for (int p = 0; p < fn->param_count; p++) {
+            fprintf(f, " %" PRIu64, type_token(&prog, fn->param_types[p]));
+        }
+        fprintf(f, " %d %" PRIu64 " %" PRIu64 " %zu\n",
+                fn->local_count, type_token(&prog, fn->return_type),
+                fn->effects, fn->instr_count);
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            fprintf(f, "  %" PRIu64, in->op);
+            if (in->op == OP_PUSH_STRING) {
+                fprintf(f, " %zu", in->str_len);
+                for (size_t s = 0; s < in->str_len; s++) {
+                    fprintf(f, " %" PRIu64, in->str[s]);
+                }
+            } else {
+                int oc = operand_count(in->op);
+                for (int o = 0; o < oc; o++) {
+                    fprintf(f, " %" PRIu64, in->ops[o]);
+                }
+            }
+            fprintf(f, "\n");
+        }
+        fprintf(f, "2999\n");
+    }
+    fclose(f);
+    free_program(&prog);
+    free_tokens(&tokens);
+    printf("linked %s into %s (%zu module(s) from %zu manifest(s), "
+           "%zu function(s) kept, %zu unreachable stripped, "
+           "%zu shape(s), %zu unreferenced import(s))\n",
+           manifest_path, out_path, stats.modules, stats.manifests,
+           stats.functions_kept, stats.functions_stripped,
+           stats.shapes_kept, stats.unused_imports);
+    return 0;
+}
+
 static int cmd_pack(const char *in_path, const char *out_path) {
     Tokens tokens;
     Program prog;
@@ -47038,6 +48544,10 @@ static int cmd_unpack(const char *in_path, const char *out_path) {
 }
 
 static int cmd_seal(const char *path) {
+    if (has_suffix(path, ".manifest")) {
+        return fail("E329: a manifest is not sealed; seal each "
+                    "module file, then link");
+    }
     size_t len;
     char *src = read_file(path, &len);
     if (!src) return -1;
@@ -47047,6 +48557,36 @@ static int cmd_seal(const char *path) {
     }
     Tokens tokens;
     if (lex(src, len, &tokens) != 0) { free(src); return -1; }
+    if (tokens.count > 0 && tokens.values[0] == MODULE_FORMAT) {
+        /* Sealing a module: structural validation, then the module
+           seal. Full checking happens at link time on the merged
+           program, because imports have no signature until then. */
+        ModuleFile mod;
+        if (parse_module_file(&tokens, &mod, path) != 0) {
+            free(src); free_tokens(&tokens);
+            return -1;
+        }
+        free_module_file(&mod);
+        uint64_t digest[4];
+        module_digest(&tokens, digest);
+        char digest_text[128];
+        snprintf(digest_text, sizeof(digest_text),
+                 "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64,
+                 digest[0], digest[1], digest[2], digest[3]);
+        FILE *f = fopen(path, "wb");
+        if (!f) {
+            free(src); free_tokens(&tokens);
+            return fail("cannot write %s", path);
+        }
+        fwrite(src, 1, tokens.span_start[6], f);
+        fputs(digest_text, f);
+        fwrite(src + tokens.span_end[9], 1, len - tokens.span_end[9], f);
+        fclose(f);
+        printf("sealed module %s\n", path);
+        free(src);
+        free_tokens(&tokens);
+        return 0;
+    }
     if (tokens.count < HEADER_TOKENS + 1 ||
         tokens.values[0] != MACHINA_FORMAT) {
         free(src); free_tokens(&tokens);
@@ -47266,7 +48806,12 @@ static void usage(void) {
            "  machina explain [--raw] <file>  plain summary and\n"
            "                  readable pseudocode; --raw is the exact\n"
            "                  opcode disassembly\n"
-           "  machina seal    <file.machina>\n"
+           "  machina seal    <file.machina>  program or module\n"
+           "  machina link    <file.manifest> <out.machina>\n"
+           "                  merge modules and local packages\n"
+           "                  into one sealed program; run, check,\n"
+           "                  verify, explain, pack, and emit-bin\n"
+           "                  also accept a .manifest directly\n"
            "  machina pack    <file.machina> <file.machbin>\n"
            "  machina verify  <file.machina>  one gate, one verdict\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
@@ -47341,6 +48886,14 @@ int main(int argc, char **argv) {
     if (path_count < 1) { usage(); return 2; }
     const char *path = paths[0];
 
+    if (strcmp(cmd, "link") == 0) {
+        if (path_count < 2) { usage(); return 2; }
+        if (cmd_link(paths[0], paths[1]) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        return 0;
+    }
     if (strcmp(cmd, "seal") == 0) {
         if (cmd_seal(path) != 0) {
             fprintf(stderr, "machina: %s\n", g_error);

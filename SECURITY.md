@@ -23,6 +23,26 @@ source is a security bug, not a cosmetic bug.
   included; there is no summary of an unchecked program. Honest
   limit: explain shows what the numbers do, not whether the
   program is wise, correct, or wanted. That judgment stays human.
+- **Modules and local packages are confined and checked whole.**
+  A module file carries its own seal, verified at link time, so
+  editing a module without resealing it is caught by name. Only
+  exported functions and shapes can be imported; private access
+  is refused. Module paths in a manifest are relative, contain
+  no parent steps, and must resolve inside the manifest folder,
+  symlink escapes included. A package dependency is one
+  explicit local folder step written by the user in their own
+  manifest, with exact version match. There is no registry and
+  nothing is downloaded. The package module paths are confined
+  to the package folder. After merging, the ordinary checker
+  proves the whole program, effects across module boundaries
+  included, before dead code is stripped. Limits bound the
+  work: 64 modules, 32 manifests, package depth 8, manifest
+  size and line caps, total numbers cap. Honest limits: the
+  manifest is unsealed plain text the user controls, so whoever
+  can edit it can point it at different sealed modules; module
+  sealing is structural, and the full proof is the link; the
+  seal is integrity, not author authenticity, for modules as
+  for programs.
 - **Declared effects, explicit grants.** A function declares what it
   touches: console, input, clock, random, file, graphics, network,
   audio. The checker enforces the declaration through every call. A

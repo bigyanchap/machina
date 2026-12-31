@@ -123,6 +123,7 @@ make
 ./machina run examples/fib.machina
 ./machina check examples/loop.machina
 ./machina explain examples/fib.machina
+./machina run examples/modules/demo.manifest
 ./machina pack examples/fib.machina fib.machbin
 ./machina run fib.machbin
 make test
@@ -141,7 +142,8 @@ arrays, records with numbered fields, a string builder, maps,
 int sets, string slicing, search, trim, case, parse, repeat and
 replace, math including sin, cos, atan2, exp, log, and pow with
 one definition on every backend and no libm, functions,
-recursion, loops, compile-time ownership with no
+recursion, loops, modules and local packages linked into one
+sealed program, compile-time ownership with no
 garbage collector and no reference counting, declared effects with
 explicit run-time grants, instruction and allocation budgets, a
 SHA-256 integrity seal, and a packed distribution form about 2.4
@@ -241,7 +243,8 @@ iterations are never padded to reach a number.
 ## Layout
 
 - `src/machina.c`: the whole reference implementation
-- `examples/`: demo programs in Machina numbers
+- `examples/`: demo programs in Machina numbers, plus
+  `examples/modules/`: three modules and a local package
 - `docs/`: documentation. Humans read this README; agents learn here.
   The complete manual, book, and dictionary is
   [docs/DETAILED-DOCUMENTATION.md](docs/DETAILED-DOCUMENTATION.md)

@@ -32,7 +32,13 @@ stranger test.
 - **Checker.** Types, stack shape, definite assignment, ownership,
   linear files, declared effects, contracts, and known constants
   are verified on every path before anything runs. Every refusal
-  carries a code, E022 to E302 and R002 to R023.
+  carries a code, E022 to E329 and R002 to R023.
+- **Modules.** Split big programs into modules with exported
+  numbers only. Seal every module, link through a manifest, and
+  verify the manifest. Private functions stay private, effects
+  count across boundaries, and the linked program is one sealed
+  program. Local packages by folder and exact version only; no
+  registry, no downloading, until the end work decides hosting.
 - **Effects.** A function declares what it may touch. The runner
   grants it. Files stay inside one allowed folder.
 - **Explain.** Numbers are for machines; trust is for humans.
@@ -116,8 +122,9 @@ everything Python and Rust are useful for, not just for one
 game. The beautiful car racing game built in Machina on a
 MacBook is a proof demo, not the limit. Roadmap domains: CLI
 and automation, data and text processing, servers under the
-locked network rule, concurrency, modules and packages, JSON
-and dates, GUI, and systems programs. The racing game lives in
+locked network rule, concurrency, JSON and dates, GUI, and
+systems programs. Modules and local packages landed in
+iteration 28; a registry is end work with hosting. The racing game lives in
 its own separate GitHub repository, never in this repo.
 Bigyan creates that repository himself; agents build the game
 using Machina, the language, and upload it into that repository.

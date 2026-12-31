@@ -4801,6 +4801,516 @@ def main():
               "CLI imports leaked into fib")
 
 
+        # Modules and local packages (iteration 28).
+        mod_root = tmp / "modules"
+        mod_root.mkdir()
+
+        def write_module(dirpath, filename, module_id, entry, funcs,
+                         shapes=(), exports=(), imports=(),
+                         seal=True):
+            dirpath.mkdir(parents=True, exist_ok=True)
+            header = [1002, 3, module_id, entry, len(funcs),
+                      len(shapes), 0, 0, 0, 0, len(exports)]
+            for kind, ident in exports:
+                header += [kind, ident]
+            header.append(len(imports))
+            for imp in imports:
+                header += list(imp)
+            lines = [" ".join(map(str, header)), ""]
+            for shape_id, field_types in shapes:
+                lines.append(" ".join(map(
+                    str, [3001, shape_id, len(field_types)]
+                    + list(field_types))))
+            for fid, params, locals_, ret, effects, body in funcs:
+                lines.append(" ".join(map(
+                    str, [2001, fid, len(params)] + list(params)
+                    + [locals_, ret, effects, len(body)])))
+                lines += ["  " + " ".join(map(str, ins))
+                          for ins in body]
+                lines.append("2999")
+            path = dirpath / filename
+            path.write_text("\n".join(lines) + "\n")
+            if seal:
+                sealed = run(["seal", str(path)])
+                check(f"seal module {filename}",
+                      sealed.returncode == 0, sealed.stderr)
+            return path
+
+        def write_manifest(dirpath, filename="demo.manifest",
+                           name="demo", entry="main.machina",
+                           modules=(), deps=(), exports=(),
+                           version="1.0.0", license_note="Apache-2.0",
+                           extra=()):
+            dirpath.mkdir(parents=True, exist_ok=True)
+            lines = [f"name {name}", f"version {version}"]
+            if license_note is not None:
+                lines.append(f"license {license_note}")
+            lines.append(f"entry {entry}")
+            for mid, rel in modules:
+                lines.append(f"module {mid} {rel}")
+            for alias, rel, ver in deps:
+                lines.append(f"depend {alias} {rel} {ver}")
+            for kind, ident in exports:
+                lines.append(f"export {kind} {ident}")
+            lines += list(extra)
+            path = dirpath / filename
+            path.write_text("\n".join(lines) + "\n")
+            return path
+
+        link_counter = [0]
+
+        def do_link(manifest):
+            link_counter[0] += 1
+            out = tmp / f"linked-{link_counter[0]}.machina"
+            return run(["link", str(manifest), str(out)]), out
+
+        def expect_link_reject(name, manifest, code):
+            result, _ = do_link(manifest)
+            check(name, result.returncode != 0
+                  and code in result.stderr,
+                  f"expected {code}, got rc={result.returncode} "
+                  f"{result.stderr!r}")
+
+        # The shipped example: three modules, one local package,
+        # function number 5 defined in all three modules.
+        demo_manifest = ROOT / "examples" / "modules" / "demo.manifest"
+        got = run(["run", str(demo_manifest)])
+        check("modules example run from manifest",
+              got.stdout == "Hello from a package\n81\n42\n",
+              f"got {got.stdout!r} {got.stderr!r}")
+        linked_result, linked_path = do_link(demo_manifest)
+        check("modules example links",
+              linked_result.returncode == 0
+              and "3 module(s) from 2 manifest(s)" in linked_result.stdout,
+              linked_result.stderr)
+        got = run(["run", str(linked_path)])
+        check("modules example linked output",
+              got.stdout == "Hello from a package\n81\n42\n",
+              f"got {got.stdout!r}")
+        got = run(["check", str(demo_manifest)])
+        check("modules example check manifest",
+              got.returncode == 0 and "7 function(s)" in got.stdout,
+              got.stderr)
+        got = run(["verify", str(demo_manifest)])
+        check("modules example verify PASS",
+              got.returncode == 0 and "verify: PASS" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["explain", str(demo_manifest)])
+        check("modules explain shows structure",
+              "Modules: 3 module(s)" in got.stdout
+              and "greeter 1.0.0" in got.stdout
+              and "exports function 5" in got.stdout
+              and "shape 9" in got.stdout,
+              got.stdout[:400])
+        again_result, again_path = do_link(demo_manifest)
+        check("link is deterministic",
+              again_result.returncode == 0
+              and again_path.read_bytes() == linked_path.read_bytes(),
+              "linked bytes differ between runs")
+        for target in ("linux-arm64", "macos-arm64", "windows-x64",
+                       "linux-x64"):
+            native = tmp / f"modules-{target}.bin"
+            emitted = run(["emit-bin", "--target", target,
+                           str(demo_manifest), str(native)])
+            check(f"modules emit-bin {target}",
+                  emitted.returncode == 0 and native.exists(),
+                  emitted.stderr)
+            if target == "linux-x64":
+                native.chmod(0o755)
+                ran = subprocess.run([str(native)],
+                                     capture_output=True, text=True)
+                check("modules linux-x64 native output",
+                      ran.stdout == "Hello from a package\n81\n42\n"
+                      and ran.returncode == 0,
+                      f"got {ran.stdout!r} rc={ran.returncode}")
+        packed = tmp / "modules.machbin"
+        pack_result = run(["pack", str(demo_manifest), str(packed)])
+        got = run(["run", str(packed)])
+        check("modules pack from manifest",
+              pack_result.returncode == 0
+              and got.stdout == "Hello from a package\n81\n42\n",
+              pack_result.stderr + got.stderr)
+
+        # Collision renumbering: both libraries define function 5.
+        case = mod_root / "collide"
+        write_module(case, "a.machina", 2, 0,
+                     [(5, (1,), 0, 1, 0,
+                       [[401, 0], push_int(100), [201], [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "b.machina", 3, 0,
+                     [(5, (1,), 0, 1, 0,
+                       [[401, 0], push_int(200), [201], [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [push_int(1), [503, 9001, 1],
+                        push_int(2), [503, 9002, 1], [201],
+                        [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 5), (1, 9002, 3, 5)])
+        manifest = write_manifest(case, modules=[(2, "a.machina"),
+                                                 (3, "b.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("module function numbers collide safely",
+              result.returncode == 0 and got.stdout == "303\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+
+        # Private functions are not importable, and undeclared
+        # calls are refused by the linker.
+        case = mod_root / "private"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(1), [504]]),
+                      (6, (), 0, 1, 0, [push_int(2), [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 6)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        expect_link_reject("private function import refused",
+                           manifest, "E316")
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 777, 0], [701], [705], [505]])])
+        expect_link_reject("undeclared call refused", manifest, "E318")
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 9, 5)])
+        expect_link_reject("unknown module import refused",
+                           manifest, "E315")
+
+        # Effects count across module boundaries.
+        case = mod_root / "effects"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 0, 1,
+                       [push_int(7), [701], [705], [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 0,
+                       [[503, 9001, 0], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        result, _ = do_link(manifest)
+        check("effect leak across modules refused",
+              result.returncode != 0 and "E319" in result.stderr
+              and "E172" in result.stderr,
+              f"got {result.stderr!r}")
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("declared cross-module effect links and runs",
+              result.returncode == 0 and got.stdout == "7\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+
+        # Circular imports between modules: mutual recursion.
+        case = mod_root / "circular"
+        parity = [[401, 0], push_int(0), [301], [502, 6],
+                  [103, 1], [504], [401, 0], push_int(1), [202],
+                  [503, 9001, 1], [504]]
+        parity_b = [[401, 0], push_int(0), [301], [502, 6],
+                    [103, 0], [504], [401, 0], push_int(1), [202],
+                    [503, 9001, 1], [504]]
+        write_module(case, "even.machina", 2, 0,
+                     [(5, (1,), 0, 3, 0, parity)],
+                     exports=[(1, 5)], imports=[(1, 9001, 3, 5)])
+        write_module(case, "odd.machina", 3, 0,
+                     [(5, (1,), 0, 3, 0, parity_b)],
+                     exports=[(1, 5)], imports=[(1, 9001, 2, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [push_int(10), [503, 9001, 1], [703],
+                        [705], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        manifest = write_manifest(case, modules=[(2, "even.machina"),
+                                                 (3, "odd.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("circular module imports supported",
+              result.returncode == 0 and got.stdout == "true\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+
+        # Imported shape constructed in the importing module.
+        case = mod_root / "shape"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(0), [504]])],
+                     shapes=[(9, (1, 1))], exports=[(2, 9)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [push_int(20), push_int(22), [620, 50],
+                        [623], [201], [701], [705], [505]])],
+                     shapes=[(50, (1,))], imports=[(2, 50, 2, 9)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("imported shape constructed by importer",
+              result.returncode == 0 and got.stdout == "42\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+
+        # Shape identity is nominal across modules.
+        case = mod_root / "shape-identity"
+        write_module(case, "a.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(0), [504]])],
+                     shapes=[(9, (1, 1))], exports=[(2, 9)])
+        write_module(case, "b.machina", 3, 0,
+                     [(5, (109,), 0, 1, 0,
+                       [[401, 0], [623], [201], [504]])],
+                     shapes=[(9, (1, 1))],
+                     exports=[(1, 5), (2, 9)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [push_int(1), push_int(2), [620, 50],
+                        [503, 9001, 1], [701], [705], [505]])],
+                     shapes=[(50, (1,))],
+                     imports=[(2, 50, 2, 9), (1, 9001, 3, 5)])
+        manifest = write_manifest(case, modules=[(2, "a.machina"),
+                                                 (3, "b.machina")])
+        expect_link_reject("look-alike shapes stay different types",
+                           manifest, "E319")
+
+        # Calculus function operands are rewritten too.
+        case = mod_root / "calculus"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (2,), 0, 2, 0,
+                       [[401, 0], [401, 0], [203], [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[102, 0, 3, 0], [860, 9001], [702],
+                        [705], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        try:
+            derivative = float(got.stdout.strip())
+        except ValueError:
+            derivative = 0.0
+        check("calculus operand rewritten across modules",
+              result.returncode == 0 and abs(derivative - 6.0) < 1e-6,
+              f"got {got.stdout!r} {result.stderr!r}")
+
+        # Re-export through a middle module, and circular re-export.
+        case = mod_root / "reexport"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(42), [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "mid.machina", 3, 0,
+                     [(6, (), 0, 1, 0, [push_int(0), [504]])],
+                     exports=[(1, 9001)], imports=[(1, 9001, 2, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 3, 9001)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina"),
+                                                 (3, "mid.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("re-export through middle module",
+              result.returncode == 0 and got.stdout == "42\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+        case = mod_root / "reexport-cycle"
+        write_module(case, "a.machina", 2, 0,
+                     [(6, (), 0, 1, 0, [push_int(0), [504]])],
+                     exports=[(1, 9001)], imports=[(1, 9001, 3, 9001)])
+        write_module(case, "b.machina", 3, 0,
+                     [(6, (), 0, 1, 0, [push_int(0), [504]])],
+                     exports=[(1, 9001)], imports=[(1, 9001, 2, 9001)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 9001)])
+        manifest = write_manifest(case, modules=[(2, "a.machina"),
+                                                 (3, "b.machina")])
+        expect_link_reject("circular re-export refused",
+                           manifest, "E317")
+
+        # Dead code stripped, unreferenced imports reported.
+        case = mod_root / "dead"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(3), [504]]),
+                      (6, (), 0, 1, 0, [push_int(4), [504]]),
+                      (7, (), 0, 1, 0, [push_int(5), [504]])],
+                     exports=[(1, 5), (1, 6)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 5), (1, 9002, 2, 6)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("dead functions stripped at link",
+              result.returncode == 0 and got.stdout == "3\n"
+              and "2 function(s) kept" in result.stdout
+              and "2 unreachable stripped" in result.stdout
+              and "1 unreferenced import(s)" in result.stdout,
+              f"got {result.stdout!r} {got.stdout!r}")
+
+        # Tampering with a module breaks its seal at link time.
+        case = mod_root / "tamper"
+        write_module(case, "lib.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(3), [504]])],
+                     exports=[(1, 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        manifest = write_manifest(case, modules=[(2, "lib.machina")])
+        lib_path = case / "lib.machina"
+        lib_path.write_text(lib_path.read_text().replace(
+            "101 0 3", "101 0 4"))
+        expect_link_reject("tampered module refused", manifest, "E314")
+
+        # Packages: exact version, exported surface, confinement.
+        case = mod_root / "package"
+        pkg = case / "greeter"
+        write_module(pkg, "greeter.machina", 3, 0,
+                     [(5, (), 0, 1, 0, [push_int(11), [504]]),
+                      (6, (), 0, 1, 0, [push_int(22), [504]])],
+                     exports=[(1, 5), (1, 6)])
+        write_manifest(pkg, filename="machina.manifest",
+                       name="greeter", entry="greeter.machina",
+                       exports=[("function", 5)])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 7, 5)])
+        manifest = write_manifest(case, deps=[(7, "greeter", "1.0.0")])
+        result, out = do_link(manifest)
+        got = run(["run", str(out)])
+        check("local package dependency links and runs",
+              result.returncode == 0 and got.stdout == "11\n",
+              f"got {got.stdout!r} {result.stderr!r}")
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 7, 6)])
+        expect_link_reject("package surface restricts imports",
+                           manifest, "E316")
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 7, 5)])
+        manifest = write_manifest(case, deps=[(7, "greeter", "2.0.0")])
+        expect_link_reject("package version must match exactly",
+                           manifest, "E322")
+        manifest = write_manifest(case, deps=[(7, "missing", "1.0.0")])
+        expect_link_reject("missing package folder refused",
+                           manifest, "E328")
+
+        # Circular package dependencies are refused.
+        case = mod_root / "package-cycle"
+        for name, other in (("pkga", "pkgb"), ("pkgb", "pkga")):
+            folder = case / name
+            write_module(folder, "lib.machina", 2, 0,
+                         [(5, (), 0, 1, 0, [push_int(1), [504]])],
+                         exports=[(1, 5)])
+            write_manifest(folder, filename="machina.manifest",
+                           name=name, entry="lib.machina",
+                           deps=[(7, f"../{other}", "1.0.0")])
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1,
+                       [[503, 9001, 0], [701], [705], [505]])],
+                     imports=[(1, 9001, 7, 5)])
+        manifest = write_manifest(case, deps=[(7, "pkga", "1.0.0")])
+        expect_link_reject("circular package dependency refused",
+                           manifest, "E323")
+
+        # Path confinement: parent steps and symlink escapes.
+        case = mod_root / "escape"
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1, [push_int(1), [701], [705],
+                                         [505]])])
+        manifest = write_manifest(
+            case, modules=[(2, "../outside.machina")])
+        expect_link_reject("module parent path refused",
+                           manifest, "E320")
+        outside = mod_root / "outside.machina"
+        write_module(mod_root, "outside.machina", 2, 0,
+                     [(5, (), 0, 1, 0, [push_int(9), [504]])],
+                     exports=[(1, 5)])
+        link_path = case / "linked.machina"
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink()
+        os.symlink(outside, link_path)
+        manifest = write_manifest(case, modules=[(2, "linked.machina")])
+        expect_link_reject("module symlink escape refused",
+                           manifest, "E321")
+
+        # Manifest and module form errors.
+        case = mod_root / "manifest-errors"
+        write_module(case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 1, [push_int(1), [701], [705],
+                                         [505]])])
+        manifest = write_manifest(case, extra=["frobnicate yes"])
+        expect_link_reject("manifest unknown line refused",
+                           manifest, "E320")
+        manifest = write_manifest(case, license_note=None)
+        expect_link_reject("manifest without license refused",
+                           manifest, "E320")
+        manifest = write_manifest(case, version="1.0")
+        expect_link_reject("manifest bad version refused",
+                           manifest, "E320")
+        manifest = write_manifest(
+            case, modules=[(2, "main.machina"), (2, "main.machina")])
+        expect_link_reject("manifest duplicate module refused",
+                           manifest, "E320")
+        manifest = write_manifest(case, modules=[(1, "main.machina")])
+        expect_link_reject("entry module listed twice refused",
+                           manifest, "E324")
+        write_module(case, "other.machina", 5, 0,
+                     [(5, (), 0, 1, 0, [push_int(1), [504]])],
+                     exports=[(1, 5)])
+        manifest = write_manifest(case, modules=[(2, "other.machina")])
+        expect_link_reject("module id mismatch refused",
+                           manifest, "E327")
+        result = run(["link", str(case / "main.machina"),
+                      str(tmp / "nope.machina")])
+        check("link refuses non-manifest",
+              result.returncode != 0 and "E329" in result.stderr,
+              result.stderr)
+        manifest = write_manifest(case)
+        result = run(["seal", str(manifest)])
+        check("seal refuses manifest",
+              result.returncode != 0 and "E329" in result.stderr,
+              result.stderr)
+
+        # Module form errors at seal time.
+        case = mod_root / "module-errors"
+        bad = write_module(case, "bad.machina", 2, 0,
+                           [(5, (), 0, 1, 0, [push_int(1), [504]])],
+                           exports=[(1, 99)], seal=False)
+        result = run(["seal", str(bad)])
+        check("export of missing function refused",
+              result.returncode != 0 and "E313" in result.stderr,
+              result.stderr)
+        bad = write_module(case, "bad.machina", 2, 0,
+                           [(5, (), 0, 1, 0, [push_int(1), [504]])],
+                           exports=[(1, 5)],
+                           imports=[(1, 5, 3, 5)], seal=False)
+        result = run(["seal", str(bad)])
+        check("import placeholder collision refused",
+              result.returncode != 0 and "E312" in result.stderr,
+              result.stderr)
+        bad = write_module(case, "bad.machina", 2, 0,
+                           [(5, (150,), 0, 1, 0,
+                             [push_int(1), [504]])],
+                           shapes=[(50, (1,))],
+                           imports=[(2, 51, 3, 9)], seal=False)
+        result = run(["seal", str(bad)])
+        check("shape import without placeholder refused",
+              result.returncode != 0 and "E313" in result.stderr,
+              result.stderr)
+        write_module(case, "main.machina", 1, 0,
+                     [(1, (), 0, 0, 1, [push_int(1), [701], [705],
+                                         [505]])])
+        manifest = write_manifest(case)
+        expect_link_reject("program entry function zero refused",
+                           manifest, "E326")
+
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus
         # token, byte, and packed mutations. The big campaign is

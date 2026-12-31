@@ -662,6 +662,73 @@ that returns an int exit code.
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.
 
+## Modules and local packages
+
+Split a big program into module files. A module starts with
+1002, not 1001:
+
+```text
+1002 3 <module id> <entry function id or 0> <function count>
+     <shape count> <seal: four numbers>
+     <export count> (<kind> <id>)...
+     <import count> (<kind> <local id> <module id> <export id>)...
+then shapes and functions exactly as in a program
+```
+
+Kind 1 is a function, kind 2 is a shape. Entry id 0 means a
+library module. Only exported numbers can be imported; private
+functions are refused at link time with E316. An import gives
+the imported thing a local placeholder number in your module.
+Call the placeholder like a local function. Use placeholder
+numbers far from your own, like 9001. An imported shape also
+needs a placeholder shape declaration `3001 <local id> 1 1`;
+the real fields come from the exporting module at link time.
+You may re-export an imported number by exporting its
+placeholder. Circular imports between modules work.
+
+A text manifest lists the files, because paths are letters:
+
+```text
+name modules-demo
+version 1.0.0
+license Apache-2.0
+entry main.machina
+module 2 mathx.machina
+depend 7 greeter 1.0.0
+```
+
+Name, version, license, and entry are required. Module lines
+give each other module its number, which must match the number
+inside the file. A depend line names a local package folder by
+an alias number and exact version. The package folder holds a
+machina.manifest of the same form; its export lines, when
+present, limit what outsiders may import. There is no registry
+and no downloading. Module paths stay inside the manifest
+folder. Circular package dependencies are refused.
+
+Workflow:
+
+```text
+./machina seal main.machina
+./machina seal mathx.machina
+./machina seal greeter/greeter.machina
+./machina link demo.manifest demo.machina
+./machina verify demo.manifest
+./machina run demo.manifest
+```
+
+Sealing a module validates structure and writes its seal. The
+link verifies every module seal, renumbers functions and
+shapes so local numbers never collide, rewrites call, calculus,
+and record references, runs the full checker on the merged
+program with effects counting across module boundaries, strips
+dead code, and seals one ordinary program. Run, check, verify,
+explain, pack, and emit-bin all accept the manifest directly.
+Explain on a manifest shows the module structure. The shipped
+example is examples/modules/demo.manifest; it prints
+`Hello from a package`, `81`, `42`. Full rules: manual
+chapter 23.
+
 ## When the checker rejects your program
 
 The error names the function, the instruction index, the opcode, and a

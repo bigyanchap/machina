@@ -3,7 +3,7 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 26. It is
+This manual covers everything built through iteration 28. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
 191 opcodes.
@@ -39,7 +39,8 @@ the truth, and the document that is wrong gets fixed.
 - [19. All examples](#19-all-examples)
 - [20. How to extend Machina](#20-how-to-extend-machina)
 - [21. Roadmap](#21-roadmap)
-- [22. Glossary](#22-glossary)
+- [23. Modules and local packages](#23-modules-and-local-packages)
+- [24. Glossary](#24-glossary)
 
 ## 1. What Machina is
 
@@ -170,6 +171,18 @@ Pack a program for distribution, and unpack it back for audit:
 The packed form is about 2.4 times smaller than the decimal text.
 Check, run, and explain accept both forms and verify the seal
 either way. Only a sealed, checked program can be packed.
+
+A program can also be split across module files with a local
+package dependency, chapter 23. Seal each module, then link, or
+give the manifest to any command directly:
+
+```text
+./machina link examples/modules/demo.manifest demo.machina
+./machina run examples/modules/demo.manifest
+Hello from a package
+81
+42
+```
 
 Emit a native executable. Machina computes every machine
 instruction and writes the file headers itself. No assembly
@@ -365,6 +378,14 @@ program is examples/fib.machina. It prints `6765`.
 - Bool: `103 0` is false, `103 1` is true.
 - String: `104 <length> <codepoint...>`. The string Hi is
   `104 2 72 105`. Codepoints must be valid Unicode.
+
+### 3.7 Modules
+
+A module file starts with 1002 instead of 1001 and declares
+exports and imports by number. A text manifest lists the module
+files and local package dependencies. Linking merges them into
+one sealed program of the form above. The full rules are
+chapter 23.
 
 ## 4. Types
 
@@ -865,6 +886,11 @@ What is checked:
     trap at run time. Contracts are not proofs.
 12. A wrong opcode number is refused with the nearest valid
     number and name. The suggestion is never applied silently.
+13. Modules. At link time every module seal is verified, only
+    exported functions and shapes can be imported, private
+    access is refused by name, and then this whole checker runs
+    on the merged program, effects across module boundaries
+    included. Chapter 23.
 
 Unreachable instructions produce a warning, not an error.
 
@@ -876,7 +902,8 @@ These are roadmap items.
 ## 10. Error codes
 
 Parse and form errors are E0xx. Checker errors are E1xx and E2xx.
-Native emission errors are E3xx. Runtime errors are R0xx. The
+Native emission errors are E300 to E303. Module, manifest, and
+link errors are E310 to E329. Runtime errors are R0xx. The
 message names the function, instruction index, and opcode when it
 can. Error messages report numbers and never echo raw untrusted
 bytes.
@@ -936,6 +963,26 @@ bytes.
 | E301 | Too many parameters for native emission. Emit-bin and emit-asm support at most 8 parameters. |
 | E302 | Unknown native target. The supported targets are named. |
 | E303 | Program too large for the native format, or an internal label, branch, or import fixup is out of range. |
+| E310 | Module file form is wrong: not a 1002 module, bad export or import list, or the body does not parse. |
+| E311 | Module counts out of range: functions, shapes, exports, or imports. |
+| E312 | Duplicate export or import, or an import placeholder collides with a function the module defines. |
+| E313 | Export of a function or shape the module does not define or import, or a shape import with no placeholder shape declared. |
+| E314 | Module seal mismatch at link time. The module changed after sealing, or was never sealed. |
+| E315 | Import names a module the manifest does not list and no package dependency provides. |
+| E316 | Import of a private function or shape, or one outside the package exported surface. Only exported numbers can be imported. |
+| E317 | Circular re-export: modules pass a function or shape in a circle and none defines it. |
+| E318 | Call or record use of a number the module neither defines nor imports. |
+| E319 | The linked program failed the checker. The inner checker code is named, and function numbers are linked numbers. |
+| E320 | Manifest form is wrong: unknown or repeated line, missing name, version, license, or entry, bad name, version, or path, or too large. |
+| E321 | Module file missing, or its path escapes the manifest folder, symlink escapes included. |
+| E322 | Package version in the folder does not match the version the manifest asked for. Exact match only. |
+| E323 | Circular package dependency. Circular module imports are supported; package circles are not. |
+| E324 | Duplicate module number, package alias collision, entry module listed twice, or one file listed as two modules. |
+| E325 | Link limits exceeded: modules, manifests, package depth, total numbers, or linked functions and shapes. |
+| E326 | Entry function missing, or the entry module of a program declares entry function 0. |
+| E327 | Manifest module number does not match the number inside the module file. |
+| E328 | Dependency folder missing, not a folder, or holds no machina.manifest inside it. |
+| E329 | Link or seal given the wrong kind of file: link takes a .manifest, seal takes a program or module, never a manifest. |
 
 ### 10.2 Runtime errors
 
@@ -1469,7 +1516,10 @@ Borrowed owners, ignored ok flags, clones, drops, and contracts
 are said in words.
 
 Explain refuses any program the checker refuses, broken seal
-included, with the checker error and no summary. The raw form,
+included, with the checker error and no summary. Explain on a
+manifest links first and adds the module structure to the
+summary: manifests with name, version, and license, and each
+module with its exports and declared effects, chapter 23. The raw form,
 `machina explain --raw <file>`, is the exact opcode disassembly,
 with effects in words there too.
 
@@ -1519,6 +1569,15 @@ NOTEs beside the verdict. Ship only on PASS.
 - Known races: interpreter and Windows native file confinement
   check then open. Linux and macOS native confinement removes the
   race with an openat no-follow walk.
+- Modules and packages are confined at link time. Module paths
+  stay inside the manifest folder, symlink escapes refused. A
+  package dependency is one explicit local folder step written
+  by the user, exact version match, no registry, no download.
+  Every module seal is verified before merging, private
+  functions cannot be imported, and the checker proves the
+  merged whole, effects across boundaries included. The
+  manifest itself is unsealed plain text; chapter 23 states
+  that limit plainly.
 - The compiler itself is C today. It reads untrusted programs, so
   memory safety of the tool matters. Fuzzing, sanitizers, and the
   planned Rust rewrite at last address this. No self-hosting while
@@ -1538,7 +1597,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 476 tests at iteration 26, including a
+Make test is the suite, 586 tests at iteration 28, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1578,8 +1637,10 @@ and its opcode dictionary complete against the source table.
 
 ## 19. All examples
 
-Twenty sealed examples. Run commands assume the tool is built
-with make. Outputs below are exact, verified by running.
+Twenty sealed single-file examples, plus one modules example
+made of three sealed module files and a local package. Run
+commands assume the tool is built with make. Outputs below are
+exact, verified by running.
 
 | Example | What it shows | Run | Expected output |
 |---|---|---|---|
@@ -1604,9 +1665,13 @@ with make. Outputs below are exact, verified by running.
 | calculus.machina | Calculus: derivative, integral, gradient, root, minimize | `./machina run examples/calculus.machina` | Lines: `derivative sin at 1 0.540302305863103`, `integral sin 0 to pi 2.00000000000108`, `gradient x 5.99999999994575`, `gradient y 7.99999999989508`, `root sin 3.14159265358979`, `minimum 2` |
 | cli.machina | Args, env, folder list, JSON, date, standard error | `./machina run --allow-effects 23 examples/cli.machina -- first second` with MACHINA_DEMO=hello set | Lines: `2`, `true`, `first`, `true`, `hello`, `true`, the sorted names in the current folder, `true`, `machina`, `true`, `42`, `true`, `true`, `true`, `2026-01-01T00:00:00.000Z`, `4`, `true`; standard error gets `cli demo stderr` |
 
+| modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
+
 Every example verifies PASS with `./machina verify
-examples/<name>.machina`, with named NOTEs for stronger effects
-and the Linux audio limit where they apply.
+examples/<name>.machina`, and the modules example with
+`./machina verify examples/modules/demo.manifest`, with named
+NOTEs for stronger effects and the Linux audio limit where they
+apply.
 
 ## 20. How to extend Machina
 
@@ -1650,10 +1715,12 @@ platform notes stated honestly.
 
 ## 21. Roadmap
 
-Done through iteration 27: numeric source and dictionary, seal,
+Done through iteration 28: numeric source and dictionary, seal,
 packed form, checker, ownership, records, builder, input, confined
 files, maps, sets, float arrays, contracts and refinement, string
-power, math, statistics, calculus, native binaries for linux-arm64, macos-arm64,
+power, math, statistics, calculus, CLI power with args, env, JSON,
+and dates, modules and local packages with link-time checking and
+dead stripping, native binaries for linux-arm64, macos-arm64,
 windows-x64, and linux-x64 with run proof on linux-x64, graphics
 framebuffer, window on Mac, Linux, and Windows, audio, explain,
 verify, guardrails, differential fuzzing.
@@ -1661,14 +1728,10 @@ verify, guardrails, differential fuzzing.
 Next domains, toward everything Python and Rust are useful for:
 
 - More data power: map values beyond int, string set, split
-  and join, JSON value type, dates.
-- CLI power: command-line arguments, environment, directory
-  listing, file metadata, delete and rename under confinement,
-  exit codes, standard error.
-- Modules and packages: many files, one sealed program, dead code
-  stripping across modules, a package format agents can audit.
-- JSON and dates: parse and print JSON with ownership-clean
-  values, calendar dates and times with one definition.
+  and join, JSON value type.
+- Package registry and version ranges, with the hosting and
+  installation end work. Local packages with exact versions are
+  done; downloading is not.
 - Concurrency: structured tasks with linear handles, no data
   races by ownership, bounded queues.
 - Network, locked capability only: the program declares network
@@ -1703,7 +1766,208 @@ Next domains, toward everything Python and Rust are useful for:
   app, built using Machina, in its own separate repository that
   the maintainer creates. Proof demo, not the limit.
 
-## 22. Glossary
+## 23. Modules and local packages
+
+Modules belong to the language itself, like import in Python or
+crates in Rust. A framework built in Machina later will be a
+package. Modules and packages are the floor it stands on. There
+are no new opcodes: modules are a link-time idea, and the linked
+result is one ordinary sealed program, so every command, the
+interpreter, pack, explain, verify, and emit-bin on all four
+targets work on it unchanged.
+
+### 23.1 Module files
+
+A module is a numeric file like a program, but it starts with
+1002 instead of 1001:
+
+```text
+1002 3 <module id> <entry function id or 0> <function count>
+     <shape count> <seal: four numbers>
+     <export count> (<kind> <id>)...
+     <import count> (<kind> <local id> <module id> <export id>)...
+then shapes and functions exactly as in a program
+```
+
+Kind 1 is a function. Kind 2 is a record shape. The entry
+function id is 0 for a library module. Only the entry module of a
+program needs an entry function.
+
+An export names a function or shape other modules may import.
+Everything not exported is private: importing it is refused with
+E316, and calling a number the module neither defines nor
+imports is refused with E318. A module may re-export a function
+or shape it imported, by exporting the placeholder number.
+Circular re-exports, where no module actually defines the thing,
+are refused with E317.
+
+An import gives the imported function or shape a local
+placeholder number inside the importing module. Code calls the
+placeholder exactly like a local function. The placeholder must
+not collide with a function the module defines itself, E312.
+Pick numbers far from your own, like 9001. An imported shape
+also needs a placeholder shape declaration with the shapes,
+written `3001 <local id> 1 1`. Its fields are ignored. The real
+fields come from the exporting module at link time, and the
+checker proves record construction, field access, and ownership
+against the real fields on the merged program.
+
+Shape identity is nominal across modules. The same imported
+shape is the same type everywhere it is imported. Two shapes
+with identical fields defined in different modules are different
+types, and mixing them is a check error.
+
+Circular imports between modules are supported. The linker
+merges everything first and the checker proves the whole, so
+mutual recursion across modules works: an even module and an odd
+module calling each other is a test case in the suite.
+
+### 23.2 Manifests and local packages
+
+Paths and package names are letters, and Machina source is
+numbers only, so the file list lives in a small text manifest.
+One line per fact. Blank lines and lines starting with # are
+ignored. Anything else is refused with E320.
+
+```text
+name modules-demo
+version 1.0.0
+license Apache-2.0
+entry main.machina
+module 2 mathx.machina
+depend 7 greeter 1.0.0
+```
+
+- `name`, `version`, `license`, and `entry` are required, once
+  each. Version is three numbers with dots, like 1.0.0.
+- `entry` is the entry module file. Its module id is read from
+  the file. It is not listed again as a module.
+- `module <id> <file>` lists another module of this program or
+  package. The id must match the id inside the file, E327.
+  Imports name modules by this id.
+- `depend <alias> <folder> <version>` depends on a local
+  package: a folder on this machine holding a file named
+  machina.manifest, with the same line format. Imports name the
+  package entry module by the alias number. The version must
+  match the package manifest version exactly, E322. There are
+  no version ranges yet.
+- `export function <id>` and `export shape <id>` in a package
+  manifest declare its exported surface. When present, imports
+  from outside may use only the listed numbers, even if the
+  entry module exports more, E316. When absent, the entry
+  module exports are the surface.
+
+A package is local only. There is no registry and no
+downloading. Hosting and easy installation are end work, with
+the registry question decided then. Circular package
+dependencies are refused with E323, even though circular module
+imports are supported: a package circle has no first folder to
+trust, and nothing needs it yet.
+
+Module ids are scoped to one manifest. Two packages may both
+have a module 2. Inside one manifest, a module id and a package
+alias share one number space and must not collide, E324. One
+file is one module: listing the same file twice, in one
+manifest or two, is refused with E324.
+
+### 23.3 Linking
+
+```text
+./machina seal examples/modules/main.machina
+./machina seal examples/modules/mathx.machina
+./machina seal examples/modules/greeter/greeter.machina
+./machina link examples/modules/demo.manifest demo.machina
+./machina run demo.machina
+```
+
+Sealing a module validates its structure and writes its module
+seal. It is not the full check: imported functions have no
+signature until link time. The link step verifies every module
+seal, E314, so editing a module without resealing it is caught
+by name. Then it renumbers every function and shape densely
+from 1 in load order, so the same local number in three modules
+never collides, and the same modules always link to the same
+numbers. It rewrites CALL operands, calculus function operands
+860 to 865, RECORD_NEW shape operands, and every record type
+number in function headers and shape fields.
+
+Then the ordinary checker proves the whole merged program:
+types, stack shape, definite assignment, ownership, and
+declared effects across module boundaries. A caller must
+declare every effect an imported callee uses, E172 inside
+E319. Broken dead code still refuses the link, because the
+check runs before stripping. After the check, functions
+unreachable from the entry point and shapes they alone used are
+stripped, like pack, and the result is sealed as one program
+and checked again exactly as written out.
+
+The link report counts modules, manifests, functions kept,
+unreachable functions stripped, shapes kept, and unreferenced
+imports. An import nobody references is still validated, then
+reported and stripped with the dead code. A dangling import
+that names a private or missing thing refuses the link even if
+nobody calls it.
+
+Every command that takes a program also takes a manifest
+directly and links in memory first:
+
+```text
+./machina run examples/modules/demo.manifest
+./machina check examples/modules/demo.manifest
+./machina verify examples/modules/demo.manifest
+./machina explain examples/modules/demo.manifest
+./machina pack examples/modules/demo.manifest demo.machbin
+./machina emit-bin --target linux-x64 examples/modules/demo.manifest demo
+```
+
+Explain on a manifest adds the module structure to the plain
+summary: each manifest with name, version, and license, and
+each module with its file, its exports, and its declared
+effects. Explain on a linked file shows the one program, because
+that is all the file holds.
+
+### 23.4 Confinement and limits
+
+Module and entry paths in a manifest are relative, contain no
+parent steps, and must resolve inside the manifest folder.
+Symlink escapes are refused, E321. A dependency path is the one
+explicit step outside: the user wrote it in their own manifest.
+The package manifest must sit inside the package folder, and
+the package module paths are then confined to the package
+folder. Nothing is fetched from a network. A manifest is plain
+text the user controls and is not sealed; the module files it
+names are sealed, and the linked program is sealed.
+
+Limits: 64 modules and 32 manifests in one program, package
+nesting depth 8, re-export chains 64, 1024 exports and 1024
+imports per module, manifest at most 65536 bytes and 512 lines,
+modules together at most 2000000 numbers, and the linked
+program inside the ordinary limits of 1024 functions and 240
+shapes. Past a limit the linker refuses with E311 or E325 and
+names it.
+
+### 23.5 Honest limits
+
+- No registry, no downloading, no version ranges. Exact version
+  match on a local folder only. Hosting and installation are
+  end work.
+- No separate compilation or incremental linking. Every link
+  checks the whole merged program. That is the proof, and it is
+  fast at this scale, but a huge program will feel it.
+- No generics across modules, because the language has no
+  generics yet anywhere. A library function has one signature.
+- Module sealing is structural, not a full check. The full
+  proof is the link. An unlinked module must never be run, and
+  the tool refuses: run takes a program or a manifest.
+- The manifest is not sealed and carries no signature. Anyone
+  who can edit the manifest can point it at different sealed
+  modules. The linked seal proves the numbers that were linked,
+  and explain on the manifest names what went in.
+- Dead code is checked, then stripped. A broken private
+  function nobody calls still refuses the link. That is the
+  pack behavior too, kept on purpose.
+
+## 24. Glossary
 
 - Affine: an owned value that may be dropped but never copied
   silently. Records and heap values are affine; linear values are
@@ -1741,7 +2005,15 @@ Next domains, toward everything Python and Rust are useful for:
 - Iteration: one counted round of building and proof. Quality
   signal, not a quota.
 - Linear: consumed exactly once. Files, windows, audio devices.
+- Manifest: the small text file listing module files and local
+  package dependencies, chapter 23.
+- Module: one numeric file starting with 1002, declaring
+  exports and imports by number.
 - Move: ownership transfer. The old slot is empty.
+- Package: a local folder with a machina.manifest, depended on
+  by path and exact version. No registry yet.
+- Placeholder: the local number an import gives an imported
+  function or shape inside the importing module.
 - Opcode: an instruction number.
 - Owned: exactly one owner at a time, proved by the checker.
 - Packed form: the varint distribution form, .machbin.

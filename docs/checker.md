@@ -48,6 +48,13 @@ the contracts between functions, before the program runs at all.
 10. **Ranges.** Signs and bools are 0 or 1, jump targets are inside the
    function, slots exist, string codepoints are valid Unicode, effect
    masks use only known effects.
+11. **Modules.** Sealing a module validates its structure and writes
+   its module seal. Linking verifies every module seal, refuses
+   imports of private functions and shapes by name, renumbers and
+   rewrites references, and then runs this whole checker on the
+   merged program before stripping dead code. Effects count across
+   module boundaries: a caller must declare every effect an
+   imported callee uses. Circular module imports are supported.
 
 Unreachable instructions produce a warning, not an error, in version 3.
 
@@ -61,8 +68,8 @@ are the checking mechanisms Machina adopts next. See
 
 ## Error codes
 
-Parse and form errors are E0xx, checker errors E1xx and E2xx, runtime errors
-R0xx. The message always names the function, instruction index, and
+Parse and form errors are E0xx, checker errors E1xx and E2xx, module
+and link errors E310-E329, runtime errors R0xx. The message always names the function, instruction index, and
 opcode when it can.
 
 | Code | Meaning |
@@ -117,6 +124,13 @@ opcode when it can.
 | E293 | CLI host operation on wrong types: args, env, standard error, folder list, and file metadata shapes. |
 | E294 | JSON operation on wrong types. |
 | E295 | Date operation on wrong types. |
+| E310-E313 | Module form wrong, counts out of range, duplicate export or import, placeholder collision, export of a missing function or shape, shape import without a placeholder shape. |
+| E314 | Module seal mismatch at link time. |
+| E315-E318 | Import from an unlisted module, import of a private function or shape or one outside the package surface, circular re-export, call or record use of a number neither defined nor imported. |
+| E319 | Linked program failed the checker; the inner checker code is named. |
+| E320-E321 | Manifest form wrong, or a module path missing or escaping the manifest folder. |
+| E322-E324 | Package version mismatch, circular package dependency, duplicate module number or file. |
+| E325-E329 | Link limits exceeded, entry function missing, module number mismatch, dependency folder without a manifest, link or seal given the wrong kind of file. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |
