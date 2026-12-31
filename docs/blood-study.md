@@ -82,7 +82,7 @@ source, which is the right bar for a tool agents feed code into.
   network, and audio need an explicit grant.
 - Ownership as the memory model, in Machina's simpler shape: owned
   strings and arrays, explicit clone, linear resources later. This
-  replaces reference counting, which version 0.1 still uses.
+  replaced reference counting in iteration 3.
 - Small-string storage and headerless values when the native backend
   lands.
 - Property tests and model checking as language-level verification,
@@ -165,3 +165,35 @@ Targets Machina holds itself to, measured each iteration:
   memory model, no allocation for small strings.
 - Standard library code ships only when reached from the entry
   function.
+
+## Revisit, iteration 3: performance and defaults
+
+Blood's performance guide and runtime defaults were revisited before
+the ownership iteration, and four mechanisms were applied in numeric
+form:
+
+- **Measure first, interleaved.** Old and new binaries were run in
+  alternating pairs on the same programs. Run speed was unchanged
+  within noise, which is the point: ownership is proven at check
+  time and costs nothing at run time. Checking a
+  50001-instruction, 200-slot program went from about 64 ms and
+  58 MB to about 29 ms and 19 MB, because checker state is now
+  byte-packed: one byte per stack entry, one byte per local slot.
+- **Budgets.** Blood caps steps, allocations, and copies. Machina
+  already capped steps; it now caps heap allocations too
+  (`--max-allocs`, error R011), and `--stats` reports steps,
+  allocations, and bytes, a small numeric echo of Blood's profiler.
+- **Replace scans with a map.** Function lookup by numeric id is now
+  a hash probe instead of a linear scan. Identity being numeric
+  makes the map tiny.
+- **One allocation per value.** Strings and arrays store header and
+  payload in a single allocation, one malloc and one free, in the
+  spirit of Blood's small values. Small-string inline storage
+  remains future work.
+- **Dead code costs zero.** Packing strips functions unreachable
+  from the entry over the numeric call graph and reseals exactly
+  what ships.
+
+Not adopted yet: Blood's per-thread free lists and slabs, profile
+guided optimization, and CPU targeting. Those belong to the native
+backend iteration, measured then, not guessed now.

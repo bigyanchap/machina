@@ -7,7 +7,7 @@ least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
 
-## Done: version 0.1
+## Done: version 0.2
 
 - Numeric source form, fixed dictionary, SHA-256 integrity seal
 - Packed distribution form, effect grants, fuzz and sanitizer tests
@@ -18,6 +18,10 @@ blueprint is in [blueprint.md](blueprint.md).
 - Console, clock, and random host effects
 - Demo programs and a test suite with 100 generated, verified demos
 - Human README, agent documentation in Markdown
+- Compile-time ownership for strings and arrays: moves, explicit
+  clone, borrows, drops, no garbage collector, no reference counting
+- Allocation budget and run stats; pack strips dead functions;
+  byte-packed checker state; single-allocation strings and arrays
 
 ## Next iterations
 
@@ -25,9 +29,9 @@ blueprint is in [blueprint.md](blueprint.md).
    records as numbered fields, maps. Each addition is new numbers in
    the dictionary, never changed meanings.
 2. **Stronger checking.** Refinement types (a value with a range),
-   ownership and borrowing for strings and arrays so reference
-   counting can go, contracts on functions, property tests written in
-   Machina itself.
+   linear resource types for files and tasks, contracts on functions,
+   property tests written in Machina itself, incremental rechecking
+   of only the functions that changed.
 3. **Input and files.** The reserved input and file effects get
    instructions, behind the same declared-effects discipline.
 4. **Native compilation.** Compile checked Machina to native code for

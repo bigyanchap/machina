@@ -1,7 +1,7 @@
 # The Machina dictionary
 
 Every number in Machina has one fixed meaning. This document is the
-complete dictionary for language version 1. If a number is not defined
+complete dictionary for language version 2. If a number is not defined
 here, it is not Machina, and the checker rejects it.
 
 ## Source form
@@ -16,7 +16,7 @@ Markdown documentation.
 | Number | Meaning |
 |---|---|
 | `1001` | Format number. Every program starts with it. |
-| next | Language version. This document defines version `1`. |
+| next | Language version. This document defines version `2`. |
 | next | Entry function id. Execution starts here. |
 | next | Function count. |
 | next four | SHA-256 integrity seal over all following numbers, as four numbers. Written by `machina seal`. Write `0 0 0 0` before sealing. |
@@ -57,10 +57,36 @@ A function declares what it touches outside itself, as a sum of:
 | 64 | network |
 | 128 | audio |
 
-In version 1, console, clock, and random have instructions. The other
+In version 2, console, clock, and random have instructions. The other
 effects are reserved numbers so programs written today keep their
 meaning when those instructions arrive. A caller must declare every
 effect its callees use.
+
+## Ownership
+
+Strings and arrays are owned types. Every owned value has exactly
+one owner at a time: a stack position, a local slot, or a parameter.
+Ints, floats, and bools are copy types and copy freely.
+
+- Storing, calling, and returning move ownership. Loading an owned
+  local moves it out; the slot is empty until stored again. Reading
+  it again is error E214.
+- DUP cannot copy an owned value (E210). CLONE (108) makes a deep
+  copy, and the cost is explicit in the program.
+- POP drops the top value, DROP_LOCAL (404) drops a slot. Dropping
+  frees the memory immediately. There is no garbage collector and no
+  reference counting.
+- Reads borrow: array and string reads and printing a string leave
+  the owner on the stack below the result. Equality consumes both
+  sides; clone first if a side is needed again.
+- At RETURN or HALT, no owned local may still be held (E212). Move
+  it out, return it, or drop it first.
+- Where paths merge, an owned slot must be held on every path or
+  empty on every path (E213). Ownership that disagrees between paths
+  would leak on one path or double-free on the other.
+
+The checker proves all of this before the program runs, so ownership
+costs nothing at run time.
 
 ## Instructions
 
@@ -74,9 +100,10 @@ Stack effect is written as `before -> after`, top of stack rightmost.
 | 102 | sign, mantissa, scale | `-> float` | Push sign x mantissa x 10^-scale. Scale at most 18. |
 | 103 | 0 or 1 | `-> bool` | Push boolean. |
 | 104 | length, codepoints | `-> string` | Push string of the given codepoints. |
-| 105 | | `a ->` | Pop and discard. |
-| 106 | | `a -> a a` | Duplicate top. |
+| 105 | | `a ->` | Pop and drop. Dropping an owned value frees it. |
+| 106 | | `a -> a a` | Duplicate top. Copy types only; owned values use CLONE. |
 | 107 | | `a b -> b a` | Swap top two. |
+| 108 | | `owned -> owned owned` | Clone: deep copy of a string or array. The explicit cost of a second owner. |
 
 ### Arithmetic
 
@@ -114,8 +141,9 @@ written on every path to the read.
 
 | Opcode | Operands | Stack | Meaning |
 |---|---|---|---|
-| 401 | slot | `-> a` | Load a copy of the slot. |
-| 402 | slot | `a ->` | Store into the slot. |
+| 401 | slot | `-> a` | Load the slot. Copy types copy; owned values move out and the slot is empty. |
+| 402 | slot | `a ->` | Store into the slot, moving ownership in. A replaced owned value is dropped. |
+| 404 | slot | | Drop the slot's value and empty it. |
 
 ### Control
 
@@ -132,11 +160,11 @@ written on every path to the read.
 | Opcode | Stack | Meaning |
 |---|---|---|
 | 601 | `int -> array` | New zero-filled int array of the given length. |
-| 602 | `array int -> int` | Read element at index. |
-| 603 | `array int int ->` | Write value at index. |
-| 604 | `array -> int` | Array length. |
-| 605 | `string -> int` | String length in codepoints. |
-| 606 | `string int -> int` | Codepoint at index. |
+| 602 | `array int -> array int` | Read element at index. Borrows: the array stays below the result. |
+| 603 | `array int int -> array` | Write value at index. Borrows: the array stays on the stack. |
+| 604 | `array -> array int` | Array length. Borrows. |
+| 605 | `string -> string int` | String length in codepoints. Borrows. |
+| 606 | `string int -> string int` | Codepoint at index. Borrows. |
 
 Index out of bounds is a runtime error.
 
@@ -149,10 +177,10 @@ Each requires its effect declared in the function.
 | 701 | console | `int ->` | Print integer. |
 | 702 | console | `float ->` | Print float. |
 | 703 | console | `bool ->` | Print `true` or `false`. |
-| 704 | console | `string ->` | Print string. |
+| 704 | console | `string -> string` | Print string. Borrows: the string stays on the stack. |
 | 705 | console | | Print newline. |
 | 706 | clock | `-> int` | Monotonic clock, milliseconds. |
-| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 1, so demo programs reproduce exactly. |
+| 707 | random | `int -> int` | Random integer in [0, bound). Deterministic seed in version 2, so demo programs reproduce exactly. |
 
 ### Conversion
 
@@ -161,7 +189,7 @@ Each requires its effect declared in the function.
 | 801 | `int -> float` | Convert. |
 | 802 | `float -> int` | Convert, truncating toward zero. Out of range is a runtime error. |
 
-## Limits in version 1
+## Limits in version 2
 
 - 1024 functions, 16 parameters per function, 256 slots per function
 - 100000 instructions per function, stack depth 1024, call depth 256
@@ -169,6 +197,9 @@ Each requires its effect declared in the function.
 - Default instruction budget 100000000 per run, set with
   `machina run --max-steps N`. A program that exceeds it stops with
   error R001 instead of running forever.
+- Default allocation budget 10000000 heap allocations per run, set
+  with `--max-allocs N` (error R011). `--stats` reports steps,
+  allocations, and bytes allocated for a run.
 
 ## Packed form
 
@@ -184,8 +215,9 @@ floods; see [../SECURITY.md](../SECURITY.md).
 
 ## Versioning
 
-The dictionary only grows by adding numbers. A number that means
-something in version 1 keeps that meaning in every later version, so
-sealed programs stay valid. A breaking change would take a new version
-number in the header, and old programs would still check under their
-own version.
+Before version 1.0 of the tool, the dictionary may still break, and
+each break takes a new language version number in the header and is
+recorded in ITERATIONS.md. Version 2 broke version 1 for ownership:
+reads borrow instead of consuming, and owned values move. From 1.0,
+a number that means something keeps that meaning in every later
+version, so sealed programs stay valid.

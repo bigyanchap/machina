@@ -29,7 +29,7 @@ numbers that run are exactly the numbers that were checked.
 ## Program shape
 
 ```text
-1001 1 <entry function id> <function count> <seal: four numbers>
+1001 2 <entry function id> <function count> <seal: four numbers>
 
 2001 <id> <parameter count> <parameter types...> <local count>
      <return type> <effect mask> <instruction count>
@@ -38,7 +38,7 @@ numbers that run are exactly the numbers that were checked.
 2999
 ```
 
-- Line 1 is the header. `1001` is the format number, `1` is the
+- Line 1 is the header. `1001` is the format number, `2` is the
   language version. Write `0 0 0 0` as the seal; `machina seal` replaces
   it with the real SHA-256 digest.
 - Each function begins with `2001` and ends with `2999`.
@@ -64,7 +64,7 @@ function `2` computes. Function 2 declares no effects because it
 touches nothing outside itself.
 
 ```text
-1001 1 1 2 0 0 0 0
+1001 2 1 2 0 0 0 0
 
 2001 1 0 0 0 1 5
   101 0 20
@@ -121,6 +121,14 @@ This program is `examples/fib.machina`. It prints `6765`.
 - A void function returns with an empty stack. A value function
   returns with exactly one value of its declared type. The checker
   verifies this on every path.
+- Strings and arrays are owned: exactly one owner at a time. Loading
+  an owned local moves it out and empties the slot. DUP (106) cannot
+  copy an owned value; CLONE (108) deep-copies it at explicit cost.
+  Reads borrow: array and string reads and printing a string leave
+  the owner on the stack below the result, so store it back or drop
+  it with POP (105) or DROP_LOCAL (404). At RETURN or HALT no owned
+  local may still be held. See the ownership section of
+  [language.md](language.md).
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

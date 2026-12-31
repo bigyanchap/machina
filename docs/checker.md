@@ -40,16 +40,20 @@ the contracts between functions, before the program runs at all.
    function returns with exactly one value of the declared type. Every
    function has a reachable return or halt, and control never falls
    off the end.
-9. **Ranges.** Signs and bools are 0 or 1, jump targets are inside the
+9. **Ownership.** Strings and arrays have exactly one owner. Moves,
+   clones, drops, borrows, use after move, leaks at return, and
+   ownership disagreement between paths are all checked (E210-E214).
+   There is no garbage collector and no reference counting; the proof
+   is compile-time, so it costs nothing at run time.
+10. **Ranges.** Signs and bools are 0 or 1, jump targets are inside the
    function, slots exist, string codepoints are valid Unicode, effect
    masks use only known effects.
 
-Unreachable instructions produce a warning, not an error, in version 1.
+Unreachable instructions produce a warning, not an error, in version 2.
 
 ## What is not checked yet
 
-Honest list, in roadmap order: ownership and borrowing of strings and
-arrays (today they are reference counted), refinement types such as
+Honest list, in roadmap order: refinement types such as
 "int between 1 and 12", incremental rechecking of only what changed,
 property-based tests inside the language, and model checking. These
 are the Blood mechanisms Machina adopts next. See
@@ -57,7 +61,7 @@ are the Blood mechanisms Machina adopts next. See
 
 ## Error codes
 
-Parse and form errors are E0xx, checker errors E1xx, runtime errors
+Parse and form errors are E0xx, checker errors E1xx and E2xx, runtime errors
 R0xx. The message always names the function, instruction index, and
 opcode when it can.
 
@@ -79,6 +83,7 @@ opcode when it can.
 | E170-E173 | Call to unknown function, wrong argument count, undeclared callee effects, or wrong argument type. |
 | E180-E187 | Return shape wrong, HALT outside the entry function, control falls off the end, no reachable exit, bad entry function. |
 | E190-E198 | Array, string, print, random, or conversion on wrong types. |
+| E210-E214 | Ownership: DUP of an owned value, CLONE of a copy type, owned local still held at return or halt, ownership disagreement between paths, use after move or drop. |
 | R001 | Instruction budget exceeded. |
 | R002 | Division or modulo by zero. |
 | R003 | Integer overflow. Machina never wraps silently. |
@@ -86,3 +91,4 @@ opcode when it can.
 | R005-R007 | Array length, array index, or string index out of range. |
 | R008 | Random bound not positive. |
 | R009 | Float out of int range on conversion. |
+| R011 | Allocation budget exceeded. |

@@ -16,11 +16,12 @@ documentation in [docs/](docs/), starting with
 This is `examples/hello.machina`. It prints `Hello from Machina`.
 
 ```text
-1001 1 1 1 2170059975844323953 12270733811214205682 4959163771815544127 1078632415013599328
+1001 2 1 1 9270853095347668984 6868593423003650574 9071855167833098944 13995493006918080833
 
-2001 1 0 0 0 1 4
+2001 1 0 0 0 1 5
   104 18 72 101 108 108 111 32 102 114 111 109 32 77 97 99 104 105 110 97
   704
+  105
   705
   505
 2999
@@ -29,7 +30,8 @@ This is `examples/hello.machina`. It prints `Hello from Machina`.
 Every number has one fixed meaning, defined in
 [docs/language.md](docs/language.md). `104` pushes a string, the next
 number is its length, then one number per character. `704` prints a
-string, `705` prints a newline, `505` halts. The long number in the
+string and borrows it, so it stays on the stack; `105` drops it,
+freeing its memory; `705` prints a newline, `505` halts. The long number in the
 first line is a SHA-256 integrity seal: change any number in the
 program and the checker refuses to run it until an agent seals it again.
 
@@ -57,6 +59,8 @@ language. Before a program runs, the checker verifies:
   must declare everything its callees use
 - calls match the callee's parameter count and types
 - returns match the declared return type, with nothing left on the stack
+- strings and arrays have exactly one owner: no use after move, no
+  leak at return, no double free, and cloning is explicit
 - jump targets stay inside the function
 
 A program that fails any check does not run. It cannot be sealed either.
@@ -83,12 +87,14 @@ It is a reading tool. Machina code is still written in numbers.
 
 ## Status
 
-Version 0.1 is a working reference implementation: lexer, parser,
+Version 0.2 is a working reference implementation: lexer, parser,
 checker, and stack virtual machine in one dependency-free C file
 (`src/machina.c`). It has integers, floats, booleans, strings, integer
-arrays, functions, recursion, loops, declared effects with explicit
-run-time grants, a SHA-256 integrity seal, and a packed distribution
-form about 2.4 times smaller than the decimal text. The test suite
+arrays, functions, recursion, loops, compile-time ownership with no
+garbage collector and no reference counting, declared effects with
+explicit run-time grants, instruction and allocation budgets, a
+SHA-256 integrity seal, and a packed distribution form about 2.4
+times smaller than the decimal text that strips dead functions. The test suite
 runs the examples, checker rejection cases, packed tamper cases, fuzz
 mutations, and 100 generated demo programs verified against known
 answers, and passes under AddressSanitizer and

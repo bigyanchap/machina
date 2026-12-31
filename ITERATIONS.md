@@ -74,3 +74,47 @@ requirement:
 
 Toolchain binary is now about 50 KB, up from 42 KB, for SHA-256 and
 the packed form. Recorded here per the lightness budget.
+
+## Iteration 3: 2026-12-31, ownership, no reference counting
+
+Blood was revisited first, as ordered: the performance guide and
+runtime defaults this time. Measure first with interleaved old and
+new runs, budgets on steps and allocations, replace scans with a
+map, avoid hidden clones, small values in one allocation. The
+revisit is recorded in docs/blood-study.md.
+
+Ownership landed, and reference counting is gone:
+
+- Strings and arrays are owned types with exactly one owner. Store,
+  call, and return move ownership. Loading an owned local moves it
+  out and empties the slot. DUP cannot copy an owned value (E210);
+  CLONE (108) deep-copies at explicit cost. POP and DROP_LOCAL (404)
+  free immediately. Reads borrow: the owner stays on the stack below
+  the result. At RETURN or HALT no owned local may still be held
+  (E212). Where paths merge, ownership must agree (E213). Use after
+  move is E214.
+- The checker proves all of it before the program runs, so the
+  virtual machine has no garbage collector, no reference counts,
+  and no ownership cost at run time. Interleaved old and new runs
+  of the loop and fib demos were equal within noise.
+- This broke language version 1 semantics, so the language is now
+  version 2 and the tool is 0.2. The seal now also covers the
+  header fields, closing a gap where the version number itself was
+  outside the digest.
+- Efficiency, measured: checker state is byte-packed, one byte per
+  stack entry and one per local slot. Checking a
+  50001-instruction, 200-slot program went from about 64 ms and
+  58 MB to about 29 ms and 19 MB. Strings and arrays are single
+  allocations. Function lookup by numeric id is a hash probe.
+  Packing strips dead functions and reseals what ships.
+- Budgets and stats: `--max-allocs` caps heap allocations (R011),
+  `--stats` reports steps, allocations, and bytes.
+- New demo: examples/ownership.machina clones a string, moves an
+  array clone into a function, drops the original. Tests grew to
+  52, including use-after-move, leak at halt, merge disagreement,
+  alloc budget, and dead-function stripping, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer with leak checks.
+
+Toolchain binary is now about 55 KB, up from 50 KB, for ownership,
+the function index, budgets, and pack stripping. Recorded here per
+the lightness budget.

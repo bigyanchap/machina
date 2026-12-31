@@ -17,15 +17,20 @@ source is a security bug, not a cosmetic bug.
   run grants console, clock, and random by default. Stronger effects
   run only with an explicit `--allow-effects` grant from the person
   running the program.
-- **No unsafe, no FFI.** Version 0.1 has no unsafe instruction and no
+- **Compile-time ownership.** Strings and arrays have exactly one
+  owner, proven by the checker before the program runs. No garbage
+  collector, no reference counting, no use after move, no leak at
+  return, no double free. Cloning is explicit and visible in the
+  program.
+- **No unsafe, no FFI.** Version 0.2 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and
   out-of-bounds array and string access are errors, never silent
   wraps or memory reads.
 - **Resource limits.** File size, token count, function count,
-  instruction count, stack depth, call depth, array length, and an
-  instruction budget are all bounded. A hostile program stops with
+  instruction count, stack depth, call depth, array length, an
+  instruction budget, and an allocation budget are all bounded. A hostile program stops with
   an error instead of consuming the machine.
 - **Strict packed parser.** The packed distribution form rejects
   non-canonical encodings, overlong numbers, truncated data, and
@@ -43,11 +48,10 @@ Stated plainly, so nobody over-trusts it:
   that were checked; it does not prove who wrote them. Author
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
-- **Ownership is not implemented yet.** Strings and arrays are
-  reference counted in version 0.1. The memory model goal is
-  compile-time ownership with explicit clone and no hidden reference
-  counting, in the spirit of Blood. Until then, memory safety rests
-  on the checker, bounds checks, and the virtual machine.
+- **Ownership covers strings and arrays only.** There are no other
+  heap types yet. When records, maps, or file handles arrive, they
+  must enter as owned or linear types under the same checker, or the
+  guarantee weakens.
 - **The checker is young.** It verifies types, stack shape, definite
   assignment, effects, and call contracts. It does not yet verify
   ownership, refinement ranges, or program logic. A checked program

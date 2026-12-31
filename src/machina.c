@@ -1,5 +1,5 @@
 /*
- * Machina v0.1
+ * Machina v0.2
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -35,7 +35,7 @@
 /* ------------------------------------------------------------------ */
 
 #define MACHINA_FORMAT   1001ULL
-#define MACHINA_VERSION  1ULL
+#define MACHINA_VERSION  2ULL
 #define FUNC_BEGIN       2001ULL
 #define FUNC_END         2999ULL
 
@@ -52,11 +52,12 @@ enum {
 enum {
     OP_PUSH_INT = 101, OP_PUSH_FLOAT = 102, OP_PUSH_BOOL = 103,
     OP_PUSH_STRING = 104, OP_POP = 105, OP_DUP = 106, OP_SWAP = 107,
+    OP_CLONE = 108,
     OP_ADD = 201, OP_SUB = 202, OP_MUL = 203, OP_DIV = 204,
     OP_MOD = 205, OP_NEG = 206,
     OP_EQ = 301, OP_NE = 302, OP_LT = 303, OP_LE = 304,
     OP_GT = 305, OP_GE = 306, OP_AND = 307, OP_OR = 308, OP_NOT = 309,
-    OP_LOAD = 401, OP_STORE = 402,
+    OP_LOAD = 401, OP_STORE = 402, OP_DROP_LOCAL = 404,
     OP_JMP = 501, OP_JMP_IF_FALSE = 502, OP_CALL = 503,
     OP_RETURN = 504, OP_HALT = 505,
     OP_ARRAY_NEW = 601, OP_ARRAY_GET = 602, OP_ARRAY_SET = 603,
@@ -75,6 +76,7 @@ enum {
 #define MAX_CALL_DEPTH    256
 #define MAX_ARRAY_LEN     10000000LL
 #define DEFAULT_MAX_STEPS 100000000ULL
+#define DEFAULT_MAX_ALLOCS 10000000ULL
 #define MAX_FILE_BYTES    (64ULL * 1024 * 1024)
 #define MAX_TOKENS        2000000ULL
 #define HEADER_TOKENS     8
@@ -124,6 +126,10 @@ static const char *type_name(int t) {
     }
 }
 
+/* Owned types hold heap memory and have exactly one owner at a time.
+   Copy types are cheap scalars and copy freely. */
+static bool is_owned(int t) { return t == T_STRING || t == T_ARRAY; }
+
 static const char *opcode_name(uint64_t op) {
     switch (op) {
         case OP_PUSH_INT: return "PUSH_INT";
@@ -133,6 +139,7 @@ static const char *opcode_name(uint64_t op) {
         case OP_POP: return "POP";
         case OP_DUP: return "DUP";
         case OP_SWAP: return "SWAP";
+        case OP_CLONE: return "CLONE";
         case OP_ADD: return "ADD";
         case OP_SUB: return "SUB";
         case OP_MUL: return "MUL";
@@ -150,6 +157,7 @@ static const char *opcode_name(uint64_t op) {
         case OP_NOT: return "NOT";
         case OP_LOAD: return "LOAD";
         case OP_STORE: return "STORE";
+        case OP_DROP_LOCAL: return "DROP_LOCAL";
         case OP_JMP: return "JMP";
         case OP_JMP_IF_FALSE: return "JMP_IF_FALSE";
         case OP_CALL: return "CALL";
@@ -181,10 +189,11 @@ static int operand_count(uint64_t op) {
         case OP_PUSH_FLOAT: return 3;
         case OP_PUSH_BOOL: return 1;
         case OP_PUSH_STRING: return -1;
-        case OP_LOAD: case OP_STORE: case OP_JMP: case OP_JMP_IF_FALSE:
+        case OP_LOAD: case OP_STORE: case OP_DROP_LOCAL:
+        case OP_JMP: case OP_JMP_IF_FALSE:
             return 1;
         case OP_CALL: return 2;
-        case OP_POP: case OP_DUP: case OP_SWAP:
+        case OP_POP: case OP_DUP: case OP_SWAP: case OP_CLONE:
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
         case OP_MOD: case OP_NEG:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
@@ -387,19 +396,22 @@ static void sha256_final(Sha256 *s, unsigned char out[32]) {
     }
 }
 
-/* Digest of the program body: domain separator, token count, then
-   each token as 8 little-endian bytes. Length framing means two
-   different token streams cannot encode to the same bytes. */
+/* Digest of the header fields and program body: domain separator,
+   token count, then each token as 8 little-endian bytes. The format,
+   version, entry, and function count are covered too, so no header
+   field can be changed without breaking the seal. Length framing
+   means two different token streams cannot encode to the same bytes. */
 static void digest_tokens(const Tokens *t, uint64_t out[4]) {
     Sha256 s;
     sha256_init(&s);
-    static const char domain[] = "machina-v1-seal";
+    static const char domain[] = "machina-v2-seal";
     sha256_update(&s, (const unsigned char *)domain, sizeof(domain));
-    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS : 0;
+    uint64_t count = t->count > HEADER_TOKENS ? t->count - HEADER_TOKENS + 4 : 0;
     unsigned char buf[8];
     for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(count >> (b * 8));
     sha256_update(&s, buf, 8);
-    for (size_t i = HEADER_TOKENS; i < t->count; i++) {
+    for (size_t i = 0; i < t->count; i++) {
+        if (i >= 4 && i < HEADER_TOKENS) continue; /* the seal itself */
         uint64_t v = t->values[i];
         for (int b = 0; b < 8; b++) buf[b] = (unsigned char)(v >> (b * 8));
         sha256_update(&s, buf, 8);
@@ -497,13 +509,40 @@ typedef struct {
     uint64_t digest[4];
     Function *funcs;
     size_t func_count;
+    Function **index;   /* open-addressing map from numeric id */
+    size_t index_cap;
 } Program;
 
+/* Function ids are numbers, so lookup is a hash probe, never a scan.
+   Blood's perf guide says replace loop scans with a map; here the
+   map is tiny because identity is already numeric. */
 static Function *find_function(Program *p, uint64_t id) {
+    if (p->index) {
+        size_t mask = p->index_cap - 1;
+        size_t h = (size_t)(id * 2654435769ULL) & mask;
+        while (p->index[h]) {
+            if (p->index[h]->id == id) return p->index[h];
+            h = (h + 1) & mask;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < p->func_count; i++) {
         if (p->funcs[i].id == id) return &p->funcs[i];
     }
     return NULL;
+}
+
+static void build_function_index(Program *p) {
+    size_t cap = 16;
+    while (cap < p->func_count * 4) cap *= 2;
+    p->index = xcalloc(cap, sizeof(Function *));
+    p->index_cap = cap;
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < p->func_count; i++) {
+        size_t h = (size_t)(p->funcs[i].id * 2654435769ULL) & mask;
+        while (p->index[h]) h = (h + 1) & mask;
+        p->index[h] = &p->funcs[i];
+    }
 }
 
 typedef struct {
@@ -531,7 +570,8 @@ static int parse_program(const Tokens *t, Program *prog) {
     if (next_token(&p, &v, "language version") != 0) return -1;
     if (v != MACHINA_VERSION) {
         return fail("E012: unsupported Machina version %" PRIu64
-                    "; this tool speaks version 1", v);
+                    "; this tool speaks version %" PRIu64, v,
+                    (uint64_t)MACHINA_VERSION);
     }
     if (next_token(&p, &prog->entry_id, "entry function id") != 0) return -1;
     uint64_t func_count;
@@ -650,6 +690,7 @@ static int parse_program(const Tokens *t, Program *prog) {
         return fail("E026: %" PRIu64 " extra numbers after the last function",
                     (uint64_t)(t->count - p.pos));
     }
+    build_function_index(prog);
     if (!find_function(prog, prog->entry_id)) {
         return fail("E027: entry function %" PRIu64 " does not exist",
                     prog->entry_id);
@@ -665,6 +706,7 @@ static void free_program(Program *p) {
         free(p->funcs[i].instrs);
     }
     free(p->funcs);
+    free(p->index);
     memset(p, 0, sizeof(*p));
 }
 
@@ -674,14 +716,29 @@ static void free_program(Program *p) {
 /* before the program is allowed to run.                               */
 /* ------------------------------------------------------------------ */
 
+/* Checker state is byte-packed, because numbers are small: one byte
+   per stack entry (a type code) and one byte per local slot (type in
+   the low bits, assigned/held in bit 3). A state per instruction
+   stays cheap even for large functions with many slots. */
 typedef struct {
     bool visited;
     int depth;
     int stack_cap;     /* allocated size of stack, grows with depth */
-    int *stack;        /* type codes, sized by actual depth, not MAX_STACK */
-    int *local_type;   /* total_slots, T_VOID means unknown */
-    bool *assigned;    /* total_slots */
+    uint8_t *stack;    /* type codes, sized by actual depth */
+    uint8_t *locals;   /* total_slots: type | (assigned ? 8 : 0) */
 } CheckState;
+
+static int slot_type(const CheckState *s, int i) { return s->locals[i] & 7; }
+static bool slot_assigned(const CheckState *s, int i) {
+    return (s->locals[i] & 8) != 0;
+}
+static void slot_set_type(CheckState *s, int i, int t) {
+    s->locals[i] = (uint8_t)((s->locals[i] & 8) | (t & 7));
+}
+static void slot_set_assigned(CheckState *s, int i, bool held) {
+    s->locals[i] = held ? (uint8_t)(s->locals[i] | 8)
+                        : (uint8_t)(s->locals[i] & ~8);
+}
 
 static int g_warnings;
 
@@ -700,10 +757,7 @@ static void state_init(CheckState *s, Function *fn) {
     s->depth = 0;
     s->stack_cap = 0;
     s->stack = NULL;
-    s->local_type = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
-                           sizeof(int));
-    s->assigned = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
-                         sizeof(bool));
+    s->locals = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1), 1);
 }
 
 /* Grow the type stack only as deep as the program actually goes.
@@ -713,7 +767,7 @@ static void state_ensure_stack(CheckState *s, int need) {
     if (need <= s->stack_cap) return;
     int cap = s->stack_cap ? s->stack_cap : 4;
     while (cap < need) cap *= 2;
-    s->stack = xrealloc(s->stack, (size_t)cap * sizeof(int));
+    s->stack = xrealloc(s->stack, (size_t)cap);
     s->stack_cap = cap;
 }
 
@@ -721,12 +775,9 @@ static void state_copy(CheckState *dst, const CheckState *src, Function *fn) {
     dst->depth = src->depth;
     state_ensure_stack(dst, src->depth);
     if (src->depth > 0) {
-        memcpy(dst->stack, src->stack, (size_t)src->depth * sizeof(int));
+        memcpy(dst->stack, src->stack, (size_t)src->depth);
     }
-    memcpy(dst->local_type, src->local_type,
-           (size_t)fn->total_slots * sizeof(int));
-    memcpy(dst->assigned, src->assigned,
-           (size_t)fn->total_slots * sizeof(bool));
+    memcpy(dst->locals, src->locals, (size_t)fn->total_slots);
 }
 
 /* Merge src into dst. Returns 1 if dst changed, 0 if same, -1 on error. */
@@ -752,19 +803,35 @@ static int state_merge(CheckState *dst, const CheckState *src,
     }
     int changed = 0;
     for (int i = 0; i < fn->total_slots; i++) {
-        if (dst->local_type[i] != T_VOID && src->local_type[i] != T_VOID &&
-            dst->local_type[i] != src->local_type[i]) {
+        if (slot_type(dst, i) != T_VOID && slot_type(src, i) != T_VOID &&
+            slot_type(dst, i) != slot_type(src, i)) {
             return check_fail(fn, pc,
                 "E103: local %d has type %s on one path and %s on another",
-                i, type_name(dst->local_type[i]),
-                type_name(src->local_type[i]));
+                i, type_name(slot_type(dst, i)),
+                type_name(slot_type(src, i)));
         }
-        if (dst->local_type[i] == T_VOID && src->local_type[i] != T_VOID) {
-            dst->local_type[i] = src->local_type[i];
+        if (slot_type(dst, i) == T_VOID && slot_type(src, i) != T_VOID) {
+            slot_set_type(dst, i, slot_type(src, i));
             changed = 1;
         }
-        bool both = dst->assigned[i] && src->assigned[i];
-        if (dst->assigned[i] != both) { dst->assigned[i] = both; changed = 1; }
+        int known = slot_type(dst, i) != T_VOID ? slot_type(dst, i)
+                                                 : slot_type(src, i);
+        if (is_owned(known)) {
+            /* Ownership must agree on every path: a slot that holds an
+               owned value on one path and is empty on another would
+               leak on one path or double-free on the other. */
+            if (slot_assigned(dst, i) != slot_assigned(src, i)) {
+                return check_fail(fn, pc,
+                    "E213: owned local %d is held on one path and "
+                    "moved or dropped on another; make both paths agree",
+                    i);
+            }
+        } else {
+            bool both = slot_assigned(dst, i) && slot_assigned(src, i);
+            if (slot_assigned(dst, i) != both) {
+                slot_set_assigned(dst, i, both); changed = 1;
+            }
+        }
     }
     return changed;
 }
@@ -793,6 +860,20 @@ static int require_effect(Function *fn, size_t pc, uint64_t effect,
     return 0;
 }
 
+/* At RETURN or HALT every owned local must already be moved out or
+   dropped. Anything still held would leak, so it is a check error. */
+static int check_no_owned_held(Function *fn, size_t pc, CheckState *work) {
+    for (int i = 0; i < fn->total_slots; i++) {
+        if (slot_assigned(work, i) && is_owned(slot_type(work, i))) {
+            return check_fail(fn, pc,
+                "E212: owned local %d (%s) is still held here; move it "
+                "out, return it, or DROP_LOCAL (404) it first",
+                i, type_name(slot_type(work, i)));
+        }
+    }
+    return 0;
+}
+
 static int check_function(Program *prog, Function *fn, bool is_entry) {
     fn->max_depth = 0;
     size_t n = fn->instr_count;
@@ -803,8 +884,8 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
     CheckState work;
     state_init(&work, fn);
     for (int i = 0; i < fn->param_count; i++) {
-        work.local_type[i] = fn->param_types[i];
-        work.assigned[i] = true;
+        slot_set_type(&work, i, fn->param_types[i]);
+        slot_set_assigned(&work, i, true);
     }
     states[0].visited = true;
     state_copy(&states[0], &work, fn);
@@ -848,6 +929,21 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 if (work.depth <= 0)
                     { check_fail(fn, pc, "E111: stack underflow"); goto done; }
                 a = work.stack[work.depth - 1];
+                if (is_owned(a)) {
+                    check_fail(fn, pc, "E210: DUP cannot copy an owned "
+                        "%s; use CLONE (108) to pay for a copy, or move "
+                        "the one owner", type_name(a)); goto done;
+                }
+                CPUSH(a); break;
+            case OP_CLONE:
+                if (work.depth <= 0)
+                    { check_fail(fn, pc, "E111: stack underflow"); goto done; }
+                a = work.stack[work.depth - 1];
+                if (!is_owned(a)) {
+                    check_fail(fn, pc, "E211: CLONE is for owned strings "
+                        "and arrays; use DUP (106) for %s", type_name(a));
+                    goto done;
+                }
                 CPUSH(a); break;
             case OP_SWAP:
                 if (work.depth < 2)
@@ -906,11 +1002,35 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E150: local %" PRIu64
                         " does not exist", slot); goto done;
                 }
-                if (!work.assigned[slot]) {
-                    check_fail(fn, pc, "E151: local %" PRIu64
-                        " may be read before it is written", slot); goto done;
+                if (!slot_assigned(&work, (int)slot)) {
+                    if (is_owned(slot_type(&work, (int)slot))) {
+                        check_fail(fn, pc, "E214: owned local %" PRIu64
+                            " was already moved or dropped; store a new "
+                            "value or CLONE before moving", slot);
+                    } else {
+                        check_fail(fn, pc, "E151: local %" PRIu64
+                            " may be read before it is written", slot);
+                    }
+                    goto done;
                 }
-                CPUSH(work.local_type[slot]); break;
+                a = slot_type(&work, (int)slot);
+                /* Loading an owned value moves it: the slot is empty
+                   until something is stored again. Copy types stay. */
+                if (is_owned(a)) slot_set_assigned(&work, (int)slot, false);
+                CPUSH(a); break;
+            }
+            case OP_DROP_LOCAL: {
+                uint64_t slot = in->ops[0];
+                if (slot >= (uint64_t)fn->total_slots) {
+                    check_fail(fn, pc, "E150: local %" PRIu64
+                        " does not exist", slot); goto done;
+                }
+                if (!slot_assigned(&work, (int)slot)) {
+                    check_fail(fn, pc, "E214: local %" PRIu64
+                        " holds nothing to drop", slot); goto done;
+                }
+                slot_set_assigned(&work, (int)slot, false);
+                break;
             }
             case OP_STORE: {
                 uint64_t slot = in->ops[0];
@@ -919,15 +1039,15 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         " does not exist", slot); goto done;
                 }
                 CPOP(a);
-                if (work.local_type[slot] != T_VOID &&
-                    work.local_type[slot] != a) {
+                if (slot_type(&work, (int)slot) != T_VOID &&
+                    slot_type(&work, (int)slot) != a) {
                     check_fail(fn, pc, "E152: local %" PRIu64 " is %s, "
                         "cannot store %s", slot,
-                        type_name(work.local_type[slot]), type_name(a));
+                        type_name(slot_type(&work, (int)slot)), type_name(a));
                     goto done;
                 }
-                work.local_type[slot] = a;
-                work.assigned[slot] = true;
+                slot_set_type(&work, (int)slot, a);
+                slot_set_assigned(&work, (int)slot, true);
                 break;
             }
             case OP_JMP:
@@ -1001,6 +1121,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         goto done;
                     }
                 }
+                if (check_no_owned_held(fn, pc, &work) != 0) goto done;
                 saw_exit = true;
                 falls_through = false;
                 break;
@@ -1013,6 +1134,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E183: HALT with values on the stack");
                     goto done;
                 }
+                if (check_no_owned_held(fn, pc, &work) != 0) goto done;
                 saw_exit = true;
                 falls_through = false;
                 break;
@@ -1029,35 +1151,35 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E191: ARRAY_GET needs array, int");
                     goto done;
                 }
-                CPUSH(T_INT); break;
+                CPUSH(T_ARRAY); CPUSH(T_INT); break;
             case OP_ARRAY_SET:
                 CPOP(c); CPOP(b); CPOP(a);
                 if (a != T_ARRAY || b != T_INT || c != T_INT) {
                     check_fail(fn, pc, "E192: ARRAY_SET needs array, int, int");
                     goto done;
                 }
-                break;
+                CPUSH(T_ARRAY); break;
             case OP_ARRAY_LEN:
                 CPOP(a);
                 if (a != T_ARRAY) {
                     check_fail(fn, pc, "E193: ARRAY_LEN needs an array");
                     goto done;
                 }
-                CPUSH(T_INT); break;
+                CPUSH(T_ARRAY); CPUSH(T_INT); break;
             case OP_STRING_LEN:
                 CPOP(a);
                 if (a != T_STRING) {
                     check_fail(fn, pc, "E194: STRING_LEN needs a string");
                     goto done;
                 }
-                CPUSH(T_INT); break;
+                CPUSH(T_STRING); CPUSH(T_INT); break;
             case OP_STRING_GET:
                 CPOP(b); CPOP(a);
                 if (a != T_STRING || b != T_INT) {
                     check_fail(fn, pc, "E195: STRING_GET needs string, int");
                     goto done;
                 }
-                CPUSH(T_INT); break;
+                CPUSH(T_STRING); CPUSH(T_INT); break;
             case OP_PRINT_INT: case OP_PRINT_FLOAT:
             case OP_PRINT_BOOL: case OP_PRINT_STRING: {
                 if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
@@ -1070,6 +1192,9 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E196: print needs %s, got %s",
                         type_name(want), type_name(a)); goto done;
                 }
+                /* Printing a string borrows it: the owner stays on
+                   the stack and must still be moved or dropped. */
+                if (in->op == OP_PRINT_STRING) CPUSH(T_STRING);
                 break;
             }
             case OP_PRINT_NEWLINE:
@@ -1147,11 +1272,10 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
 done:
     for (size_t i = 0; i < n; i++) {
         free(states[i].stack);
-        free(states[i].local_type);
-        free(states[i].assigned);
+        free(states[i].locals);
     }
     free(states);
-    free(work.stack); free(work.local_type); free(work.assigned);
+    free(work.stack); free(work.locals);
     free(queue);
     return rc;
 }
@@ -1182,21 +1306,23 @@ static int check_program(Program *prog, const Tokens *tokens) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Virtual machine. Tagged values, reference counted strings and      */
-/* arrays, checked integer overflow, instruction budget.              */
+/* Virtual machine. Tagged values under compile-time ownership: no   */
+/* garbage collector, no reference counting. The checker proves      */
+/* every owned string and array has exactly one owner, so the VM     */
+/* frees a value exactly when its owner drops it.                    */
 /* ------------------------------------------------------------------ */
 
+/* Header and payload in one allocation, like Blood's small values:
+   one malloc, one free, no separate buffer to chase. */
 typedef struct {
-    long refs;
     size_t byte_len;
     size_t cp_len;
-    char *bytes; /* UTF-8, NUL terminated */
+    char bytes[]; /* UTF-8, NUL terminated */
 } MString;
 
 typedef struct {
-    long refs;
     int64_t len;
-    int64_t *data;
+    int64_t data[];
 } MArray;
 
 typedef struct {
@@ -1215,17 +1341,30 @@ static Value value_float(double f) { Value x = { T_FLOAT, { .f = f } }; return x
 static Value value_bool(bool b) { Value x = { T_BOOL, { .b = b } }; return x; }
 static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 
-static void value_incref(Value x) {
-    if (x.type == T_STRING) x.v.s->refs++;
-    else if (x.type == T_ARRAY) x.v.a->refs++;
+/* Free an owned value. The checker guarantees this runs exactly
+   once per allocation: no leaks, no double free, no counting. */
+static void value_drop(Value x) {
+    if (x.type == T_STRING) free(x.v.s);
+    else if (x.type == T_ARRAY) free(x.v.a);
 }
 
-static void value_decref(Value x) {
+/* Deep copy for CLONE (108): the only way to get a second owner,
+   and the cost is explicit in the program. */
+static Value value_clone(Value x) {
     if (x.type == T_STRING) {
-        if (--x.v.s->refs == 0) { free(x.v.s->bytes); free(x.v.s); }
-    } else if (x.type == T_ARRAY) {
-        if (--x.v.a->refs == 0) { free(x.v.a->data); free(x.v.a); }
+        MString *s = xmalloc(sizeof(MString) + x.v.s->byte_len + 1);
+        s->byte_len = x.v.s->byte_len;
+        s->cp_len = x.v.s->cp_len;
+        memcpy(s->bytes, x.v.s->bytes, s->byte_len + 1);
+        Value y = { T_STRING, { .s = s } };
+        return y;
     }
+    MArray *arr = xmalloc(sizeof(MArray) +
+                          (size_t)x.v.a->len * sizeof(int64_t));
+    arr->len = x.v.a->len;
+    memcpy(arr->data, x.v.a->data, (size_t)arr->len * sizeof(int64_t));
+    Value y = { T_ARRAY, { .a = arr } };
+    return y;
 }
 
 static int encode_utf8(uint64_t cp, char *out) {
@@ -1249,14 +1388,19 @@ static int encode_utf8(uint64_t cp, char *out) {
 }
 
 static Value value_string(const uint64_t *cps, size_t len) {
-    MString *s = xmalloc(sizeof(MString));
-    s->bytes = xmalloc(len * 4 + 1);
+    size_t byte_len = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint64_t cp = cps[i];
+        byte_len += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    }
+    MString *s = xmalloc(sizeof(MString) + byte_len + 1);
     size_t pos = 0;
-    for (size_t i = 0; i < len; i++) pos += (size_t)encode_utf8(cps[i], s->bytes + pos);
+    for (size_t i = 0; i < len; i++) {
+        pos += (size_t)encode_utf8(cps[i], s->bytes + pos);
+    }
     s->bytes[pos] = '\0';
     s->byte_len = pos;
     s->cp_len = len;
-    s->refs = 1;
     Value x = { T_STRING, { .s = s } };
     return x;
 }
@@ -1308,6 +1452,20 @@ static int64_t clock_ms(void) {
 #define VPUSH(x) do { frame->stack[frame->depth++] = (x); } while (0)
 #define VPOP() (frame->stack[--frame->depth])
 
+/* Allocation budget and stats, after Blood's @budget and profile:
+   a run can be capped on heap allocations, and --stats reports what
+   it actually allocated. Counting is two integer adds per alloc. */
+static uint64_t g_max_allocs = DEFAULT_MAX_ALLOCS;
+static uint64_t g_allocs = 0;
+static uint64_t g_alloc_bytes = 0;
+static uint64_t g_steps = 0;
+
+static bool count_alloc(uint64_t bytes) {
+    g_allocs++;
+    g_alloc_bytes += bytes;
+    return g_allocs <= g_max_allocs;
+}
+
 static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
     Frame *frames = xcalloc(MAX_CALL_DEPTH, sizeof(Frame));
     if (!frames) return fail("out of memory");
@@ -1328,6 +1486,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
     while (frame_count > 0) {
         frame = &frames[frame_count - 1];
         if (++steps > max_steps) {
+            g_steps = steps;
             fail("R001: instruction budget of %" PRIu64 " exceeded",
                  max_steps);
             goto done;
@@ -1348,12 +1507,36 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 break;
             }
             case OP_PUSH_BOOL: VPUSH(value_bool(in->ops[0] != 0)); break;
-            case OP_PUSH_STRING: VPUSH(value_string(in->str, in->str_len)); break;
-            case OP_POP: value_decref(VPOP()); break;
-            case OP_DUP:
+            case OP_PUSH_STRING:
+                uint64_t byte_len = 0;
+                for (size_t si = 0; si < in->str_len; si++) {
+                    uint64_t cp = in->str[si];
+                    byte_len += cp < 0x80 ? 1 : cp < 0x800 ? 2 :
+                                cp < 0x10000 ? 3 : 4;
+                }
+                if (!count_alloc(sizeof(MString) + byte_len + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                VPUSH(value_string(in->str, in->str_len));
+                break;
+            case OP_POP: value_drop(VPOP()); break;
+            case OP_DUP: /* copy types only; checker enforces */
                 a = frame->stack[frame->depth - 1];
-                value_incref(a);
                 VPUSH(a);
+                break;
+            case OP_CLONE:
+                a = frame->stack[frame->depth - 1];
+                if (!count_alloc(a.type == T_STRING
+                        ? sizeof(MString) + a.v.s->byte_len + 1
+                        : sizeof(MArray) +
+                          (size_t)a.v.a->len * sizeof(int64_t))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                VPUSH(value_clone(a));
                 break;
             case OP_SWAP:
                 a = frame->stack[frame->depth - 1];
@@ -1415,7 +1598,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                         break;
                     default: eq = false; break;
                 }
-                value_decref(a); value_decref(b);
+                value_drop(a); value_drop(b);
                 VPUSH(value_bool(in->op == OP_EQ ? eq : !eq));
                 break;
             }
@@ -1439,12 +1622,18 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
             case OP_NOT: a = VPOP(); VPUSH(value_bool(!a.v.b)); break;
             case OP_LOAD:
                 a = frame->locals[in->ops[0]];
-                value_incref(a);
+                if (is_owned(a.type)) {
+                    frame->locals[in->ops[0]] = value_void();
+                }
                 VPUSH(a);
+                break;
+            case OP_DROP_LOCAL:
+                value_drop(frame->locals[in->ops[0]]);
+                frame->locals[in->ops[0]] = value_void();
                 break;
             case OP_STORE:
                 a = VPOP();
-                value_decref(frame->locals[in->ops[0]]);
+                value_drop(frame->locals[in->ops[0]]);
                 frame->locals[in->ops[0]] = a;
                 break;
             case OP_JMP: frame->pc = (size_t)in->ops[0]; break;
@@ -1458,6 +1647,8 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                     fail("R004: call depth above %d", MAX_CALL_DEPTH);
                     goto done;
                 }
+                /* Args stay on the caller stack until the new frame
+                   exists, so an error above leaks nothing. */
                 Frame *nf = &frames[frame_count];
                 nf->fn = callee;
                 nf->pc = 0;
@@ -1478,10 +1669,10 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                                   frame->fn->return_type != T_VOID;
                 if (has_result) result = VPOP();
                 for (int i = 0; i < frame->depth; i++) {
-                    value_decref(frame->stack[i]);
+                    value_drop(frame->stack[i]);
                 }
                 for (int i = 0; i < frame->fn->total_slots; i++) {
-                    value_decref(frame->locals[i]);
+                    value_drop(frame->locals[i]);
                 }
                 free(frame->locals);
                 free(frame->stack);
@@ -1490,7 +1681,7 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                     if (has_result && result.type == T_INT) {
                         *exit_code = (int)(result.v.i & 0xff);
                     }
-                    value_decref(result);
+                    value_drop(result);
                     rc = 0;
                     goto done;
                 }
@@ -1506,57 +1697,54 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                     fail("R005: array length %" PRId64 " out of range", a.v.i);
                     goto done;
                 }
-                MArray *arr = xmalloc(sizeof(MArray));
-                arr->refs = 1;
+                if (!count_alloc(sizeof(MArray) +
+                                 (size_t)a.v.i * sizeof(int64_t))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MArray *arr = xcalloc(1, sizeof(MArray) +
+                                      (size_t)a.v.i * sizeof(int64_t));
                 arr->len = a.v.i;
-                arr->data = xcalloc((size_t)(a.v.i ? a.v.i : 1), sizeof(int64_t));
                 Value x = { T_ARRAY, { .a = arr } };
                 VPUSH(x);
                 break;
             }
-            case OP_ARRAY_GET:
-                b = VPOP(); a = VPOP();
+            case OP_ARRAY_GET: /* borrows: array stays below result */
+                b = VPOP(); a = frame->stack[frame->depth - 1];
                 if (b.v.i < 0 || b.v.i >= a.v.a->len) {
                     fail("R006: array index %" PRId64 " out of bounds",
                          b.v.i);
                     goto done;
                 }
-                c = value_int(a.v.a->data[b.v.i]);
-                value_decref(a);
-                VPUSH(c);
+                VPUSH(value_int(a.v.a->data[b.v.i]));
                 break;
-            case OP_ARRAY_SET:
-                c = VPOP(); b = VPOP(); a = VPOP();
+            case OP_ARRAY_SET: /* borrows: array stays on the stack */
+                c = VPOP(); b = VPOP();
+                a = frame->stack[frame->depth - 1];
                 if (b.v.i < 0 || b.v.i >= a.v.a->len) {
                     fail("R006: array index %" PRId64 " out of bounds",
                          b.v.i);
                     goto done;
                 }
                 a.v.a->data[b.v.i] = c.v.i;
-                value_decref(a);
                 break;
             case OP_ARRAY_LEN:
-                a = VPOP();
-                c = value_int(a.v.a->len);
-                value_decref(a);
-                VPUSH(c);
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(a.v.a->len));
                 break;
             case OP_STRING_LEN:
-                a = VPOP();
-                c = value_int((int64_t)a.v.s->cp_len);
-                value_decref(a);
-                VPUSH(c);
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int((int64_t)a.v.s->cp_len));
                 break;
             case OP_STRING_GET:
-                b = VPOP(); a = VPOP();
+                b = VPOP(); a = frame->stack[frame->depth - 1];
                 if (b.v.i < 0 || b.v.i >= (int64_t)a.v.s->cp_len) {
                     fail("R007: string index %" PRId64 " out of bounds",
                          b.v.i);
                     goto done;
                 }
-                c = value_int(string_codepoint_at(a.v.s, b.v.i));
-                value_decref(a);
-                VPUSH(c);
+                VPUSH(value_int(string_codepoint_at(a.v.s, b.v.i)));
                 break;
             case OP_PRINT_INT:
                 a = VPOP(); printf("%" PRId64, a.v.i); break;
@@ -1564,10 +1752,9 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 a = VPOP(); printf("%.15g", a.v.f); break;
             case OP_PRINT_BOOL:
                 a = VPOP(); printf("%s", a.v.b ? "true" : "false"); break;
-            case OP_PRINT_STRING:
-                a = VPOP();
+            case OP_PRINT_STRING: /* borrows: string stays on stack */
+                a = frame->stack[frame->depth - 1];
                 fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stdout);
-                value_decref(a);
                 break;
             case OP_PRINT_NEWLINE: putchar('\n'); break;
             case OP_CLOCK_MS: VPUSH(value_int(clock_ms())); break;
@@ -1602,17 +1789,18 @@ done:
     for (int i = 0; i < frame_count; i++) {
         Frame *f = &frames[i];
         if (f->stack) {
-            for (int j = 0; j < f->depth; j++) value_decref(f->stack[j]);
+            for (int j = 0; j < f->depth; j++) value_drop(f->stack[j]);
             free(f->stack);
         }
         if (f->locals) {
             for (int j = 0; j < f->fn->total_slots; j++) {
-                value_decref(f->locals[j]);
+                value_drop(f->locals[j]);
             }
             free(f->locals);
         }
     }
     free(frames);
+    g_steps = steps;
     fflush(stdout);
     return rc;
 }
@@ -1622,7 +1810,8 @@ done:
 /* ------------------------------------------------------------------ */
 
 static void explain_program(Program *prog) {
-    printf("Machina version 1, entry function %" PRIu64 "\n", prog->entry_id);
+    printf("Machina version %" PRIu64 ", entry function %" PRIu64 "\n",
+           (uint64_t)MACHINA_VERSION, prog->entry_id);
     for (size_t i = 0; i < prog->func_count; i++) {
         Function *fn = &prog->funcs[i];
         printf("\nfunction %" PRIu64 " (", fn->id);
@@ -1685,15 +1874,89 @@ static int cmd_pack(const char *in_path, const char *out_path) {
         free_program(&prog); free_tokens(&tokens);
         return -1;
     }
+    /* Dead functions cost zero bytes in distribution: reachability
+       over the numeric call graph decides what ships, and the packed
+       program is resealed over exactly the numbers it carries. */
+    bool *reachable = xcalloc(prog.func_count, sizeof(bool));
+    size_t *work = xmalloc(prog.func_count * sizeof(size_t));
+    size_t work_count = 0;
+    for (size_t i = 0; i < prog.func_count; i++) {
+        if (prog.funcs[i].id == prog.entry_id) {
+            reachable[i] = true;
+            work[work_count++] = i;
+        }
+    }
+    while (work_count > 0) {
+        Function *fn = &prog.funcs[work[--work_count]];
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            if (fn->instrs[pc].op != OP_CALL) continue;
+            Function *callee = find_function(&prog, fn->instrs[pc].ops[0]);
+            size_t ci = (size_t)(callee - prog.funcs);
+            if (!reachable[ci]) {
+                reachable[ci] = true;
+                work[work_count++] = ci;
+            }
+        }
+    }
+    free(work);
+    size_t kept = 0;
+    for (size_t i = 0; i < prog.func_count; i++) {
+        if (reachable[i]) kept++;
+    }
+
+    /* Rebuild the token stream with only reachable functions. */
+    Tokens out = { NULL, NULL, NULL, 0, 0 };
+    size_t cap = 0;
+    #define EMIT(v) do { \
+        if (out.count == cap) { \
+            cap = cap ? cap * 2 : 256; \
+            out.values = xrealloc(out.values, cap * sizeof(uint64_t)); \
+        } \
+        out.values[out.count++] = (uint64_t)(v); \
+    } while (0)
+    EMIT(MACHINA_FORMAT); EMIT(MACHINA_VERSION);
+    EMIT(prog.entry_id); EMIT(kept);
+    EMIT(0); EMIT(0); EMIT(0); EMIT(0);
+    for (size_t i = 0; i < prog.func_count; i++) {
+        if (!reachable[i]) continue;
+        Function *fn = &prog.funcs[i];
+        EMIT(FUNC_BEGIN); EMIT(fn->id); EMIT(fn->param_count);
+        for (int pi = 0; pi < fn->param_count; pi++) {
+            EMIT(fn->param_types[pi]);
+        }
+        EMIT(fn->local_count); EMIT(fn->return_type);
+        EMIT(fn->effects); EMIT(fn->instr_count);
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            Instr *in = &fn->instrs[pc];
+            EMIT(in->op);
+            if (in->op == OP_PUSH_STRING) {
+                EMIT(in->str_len);
+                for (size_t si = 0; si < in->str_len; si++) {
+                    EMIT(in->str[si]);
+                }
+            } else {
+                int oc = operand_count(in->op);
+                for (int oi = 0; oi < oc; oi++) EMIT(in->ops[oi]);
+            }
+        }
+        EMIT(FUNC_END);
+    }
+    #undef EMIT
+    free(reachable);
+    uint64_t digest[4];
+    digest_tokens(&out, digest);
+    for (int i = 0; i < 4; i++) out.values[4 + i] = digest[i];
+
     FILE *f = fopen(out_path, "wb");
     if (!f) {
+        free(out.values);
         free_program(&prog); free_tokens(&tokens);
         return fail("cannot write %s", out_path);
     }
     fwrite(PACKED_MAGIC, 1, 4, f);
     size_t bytes = 4;
-    for (size_t i = 0; i < tokens.count; i++) {
-        uint64_t v = tokens.values[i];
+    for (size_t i = 0; i < out.count; i++) {
+        uint64_t v = out.values[i];
         do {
             unsigned char byte = (unsigned char)(v & 0x7f);
             v >>= 7;
@@ -1703,7 +1966,9 @@ static int cmd_pack(const char *in_path, const char *out_path) {
         } while (v);
     }
     fclose(f);
-    printf("packed %s into %s (%zu bytes)\n", in_path, out_path, bytes);
+    printf("packed %s into %s (%zu bytes, %zu of %zu functions)\n",
+           in_path, out_path, bytes, kept, prog.func_count);
+    free(out.values);
     free_program(&prog);
     free_tokens(&tokens);
     return 0;
@@ -1785,10 +2050,11 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.1, a programming language in full numbers,\n"
+    printf("Machina 0.2, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
-           "  machina run     [--max-steps N] [--allow-effects MASK] <file>\n"
+           "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
+           "                  [--allow-effects MASK] <file>\n"
            "  machina explain <file>\n"
            "  machina seal    <file.machina>\n"
            "  machina pack    <file.machina> <file.machbin>\n"
@@ -1805,7 +2071,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.1 (language version 1)\n");
+        printf("machina 0.2 (language version 2)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -1814,12 +2080,17 @@ int main(int argc, char **argv) {
     }
 
     uint64_t max_steps = DEFAULT_MAX_STEPS;
+    bool want_stats = false;
     uint64_t allowed_effects = DEFAULT_ALLOWED_EFFECTS;
     const char *paths[2] = { NULL, NULL };
     int path_count = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) {
             max_steps = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-allocs") == 0 && i + 1 < argc) {
+            g_max_allocs = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--stats") == 0) {
+            want_stats = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
             allowed_effects = strtoull(argv[++i], NULL, 10);
         } else if (path_count < 2) {
@@ -1892,6 +2163,11 @@ int main(int argc, char **argv) {
                 rc = 1;
             } else {
                 rc = exit_code;
+            }
+            if (want_stats) {
+                fprintf(stderr, "stats: %" PRIu64 " steps, %" PRIu64
+                        " allocations, %" PRIu64 " bytes allocated\n",
+                        g_steps, g_allocs, g_alloc_bytes);
             }
         }
     } else {

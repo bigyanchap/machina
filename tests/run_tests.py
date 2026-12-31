@@ -2,7 +2,7 @@
 """Machina test suite.
 
 Covers the shipped examples, checker rejections, runtime errors,
-checksum tampering, and 100 generated demo programs whose outputs are
+seal tampering, and 100 generated demo programs whose outputs are
 verified against Python. Run from the repo root: make test
 """
 import os
@@ -34,7 +34,7 @@ def program(body, locals_=0, effects=1, ret=0, params=()):
     """One entry function. body is a list of instruction token lists."""
     header = [2001, 1, len(params)] + list(params) + \
         [locals_, ret, effects, len(body)]
-    lines = ["1001 1 1 1 0 0 0 0", "", " ".join(map(str, header))]
+    lines = ["1001 2 1 1 0 0 0 0", "", " ".join(map(str, header))]
     lines += ["  " + " ".join(map(str, ins)) for ins in body]
     lines.append("2999")
     return "\n".join(lines) + "\n"
@@ -73,6 +73,7 @@ def main():
         "loop": "5000050000\n",
         "array": "150\n",
         "types": "7\ntrue\n7\n",
+        "ownership": "ownedowned\n24\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -95,7 +96,7 @@ def main():
 
         # Letters are not Machina.
         path = tmp / "letters.machina"
-        path.write_text("1001 1 1 1 0 0 0 0 hello\n")
+        path.write_text("1001 2 1 1 0 0 0 0 hello\n")
         result = run(["check", str(path)])
         check("letters rejected", result.returncode != 0
               and "E001" in result.stderr, result.stderr)
@@ -145,7 +146,7 @@ def main():
         check("integer overflow", got.returncode != 0
               and "R003" in got.stderr, got.stderr)
         _, got = seal_and_run(tmp, "oob", program([
-            push_int(3), [601], push_int(9), [602], [701], [505]]))
+            push_int(3), [601], push_int(9), [602], [107], [105], [701], [505]]))
         check("array out of bounds", got.returncode != 0
               and "R006" in got.stderr, got.stderr)
 
@@ -156,6 +157,55 @@ def main():
         result = run(["check", str(path)])
         check("unreachable warning", result.returncode == 0
               and "unreachable" in result.stderr, result.stderr)
+
+        # Ownership: owned strings and arrays have exactly one owner.
+        expect_seal_reject(tmp, "dup owned", program([
+            [104, 1, 65], [106], [105], [105], [505]]), "E210")
+        expect_seal_reject(tmp, "clone copy type", program([
+            push_int(1), [108], [105], [105], [505]]), "E211")
+        expect_seal_reject(tmp, "use after move", program([
+            push_int(2), [601], [402, 0], [401, 0], [105],
+            [401, 0], [105], [505]], locals_=1), "E214")
+        expect_seal_reject(tmp, "owned leak at halt", program([
+            push_int(2), [601], [402, 0], [505]], locals_=1), "E212")
+        expect_seal_reject(tmp, "ownership merge disagreement", program([
+            push_int(2), [601], [402, 0],
+            [103, 1], [502, 7], [404, 0], [501, 9],
+            push_int(0), [105], [404, 0], [505]], locals_=1), "E213")
+        _, got = seal_and_run(tmp, "clone works", program([
+            [104, 2, 104, 105], [108], [704], [105], [704], [105],
+            [705], [505]]))
+        check("clone prints twice", got is not None
+              and got.stdout == "hihi\n", got.stdout if got else "no run")
+        _, got = seal_and_run(tmp, "move into call drops", program([
+            push_int(1), [601], [105], [505]]))
+        check("pop drops owned", got is not None
+              and got.returncode == 0, got.stderr if got else "no run")
+
+        # Allocation budget and stats.
+        path = tmp / "clone works.machina"
+        got = run(["run", "--max-allocs", "1", str(path)])
+        check("alloc budget traps", got.returncode != 0
+              and "R011" in got.stderr, got.stderr)
+        got = run(["run", "--stats", str(path)])
+        check("stats reported", got.returncode == 0
+              and "2 allocations" in got.stderr, got.stderr)
+
+        # Pack strips dead functions; the packed program still runs.
+        dead = tmp / "dead.machina"
+        dead.write_text(
+            "1001 2 1 2 0 0 0 0\n\n"
+            "2001 1 0 0 0 1 4\n"
+            "  101 0 7\n  701\n  705\n  505\n2999\n\n"
+            "2001 2 0 0 0 0 3\n"
+            "  101 0 99\n  105\n  504\n2999\n")
+        run(["seal", str(dead)])
+        dead_packed = tmp / "dead.machbin"
+        result = run(["pack", str(dead), str(dead_packed)])
+        check("pack strips dead function", result.returncode == 0
+              and "1 of 2 functions" in result.stdout, result.stdout)
+        got = run(["run", str(dead_packed)])
+        check("stripped packed runs", got.stdout == "7\n", got.stdout)
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"
