@@ -1,5 +1,5 @@
 /*
- * Machina v0.7
+ * Machina v0.8
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -297,6 +297,19 @@ static int operand_count(uint64_t op) {
             return 0;
         default: return -2;
     }
+}
+
+/* Guardrail, from Rangular fix: a wrong number gets the nearest
+   valid number named, never a silent guess applied. */
+static uint64_t nearest_opcode(uint64_t op) {
+    uint64_t best = 0;
+    uint64_t best_dist = UINT64_MAX;
+    for (uint64_t cand = 100; cand <= 900; cand++) {
+        if (operand_count(cand) == -2) continue;
+        uint64_t dist = cand > op ? cand - op : op - cand;
+        if (dist < best_dist) { best_dist = dist; best = cand; }
+    }
+    return best;
 }
 
 /* ------------------------------------------------------------------ */
@@ -827,9 +840,12 @@ static int parse_program(const Tokens *t, Program *prog) {
             if (next_token(&p, &in->op, "opcode") != 0) return -1;
             int oc = operand_count(in->op);
             if (oc == -2) {
+                uint64_t near = nearest_opcode(in->op);
                 return fail("E022: unknown opcode %" PRIu64
-                            " in function %" PRIu64 " instruction %zu",
-                            in->op, fn->id, ii);
+                            " in function %" PRIu64 " instruction %zu; "
+                            "nearest valid number is %" PRIu64 " (%s)",
+                            in->op, fn->id, ii, near,
+                            opcode_name(near));
             }
             if (oc == -1) { /* PUSH_STRING */
                 uint64_t slen;
@@ -4257,7 +4273,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.7, a programming language in full numbers,\n"
+    printf("Machina 0.8, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -4266,6 +4282,7 @@ static void usage(void) {
            "  machina explain <file>\n"
            "  machina seal    <file.machina>\n"
            "  machina pack    <file.machina> <file.machbin>\n"
+           "  machina verify  <file.machina>  one gate, one verdict\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
            "                   <file.machina> <file.s>  no C\n"
            "  machina unpack  <file.machbin> <file.machina>\n"
@@ -4282,7 +4299,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.7 (language version 3)\n");
+        printf("machina 0.8 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
@@ -4323,6 +4340,62 @@ int main(int argc, char **argv) {
             fprintf(stderr, "machina: %s\n", g_error);
             return 1;
         }
+        return 0;
+    }
+    if (strcmp(cmd, "verify") == 0) {
+        /* One gate, like rangular verify: every stage, one verdict.
+           Ship only on PASS. */
+        Tokens tokens;
+        Program prog;
+        printf("machina verify %s\n", path);
+        if (load_program(path, &tokens, &prog) != 0) {
+            printf("  seal and format  FAIL  %s\n", g_error);
+            printf("verify: FAIL\n");
+            free_program(&prog); free_tokens(&tokens);
+            return 1;
+        }
+        printf("  seal and format  PASS\n");
+        if (check_program(&prog, &tokens) != 0) {
+            printf("  checker          FAIL  %s\n", g_error);
+            printf("verify: FAIL\n");
+            free_program(&prog); free_tokens(&tokens);
+            return 1;
+        }
+        printf("  checker          PASS  types, ownership, effects, "
+               "contracts\n");
+        Function *entry = find_function(&prog, prog.entry_id);
+        uint64_t declared = entry ? entry->effects : 0;
+        if (declared & ~13ULL) {
+            printf("  effects          NOTE  declared %" PRIu64
+                   "; stronger effects need a runner grant\n",
+                   declared);
+        } else {
+            printf("  effects          PASS  within default grant\n");
+        }
+        bool native = true;
+        const char *blocked = NULL;
+        uint64_t blocked_op = 0;
+        for (size_t i = 0; i < prog.func_count && native; i++) {
+            for (size_t pc = 0; pc < prog.funcs[i].instr_count; pc++) {
+                uint64_t op = prog.funcs[i].instrs[pc].op;
+                if (!emit_supported(op)) {
+                    native = false;
+                    blocked = opcode_name(op);
+                    blocked_op = op;
+                    break;
+                }
+            }
+        }
+        if (native) {
+            printf("  native parity    PASS  emit-asm ready for "
+                   "macos-arm64 and linux-arm64\n");
+        } else {
+            printf("  native parity    NOTE  %s (%" PRIu64 ") runs in "
+                   "the interpreter only, for now\n",
+                   blocked, blocked_op);
+        }
+        free_program(&prog); free_tokens(&tokens);
+        printf("verify: PASS\n");
         return 0;
     }
     if (strcmp(cmd, "emit-asm") == 0) {

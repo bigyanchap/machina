@@ -276,3 +276,29 @@ because he develops there today. The interpreter already runs on
 all three. Native targets now include linux-arm64 beside
 macos-arm64, both assembling cleanly here. Windows x64 and Linux
 x64 native targets are planned work, refused by name until built.
+
+## Iteration 9: 2026-12-31, Rangular guardrails
+
+Bigyan asked whether his Rangular framework guardrails could
+inspire Machina, or whether that is superfluous since Machina is
+not a framework. Answer: the discipline transfers, the framework
+parts do not. Machina's author is always an AI, so guardrails are
+the safety story.
+
+- machina verify: one gate, one verdict, like rangular verify.
+  Stages: seal and format, checker, effects, native parity
+  readiness. Ship only on PASS. Interpreter-only operations and
+  stronger effects are named NOTEs, never silent differences.
+- A wrong opcode number is refused with the nearest valid number
+  named, like rangular fix, but never applied silently.
+- Stranger-agent test: a fresh agent read only AGENT-GUIDE.md and
+  language.md, wrote a sum-of-squares loop, sealed, checked, and
+  ran it. Output 385, first attempt, no failures. Its confusion
+  list fixed real doc faults: seal position in the dictionary
+  table, no loop example, no jump-if-true unstated, HALT versus
+  RETURN implied. The stranger program is now
+  examples/squares.machina and the guide's loop example.
+- GUARDRAILS.md records the loop and the honest limits.
+- Tests grew to 98, passing under AddressSanitizer and
+  UndefinedBehaviorSanitizer. Tool is 0.8, language stays
+  version 3.

@@ -443,6 +443,32 @@ def main():
               got.returncode != 0 and "E300" in got.stderr
               and "MAP_NEW" in got.stderr, got.stderr)
 
+        # Guardrails, from Rangular: one verify gate, nearest
+        # valid number on a wrong opcode.
+        got = run(["verify", str(ROOT / "examples" / "fib.machina")])
+        check("verify gate PASS", got.returncode == 0
+              and "verify: PASS" in got.stdout
+              and "native parity    PASS" in got.stdout, got.stdout)
+        got = run(["verify", str(ROOT / "examples" / "maps.machina")])
+        check("verify gate notes interpreter-only native",
+              got.returncode == 0 and "MAP_NEW" in got.stdout,
+              got.stdout)
+        bad = tmp / "bad-op.machina"
+        bad.write_text("1001 3 1 1 0 0 0 0 0\n"
+                       "2001 1 0 0 1 0 1\n207\n2999\n")
+        got = run(["check", str(bad)])
+        check("unknown opcode names nearest valid number",
+              got.returncode != 0 and "E022" in got.stderr
+              and "nearest valid number is 206" in got.stderr,
+              got.stderr)
+        tampered = tmp / "tampered.machina"
+        text = (ROOT / "examples" / "fib.machina").read_text()
+        tampered.write_text(text.replace("6765", "6766")
+                            if "6765" in text else text + "1\n")
+        got = run(["verify", str(tampered)])
+        check("verify gate FAIL on tamper", got.returncode != 0
+              and "verify: FAIL" in got.stdout, got.stdout)
+
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"
         packed = tmp / "fib.machbin"

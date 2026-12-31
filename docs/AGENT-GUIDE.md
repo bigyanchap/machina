@@ -108,6 +108,49 @@ parameter minus 2, adds the results (`201`), and returns.
 
 This program is `examples/fib.machina`. It prints `6765`.
 
+A loop with locals, summing squares 1 to 10. This program was
+written by a stranger agent from these docs alone, first attempt,
+and prints `385`. It is `examples/squares.machina`:
+
+```
+1001 3 1 1 0 0 0 0 0
+2001 1 0 2 0 1 23
+  101 0 1
+  402 0
+  101 0 0
+  402 1
+  401 0
+  101 0 10
+  304
+  502 19
+  401 1
+  401 0
+  401 0
+  203
+  201
+  402 1
+  401 0
+  101 0 1
+  201
+  402 0
+  501 4
+  401 1
+  701
+  705
+  505
+2999
+```
+
+Slot 0 is the counter, slot 1 is the sum. Both are initialized
+before the loop, because a local must be written before it is read
+and its type is fixed by the first store. Instruction 4 is the
+loop top. There is no jump-if-true: `502` jumps when the
+comparison is false, so invert the comparison to exit a loop.
+Count instructions carefully; the header count must be exact.
+The entry function ends with HALT (505) and an empty stack.
+RETURN (504) is for called functions, and for an entry function
+that returns an int exit code.
+
 ## Writing rules
 
 - Integers are sign and magnitude: `101 <0 or 1> <magnitude>`.
@@ -142,6 +185,9 @@ This program is `examples/fib.machina`. It prints `6765`.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Verify before shipping: `machina verify <file.machina>` runs
+  every stage and gives one verdict. Ship only on PASS. A wrong
+  opcode number is refused with the nearest valid number named.
 - Native: `machina emit-asm [--target T] <file.machina> <file.s>`
   writes assembly, no C involved. Targets today: macos-arm64
   (default) and linux-arm64. Windows x64 and Linux x64 are planned;

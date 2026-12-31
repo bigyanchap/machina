@@ -20,8 +20,8 @@ Markdown documentation.
 | next | Entry function id. Execution starts here. |
 | next | Function count. |
 | next | Shape count. |
+| next four | SHA-256 integrity seal, as four numbers, still in the header line. Written by `machina seal`. Write `0 0 0 0` before sealing. |
 | `3001` | Begin a record shape: `3001 <shape id> <field count> <field types...>`. Shapes come after the header, before functions. |
-| next four | SHA-256 integrity seal over all following numbers, as four numbers. Written by `machina seal`. Write `0 0 0 0` before sealing. |
 | `2001` | Begin a function. |
 | `2999` | End a function. |
 
