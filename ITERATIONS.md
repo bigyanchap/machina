@@ -512,3 +512,98 @@ Verification:
   unsigned executables.
 - Tests grew to 129, passing under AddressSanitizer and
   UndefinedBehaviorSanitizer. Not pushed.
+
+## Iteration 14: 2026-12-31, native heap types
+
+Strings and arrays go native. `machina emit-bin` compiles owned
+string, int array, float array, and builder on all three
+targets: linux-arm64, macos-arm64, windows-x64. Language stays
+format 3. emit-asm stays the scalar scaffolding and still
+refuses heap types by name.
+
+- One object layout for every heap type: length, capacity,
+  codepoint length, kind, then data. String length is bytes,
+  codepoint length is characters, array length is elements.
+  Builder finish turns the same allocation into a string in
+  place. Clone is a deep copy with capacity equal to length,
+  matching the interpreter.
+- The allocator is written in emitted instructions, not a
+  library: first-fit free list with splitting, then bump
+  allocation inside arena chunks. Linux and macOS chunks come
+  from the mmap syscall (222 and 197). Windows chunks come
+  from VirtualAlloc, and blocks above 512 KiB go direct and
+  are released with VirtualFree; those two imports join
+  GetStdHandle, WriteFile, and ExitProcess as the whole
+  kernel32 surface, documented in SECURITY.md. Allocator
+  state lives in the first page of the first chunk, pointed
+  to by a callee-saved register (x22, r14), so no writable
+  data section was needed in any format. Scalar programs emit
+  no heap runtime and stay small.
+- Ownership is the checker proof, executed: free exactly at
+  POP, DROP_LOCAL, storing over a held local, string equality
+  consuming both sides, concat and push consuming their
+  inputs, and growth replacing a block. Borrow reads leave
+  the owner. Heap locals start null and a moved-from slot is
+  zeroed, so no frame garbage is ever freed. Local types now
+  come from the checker for every slot, fixing the old native
+  guess that a non-parameter local was an int; that guess
+  would have leaked heap locals and misread float locals.
+  The three emitters share one stack-type propagation now,
+  sized by the checker depth, not a fixed buffer.
+- Same budget, same traps: every allocation event counts
+  against 10000000 and traps R011 past it, growth counts only
+  when it grows, operating system chunk requests do not
+  count. Allocation failure traps R016 by name, never a null
+  dereference. Bounds trap R006 and R007, array length R005,
+  builder capacity R013, bad codepoint R012, all matching the
+  interpreter codes. PRINT_STRING prints byte length from the
+  heap object, embedded zero codepoints included.
+- PRINT_FLOAT stays refused by name. The interpreter prints
+  with %.15g; a native formatter with exact parity is its own
+  piece of work, and a wrong digit is worse than an honest
+  refusal. Records, maps, files, input, clock, and random
+  also remain interpreter only, refused E300 by name.
+  `machina verify` now names every distinct interpreter-only
+  instruction in the program, and heap programs pass native
+  parity.
+- Float MOD review: the checker rejects it (E141), so it is
+  unreachable in a checked program. Both native emitters used
+  to fall into the float divide path there; they now trap
+  instead of silently dividing, so even an emitter bug cannot
+  turn it into wrong output.
+- Known differences, stated: the free list does not
+  coalesce, array sort is insertion sort where the
+  interpreter sorts faster, and the out-of-range float to int
+  corner from iteration 13 is still not parity.
+- Sizes: Linux hello 4136 bytes with heap runtime, fib 1557
+  without, ownership 5163, array 5245. Mac binaries stay
+  16540 bytes, one signed page plus signature. Windows hello
+  6144, fib 3584, ownership and array 7168, much of it PE
+  section padding.
+
+Verification:
+
+- Tests emit ownership and array examples plus a crafted heap
+  program covering builder, concat, push, len, get, equality,
+  int to string, store overwrite, array push, sort, set, pop,
+  clone, float array, and drop local, for all three targets.
+  ELF, Mach-O, and PE structure checks still parse; trap
+  messages R005, R006, R007, R011, R012, R013, and R016 are
+  present in the emitted bytes; Windows imports name all five
+  kernel32 functions. Records, maps, files, echo, and types
+  are refused by name. Bounds and capacity trap programs are
+  pinned in the interpreter and emit native cleanly. The
+  crafted program output is pinned exactly.
+- New instruction forms are checked against clang assemblers
+  for both architectures: allocator state loads and stores,
+  byte loads and stores, shifts, masks, mmap syscall numbers
+  and flags on Linux and macOS, r14 preservation and heap
+  addressing on Windows.
+- Honest limit: no native binary has run on real hardware
+  yet. There is no qemu-aarch64 and no wine on this machine,
+  and no Mac or Windows run has happened. Encoding proof,
+  structure proof, and signature proof are not run proof.
+  Exact steps with expected outputs, ownership and array
+  included, are in docs/AGENT-GUIDE.md.
+- Tests grew from 129 to 156, passing under AddressSanitizer
+  and UndefinedBehaviorSanitizer. Not pushed.

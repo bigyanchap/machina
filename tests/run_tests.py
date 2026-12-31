@@ -545,8 +545,10 @@ def main():
             check(f"emit-bin {name} ELF structure", ok,
                   got.stderr)
         # Entry word is a branch-link into the code, landing on a
-        # function prologue (stp x29, x30, [sp, #-16]!).
-        hello_data = (tmp / "hello.bin").read_bytes()
+        # function prologue (stp x29, x30, [sp, #-16]!). Fib is
+        # scalar, so its entry calls the function directly; heap
+        # programs call the allocator init first.
+        hello_data = (tmp / "fib.bin").read_bytes()
         first = _struct.unpack_from("<I", hello_data, 120)[0]
         bl_off = first & 0x3FFFFFF
         if bl_off & 0x2000000:
@@ -560,6 +562,7 @@ def main():
               and target_word == 0xA9BF7BFD,
               f"first={first:08x} target={target_word:08x}")
         # An ADR in hello must point at the greeting bytes.
+        hello_data = (tmp / "hello.bin").read_bytes()
         adr_ok = False
         for i in range(120, len(hello_data) - 3, 4):
             w = _struct.unpack_from("<I", hello_data, i)[0]
@@ -635,7 +638,7 @@ def main():
                 "ldp x29, x30, [sp], #16",
                 "add x20, x20, #1", "sub x20, x20, #1",
                 "sub sp, sp, #48", "add x1, sp, #47",
-                "cmp x0, #0", "cmp x11, x10", "cmp w10, #0",
+                "cmp x0, #0", "cmp x11, x10",
                 "adds x11, x11, x10", "subs x11, x11, x10",
                 "and x11, x11, x10", "orr x11, x11, x10",
                 "and x11, x11, #1", "eor x10, x10, #1",
@@ -647,7 +650,18 @@ def main():
                 "asr x14, x12, #63", "sdiv x11, x11, x10",
                 "udiv x5, x0, x4", "msub x6, x5, x4, x0",
                 "neg x10, x10", "cset x11, lt", "cset x13, ge",
-                "cset x14, le", "ldrb w10, [x1]", "strb w6, [x1]",
+                "cset x14, le", "strb w6, [x1]",
+                # Heap runtime forms, from hello with its heap
+                # string: allocator state in x22, mmap, free list.
+                "ldr x1, [x22, #24]", "str x1, [x22, #24]",
+                "ldrb w4, [x1, x3]", "strb w4, [x0, x3]",
+                "add x9, x9, #15", "lsr x9, x9, #4",
+                "lsl x9, x9, #4", "and x2, x2, #63",
+                "mov x4, #-1", "mov x8, #222",
+                "cmp x12, #4095", "add x12, x0, #4095",
+                "sub x1, x0, #16", "ldr x3, [x1]",
+                "str x2, [x1, #8]", "mov x2, #3", "mov x3, #34",
+                "strb wzr, [x2]", "ldr x2, [x0, #16]",
                 "fmov d0, x11", "fmov x11, d0",
                 "fadd d0, d0, d1", "fsub d0, d0, d1",
                 "fmul d0, d0, d1", "fdiv d0, d0, d1",
@@ -781,7 +795,7 @@ def main():
                     null_desc = data[doff + 20:doff + 40]
                     names = []
                     iat_slots = []
-                    for i in range(3):
+                    for i in range(5):
                         ilt_entry = _struct.unpack_from(
                             "<Q", data,
                             rva_off(ilt_rva) + i * 8)[0]
@@ -795,7 +809,9 @@ def main():
                     ok = ok and imp_size == 40 \
                         and cstr_at(dll_rva) == "kernel32.dll" \
                         and names == ["GetStdHandle", "WriteFile",
-                                      "ExitProcess"] \
+                                      "ExitProcess",
+                                      "VirtualAlloc",
+                                      "VirtualFree"] \
                         and null_desc == b"\0" * 20
                     # Relocation block: present, zero fixups.
                     roff = rva_off(reloc_rva)
@@ -898,6 +914,16 @@ def main():
                 "movzx eax, byte ptr [rcx+rdx]",
                 "setge dl", "movzx edx, dl", "setle al",
                 "cmp r9, 0", "xor r9d, r9d", "mov r9d, 1",
+                # Heap runtime forms, from hello with its heap
+                # string: allocator state in r14, VirtualAlloc.
+                "push r14", "pop r14",
+                "mov rax, qword ptr [r14+24]",
+                "mov qword ptr [r14+24], rax",
+                "shl rcx, 4", "shr rcx, 4",
+                "lea rax, [rax+16]",
+                "movzx eax, byte ptr [rdx+r9]",
+                "mov byte ptr [rcx+r9], al",
+                "test rdx, 1",
                 "ret",
             ]
             missing = []
@@ -1064,7 +1090,8 @@ def main():
         # in x16, svc #0x80.
         if clang:
             mac_snippet = ["mov x16, #4", "mov x16, #1",
-                           "svc #0x80"]
+                           "svc #0x80", "mov x16, #197",
+                           "mov x3, #4098"]
             asm = tmp / "mac-enc-check.s"
             asm.write_text(".text\n.globl _main\n_main:\n"
                            + "\n".join(mac_snippet) + "\n")
@@ -1101,6 +1128,141 @@ def main():
                   and len(words) == len(mac_snippet)
                   and not missing,
                   f"missing {missing} {got.stderr}")
+
+
+        # Native heap types: strings and arrays compile to all
+        # three emit-bin targets with an allocator in emitted
+        # code. Native run is not verified here (no qemu-aarch64,
+        # no wine, no Mac); what is verified is emission, format
+        # structure, trap messages in the bytes, the new Windows
+        # imports, refusals by name for what stays interpreter
+        # only, and the interpreter output pinned exactly.
+        def push_str(s):
+            return [104, len(s)] + [ord(ch) for ch in s]
+        heap_body = [
+            push_int(2), [610], push_str("hi"), [611], [105],
+            push_int(42), [612], push_int(33), [613], [614],
+            [704], [705], [105],
+            push_str("ab"), push_str("cd"), [607],
+            push_int(101), [608],
+            [402, 1], [401, 1], [605], [701], [705],
+            push_int(0), [606], [701], [705],
+            push_str("abcde"), [301], [703], [705],
+            push_int(-7), [609], [704], [705], [105],
+            push_str("x"), [402, 1], push_str("yy"), [402, 1],
+            [401, 1], [704], [705], [105],
+            push_int(0), [601], push_int(3), [615],
+            push_int(1), [615], push_int(2), [615], [617],
+            [402, 0],
+            [401, 0], [604], [701], [705],
+            push_int(0), [602], [701], [705],
+            push_int(0), push_int(9), [603],
+            [616], [703], [701], [705], [105],
+            push_int(2), [601], push_int(0), push_int(5), [603],
+            [108], [402, 0], [105],
+            [401, 0], push_int(0), [602], [701], [705], [105],
+            push_int(0), [640], [102, 0, 15, 1], [644],
+            [102, 0, 25, 1], [644], [643], [701], [705],
+            push_int(0), [102, 0, 5, 1], [642],
+            [645], [703], [802], [701], [705], [105],
+            push_int(1), [640], [108], [402, 3], [105], [404, 3],
+            push_str("zz"), [108], [704], [705], [105],
+            [704], [705], [105],
+            [505],
+        ]
+        heap_path = tmp / "heap-cover.machina"
+        heap_path.write_text(program(heap_body, locals_=4))
+        sealed = run(["seal", str(heap_path)])
+        got = run(["run", str(heap_path)])
+        check("heap coverage interpreter output",
+              sealed.returncode == 0
+              and got.stdout == "hi42!\n5\n97\ntrue\n-7\nyy\n"
+                                "3\n1\ntrue3\n5\n2\ntrue2\n"
+                                "zz\nzz\n",
+              got.stdout + got.stderr)
+        trap_texts = [b"R005: array length", b"R006: array index",
+                      b"R007: string index",
+                      b"R011: allocation budget",
+                      b"R012: bad codepoint",
+                      b"R013: builder capacity",
+                      b"R016: allocation failed"]
+        for name in ("ownership", "array"):
+            for target, magic in (("linux-arm64", b"\x7fELF"),
+                                  ("macos-arm64", None),
+                                  ("windows-x64", b"MZ")):
+                out = tmp / f"{name}-{target}.bin"
+                got = run(["emit-bin", "--target", target,
+                           str(ROOT / "examples" / f"{name}.machina"),
+                           str(out)])
+                data = out.read_bytes() if out.exists() else b""
+                ok = got.returncode == 0 and len(data) > 1000
+                if magic is not None:
+                    ok = ok and data[:len(magic)] == magic
+                else:
+                    ok = ok and data[:4] == bytes(
+                        [0xCF, 0xFA, 0xED, 0xFE])
+                check(f"emit-bin heap {name} {target}", ok,
+                      got.stderr)
+        for target in ("linux-arm64", "macos-arm64", "windows-x64"):
+            out = tmp / f"heap-cover-{target}.bin"
+            got = run(["emit-bin", "--target", target,
+                       str(heap_path), str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            ok = got.returncode == 0 and all(
+                text in data for text in trap_texts)
+            if target == "windows-x64":
+                ok = ok and b"VirtualAlloc" in data \
+                    and b"VirtualFree" in data \
+                    and b"kernel32.dll" in data
+            check(f"emit-bin heap coverage {target}", ok,
+                  got.stderr)
+        # What stays interpreter only is refused by name.
+        for name, opname in (("records", "RECORD_NEW"),
+                             ("maps", "MAP_NEW"),
+                             ("files", "FILE_OPEN"),
+                             ("echo", "READ_LINE"),
+                             ("types", "PRINT_FLOAT")):
+            got = run(["emit-bin",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(tmp / f"{name}-refused.bin")])
+            check(f"emit-bin refuses {name} by name",
+                  got.returncode != 0 and "E300" in got.stderr
+                  and opname in got.stderr, got.stderr)
+        # Bounds and capacity traps, pinned in the interpreter.
+        trap_cases = [
+            ("array index trap",
+             [push_int(1), [601], push_int(5), [602], [105], [105], [505]],
+             "R006"),
+            ("string index trap",
+             [push_str("ab"), push_int(9), [606], [105], [105], [505]], "R007"),
+            ("array length trap",
+             [push_int(-1), [601], [105], [505]], "R005"),
+            ("builder capacity trap",
+             [push_int(-1), [610], [105], [505]], "R013"),
+            ("bad codepoint trap",
+             [push_str("a"), push_int(0xD800), [608], [105], [505]],
+             "R012"),
+        ]
+        for label, body, code in trap_cases:
+            path = tmp / (label.replace(" ", "-") + ".machina")
+            path.write_text(program(body))
+            run(["seal", str(path)])
+            got = run(["run", str(path)])
+            check(label, got.returncode != 0
+                  and code in got.stderr, got.stderr)
+            got = run(["emit-bin", str(path),
+                       str(tmp / "trap-case.bin")])
+            check(label + " emits native",
+                  got.returncode == 0, got.stderr)
+        # Verify parity: heap programs pass, records note names.
+        got = run(["verify", str(heap_path)])
+        check("verify heap native parity PASS",
+              "native parity    PASS" in got.stdout, got.stdout)
+        got = run(["verify",
+                   str(ROOT / "examples" / "records.machina")])
+        check("verify records note names ops",
+              "RECORD_NEW (620)" in got.stdout
+              and "RECORD_SPLIT (623)" in got.stdout, got.stdout)
 
         # Guardrails, from Rangular: one verify gate, nearest
         # valid number on a wrong opcode.

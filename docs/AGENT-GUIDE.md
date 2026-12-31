@@ -210,9 +210,9 @@ that returns an int exit code.
   and Windows. The interpreter
   already runs on all three. Build with `clang -o program file.s`. The core subset is supported: numbers,
   bools, string literals, calls, jumps, contracts. Heap types,
-  input, and files are refused by name (E300); the interpreter runs
-  those. The native binary has no instruction budget, so emit only
-  for trusted programs.
+  input, and files are refused by name (E300) in emit-asm; use
+  emit-bin for heap types. The native binary has no instruction
+  budget, so emit only for trusted programs.
 - Direct binary: `machina emit-bin [--target T]
   <file.machina> <program>` writes a complete executable. No
   assembly letters, no assembler, no linker: Machina computes
@@ -220,12 +220,24 @@ that returns an int exit code.
   linux-arm64 (ELF, the default), macos-arm64 (Mach-O with an
   ad-hoc code signature written by Machina, no codesign tool),
   and windows-x64 (PE32+ with a hand-written kernel32 import
-  table: GetStdHandle, WriteFile, ExitProcess, nothing else).
-  Same core subset and same E300 refusal by name as emit-asm.
-  Native run is not yet verified on ARM64, on a Mac, or on
-  Windows; encodings, signature page hashes, PE structure, and
-  imports are verified in the test suite. Emit only for
-  trusted programs, same as emit-asm.
+  table: GetStdHandle, WriteFile, ExitProcess, VirtualAlloc,
+  VirtualFree, nothing else). emit-bin supports the core subset
+  plus the heap types: owned strings (push, len, get, concat,
+  push codepoint, int to string, equality, clone, print), int
+  arrays and float arrays (new, get, set, len, push, pop, sort
+  for int arrays), and the builder (610-614). The allocator is
+  emitted code over mmap on Linux and macOS and VirtualAlloc
+  on Windows, with the same 10000000 allocation budget as the
+  interpreter; failure traps R016, budget traps R011, bounds
+  trap R006 and R007. Records, maps, files, input, clock,
+  random, and PRINT_FLOAT (702) are refused by name (E300);
+  float printing stays refused until a formatter matches the
+  interpreter %.15g output exactly. `machina verify` names
+  every interpreter-only instruction in the program. Native
+  run is not yet verified on ARM64, on a Mac, or on Windows;
+  encodings, signature page hashes, PE structure, and imports
+  are verified in the test suite. Emit only for trusted
+  programs, same as emit-asm.
 - Running the Windows binary, exact steps on a Windows machine.
   If a step is done, you can skip it. One idea per step:
   1. Get the machina folder onto the Windows machine, with a
@@ -237,7 +249,8 @@ that returns an int exit code.
   5. Expected output: `6765`.
   The same steps with hello print `Hello from Machina`, loop
   prints `5000050000`, contracts prints `84`, squares prints
-  `385`. If Windows refuses to run it, copy the exact message
+  `385`, ownership prints `ownedowned` then `24`, array prints
+  `150`. If Windows refuses to run it, copy the exact message
   or error code. That message is the verdict this iteration is
   waiting for. Note: a downloaded .exe can draw a SmartScreen
   warning because it is unsigned; that warning is about
@@ -255,7 +268,8 @@ that returns an int exit code.
   7. Expected output: `6765`.
   The same steps with hello print `Hello from Machina`, loop
   prints `5000050000`, contracts prints `84`, squares prints
-  `385`. If macOS refuses to run it, copy the exact message.
+  `385`, ownership prints `ownedowned` then `24`, array prints
+  `150`. If macOS refuses to run it, copy the exact message.
   That message is the verdict this iteration is waiting for.
 - Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
   ENSURE (812, exit, blames the function) take a bool and trap if

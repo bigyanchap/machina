@@ -51,12 +51,37 @@ source is a security bug, not a cosmetic bug.
   binary has not run on ARM64, on a Mac, or on Windows yet, so
   encoding proof is not run proof. The interpreter stays the
   safe default for untrusted programs.
+- **The native allocator is emitted code, not a library.**
+  Heap types (owned string, int array, float array, builder)
+  compile to native code on all three emit-bin targets. The
+  allocator is written in emitted instructions: a first-fit
+  free list with splitting, then bump allocation inside arena
+  chunks. Linux and macOS chunks come from the mmap syscall;
+  Windows chunks come from VirtualAlloc, and blocks above
+  512 KiB are released with VirtualFree. There is no garbage
+  collector and no reference counting; the ownership checker
+  proves each object is freed exactly once, and the native code
+  frees at exactly those points: POP, DROP_LOCAL, storing over
+  a held local, string equality, concat and push inputs, and
+  growth replacing a block. Every allocation event counts
+  against the same budget as the interpreter, 10000000, and
+  traps R011 past it; operating system chunk requests do not
+  count, matching the interpreter counting language
+  allocations, not malloc internals. Allocation failure traps
+  R016 with a named message, never a null dereference. Bounds,
+  capacity, and codepoint traps carry the interpreter codes
+  R005, R006, R007, R012, and R013. Honest limits: the free
+  list does not coalesce, array sort is insertion sort where
+  the interpreter sorts faster, and an emitter or allocator
+  bug could corrupt memory where the interpreter would trap
+  cleanly. Native stays opt-in for trusted programs.
 - **Windows trusts kernel32, by necessity.** Windows has no
   stable raw syscall surface for console output, so the PE
-  binary imports exactly three kernel32 functions:
-  GetStdHandle, WriteFile, and ExitProcess. The import table is
-  written by Machina, and those three names are the whole
-  surface: no other DLL, no other function. Every address in
+  binary imports exactly five kernel32 functions:
+  GetStdHandle, WriteFile, ExitProcess, VirtualAlloc, and
+  VirtualFree. The last two exist only for the heap allocator.
+  The import table is written by Machina, and those five names
+  are the whole surface: no other DLL, no other function. Every address in
   the code is RIP-relative, so the image carries no relocation
   fixups and loads at any base; DYNAMIC_BASE and NX_COMPAT are
   set. One numeric difference is known: converting an

@@ -49,9 +49,13 @@ stranger test.
   checked against clang's assembler in the test suite, every
   Mac signature page hash is recomputed and checked, and the
   Windows PE headers, kernel32 imports, and RIP-relative
-  targets are parsed back and checked; until the binary runs
-  on ARM64, on a Mac, and on Windows and matches interpreter
-  output, parity is a target with partial proof, not a claim.
+  targets are parsed back and checked. Heap types are native
+  on all three emit-bin targets since iteration 14; records,
+  maps, files, input, clock, random, and float printing are
+  still named interpreter-only by verify. Until the binary
+  runs on ARM64, on a Mac, and on Windows and matches
+  interpreter output, parity is a target with partial proof,
+  not a claim.
 - **Stranger test.** A fresh agent, given only the guide and the
   dictionary, writes a working sealed program. Iteration 9 passed
   on the first attempt: sum of squares, printed 385. Its
@@ -93,6 +97,7 @@ the language only.
 - The native binary has no instruction budget and no effect
   grants. The interpreter stays the safe default for untrusted
   programs.
-- Windows native is planned, not built. Asking for it is refused
-  by name until it exists. The Mac signature is ad-hoc only: no
-  identity, not Developer ID, not notarization.
+- The Mac signature is ad-hoc only: no identity, not
+  Developer ID, not notarization. The Windows binary is
+  unsigned and imports five kernel32 functions, named in
+  SECURITY.md; that import surface is the trust boundary.

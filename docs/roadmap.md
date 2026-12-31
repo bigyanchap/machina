@@ -42,10 +42,15 @@ blueprint is in [blueprint.md](blueprint.md).
   pending Bigyan's MacBook.
 - PE for Windows: emit-bin --target windows-x64 writes a
   complete PE32+ x86-64 executable itself, hand-written headers
-  and a kernel32 import table for GetStdHandle, WriteFile, and
-  ExitProcess, no assembler, no linker (iteration 13). PE
-  structure, imports, and encodings verified in tests; run
-  verdict pending a Windows machine.
+  and a kernel32 import table, no assembler, no linker
+  (iteration 13). PE structure, imports, and encodings verified
+  in tests; run verdict pending a Windows machine.
+- Native heap types: owned strings, int arrays, float arrays,
+  and the builder compile on all three emit-bin targets, with
+  an allocator written in emitted instructions over mmap and
+  VirtualAlloc, the interpreter allocation budget, and named
+  traps (iteration 14). Records, maps, files, input, and float
+  printing remain interpreter only, refused by name.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -70,9 +75,11 @@ blueprint is in [blueprint.md](blueprint.md).
    needs, behind the same declared-effects discipline.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
-   (iteration 11), and Windows PE32+ (iteration 13) directly.
-   Next: run all three on real hardware and prove parity with
-   the interpreter, then wider opcode coverage. This is where fast,
+   (iteration 11), and Windows PE32+ (iteration 13) directly,
+   and heap types compile on all three (iteration 14). Next:
+   run all three on real hardware and prove parity with the
+   interpreter, then records, maps, input, files, clock,
+   random, and float printing with exact formatting parity. This is where fast,
    memory efficient, lightweight becomes a measurement: binary size,
    memory use, and speed against Python, Rust, and other modern
    languages on the same demo programs.
@@ -89,3 +96,11 @@ programs, look at the output, adjust again. Iterations are recorded in
 [../ITERATIONS.md](../ITERATIONS.md) as they happen, honestly counted.
 Generated demo batches verify authenticity; they are not counted as
 design iterations.
+
+## End todo
+
+- Research very easy free hosting, like npm for other projects.
+  GitHub Releases is one candidate. Users must download easily.
+- Very easy installation on Mac, Linux, and Windows. One download,
+  no build steps, no dependency chain. Stranger-test the install
+  route itself on a fresh machine, timed.

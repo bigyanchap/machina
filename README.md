@@ -148,21 +148,29 @@ UndefinedBehaviorSanitizer (`make test-asan`). Security limits are
 stated plainly in [SECURITY.md](SECURITY.md).
 
 Native output now exists in two forms. emit-asm writes ARM64
-assembly for macOS and Linux. emit-bin goes further: Machina
-computes every instruction itself and writes the whole
-executable itself, no assembly letters, no assembler, no linker.
-For Linux it writes ELF; the hello program is an 825 byte
-executable. For the Mac it writes Mach-O with an ad-hoc code
+assembly for macOS and Linux, for the scalar core subset.
+emit-bin goes further: Machina computes every instruction
+itself and writes the whole executable itself, no assembly
+letters, no assembler, no linker. It also compiles the heap
+types: owned strings, int arrays, float arrays, and the string
+builder, with an allocator written in emitted instructions and
+the same allocation budget as the interpreter. Records, maps,
+files, input, and float printing still run in the interpreter
+only and are refused by name. For Linux it writes ELF; the
+hello program is a 4136 byte executable, most of it the heap
+runtime its string needs, and fib, which needs no heap, is
+1557 bytes. For the Mac it writes Mach-O with an ad-hoc code
 signature computed by Machina itself, no codesign tool, because
 Apple Silicon will not run an unsigned binary. For Windows it
 writes a PE32+ x86-64 executable with a hand-written import
-table for three kernel32 functions, GetStdHandle, WriteFile,
-and ExitProcess; hello is 2048 bytes, most of it PE section
-padding. Native run is not yet verified on ARM64 hardware, a
-Mac, or Windows; the encodings are verified against clang's
-assembler in the test suite, every Mac signature page hash is
-recomputed and checked, and the PE headers, imports, and
-RIP-relative targets are parsed back and checked. Fast, memory efficient, lightweight is the
+table for five kernel32 functions: GetStdHandle, WriteFile,
+ExitProcess, VirtualAlloc, and VirtualFree; hello is 6144
+bytes, much of it PE section padding. Native run is not yet
+verified on ARM64 hardware, a Mac, or Windows; the encodings
+are verified against clang's assembler in the test suite,
+every Mac signature page hash is recomputed and checked, and
+the PE headers, imports, and RIP-relative targets are parsed
+back and checked. Fast, memory efficient, lightweight is the
 direction; the roadmap in
 [docs/roadmap.md](docs/roadmap.md) says how Machina gets there,
 ending with the final proof: a beautiful car racing game as a Mac
