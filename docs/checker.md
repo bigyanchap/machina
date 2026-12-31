@@ -69,7 +69,7 @@ are the checking mechanisms Machina adopts next. See
 ## Error codes
 
 Parse and form errors are E0xx, checker errors E1xx and E2xx, module
-and link errors E310-E329, runtime errors R0xx. The message always names the function, instruction index, and
+link errors E310-E329, concurrency errors E330-E339, runtime errors R0xx. The message always names the function, instruction index, and
 opcode when it can.
 
 | Code | Meaning |
@@ -142,3 +142,5 @@ opcode when it can.
 | R012-R014 | Bad codepoint, builder capacity out of range, record nesting too deep. |
 | R017 | String result too large: repeat or replace over 100000000 bytes, or a negative repeat count. |
 | R018 | Set capacity hint out of range. |
+| E330-E339 | Concurrency: spawn target, argument count, effect subset, sendable argument, return crossing, join handle, channel element, end mismatch, close end, sleep type. |
+| R030 | Channel capacity outside 1 to 1024. |

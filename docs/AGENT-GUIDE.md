@@ -91,7 +91,7 @@ count must match. See `examples/records.machina`.
 
 Effects: a function declares what it touches, as a sum of
 `1` console, `2` input, `4` clock, `8` random, `16` file,
-`32` graphics, `64` network, `128` audio. A function that prints
+`32` graphics, `64` network, `128` audio, `256` concurrency. A function that prints
 declares at least `1`. A caller must declare every effect its callees
 use. The checker enforces both.
 
@@ -728,6 +728,29 @@ Explain on a manifest shows the module structure. The shipped
 example is examples/modules/demo.manifest; it prints
 `Hello from a package`, `81`, `42`. Full rules: manual
 chapter 23.
+
+## Concurrency
+
+Threads and channels, opcodes 930 to 940, effect 256, explicit
+runner grant only, for example `--allow-effects 257`. Spawn
+moves arguments into a new thread; the handle type token is
+1000000 plus the result type token, and join consumes it
+exactly once, answering the result and an ok bool. A trapped
+thread answers a dummy result and ok false. Channels are
+bounded, capacity 1 to 1024, one producer and one consumer:
+send end token 2000000 plus element token, receive end
+3000000 plus element token, ends linear and borrowed by send
+and receive, so store the end back after each use. Send waits
+while full, receive waits while empty and open, try variants
+never wait, close wakes waiters. Only sendable types cross:
+scalars, string, array, builder, map, float array,
+framebuffer, set, records of sendable fields, channel ends as
+spawn arguments. File, window, audio, and handles never
+cross. Limits: 64 live threads, 1024 live channels, 8 MiB
+stack each. Refusals are ok false values. Deadlock is
+possible and not detected: close every send end when the
+producer is done. Example: examples/threads.machina prints
+385 with grant 257. Full rules: manual chapter 24.
 
 ## When the checker rejects your program
 

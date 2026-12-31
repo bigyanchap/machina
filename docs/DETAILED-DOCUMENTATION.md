@@ -3,10 +3,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 28. It is
+This manual covers everything built through iteration 29. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-191 opcodes.
+202 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -40,7 +40,8 @@ the truth, and the document that is wrong gets fixed.
 - [20. How to extend Machina](#20-how-to-extend-machina)
 - [21. Roadmap](#21-roadmap)
 - [23. Modules and local packages](#23-modules-and-local-packages)
-- [24. Glossary](#24-glossary)
+- [24. Concurrency: threads and channels](#24-concurrency-threads-and-channels)
+- [25. Glossary](#25-glossary)
 
 ## 1. What Machina is
 
@@ -432,6 +433,7 @@ A function declares what it touches outside itself, as a sum of:
 | 32 | graphics | framebuffer, window, present, keys, sleep: 901 to 916 |
 | 64 | network | reserved. No instructions yet. See the locked network rule in the roadmap chapter. |
 | 128 | audio | audio open, write, space, close, tone: 920 to 924 |
+| 256 | concurrency | thread spawn and join, channels, sleep, yield: 930 to 940 |
 
 Rules:
 
@@ -539,7 +541,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 191 opcodes. Stack effect is written as `before -> after`,
+All 202 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -832,6 +834,22 @@ chapter 12.
 | 922 | AUDIO_SPACE | `audio -> audio int` | Free frames in the queue. Borrows. Dummy answers 0. The exact number is the backend queue room, not a promise across platforms. | audio 128 | emit-bin all 4; emit-asm E300 |
 | 923 | AUDIO_CLOSE | `audio -> bool` | Close, consuming the device exactly once. Waits for queued sound to finish first, bounded. Closing a dummy succeeds. | audio 128 | emit-bin all 4; emit-asm E300 |
 | 924 | AUDIO_TONE | `audio int int int -> audio bool` | Queue a generated sine tone: frequency hertz, milliseconds, volume permille. Borrows the device. Frequency clamps to 20 to 20000 and to half the sample rate, length to 0 to 10000 milliseconds, volume to 0 to 1000. The tone fades in and out over the first and last 5 milliseconds, or half the tone when shorter, so it does not click. Stereo duplicates the sample to both channels. True only when every frame was queued; dummy answers false. A zero-length tone on a real device answers true. | audio 128 | emit-bin all 4; emit-asm E300 |
+
+#### Concurrency: threads and channels
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 930 | THREAD_SPAWN | function, argc ; `args... -> thread bool` | Start the function on a new operating system thread, moving the arguments in. Checker proves signature, sendable arguments, spawned effects subset of spawner effects, sendable result. Ok false when the 64 live thread limit is reached or the operating system refuses; arguments are dropped and the dummy handle must still be joined once. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 931 | THREAD_JOIN | `thread -> result bool` | Wait for the thread, consume the handle. Result omitted when void. A trapped thread answers a dummy zero result and ok false; the process and other threads carry on. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 932 | CHAN_NEW | element type token ; `int -> send-end recv-end` | New bounded channel, capacity 1 to 1024, outside traps R030. Over 1024 live channels, both ends are dummy closed ends. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 933 | CHAN_SEND | `send-end value -> send-end bool` | Move the value in, waiting while full. Borrows the end. Ok false when either end is closed; the value is dropped either way. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 934 | CHAN_RECV | `recv-end -> recv-end value bool` | Move the next value out in send order, waiting while empty and the send end is open. Borrows the end. Closed and drained answers a dummy value and ok false. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 935 | CHAN_TRY_SEND | `send-end value -> send-end bool` | Like CHAN_SEND, never waits. Full or closed answers ok false and drops the value. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 936 | CHAN_TRY_RECV | `recv-end -> recv-end value bool` | Like CHAN_RECV, never waits. Empty answers a dummy value and ok false. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 937 | CHAN_CLOSE_SEND | `send-end ->` | Close the send end, consuming it. The receiver drains queued values, then sees closed. Wakes waiters. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 938 | CHAN_CLOSE_RECV | `recv-end ->` | Close the receive end, consuming it. Waiting senders wake and answer ok false. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 939 | THREAD_SLEEP_MS | `int ->` | Sleep the current thread, clamped to 0 to 60000 milliseconds. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+| 940 | THREAD_YIELD | | Offer the processor to other threads. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -903,7 +921,8 @@ These are roadmap items.
 
 Parse and form errors are E0xx. Checker errors are E1xx and E2xx.
 Native emission errors are E300 to E303. Module, manifest, and
-link errors are E310 to E329. Runtime errors are R0xx. The
+link errors are E310 to E329. Concurrency checker errors are
+E330 to E339. Runtime errors are R0xx. The
 message names the function, instruction index, and opcode when it
 can. Error messages report numbers and never echo raw untrusted
 bytes.
@@ -983,6 +1002,16 @@ bytes.
 | E327 | Manifest module number does not match the number inside the module file. |
 | E328 | Dependency folder missing, not a folder, or holds no machina.manifest inside it. |
 | E329 | Link or seal given the wrong kind of file: link takes a .manifest, seal takes a program or module, never a manifest. |
+| E330 | Spawn names a function that does not exist. |
+| E331 | Spawn argument count does not match the function. |
+| E332 | Spawned function effects are not a subset of the spawner effects. |
+| E333 | Spawn argument type mismatch, or argument is not sendable. |
+| E334 | Spawned function return type cannot cross back through join. |
+| E335 | Join needs a thread handle on the stack. |
+| E336 | Channel element type token or capacity type is invalid. |
+| E337 | Send or receive end or element type mismatch. |
+| E338 | Close given the wrong channel end. |
+| E339 | Sleep needs an int. |
 
 ### 10.2 Runtime errors
 
@@ -1014,6 +1043,7 @@ the interpreter prints.
 | R021 | Requirement failed, REQUIRE (811). The caller broke the contract. |
 | R022 | Promise failed, ENSURE (812). The function broke its contract. |
 | R023 | Value outside refined range, REFINE_RANGE (813). |
+| R030 | Channel capacity outside 1 to 1024, CHAN_NEW (932). |
 
 ## 11. Data in depth
 
@@ -1597,7 +1627,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 586 tests at iteration 28, including a
+Make test is the suite, 612 tests at iteration 29, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1637,7 +1667,7 @@ and its opcode dictionary complete against the source table.
 
 ## 19. All examples
 
-Twenty sealed single-file examples, plus one modules example
+Twenty-one sealed single-file examples, plus one modules example
 made of three sealed module files and a local package. Run
 commands assume the tool is built with make. Outputs below are
 exact, verified by running.
@@ -1665,6 +1695,7 @@ exact, verified by running.
 | calculus.machina | Calculus: derivative, integral, gradient, root, minimize | `./machina run examples/calculus.machina` | Lines: `derivative sin at 1 0.540302305863103`, `integral sin 0 to pi 2.00000000000108`, `gradient x 5.99999999994575`, `gradient y 7.99999999989508`, `root sin 3.14159265358979`, `minimum 2` |
 | cli.machina | Args, env, folder list, JSON, date, standard error | `./machina run --allow-effects 23 examples/cli.machina -- first second` with MACHINA_DEMO=hello set | Lines: `2`, `true`, `first`, `true`, `hello`, `true`, the sorted names in the current folder, `true`, `machina`, `true`, `42`, `true`, `true`, `true`, `2026-01-01T00:00:00.000Z`, `4`, `true`; standard error gets `cli demo stderr` |
 
+| threads.machina | Producer thread sends squares 1 to 10 through a bounded channel, entry sums them | `./machina run --allow-effects 257 examples/threads.machina` | `385` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
 
 Every example verifies PASS with `./machina verify
@@ -1715,12 +1746,13 @@ platform notes stated honestly.
 
 ## 21. Roadmap
 
-Done through iteration 28: numeric source and dictionary, seal,
+Done through iteration 29: numeric source and dictionary, seal,
 packed form, checker, ownership, records, builder, input, confined
 files, maps, sets, float arrays, contracts and refinement, string
 power, math, statistics, calculus, CLI power with args, env, JSON,
 and dates, modules and local packages with link-time checking and
-dead stripping, native binaries for linux-arm64, macos-arm64,
+dead stripping, threads and channels with ownership-proved
+race freedom, native binaries for linux-arm64, macos-arm64,
 windows-x64, and linux-x64 with run proof on linux-x64, graphics
 framebuffer, window on Mac, Linux, and Windows, audio, explain,
 verify, guardrails, differential fuzzing.
@@ -1732,8 +1764,6 @@ Next domains, toward everything Python and Rust are useful for:
 - Package registry and version ranges, with the hosting and
   installation end work. Local packages with exact versions are
   done; downloading is not.
-- Concurrency: structured tasks with linear handles, no data
-  races by ownership, bounded queues.
 - Network, locked capability only: the program declares network
   effect 64, the runner grants only an approved host, port, and
   protocol, explain shows the permission in plain words before
@@ -1967,7 +1997,169 @@ names it.
   function nobody calls still refuses the link. That is the
   pack behavior too, kept on purpose.
 
-## 24. Glossary
+## 24. Concurrency: threads and channels
+
+Iteration 29 adds real operating system threads and typed
+channels. The design goal is data-race-free by construction
+through ownership. There is no shared mutable state, no locks
+exposed to programs, and no unsafe operation. A value crosses
+between threads only by moving: into a spawned thread as an
+argument, back through join as the result, or through a channel
+from the send end to the receive end. While a value is on the
+other side, the checker proves the first side cannot touch it,
+because the move consumed it.
+
+Every concurrency operation needs effect 256 declared in the
+function, and the runner must grant it explicitly, for example
+`--allow-effects 257` for console plus concurrency. It is never
+in the default grant. Explain shows it in plain words: the
+program can start threads and pass values between them through
+channels. Verify notes it by name.
+
+### 24.1 Spawn and join
+
+THREAD_SPAWN (930) takes a function number and an argument
+count, like CALL. The arguments on the stack move into the new
+thread. The checker proves the function exists, the argument
+count and types match, every argument is sendable, the spawned
+function effects are a subset of the spawner effects, and the
+return type can cross back. Spawn pushes a thread handle, then
+an ok bool. Ok false means the thread did not start, because
+the live thread limit was reached or the operating system
+refused. The arguments are dropped in that case, and the handle
+is a dummy that must still be joined once.
+
+The handle is a linear owned value. Its type token is
+1000000 plus the result type token, so a handle returning an
+integer is 1000001 and a handle returning nothing is 1000000.
+THREAD_JOIN (931) consumes the handle and pushes the result,
+when the result type is not void, then an ok bool. Join waits
+for the thread to finish. Dropping a handle local joins it and
+discards the result. There is no detach and no cancellation.
+
+A thread that traps does not crash the process and does not
+hurt other threads. Join answers ok false and a dummy zero
+value of the result type: 0, false, an empty string or array,
+a zeroed record. The main thread trapping still ends the
+process with the trap message, as before. Halt inside a spawned
+thread ends that thread like a void return, and join answers
+the dummy result with ok true in the interpreter; native code
+returns from the function the same way.
+
+### 24.2 Channels
+
+CHAN_NEW (932) takes an element type token as its operand and
+pops a capacity integer. Capacity must be 1 to 1024; outside
+that range traps R030. It pushes the send end, then the
+receive end. The send end type token is 2000000 plus the
+element type token. The receive end token is 3000000 plus the
+element token. A channel of integers has ends 2000001 and
+3000001.
+
+Each end has exactly one owner. Ends are linear, moved, never
+cloned: one producer, one consumer. Send and receive borrow
+the end, so the end stays below the answer on the stack and is
+stored back into its local after each use, the same pattern as
+arrays and files.
+
+CHAN_SEND (933) pops the value above the borrowed send end and
+pushes ok. The value moves in either way: when ok is false the
+value was dropped, not returned. Send waits while the channel
+is full. CHAN_RECV (934) pushes the value, then ok, above the
+borrowed receive end. Receive waits while the channel is empty
+and the send end is open. Values arrive in send order.
+CHAN_TRY_SEND (935) and CHAN_TRY_RECV (936) never wait: a full
+channel refuses try-send with ok false, an empty open channel
+answers try-receive with a dummy value and ok false.
+
+CHAN_CLOSE_SEND (937) consumes the send end. The receiver
+drains the values still queued, then receive answers a dummy
+value and ok false. CHAN_CLOSE_RECV (938) consumes the receive
+end. Senders waiting for room wake and their send answers ok
+false, dropping the value. Dropping an end local closes that
+end. The channel memory is freed once both ends are closed,
+dropping any values still queued.
+
+Deadlock is possible and is not detected. A blocking receive
+on an empty open channel whose sender never sends and never
+closes waits forever. The same holds for a blocking send on a
+full channel whose receiver never receives and never closes.
+Close wakes waiters on both sides. Design pipelines so every
+send end is closed when the producer is done, as the threads
+example does.
+
+### 24.3 Sendable types
+
+Only types safe to move across threads may cross. Sendable:
+int, float, bool, string, array, builder, map, float array,
+framebuffer, set, a record whose fields are all sendable, and
+channel ends as spawn arguments, which is how a producer
+receives its send end. Not sendable: file, window, audio,
+thread handle, and a record containing any of those. A channel
+element must be sendable data: never void, never a handle or
+an end, so channels of channels do not exist yet. A thread
+result cannot be a channel end. Handles and ends cannot be
+record fields: records are data, handles are linear
+capabilities. The checker refuses violations with named errors
+E330 to E339.
+
+### 24.4 Limits and budgets
+
+At most 64 unjoined spawned threads live at once. At most 1024
+channels live at once; over the limit, CHAN_NEW answers dummy
+closed ends whose send and receive answer false. Channel
+capacity is 1 to 1024 values. Each spawned thread gets an
+8 MiB stack. Spawn failure is a value, ok false, never a trap.
+THREAD_SLEEP_MS (939) sleeps the current thread, clamped to
+0 to 60000 milliseconds. THREAD_YIELD (940) offers the
+processor to other threads.
+
+The interpreter instruction budget and allocation budget are
+shared across all threads, counted atomically, so spawning
+cannot multiply the budget. Native code enforces the shared
+allocation budget under the allocator lock. The native
+instruction budget is not enforced, as before concurrency.
+
+Input, window open and close, and audio open and close are
+serialized by one host lock inside the runtime, because those
+devices are singletons. Window and audio values are not
+sendable, so they stay in their creating thread. Printing is
+one write per print operation; lines from two threads can
+interleave at write granularity.
+
+### 24.5 Native concurrency
+
+Emit-bin supports concurrency on all four targets, only in
+programs that use it. Linux uses clone and futex syscalls in
+the static ELF, no libc. macOS resolves pthread functions from
+libSystem through the same dlopen and dlsym binding as window
+and audio, with an 8 MiB thread stack set through the pthread
+attributes. Windows imports CreateThread and the critical
+section and condition variable functions from kernel32, only
+in concurrency programs. Non-concurrency binaries gain only
+the R030 trap stub every binary carries: fib is still 2384
+bytes on linux-x64 and 16540 bytes on macos-arm64, and 2040
+bytes on linux-arm64. The threads example is 13416 bytes
+on linux-x64, 11856 on linux-arm64, 33020 on macos-arm64, and
+14848 on windows-x64. Linux-x64 native run proof matches the
+interpreter. Mac, ARM64 Linux, and Windows native run verdicts
+wait on real machines, as with window and audio.
+
+One honest native difference: when a native spawned thread
+traps, values held in its frames may leak until the process
+ends. The interpreter drops them. Join answers the same dummy
+result and ok false on every backend.
+
+### 24.6 Honest limits
+
+No async or await. No shared memory and no atomics exposed to
+programs. No thread priorities, no cancellation, no detach.
+One producer and one consumer per channel. No channels of
+channels. No deadlock detection. Thread result cannot be a
+channel end. Handles and ends cannot be record fields.
+
+
+## 25. Glossary
 
 - Affine: an owned value that may be dropped but never copied
   silently. Records and heap values are affine; linear values are

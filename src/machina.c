@@ -28,6 +28,11 @@
 
 #include <ctype.h>
 #include <inttypes.h>
+#include <stdatomic.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -78,11 +83,33 @@ enum {
     T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12, T_SET = 13
 };
 
+/* Parameterized concurrency types, iteration 29. The element or
+   result type code rides inside the type code itself, so the
+   checker proves channel and join types with no new machinery:
+     thread returning T : 256 + code(T), T void or sendable
+     channel send end T : 512 + code(T), T sendable, never void
+     channel recv end T : 768 + code(T), T sendable, never void
+   code(T) is a base type 0-13 or a record 16-255, never another
+   parameterized type, so every code stays below 1024. Source
+   tokens mirror this: 1000000 + token(T) for a thread,
+   2000000 + token(T) for a send end, 3000000 + token(T) for a
+   receive end, where token(T) is the ordinary type token. Shape
+   ids stay below 999900 so record tokens never reach the
+   parameterized ranges. */
+#define T_THREAD_BASE    256
+#define T_CHAN_SEND_BASE 512
+#define T_CHAN_RECV_BASE 768
+#define T_PARAM_LIMIT    1024
+#define TOKEN_THREAD_BASE    1000000ULL
+#define TOKEN_CHAN_SEND_BASE 2000000ULL
+#define TOKEN_CHAN_RECV_BASE 3000000ULL
+
 enum {
     E_CONSOLE = 1, E_INPUT = 2, E_CLOCK = 4, E_RANDOM = 8,
-    E_FILE = 16, E_GRAPHICS = 32, E_NETWORK = 64, E_AUDIO = 128
+    E_FILE = 16, E_GRAPHICS = 32, E_NETWORK = 64, E_AUDIO = 128,
+    E_CONCURRENCY = 256
 };
-#define EFFECTS_KNOWN 255ULL
+#define EFFECTS_KNOWN 511ULL
 
 enum {
     OP_PUSH_INT = 101, OP_PUSH_FLOAT = 102, OP_PUSH_BOOL = 103,
@@ -166,7 +193,14 @@ enum {
     OP_JSON_ARRAY_GET_NUMBER = 733, OP_JSON_ARRAY_GET_RAW = 734,
     OP_JSON_ESCAPE = 735, OP_DATE_FORMAT_MS = 736,
     OP_DATE_PARSE_MS = 737, OP_DATE_WEEKDAY = 738,
-    OP_DATE_DAYS_BETWEEN = 739, OP_UNIX_TIME_S = 740
+    OP_DATE_DAYS_BETWEEN = 739, OP_UNIX_TIME_S = 740,
+    /* Concurrency, iteration 29: real threads and typed bounded
+       channels. Values move between threads, never share. */
+    OP_THREAD_SPAWN = 930, OP_THREAD_JOIN = 931,
+    OP_CHAN_NEW = 932, OP_CHAN_SEND = 933, OP_CHAN_RECV = 934,
+    OP_CHAN_TRY_SEND = 935, OP_CHAN_TRY_RECV = 936,
+    OP_CHAN_CLOSE_SEND = 937, OP_CHAN_CLOSE_RECV = 938,
+    OP_THREAD_SLEEP_MS = 939, OP_THREAD_YIELD = 940
 };
 
 #define MAX_PARAMS        16
@@ -183,12 +217,29 @@ enum {
 #define MAX_FILE_BYTES    (64ULL * 1024 * 1024)
 #define MAX_TOKENS        2000000ULL
 #define HEADER_TOKENS     9
+/* Concurrency limits, iteration 29. Live spawned threads and
+   live channels are capped so a program cannot fork-bomb the
+   host; spawn past the cap answers a dummy handle and false,
+   never a crash. Channel capacity is chosen at creation between
+   1 and the cap. Each spawned thread gets an 8 MiB stack, the
+   same order as a main thread, because 256 call frames of the
+   largest frame size need about 2.6 MiB. */
+#define MAX_THREADS      64
+#define MAX_CHANNELS     1024
+#define MAX_CHAN_CAP     1024LL
+#define THREAD_STACK_BYTES (8ULL * 1024 * 1024)
+
 /* Effects a run grants by default: console, clock, random. Anything
-   stronger (file, graphics, network, audio) needs an explicit
-   --allow-effects grant from the person running the program. */
+   stronger (file, graphics, network, audio, concurrency) needs an
+   explicit --allow-effects grant from the person running the
+   program. Concurrency is 256: add it, for example 257 for
+   console plus threads. */
 #define DEFAULT_ALLOWED_EFFECTS (E_CONSOLE | E_CLOCK | E_RANDOM)
 
-static char g_error[512];
+/* Per-thread error text, iteration 29: a trap in one thread
+   must not overwrite another thread's error. The main thread
+   reads its own copy for the command line report. */
+static _Thread_local char g_error[512];
 
 static int fail(const char *fmt, ...) {
     va_list ap;
@@ -725,6 +776,31 @@ static double machina_pow(double x, double y) {
     return machina_exp(y * machina_log(x));
 }
 
+/* Type code ranges. Records are 16-255; the parameterized
+   concurrency types sit above them and are never records. */
+static bool is_record(int t) {
+    return t >= RECORD_TYPE_BASE && t < T_THREAD_BASE;
+}
+static bool is_thread_type(int t) {
+    return t >= T_THREAD_BASE && t < T_CHAN_SEND_BASE;
+}
+static bool is_chan_send(int t) {
+    return t >= T_CHAN_SEND_BASE && t < T_CHAN_RECV_BASE;
+}
+static bool is_chan_recv(int t) {
+    return t >= T_CHAN_RECV_BASE && t < T_PARAM_LIMIT;
+}
+static bool is_parameterized(int t) {
+    return t >= T_THREAD_BASE && t < T_PARAM_LIMIT;
+}
+/* Element or result type code inside a parameterized type. */
+static int param_elem(int t) {
+    if (is_thread_type(t)) return t - T_THREAD_BASE;
+    if (is_chan_send(t)) return t - T_CHAN_SEND_BASE;
+    if (is_chan_recv(t)) return t - T_CHAN_RECV_BASE;
+    return T_VOID;
+}
+
 static const char *type_name(int t) {
     switch (t) {
         case T_VOID: return "void";
@@ -741,24 +817,33 @@ static const char *type_name(int t) {
         case T_WINDOW: return "window";
         case T_AUDIO: return "audio";
         case T_SET: return "set";
-        default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
+        default:
+            if (is_record(t)) return "record";
+            if (is_thread_type(t)) return "thread handle";
+            if (is_chan_send(t)) return "channel send end";
+            if (is_chan_recv(t)) return "channel receive end";
+            return "unknown";
     }
 }
 
 /* Owned types hold heap memory and have exactly one owner at a time.
-   Copy types are cheap scalars and copy freely. */
+   Copy types are cheap scalars and copy freely. Thread handles and
+   channel ends are owned too: one owner, moved, never copied. */
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
-           t == T_SET || t >= RECORD_TYPE_BASE;
+           t == T_SET || is_record(t) || is_parameterized(t);
 }
 
 /* Linear types must be consumed exactly once: a file handle, a
    window, or an audio device is closed, moved, stored, or
-   returned, never copied or discarded. */
+   returned, never copied or discarded. A thread handle is joined
+   exactly once (a drop joins and discards the result), and a
+   channel end is closed exactly once (a drop closes it). */
 static bool is_linear(int t) {
-    return t == T_FILE || t == T_WINDOW || t == T_AUDIO;
+    return t == T_FILE || t == T_WINDOW || t == T_AUDIO ||
+           is_parameterized(t);
 }
 
 static const char *opcode_name(uint64_t op) {
@@ -954,6 +1039,17 @@ static const char *opcode_name(uint64_t op) {
         case OP_DATE_WEEKDAY: return "DATE_WEEKDAY";
         case OP_DATE_DAYS_BETWEEN: return "DATE_DAYS_BETWEEN";
         case OP_UNIX_TIME_S: return "UNIX_TIME_S";
+        case OP_THREAD_SPAWN: return "THREAD_SPAWN";
+        case OP_THREAD_JOIN: return "THREAD_JOIN";
+        case OP_CHAN_NEW: return "CHAN_NEW";
+        case OP_CHAN_SEND: return "CHAN_SEND";
+        case OP_CHAN_RECV: return "CHAN_RECV";
+        case OP_CHAN_TRY_SEND: return "CHAN_TRY_SEND";
+        case OP_CHAN_TRY_RECV: return "CHAN_TRY_RECV";
+        case OP_CHAN_CLOSE_SEND: return "CHAN_CLOSE_SEND";
+        case OP_CHAN_CLOSE_RECV: return "CHAN_CLOSE_RECV";
+        case OP_THREAD_SLEEP_MS: return "THREAD_SLEEP_MS";
+        case OP_THREAD_YIELD: return "THREAD_YIELD";
         default: return "UNKNOWN";
     }
 }
@@ -971,8 +1067,9 @@ static int operand_count(uint64_t op) {
         case OP_RECORD_NEW: case OP_RECORD_GET: case OP_RECORD_SET:
         case OP_DERIVATIVE: case OP_PARTIAL: case OP_GRADIENT:
         case OP_INTEGRAL: case OP_ROOT: case OP_MINIMIZE:
+        case OP_CHAN_NEW:
             return 1;
-        case OP_CALL: return 2;
+        case OP_CALL: case OP_THREAD_SPAWN: return 2;
         case OP_POP: case OP_DUP: case OP_SWAP: case OP_CLONE:
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
         case OP_MOD: case OP_NEG:
@@ -1033,6 +1130,10 @@ static int operand_count(uint64_t op) {
         case OP_ARRAY_MIN: case OP_ARRAY_MAX:
         case OP_ARRAY_RANGE:
         case OP_ARG_COUNT: case OP_ARG_GET: case OP_ENV_GET: case OP_PRINT_ERR_STRING: case OP_PRINT_ERR_INT: case OP_DIR_LIST: case OP_FILE_EXISTS: case OP_FILE_IS_DIR: case OP_FILE_SIZE: case OP_MKDIR: case OP_REMOVE_FILE: case OP_RENAME_FILE: case OP_JSON_VALID: case OP_JSON_GET_STRING: case OP_JSON_GET_NUMBER: case OP_JSON_GET_BOOL: case OP_JSON_GET_RAW: case OP_JSON_ARRAY_LEN: case OP_JSON_ARRAY_GET_STRING: case OP_JSON_ARRAY_GET_NUMBER: case OP_JSON_ARRAY_GET_RAW: case OP_JSON_ESCAPE: case OP_DATE_FORMAT_MS: case OP_DATE_PARSE_MS: case OP_DATE_WEEKDAY: case OP_DATE_DAYS_BETWEEN: case OP_UNIX_TIME_S:
+        case OP_THREAD_JOIN: case OP_CHAN_SEND: case OP_CHAN_RECV:
+        case OP_CHAN_TRY_SEND: case OP_CHAN_TRY_RECV:
+        case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV:
+        case OP_THREAD_SLEEP_MS: case OP_THREAD_YIELD:
             return 0;
         default: return -2;
     }
@@ -1378,14 +1479,84 @@ static Shape *find_shape(Program *p, uint64_t id) {
     return NULL;
 }
 
+/* Sendable: safe to move into another thread, as a spawn
+   argument, a thread result, or a channel element. Scalars and
+   owned data move whole, so no two threads ever hold the same
+   allocation. A record is sendable when every field is. A file,
+   window, or audio device is tied to its opening thread's host
+   state and never crosses. A thread handle never crosses either:
+   the spawner joins it. A channel end crosses on purpose: that
+   is how a producer and a consumer meet. Channel elements are
+   stricter still, see is_chan_elem. */
+static bool type_sendable(Program *p, int t, bool *seen) {
+    if (t == T_INT || t == T_FLOAT || t == T_BOOL ||
+        t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
+        t == T_MAP || t == T_FARRAY || t == T_FRAMEBUFFER ||
+        t == T_SET) return true;
+    if (is_chan_send(t) || is_chan_recv(t)) return true;
+    if (!is_record(t)) return false;
+    int idx = t - RECORD_TYPE_BASE;
+    if (idx < 0 || idx >= (int)p->shape_count) return false;
+    if (seen[idx]) return true;   /* cycle already being proved */
+    seen[idx] = true;
+    Shape *shape = &p->shapes[idx];
+    for (int i = 0; i < shape->field_count; i++) {
+        if (!type_sendable(p, shape->field_types[i], seen))
+            return false;
+    }
+    return true;
+}
+static bool is_sendable(Program *p, int t) {
+    bool seen[MAX_SHAPES] = { false };
+    return type_sendable(p, t, seen);
+}
+/* A channel element: sendable data, never void, never a channel
+   end or thread handle. Channels of channels wait for a later
+   iteration; the element code range already leaves room. */
+static bool is_chan_elem(Program *p, int t) {
+    return t != T_VOID && !is_parameterized(t) &&
+           is_sendable(p, t);
+}
+
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-13; a record shape is 100 + shape id. */
+   Base types are 0-13; a record shape is 100 + shape id. The
+   parameterized concurrency tokens add 1000000 (thread),
+   2000000 (channel send end), or 3000000 (channel receive end)
+   to the element token. The element of a channel must be a
+   channel element type; a thread result is void or sendable
+   data, never a channel end, so the three token ranges never
+   overlap. Nested parameterized types refuse. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
+    /* Parameterized tokens never nest: the element token is a
+       plain type or record token below TOKEN_THREAD_BASE. A
+       huge mutated token is refused here, never recursed on. */
+    if (token >= TOKEN_CHAN_RECV_BASE + TOKEN_THREAD_BASE)
+        return -1;
+    if (token >= TOKEN_CHAN_RECV_BASE) {
+        int elem = resolve_type(p, token - TOKEN_CHAN_RECV_BASE,
+                                false);
+        if (elem < 0 || !is_chan_elem(p, elem)) return -1;
+        return T_CHAN_RECV_BASE + elem;
+    }
+    if (token >= TOKEN_CHAN_SEND_BASE) {
+        int elem = resolve_type(p, token - TOKEN_CHAN_SEND_BASE,
+                                false);
+        if (elem < 0 || !is_chan_elem(p, elem)) return -1;
+        return T_CHAN_SEND_BASE + elem;
+    }
+    if (token >= TOKEN_THREAD_BASE) {
+        int elem = resolve_type(p, token - TOKEN_THREAD_BASE, true);
+        if (elem < 0) return -1;
+        if (elem != T_VOID &&
+            (is_parameterized(elem) || !is_sendable(p, elem)))
+            return -1;
+        return T_THREAD_BASE + elem;
+    }
     if (token <= T_SET) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
-    if (token >= RECORD_TYPE_TOKEN) {
+    if (token >= RECORD_TYPE_TOKEN && token < TOKEN_THREAD_BASE) {
         Shape *shape = find_shape(p, token - RECORD_TYPE_TOKEN);
         if (shape) return RECORD_TYPE_BASE + (int)(shape - p->shapes);
     }
@@ -1394,7 +1565,13 @@ static int resolve_type(Program *p, uint64_t token, bool allow_void) {
 
 /* Internal type code back to source token, for packing. */
 static uint64_t type_token(Program *p, int code) {
-    if (code >= RECORD_TYPE_BASE) {
+    if (is_thread_type(code))
+        return TOKEN_THREAD_BASE + type_token(p, param_elem(code));
+    if (is_chan_send(code))
+        return TOKEN_CHAN_SEND_BASE + type_token(p, param_elem(code));
+    if (is_chan_recv(code))
+        return TOKEN_CHAN_RECV_BASE + type_token(p, param_elem(code));
+    if (is_record(code)) {
         return RECORD_TYPE_TOKEN + p->shapes[code - RECORD_TYPE_BASE].id;
     }
     return (uint64_t)code;
@@ -1486,6 +1663,12 @@ static int parse_program(const Tokens *t, Program *prog) {
                         "found %" PRIu64 " at token %zu", v, p.pos - 1);
         }
         if (next_token(&p, &shape->id, "shape id") != 0) return -1;
+        if (shape->id >= 999900ULL) {
+            return fail("E033: shape id %" PRIu64 " too large; "
+                        "shape ids stay below 999900 so record type "
+                        "tokens never reach the concurrency type "
+                        "tokens", shape->id);
+        }
         for (size_t k = 0; k < si; k++) {
             if (prog->shapes[k].id == shape->id) {
                 return fail("E030: duplicate shape id %" PRIu64, shape->id);
@@ -1500,6 +1683,10 @@ static int parse_program(const Tokens *t, Program *prog) {
         shape->field_count = (int)fc;
         for (int i = 0; i < shape->field_count; i++) {
             if (next_token(&p, &v, "field type") != 0) return -1;
+            if (v > 3999999ULL) {
+                return fail("E032: bad field type in shape %" PRIu64,
+                            shape->id);
+            }
             shape->field_types[i] = (int)v; /* token, resolved below */
         }
     }
@@ -1508,7 +1695,10 @@ static int parse_program(const Tokens *t, Program *prog) {
         for (int i = 0; i < shape->field_count; i++) {
             int code = resolve_type(prog,
                                     (uint64_t)shape->field_types[i], false);
-            if (code < 0) {
+            if (code < 0 || is_parameterized(code)) {
+                /* A thread handle or channel end never sits in a
+                   record: records are data, handles are linear
+                   capabilities with one owner in one function. */
                 return fail("E032: bad field type in shape %" PRIu64,
                             shape->id);
             }
@@ -1656,34 +1846,35 @@ static void free_program(Program *p) {
 /* before the program is allowed to run.                               */
 /* ------------------------------------------------------------------ */
 
-/* Checker state is packed, because numbers are small: one byte per
-   stack entry (a type code) and two bytes per local slot (type code
-   plus an assigned/held bit). A state per instruction stays cheap
-   even for large functions with many slots. */
+/* Checker state is packed, because numbers are small: two bytes
+   per stack entry (a type code, widened in iteration 29 for the
+   parameterized concurrency types) and four bytes per local slot
+   (type code plus an assigned/held bit). A state per instruction
+   stays cheap even for large functions with many slots. */
 typedef struct {
     bool visited;
     int depth;
     int stack_cap;     /* allocated size of stack, grows with depth */
-    uint8_t *stack;    /* type codes, sized by actual depth */
+    uint16_t *stack;   /* type codes, sized by actual depth */
     int64_t *consts;   /* known constant per stack entry, if known */
     uint8_t *known;
-    uint16_t *locals;  /* total_slots: type | (assigned ? 256 : 0) */
+    uint32_t *locals;  /* total_slots: type | (assigned ? 65536 : 0) */
     int64_t *local_consts;
     uint8_t *local_known;
 } CheckState;
 
 static int slot_type(const CheckState *s, int i) {
-    return s->locals[i] & 255;
+    return (int)(s->locals[i] & 65535u);
 }
 static bool slot_assigned(const CheckState *s, int i) {
-    return (s->locals[i] & 256) != 0;
+    return (s->locals[i] & 65536u) != 0;
 }
 static void slot_set_type(CheckState *s, int i, int t) {
-    s->locals[i] = (uint16_t)((s->locals[i] & 256) | (t & 255));
+    s->locals[i] = (s->locals[i] & 65536u) | (uint32_t)(t & 65535);
 }
 static void slot_set_assigned(CheckState *s, int i, bool held) {
-    s->locals[i] = held ? (uint16_t)(s->locals[i] | 256)
-                        : (uint16_t)(s->locals[i] & ~256);
+    s->locals[i] = held ? (s->locals[i] | 65536u)
+                        : (s->locals[i] & ~65536u);
 }
 
 static int g_warnings;
@@ -1706,7 +1897,7 @@ static void state_init(CheckState *s, Function *fn) {
     s->consts = NULL;
     s->known = NULL;
     s->locals = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
-                        sizeof(uint16_t));
+                        sizeof(uint32_t));
     s->local_consts = xcalloc(
         (size_t)(fn->total_slots ? fn->total_slots : 1), sizeof(int64_t));
     s->local_known = xcalloc(
@@ -1720,7 +1911,7 @@ static void state_ensure_stack(CheckState *s, int need) {
     if (need <= s->stack_cap) return;
     int cap = s->stack_cap ? s->stack_cap : 4;
     while (cap < need) cap *= 2;
-    s->stack = xrealloc(s->stack, (size_t)cap);
+    s->stack = xrealloc(s->stack, (size_t)cap * sizeof(uint16_t));
     s->consts = xrealloc(s->consts, (size_t)cap * sizeof(int64_t));
     s->known = xrealloc(s->known, (size_t)cap);
     s->stack_cap = cap;
@@ -1730,13 +1921,14 @@ static void state_copy(CheckState *dst, const CheckState *src, Function *fn) {
     dst->depth = src->depth;
     state_ensure_stack(dst, src->depth);
     if (src->depth > 0) {
-        memcpy(dst->stack, src->stack, (size_t)src->depth);
+        memcpy(dst->stack, src->stack,
+               (size_t)src->depth * sizeof(uint16_t));
         memcpy(dst->consts, src->consts,
                (size_t)src->depth * sizeof(int64_t));
         memcpy(dst->known, src->known, (size_t)src->depth);
     }
     memcpy(dst->locals, src->locals,
-           (size_t)fn->total_slots * sizeof(uint16_t));
+           (size_t)fn->total_slots * sizeof(uint32_t));
     memcpy(dst->local_consts, src->local_consts,
            (size_t)fn->total_slots * sizeof(int64_t));
     memcpy(dst->local_known, src->local_known,
@@ -1829,7 +2021,7 @@ static int state_merge(CheckState *dst, const CheckState *src,
    Such a value cannot be copied or discarded either. */
 static bool type_holds_linear(Program *prog, int t, bool *seen) {
     if (is_linear(t)) return true;
-    if (t < RECORD_TYPE_BASE) return false;
+    if (!is_record(t)) return false;
     int idx = t - RECORD_TYPE_BASE;
     if (seen[idx]) return false;
     seen[idx] = true;
@@ -2119,6 +2311,13 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E214: local %" PRIu64
                         " holds nothing to drop", slot); goto done;
                 }
+                /* Dropping a thread handle joins it and dropping
+                   a channel end closes it, so the drop itself is
+                   concurrency and needs effect 256. */
+                if (is_parameterized(slot_type(&work, (int)slot)) &&
+                    require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
                 slot_set_assigned(&work, (int)slot, false);
                 break;
             }
@@ -2352,7 +2551,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                               ? work.stack[work.depth - 1]
                               : (work.depth >= 2
                                      ? work.stack[work.depth - 2] : -1);
-                if (rec < RECORD_TYPE_BASE) {
+                if (!is_record(rec)) {
                     check_fail(fn, pc, "E224: record operation needs a "
                         "record"); goto done;
                 }
@@ -2393,7 +2592,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             }
             case OP_RECORD_SPLIT: {
                 CPOP(a);
-                if (a < RECORD_TYPE_BASE) {
+                if (!is_record(a)) {
                     check_fail(fn, pc, "E224: RECORD_SPLIT needs a record");
                     goto done;
                 }
@@ -3209,6 +3408,181 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     goto done;
                 }
                 CPUSH(T_INT); break;
+
+            /* Concurrency, iteration 29. Every operation needs
+               effect 256 declared. Values move between threads:
+               spawn arguments, thread results, and channel
+               elements must be sendable, so no allocation ever
+               has two owners in two threads. */
+            case OP_THREAD_SPAWN: {
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                Function *callee = find_function(prog, in->ops[0]);
+                if (!callee) {
+                    check_fail(fn, pc, "E330: spawn of unknown "
+                        "function %" PRIu64, in->ops[0]); goto done;
+                }
+                if (in->ops[1] != (uint64_t)callee->param_count) {
+                    check_fail(fn, pc, "E331: function %" PRIu64
+                        " takes %d arguments, spawn gives %" PRIu64,
+                        callee->id, callee->param_count, in->ops[1]);
+                    goto done;
+                }
+                if ((callee->effects & ~fn->effects) != 0) {
+                    check_fail(fn, pc, "E332: spawned function %"
+                        PRIu64 " uses effects %" PRIu64 " which the "
+                        "spawner does not declare", callee->id,
+                        callee->effects & ~fn->effects);
+                    goto done;
+                }
+                if (callee->return_type != T_VOID &&
+                    (is_parameterized(callee->return_type) ||
+                     !is_sendable(prog, callee->return_type))) {
+                    check_fail(fn, pc, "E334: spawned function %"
+                        PRIu64 " returns %s, which cannot cross "
+                        "back to the joining thread", callee->id,
+                        type_name(callee->return_type));
+                    goto done;
+                }
+                if (work.depth < callee->param_count) {
+                    check_fail(fn, pc, "E111: stack underflow");
+                    goto done;
+                }
+                for (int i = 0; i < callee->param_count; i++) {
+                    int got = work.stack[work.depth -
+                                         callee->param_count + i];
+                    if (got != callee->param_types[i]) {
+                        check_fail(fn, pc, "E333: argument %d of "
+                            "spawned function %" PRIu64 " must be "
+                            "%s, got %s", i, callee->id,
+                            type_name(callee->param_types[i]),
+                            type_name(got));
+                        goto done;
+                    }
+                    if (!is_sendable(prog, got)) {
+                        check_fail(fn, pc, "E333: argument %d of "
+                            "spawned function %" PRIu64 " is %s, "
+                            "which cannot move into another thread",
+                            i, callee->id, type_name(got));
+                        goto done;
+                    }
+                }
+                work.depth -= callee->param_count;
+                CPUSH(T_THREAD_BASE + callee->return_type);
+                CPUSH(T_BOOL);
+                break;
+            }
+            case OP_THREAD_JOIN:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                CPOP(a);
+                if (!is_thread_type(a)) {
+                    check_fail(fn, pc, "E335: THREAD_JOIN needs a "
+                        "thread handle, got %s", type_name(a));
+                    goto done;
+                }
+                if (param_elem(a) != T_VOID) CPUSH(param_elem(a));
+                CPUSH(T_BOOL);
+                break;
+            case OP_CHAN_NEW: {
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                int elem = resolve_type(prog, in->ops[0], false);
+                if (elem < 0 || !is_chan_elem(prog, elem)) {
+                    check_fail(fn, pc, "E336: CHAN_NEW element "
+                        "type token %" PRIu64 " is not a sendable "
+                        "data type", in->ops[0]);
+                    goto done;
+                }
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E336: CHAN_NEW needs an "
+                        "int capacity, got %s", type_name(a));
+                    goto done;
+                }
+                CPUSH(T_CHAN_SEND_BASE + elem);
+                CPUSH(T_CHAN_RECV_BASE + elem);
+                break;
+            }
+            case OP_CHAN_SEND: case OP_CHAN_TRY_SEND:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    !is_chan_send(work.stack[work.depth - 2])) {
+                    check_fail(fn, pc, "E337: %s needs a channel "
+                        "send end below the value",
+                        opcode_name(in->op));
+                    goto done;
+                }
+                a = work.stack[work.depth - 2];
+                b = work.stack[work.depth - 1];
+                if (b != param_elem(a)) {
+                    check_fail(fn, pc, "E337: %s value must be "
+                        "the channel element type, got %s",
+                        opcode_name(in->op), type_name(b));
+                    goto done;
+                }
+                work.depth -= 1;   /* value moves; the end stays */
+                CPUSH(T_BOOL);
+                break;
+            case OP_CHAN_RECV: case OP_CHAN_TRY_RECV:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    !is_chan_recv(work.stack[work.depth - 1])) {
+                    check_fail(fn, pc, "E337: %s needs a channel "
+                        "receive end on top", opcode_name(in->op));
+                    goto done;
+                }
+                a = work.stack[work.depth - 1];
+                CPUSH(param_elem(a));
+                CPUSH(T_BOOL);
+                break;
+            case OP_CHAN_CLOSE_SEND:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                CPOP(a);
+                if (!is_chan_send(a)) {
+                    check_fail(fn, pc, "E338: CHAN_CLOSE_SEND "
+                        "needs a channel send end, got %s",
+                        type_name(a));
+                    goto done;
+                }
+                break;
+            case OP_CHAN_CLOSE_RECV:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                CPOP(a);
+                if (!is_chan_recv(a)) {
+                    check_fail(fn, pc, "E338: CHAN_CLOSE_RECV "
+                        "needs a channel receive end, got %s",
+                        type_name(a));
+                    goto done;
+                }
+                break;
+            case OP_THREAD_SLEEP_MS:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E339: THREAD_SLEEP_MS "
+                        "needs an int, got %s", type_name(a));
+                    goto done;
+                }
+                break;
+            case OP_THREAD_YIELD:
+                if (require_effect(fn, pc, E_CONCURRENCY,
+                                   "concurrency") != 0)
+                    goto done;
+                break;
             default:
                 check_fail(fn, pc, "E199: unhandled opcode"); goto done;
         }
@@ -3313,7 +3687,76 @@ static int check_program(Program *prog, const Tokens *tokens) {
 /* garbage collector, no reference counting. The checker proves      */
 /* every owned string and array has exactly one owner, so the VM     */
 /* frees a value exactly when its owner drops it.                    */
+/*                                                                    */
+/* Concurrency, iteration 29: real operating system threads. The    */
+/* checker moves owned values between threads, so no allocation     */
+/* has two owners and programs need no locks. The only shared       */
+/* runtime structures are channel queues and join slots, guarded    */
+/* by the mutexes below, plus atomic budget counters.               */
 /* ------------------------------------------------------------------ */
+
+/* One mutex and condition variable spelling for POSIX and
+   Windows, so channel code is written once. */
+#ifdef _WIN32
+typedef CRITICAL_SECTION MMutex;
+typedef CONDITION_VARIABLE MCond;
+static void mmutex_init(MMutex *m) { InitializeCriticalSection(m); }
+static void mmutex_lock(MMutex *m) { EnterCriticalSection(m); }
+static void mmutex_unlock(MMutex *m) { LeaveCriticalSection(m); }
+static void mmutex_destroy(MMutex *m) { DeleteCriticalSection(m); }
+static void mcond_init(MCond *c) { InitializeConditionVariable(c); }
+static void mcond_wait(MCond *c, MMutex *m) {
+    SleepConditionVariableCS(c, m, INFINITE);
+}
+static void mcond_signal(MCond *c) { WakeConditionVariable(c); }
+static void mcond_broadcast(MCond *c) {
+    WakeAllConditionVariable(c);
+}
+static void mcond_destroy(MCond *c) { (void)c; }
+#else
+typedef pthread_mutex_t MMutex;
+typedef pthread_cond_t MCond;
+static void mmutex_init(MMutex *m) { pthread_mutex_init(m, NULL); }
+static void mmutex_lock(MMutex *m) { pthread_mutex_lock(m); }
+static void mmutex_unlock(MMutex *m) { pthread_mutex_unlock(m); }
+static void mmutex_destroy(MMutex *m) { pthread_mutex_destroy(m); }
+static void mcond_init(MCond *c) { pthread_cond_init(c, NULL); }
+static void mcond_wait(MCond *c, MMutex *m) {
+    pthread_cond_wait(c, m);
+}
+static void mcond_signal(MCond *c) { pthread_cond_signal(c); }
+static void mcond_broadcast(MCond *c) {
+    pthread_cond_broadcast(c);
+}
+static void mcond_destroy(MCond *c) { pthread_cond_destroy(c); }
+#endif
+
+/* Guards the few host singletons (one window, one audio device)
+   and the random state, so two threads racing to open or draw
+   cannot corrupt runtime state. Held only for short sections,
+   never across a blocking channel or join wait. */
+static MMutex g_host_mutex;
+static _Atomic bool g_host_mutex_ready = false;
+static void host_lock(void) {
+    if (!atomic_load(&g_host_mutex_ready)) {
+        /* First use is on the main thread before any spawn in
+           practice; the compare-exchange makes even a racing
+           first use safe, at the cost of one leaked init. */
+        static _Atomic bool initializing = false;
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&initializing,
+                                           &expected, true)) {
+            mmutex_init(&g_host_mutex);
+            atomic_store(&g_host_mutex_ready, true);
+        } else {
+            while (!atomic_load(&g_host_mutex_ready)) {
+                /* spin briefly: init is one call */
+            }
+        }
+    }
+    mmutex_lock(&g_host_mutex);
+}
+static void host_unlock(void) { mmutex_unlock(&g_host_mutex); }
 
 /* Header and payload in one allocation, like small values elsewhere:
    one malloc, one free, no separate buffer to chase. */
@@ -3456,6 +3899,9 @@ typedef struct {
                          [AUDIO_BUFFER_FRAMES * 2 * 2];
 } MAudio;
 
+typedef struct MThread MThread;
+typedef struct MChanEnd MChanEnd;
+
 typedef struct {
     int type;
     union {
@@ -3473,6 +3919,8 @@ typedef struct {
         MFramebuffer *fb;
         MWindow *win;
         MAudio *audio;
+        MThread *thread;
+        MChanEnd *chan;
     } v;
 } Value;
 
@@ -3489,6 +3937,10 @@ static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 
 static void window_destroy(MWindow *win);
 static void audio_destroy(MAudio *audio);
+static void thread_drop(MThread *thread);
+static void chan_end_drop(MChanEnd *end);
+static Value dummy_thread_value(int type);
+static Value dummy_chan_value(int type);
 
 /* Free an owned value. The checker guarantees this runs exactly
    once per allocation: no leaks, no double free, no counting. */
@@ -3516,7 +3968,16 @@ static void value_drop(Value x) {
         free(x.v.set->entries);
         free(x.v.set);
     }
-    else if (x.type >= RECORD_TYPE_BASE) {
+    else if (is_thread_type(x.type)) {
+        /* Dropping a handle joins the thread and discards its
+           result, exactly once. */
+        thread_drop(x.v.thread);
+    }
+    else if (is_chan_send(x.type) || is_chan_recv(x.type)) {
+        /* Dropping an end closes it, exactly once. */
+        chan_end_drop(x.v.chan);
+    }
+    else if (is_record(x.type)) {
         for (int i = 0; i < x.v.r->shape->field_count; i++) {
             value_drop(x.v.r->fields[i]);
         }
@@ -3551,6 +4012,9 @@ static Value value_clone(Value x) {
         Value y = { T_FILE, { .file = mf } };
         return y;
     }
+    if (is_thread_type(x.type)) return dummy_thread_value(x.type);
+    if (is_chan_send(x.type) || is_chan_recv(x.type))
+        return dummy_chan_value(x.type);
     if (x.type == T_STRING) {
         MString *s = xmalloc(sizeof(MString) + x.v.s->byte_len + 1);
         s->byte_len = x.v.s->byte_len;
@@ -3714,9 +4178,14 @@ typedef struct {
 static uint64_t g_random_state = 88172645463325252ULL;
 
 static uint64_t next_random(void) {
+    /* One shared deterministic stream, guarded so concurrent
+       draws cannot tear the state. Which thread gets which
+       number is scheduling, as with any shared stream. */
+    host_lock();
     uint64_t x = g_random_state;
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
     g_random_state = x;
+    host_unlock();
     return x;
 }
 
@@ -3850,15 +4319,19 @@ static FILE *confined_open(const MString *path, int64_t mode) {
 }
 
 static uint64_t map_hash_seed(void) {
-    static uint64_t seed = 0;
-    if (!seed) {
-        seed = (uint64_t)time(NULL) * 1000000007ULL ^
-               ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed;
-        seed ^= seed >> 33; seed *= 0xff51afd7ed558ccdULL;
-        seed ^= seed >> 33;
-        if (!seed) seed = 1;
+    static _Atomic uint64_t seed = 0;
+    uint64_t s = atomic_load(&seed);
+    if (!s) {
+        s = (uint64_t)time(NULL) * 1000000007ULL ^
+            ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed;
+        s ^= s >> 33; s *= 0xff51afd7ed558ccdULL;
+        s ^= s >> 33;
+        if (!s) s = 1;
+        uint64_t expected = 0;
+        if (!atomic_compare_exchange_strong(&seed, &expected, s))
+            s = expected;
     }
-    return seed;
+    return s;
 }
 
 static uint64_t map_hash(const MString *key) {
@@ -4777,14 +5250,17 @@ static bool date_parse_ms(const MString *s, int64_t *out) {
    a run can be capped on heap allocations, and --stats reports what
    it actually allocated. Counting is two integer adds per alloc. */
 static uint64_t g_max_allocs = DEFAULT_MAX_ALLOCS;
-static uint64_t g_allocs = 0;
-static uint64_t g_alloc_bytes = 0;
-static uint64_t g_steps = 0;
+/* Budgets are shared across threads, iteration 29: one atomic
+   counter for the whole run, so spawning threads cannot multiply
+   the instruction or allocation budget. */
+static _Atomic uint64_t g_allocs = 0;
+static _Atomic uint64_t g_alloc_bytes = 0;
+static _Atomic uint64_t g_steps = 0;
 
 static bool count_alloc(uint64_t bytes) {
-    g_allocs++;
-    g_alloc_bytes += bytes;
-    return g_allocs <= g_max_allocs;
+    uint64_t n = atomic_fetch_add(&g_allocs, 1) + 1;
+    atomic_fetch_add(&g_alloc_bytes, bytes);
+    return n <= g_max_allocs;
 }
 
 
@@ -6174,7 +6650,9 @@ static void window_destroy(MWindow *win) {
 #ifdef _WIN32
     win32_destroy(win);
 #endif
+    host_lock();
     if (g_open_window == win) g_open_window = NULL;
+    host_unlock();
     free(win->platform_image);
     free(win->pixels);
     free(win);
@@ -6187,13 +6665,23 @@ static void window_destroy(MWindow *win) {
 static MWindow *window_open(const MString *title, int64_t width,
                             int64_t height, bool *ok) {
     *ok = false;
-    if (g_open_window || width < 64 || height < 64 ||
+    if (width < 64 || height < 64 ||
         width > MAX_FRAMEBUFFER_DIM ||
         height > MAX_FRAMEBUFFER_DIM ||
         width * height > MAX_FRAMEBUFFER_PIXELS) {
         return window_dummy();
     }
     MWindow *win = xcalloc(1, sizeof(MWindow));
+    /* Reserve the one window slot before the platform open, so
+       two threads racing to open cannot both succeed. */
+    host_lock();
+    if (g_open_window) {
+        host_unlock();
+        free(win);
+        return window_dummy();
+    }
+    g_open_window = win;
+    host_unlock();
     win->x_fd = -1;
     win->width = width;
     win->height = height;
@@ -6212,7 +6700,6 @@ static MWindow *window_open(const MString *title, int64_t width,
     (void)title;
 #endif
     if (opened) {
-        g_open_window = win;
         *ok = true;
         return win;
     }
@@ -6717,7 +7204,9 @@ static void audio_destroy(MAudio *audio) {
 #ifdef _WIN32
     win_audio_destroy(audio, true);
 #endif
+    host_lock();
     if (g_open_audio == audio) g_open_audio = NULL;
+    host_unlock();
     free(audio);
 }
 
@@ -6727,11 +7216,19 @@ static void audio_destroy(MAudio *audio) {
 static MAudio *audio_open(int64_t rate, int64_t channels,
                           bool *ok) {
     *ok = false;
-    if (g_open_audio || rate < 8000 || rate > 192000 ||
+    if (rate < 8000 || rate > 192000 ||
         channels < 1 || channels > 2) {
         return audio_dummy();
     }
     MAudio *audio = xcalloc(1, sizeof(MAudio));
+    host_lock();
+    if (g_open_audio) {
+        host_unlock();
+        free(audio);
+        return audio_dummy();
+    }
+    g_open_audio = audio;
+    host_unlock();
     audio->fd = -1;
     audio->rate = rate;
     audio->channels = channels;
@@ -6746,7 +7243,6 @@ static MAudio *audio_open(int64_t rate, int64_t channels,
     opened = win_audio_open(audio);
 #endif
     if (opened) {
-        g_open_audio = audio;
         *ok = true;
         return audio;
     }
@@ -6761,6 +7257,9 @@ static MAudio *audio_open(int64_t rate, int64_t channels,
 #ifdef _WIN32
     win_audio_destroy(audio, false);
 #endif
+    host_lock();
+    if (g_open_audio == audio) g_open_audio = NULL;
+    host_unlock();
     free(audio);
     return audio_dummy();
 }
@@ -6940,6 +7439,422 @@ static bool audio_tone(MAudio *audio, int64_t freq_hz, int64_t ms,
    array, and count one allocation for that copy. Percentile
    interpolates linearly: rank = percent / 100 * (n - 1).
    Mode ties answer the smallest most frequent value. */
+
+/* ------------------------------------------------------------------ */
+/* Threads and channels, iteration 29.                                */
+/*                                                                    */
+/* A spawned thread runs one Machina function on a real operating    */
+/* system thread. Arguments move in, the result moves back through   */
+/* join, and a trap in the thread is reported by join as ok false   */
+/* with a dummy result: the process and other threads carry on.     */
+/* Dropping a handle joins it and discards the result. There is no  */
+/* detach: every spawned thread is joined exactly once, by join or   */
+/* by drop, so no thread outlives its handle.                       */
+/*                                                                    */
+/* A channel is a bounded typed queue with one send end and one     */
+/* receive end, each linear and owned by one thread at a time.      */
+/* Send moves a value in and blocks while the queue is full.        */
+/* Receive moves a value out and blocks while the queue is empty    */
+/* and the send end is open. Closing the send end lets the          */
+/* receiver drain what is queued, then receive answers ok false.    */
+/* Closing the receive end wakes blocked senders, whose send        */
+/* answers ok false and drops its value. Dropping an end closes     */
+/* it. Try variants never block. A blocking receive on an empty     */
+/* open channel whose sender never sends or closes blocks forever:  */
+/* deadlock is the program's, stated plainly, with no detection.    */
+/* ------------------------------------------------------------------ */
+
+static int vm_call(Program *prog, Function *fn, Value *args,
+                   Value *result);
+
+static _Atomic int g_live_threads = 0;   /* spawned, not yet joined */
+static _Atomic int g_live_channels = 0;
+
+struct MThread {
+    bool dummy;          /* spawn refused: join answers false */
+    bool ok;             /* finished without trapping */
+    int result_type;
+    Value result;
+    char trap[512];      /* trap text when ok is false */
+    Program *prog;
+    Function *fn;
+    Value args[MAX_PARAMS];
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    pthread_t handle;
+#endif
+};
+
+typedef struct MChannel {
+    MMutex mutex;
+    MCond not_empty;
+    MCond not_full;
+    Value *queue;
+    int64_t cap;
+    int64_t head;
+    int64_t count;
+    int elem_type;
+    bool send_closed;
+    bool recv_closed;
+    bool freed;
+} MChannel;
+
+struct MChanEnd {
+    MChannel *chan;      /* NULL for a dummy end */
+    bool is_send;
+    int elem_type;
+};
+
+/* The dummy value of a type: what join answers for a trapped or
+   refused thread, and receive answers for a closed channel.
+   Empty string, empty array, zeroed record, and so on. Counts
+   one allocation when owned, but never traps: join and receive
+   must always answer. The caller passes the program so record
+   fields can be built. */
+static Value dummy_value(Program *prog, int type) {
+    switch (type) {
+        case T_VOID: return value_void();
+        case T_INT: return value_int(0);
+        case T_FLOAT: return value_float(0.0);
+        case T_BOOL: return value_bool(false);
+        case T_STRING: {
+            MString *s = xcalloc(1, sizeof(MString) + 1);
+            Value y = { T_STRING, { .s = s } };
+            return y;
+        }
+        case T_ARRAY: {
+            MArray *a = xcalloc(1, sizeof(MArray));
+            Value y = { T_ARRAY, { .a = a } };
+            return y;
+        }
+        case T_FARRAY: {
+            MFArray *a = xcalloc(1, sizeof(MFArray));
+            Value y = { T_FARRAY, { .fa = a } };
+            return y;
+        }
+        case T_BUILDER: {
+            MBuilder *bd = xcalloc(1, sizeof(MBuilder) + 1);
+            Value y = { T_BUILDER, { .bd = bd } };
+            return y;
+        }
+        case T_MAP: {
+            MMap *map = xcalloc(1, sizeof(MMap));
+            map->cap = 16;
+            map->entries = xcalloc(map->cap, sizeof(MapEntry));
+            Value y = { T_MAP, { .map = map } };
+            return y;
+        }
+        case T_SET: {
+            MSet *set = xcalloc(1, sizeof(MSet));
+            set->cap = 16;
+            set->entries = xcalloc(set->cap, sizeof(SetEntry));
+            Value y = { T_SET, { .set = set } };
+            return y;
+        }
+        case T_FRAMEBUFFER: {
+            MFramebuffer *fb = xcalloc(1, sizeof(MFramebuffer));
+            Value y = { T_FRAMEBUFFER, { .fb = fb } };
+            return y;
+        }
+        default:
+            if (is_record(type) && prog) {
+                Shape *shape = &prog->shapes[type - RECORD_TYPE_BASE];
+                MRecord *rec = xcalloc(1, sizeof(MRecord) +
+                    (size_t)shape->field_count * sizeof(Value));
+                rec->shape = shape;
+                rec->depth = 1;
+                for (int i = 0; i < shape->field_count; i++) {
+                    rec->fields[i] =
+                        dummy_value(prog, shape->field_types[i]);
+                    if (is_record(shape->field_types[i]) &&
+                        rec->fields[i].v.r->depth + 1 > rec->depth)
+                        rec->depth = rec->fields[i].v.r->depth + 1;
+                }
+                Value y = { type, { .r = rec } };
+                return y;
+            }
+            return value_int(0);
+    }
+}
+
+static Value dummy_thread_value(int type) {
+    MThread *thread = xcalloc(1, sizeof(MThread));
+    thread->dummy = true;
+    thread->result_type = param_elem(type);
+    Value y = { type, { .thread = thread } };
+    return y;
+}
+
+static Value dummy_chan_value(int type) {
+    MChanEnd *end = xcalloc(1, sizeof(MChanEnd));
+    end->chan = NULL;
+    end->is_send = is_chan_send(type);
+    end->elem_type = param_elem(type);
+    Value y = { type, { .chan = end } };
+    return y;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI thread_main(void *arg) {
+#else
+static void *thread_main(void *arg) {
+#endif
+    MThread *thread = arg;
+    Value result = value_void();
+    int rc = vm_call(thread->prog, thread->fn, thread->args,
+                     &result);
+    if (rc == 0) {
+        thread->ok = true;
+        thread->result = result;
+    } else {
+        thread->ok = false;
+        snprintf(thread->trap, sizeof(thread->trap), "%s", g_error);
+        thread->result = dummy_value(thread->prog,
+                                     thread->result_type);
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+/* Spawn fn with args moved in. On refusal (thread limit or the
+   operating system says no) the arguments are dropped, the
+   handle is a dummy, and ok is false. The handle type carries
+   the result type. */
+static Value thread_spawn(Program *prog, Function *fn, Value *args,
+                          bool *ok) {
+    *ok = false;
+    int type = T_THREAD_BASE + fn->return_type;
+    if (atomic_fetch_add(&g_live_threads, 1) >= MAX_THREADS) {
+        atomic_fetch_sub(&g_live_threads, 1);
+        for (int i = 0; i < fn->param_count; i++) value_drop(args[i]);
+        return dummy_thread_value(type);
+    }
+    MThread *thread = xcalloc(1, sizeof(MThread));
+    thread->prog = prog;
+    thread->fn = fn;
+    thread->result_type = fn->return_type;
+    thread->result = value_void();
+    for (int i = 0; i < fn->param_count; i++)
+        thread->args[i] = args[i];
+    bool started = false;
+#ifdef _WIN32
+    thread->handle = CreateThread(NULL,
+        (SIZE_T)THREAD_STACK_BYTES, thread_main, thread,
+        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    started = thread->handle != NULL;
+#else
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)THREAD_STACK_BYTES);
+    started = pthread_create(&thread->handle, &attr, thread_main,
+                             thread) == 0;
+    pthread_attr_destroy(&attr);
+#endif
+    if (!started) {
+        atomic_fetch_sub(&g_live_threads, 1);
+        for (int i = 0; i < fn->param_count; i++)
+            value_drop(thread->args[i]);
+        free(thread);
+        return dummy_thread_value(type);
+    }
+    *ok = true;
+    Value y = { type, { .thread = thread } };
+    return y;
+}
+
+/* Join exactly once: wait for the thread, move its result out,
+   free the handle. A dummy or trapped thread answers a dummy
+   result and ok false. */
+static Value thread_join(Program *prog, MThread *thread, bool *ok) {
+    *ok = false;
+    if (thread->dummy) {
+        Value result = dummy_value(prog, thread->result_type);
+        free(thread);
+        return result;
+    }
+#ifdef _WIN32
+    WaitForSingleObject(thread->handle, INFINITE);
+    CloseHandle(thread->handle);
+#else
+    pthread_join(thread->handle, NULL);
+#endif
+    atomic_fetch_sub(&g_live_threads, 1);
+    *ok = thread->ok;
+    Value result = thread->result;
+    free(thread);
+    return result;
+}
+
+static void thread_drop(MThread *thread) {
+    if (!thread) return;
+    bool ok;
+    /* The program pointer is only needed for a dummy result;
+       a dropped result is freed either way. */
+    Value result = thread_join(thread->prog, thread, &ok);
+    (void)ok;
+    value_drop(result);
+}
+
+/* Create a channel. Capacity outside 1..MAX_CHAN_CAP is the
+   caller's trap, checked in the VM. Past the live channel limit
+   the ends are dummies: send and receive answer false. */
+static void chan_new(Program *prog, int elem_type, int64_t cap,
+                     Value *send_out, Value *recv_out) {
+    (void)prog;
+    if (atomic_fetch_add(&g_live_channels, 1) >= MAX_CHANNELS) {
+        atomic_fetch_sub(&g_live_channels, 1);
+        *send_out = dummy_chan_value(T_CHAN_SEND_BASE + elem_type);
+        *recv_out = dummy_chan_value(T_CHAN_RECV_BASE + elem_type);
+        return;
+    }
+    MChannel *chan = xcalloc(1, sizeof(MChannel));
+    mmutex_init(&chan->mutex);
+    mcond_init(&chan->not_empty);
+    mcond_init(&chan->not_full);
+    chan->queue = xcalloc((size_t)cap, sizeof(Value));
+    chan->cap = cap;
+    chan->elem_type = elem_type;
+    MChanEnd *send_end = xcalloc(1, sizeof(MChanEnd));
+    send_end->chan = chan;
+    send_end->is_send = true;
+    send_end->elem_type = elem_type;
+    MChanEnd *recv_end = xcalloc(1, sizeof(MChanEnd));
+    recv_end->chan = chan;
+    recv_end->is_send = false;
+    recv_end->elem_type = elem_type;
+    Value s = { T_CHAN_SEND_BASE + elem_type, { .chan = send_end } };
+    Value r = { T_CHAN_RECV_BASE + elem_type, { .chan = recv_end } };
+    *send_out = s;
+    *recv_out = r;
+}
+
+/* Free the channel once both ends are closed. Called with no
+   lock held; takes the lock to claim the free exactly once.
+   Queued values left behind are dropped. */
+static void chan_maybe_free(MChannel *chan) {
+    mmutex_lock(&chan->mutex);
+    if (!chan->send_closed || !chan->recv_closed || chan->freed) {
+        mmutex_unlock(&chan->mutex);
+        return;
+    }
+    chan->freed = true;
+    Value *queue = chan->queue;
+    int64_t head = chan->head, count = chan->count, cap = chan->cap;
+    chan->queue = NULL;
+    chan->count = 0;
+    mmutex_unlock(&chan->mutex);
+    for (int64_t i = 0; i < count; i++)
+        value_drop(queue[(head + i) % cap]);
+    free(queue);
+    mmutex_destroy(&chan->mutex);
+    mcond_destroy(&chan->not_empty);
+    mcond_destroy(&chan->not_full);
+    free(chan);
+    atomic_fetch_sub(&g_live_channels, 1);
+}
+
+static bool chan_send(MChanEnd *end, Value value, bool blocking) {
+    MChannel *chan = end->chan;
+    if (!chan) {
+        value_drop(value);
+        return false;
+    }
+    mmutex_lock(&chan->mutex);
+    while (chan->count >= chan->cap && !chan->recv_closed) {
+        if (!blocking) {
+            mmutex_unlock(&chan->mutex);
+            value_drop(value);
+            return false;
+        }
+        mcond_wait(&chan->not_full, &chan->mutex);
+    }
+    if (chan->recv_closed) {
+        mmutex_unlock(&chan->mutex);
+        value_drop(value);
+        return false;
+    }
+    chan->queue[(chan->head + chan->count) % chan->cap] = value;
+    chan->count++;
+    mcond_signal(&chan->not_empty);
+    mmutex_unlock(&chan->mutex);
+    return true;
+}
+
+static Value chan_recv(Program *prog, MChanEnd *end, bool blocking,
+                       bool *ok) {
+    *ok = false;
+    MChannel *chan = end->chan;
+    if (!chan) return dummy_value(prog, end->elem_type);
+    mmutex_lock(&chan->mutex);
+    while (chan->count == 0 && !chan->send_closed) {
+        if (!blocking) {
+            mmutex_unlock(&chan->mutex);
+            return dummy_value(prog, end->elem_type);
+        }
+        mcond_wait(&chan->not_empty, &chan->mutex);
+    }
+    if (chan->count == 0) {
+        mmutex_unlock(&chan->mutex);
+        return dummy_value(prog, end->elem_type);
+    }
+    Value value = chan->queue[chan->head];
+    chan->head = (chan->head + 1) % chan->cap;
+    chan->count--;
+    mcond_signal(&chan->not_full);
+    mmutex_unlock(&chan->mutex);
+    *ok = true;
+    return value;
+}
+
+/* Close one end exactly once and free the end object. Closing
+   the send end wakes receivers to drain and finish. Closing the
+   receive end wakes senders to fail. */
+static void chan_end_drop(MChanEnd *end) {
+    if (!end) return;
+    MChannel *chan = end->chan;
+    if (chan) {
+        mmutex_lock(&chan->mutex);
+        if (end->is_send) {
+            chan->send_closed = true;
+            mcond_broadcast(&chan->not_empty);
+        } else {
+            chan->recv_closed = true;
+            mcond_broadcast(&chan->not_full);
+        }
+        mmutex_unlock(&chan->mutex);
+        chan_maybe_free(chan);
+    }
+    free(end);
+}
+
+static void thread_sleep_ms(int64_t ms) {
+    if (ms < 0) ms = 0;
+    if (ms > 60000) ms = 60000;
+    if (ms == 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0) {
+        /* interrupted: keep sleeping the remainder */
+    }
+#endif
+}
+
+static void thread_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
 static bool farray_any_nan(MFArray *a) {
     for (int64_t i = 0; i < a->len; i++)
         if (isnan(a->data[i])) return true;
@@ -6988,7 +7903,7 @@ static double percentile_of_sorted(const double *x, int64_t n,
    Native code has no instruction budget, as documented, but
    keeps the depth trap. */
 static uint64_t g_run_max_steps = DEFAULT_MAX_STEPS;
-static int g_depth_offset = 0;
+static _Thread_local int g_depth_offset = 0;
 static int vm_call(Program *prog, Function *fn, Value *args,
                    Value *result);
 /* Call fn(float) -> float. Returns 0, or -1 with g_error set. */
@@ -7075,7 +7990,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
     int rc = -1;
     while (frame_count > 0) {
         frame = &frames[frame_count - 1];
-        if (++g_steps > g_run_max_steps) {
+        if (atomic_fetch_add(&g_steps, 1) + 1 > g_run_max_steps) {
             fail("R001: instruction budget of %" PRIu64 " exceeded",
                  g_run_max_steps);
             goto done;
@@ -9068,6 +9983,69 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 VPUSH(value_bool(ok));
                 break;
             }
+            case OP_THREAD_SPAWN: {
+                Function *callee = find_function(prog, in->ops[0]);
+                Value args[MAX_PARAMS];
+                for (int i = callee->param_count - 1; i >= 0; i--)
+                    args[i] = VPOP();
+                bool ok;
+                Value handle = thread_spawn(prog, callee, args, &ok);
+                VPUSH(handle);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_THREAD_JOIN: {
+                a = VPOP();
+                bool ok;
+                Value result = thread_join(prog, a.v.thread, &ok);
+                if (param_elem(a.type) != T_VOID) VPUSH(result);
+                else value_drop(result);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_CHAN_NEW: {
+                a = VPOP();
+                if (a.v.i < 1 || a.v.i > MAX_CHAN_CAP) {
+                    fail("R030: channel capacity %" PRId64
+                         " out of range 1 to %" PRId64,
+                         a.v.i, MAX_CHAN_CAP);
+                    goto done;
+                }
+                int elem = resolve_type(prog, in->ops[0], false);
+                Value send_end, recv_end;
+                chan_new(prog, elem, a.v.i, &send_end, &recv_end);
+                VPUSH(send_end);
+                VPUSH(recv_end);
+                break;
+            }
+            case OP_CHAN_SEND: case OP_CHAN_TRY_SEND: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool ok = chan_send(a.v.chan, b,
+                                    in->op == OP_CHAN_SEND);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_CHAN_RECV: case OP_CHAN_TRY_RECV: {
+                a = frame->stack[frame->depth - 1];
+                bool ok;
+                Value value = chan_recv(prog, a.v.chan,
+                                        in->op == OP_CHAN_RECV, &ok);
+                VPUSH(value);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV:
+                a = VPOP();
+                chan_end_drop(a.v.chan);
+                break;
+            case OP_THREAD_SLEEP_MS:
+                a = VPOP();
+                thread_sleep_ms(a.v.i);
+                break;
+            case OP_THREAD_YIELD:
+                thread_yield();
+                break;
             default:
                 fail("R010: unhandled opcode %" PRIu64, in->op);
                 goto done;
@@ -9098,7 +10076,11 @@ done:
 static int run_program(Program *prog, uint64_t max_steps,
                        int *exit_code) {
     *exit_code = 0;
-    g_steps = 0;
+    if (!atomic_load(&g_host_mutex_ready)) {
+        mmutex_init(&g_host_mutex);
+        atomic_store(&g_host_mutex_ready, true);
+    }
+    atomic_store(&g_steps, 0);
     g_run_max_steps = max_steps;
     g_depth_offset = 0;
     Function *entry = find_function(prog, prog->entry_id);
@@ -9189,10 +10171,25 @@ static char *x_type_words(Program *prog, int t) {
         case T_AUDIO: return x_strdup("audio device");
         case T_SET: return x_strdup("set of integers");
         default:
-            if (t >= RECORD_TYPE_BASE &&
+            if (is_record(t) &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
                 return x_fmt("record (shape %" PRIu64 ")",
                              prog->shapes[t - RECORD_TYPE_BASE].id);
+            }
+            if (is_thread_type(t)) {
+                char *elem = x_type_words(prog, param_elem(t));
+                char *out = x_fmt("thread handle returning %s", elem);
+                free(elem);
+                return out;
+            }
+            if (is_chan_send(t) || is_chan_recv(t)) {
+                char *elem = x_type_words(prog, param_elem(t));
+                char *out = x_fmt("channel %s end of %s",
+                                  is_chan_send(t) ? "send"
+                                                  : "receive",
+                                  elem);
+                free(elem);
+                return out;
             }
             return x_strdup("value");
     }
@@ -9220,6 +10217,9 @@ static const struct XEffectWord X_EFFECTS[] = {
     { E_NETWORK,  "use the network", "use the network" },
     { E_AUDIO,    "play audio through the one audio device",
                   "play audio" },
+    { E_CONCURRENCY, "start threads and pass values between them "
+                     "through channels",
+                     "start threads" },
 };
 #define X_EFFECT_COUNT (sizeof(X_EFFECTS) / sizeof(X_EFFECTS[0]))
 
@@ -11271,6 +12271,121 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             }
             return 0;
         }
+        case OP_THREAD_SPAWN: {
+            Function *callee = find_function(prog, in->ops[0]);
+            size_t argc = (size_t)in->ops[1];
+            XExpr **args = xcalloc(argc ? argc : 1, sizeof(XExpr *));
+            for (size_t i = argc; i-- > 0;) args[i] = x_stack_pop(stack);
+            char *text = x_fmt("start function%" PRIu64
+                               " on a new thread with (", in->ops[0]);
+            for (size_t i = 0; i < argc; i++) {
+                char *joined = x_fmt("%s%s%s", text, i ? ", " : "",
+                                     args[i]->text);
+                free(text);
+                text = joined;
+                x_expr_free(args[i]);
+            }
+            free(args);
+            char *closed = x_join2(text, "), moving the arguments in");
+            free(text);
+            XExpr *e = x_expr(closed, 8,
+                callee ? T_THREAD_BASE + callee->return_type : -1);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("the thread started"), NULL,
+                        "thread start result ignored", true);
+            return 0;
+        }
+        case OP_THREAD_JOIN: {
+            XExpr *a = x_stack_pop(stack);
+            int result_type = a->type >= 0 && is_thread_type(a->type)
+                ? param_elem(a->type) : -1;
+            if (result_type != T_VOID) {
+                XExpr *e = x_expr(
+                    x_fmt("result of joining %s (a dummy value if "
+                          "the thread failed)", a->text),
+                    8, result_type);
+                e->side_effect = true;
+                x_stack_push(stack, e);
+            }
+            x_expr_free(a);
+            x_push_flag(stack,
+                        x_strdup("the thread finished without failing"),
+                        NULL, "thread failure ignored",
+                        result_type != T_VOID);
+            return 0;
+        }
+        case OP_CHAN_NEW: {
+            XExpr *a = x_stack_pop(stack);
+            int elem = resolve_type(prog, in->ops[0], false);
+            char *words = x_type_words(prog, elem);
+            XExpr *send_end = x_expr(
+                x_fmt("send end of a new channel of %s holding "
+                      "up to %s values", words, a->text),
+                8, T_CHAN_SEND_BASE + elem);
+            send_end->side_effect = true;
+            XExpr *recv_end = x_expr(
+                x_strdup("receive end of that channel"), 8,
+                T_CHAN_RECV_BASE + elem);
+            recv_end->side_effect = true;
+            free(words);
+            x_expr_free(a);
+            x_stack_push(stack, send_end);
+            x_stack_push(stack, recv_end);
+            return 0;
+        }
+        case OP_CHAN_SEND: case OP_CHAN_TRY_SEND: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            x_push_flag(stack,
+                x_fmt("%s was %s into %s", value->text,
+                      op == OP_CHAN_SEND
+                          ? "sent, waiting for room if needed,"
+                          : "sent without waiting",
+                      owner->text),
+                NULL, "send result ignored", false);
+            x_expr_free(value);
+            return 0;
+        }
+        case OP_CHAN_RECV: case OP_CHAN_TRY_RECV: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            int elem = owner->type >= 0 &&
+                       (is_chan_send(owner->type) ||
+                        is_chan_recv(owner->type))
+                ? param_elem(owner->type) : -1;
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("next value from %s%s (a dummy value if "
+                      "the channel is closed and empty)",
+                      owner->text,
+                      op == OP_CHAN_RECV ? ", waiting for one" : ""),
+                8, elem);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("a value was received"),
+                        NULL, "channel closed result ignored", true);
+            return 0;
+        }
+        case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV: {
+            XExpr *a = x_stack_pop(stack);
+            x_line(ctx, indent, "close the %s end %s",
+                   op == OP_CHAN_CLOSE_SEND ? "send" : "receive",
+                   a->text);
+            x_expr_free(a);
+            return 0;
+        }
+        case OP_THREAD_SLEEP_MS: {
+            XExpr *a = x_stack_pop(stack);
+            x_line(ctx, indent, "sleep %s milliseconds", a->text);
+            x_expr_free(a);
+            return 0;
+        }
+        case OP_THREAD_YIELD:
+            x_line(ctx, indent, "yield the processor to other threads");
+            return 0;
         default:
             x_line(ctx, indent, "instruction %" PRIu64 " (%s)", op,
                    opcode_name(op));
@@ -11345,6 +12460,7 @@ static bool *x_reachable_functions(Program *prog) {
         Function *fn = &prog->funcs[queue[head++]];
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             if (fn->instrs[pc].op != OP_CALL &&
+                fn->instrs[pc].op != OP_THREAD_SPAWN &&
                 (fn->instrs[pc].op < OP_DERIVATIVE ||
                  fn->instrs[pc].op > OP_MINIMIZE)) continue;
             Function *callee = find_function(prog, fn->instrs[pc].ops[0]);
@@ -11736,6 +12852,8 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         return true;
     if (op >= OP_ARG_COUNT && op <= OP_UNIX_TIME_S)
         return true;
+    if (op >= OP_THREAD_SPAWN && op <= OP_THREAD_YIELD)
+        return true;
     if (emit_supported(op)) return true;
     switch (op) {
         case OP_CLONE:
@@ -12005,6 +13123,27 @@ static bool prog_uses_audio(Program *prog) {
     return false;
 }
 
+/* Concurrency opcodes, or a thread handle or channel end in a
+   signature or slot. Brings the heap runtime (handles and ends
+   are heap objects) and the thread runtime on every target. */
+static bool prog_uses_concurrency(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (is_parameterized(fn->return_type)) return true;
+        for (int p = 0; p < fn->param_count; p++)
+            if (is_parameterized(fn->param_types[p])) return true;
+        if (fn->slot_types)
+            for (int sl = 0; sl < fn->total_slots; sl++)
+                if (is_parameterized(fn->slot_types[sl])) return true;
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_THREAD_SPAWN && op <= OP_THREAD_YIELD)
+                return true;
+        }
+    }
+    return false;
+}
+
 /* Map hashing needs a per-process seed. A program needs the seed
    source only when it can hash a key. */
 static bool prog_uses_maps(Program *prog) {
@@ -12115,19 +13254,20 @@ static bool prog_uses_heap(Program *prog) {
    type of each stack entry before it. */
 static void propagate_stack_types(Program *prog, Function *fn,
                                   int depth_cap, int *depths,
-                                  uint8_t *types) {
+                                  uint16_t *types) {
     size_t n = fn->instr_count;
     for (size_t pc = 0; pc < n; pc++) depths[pc] = -1;
     if (n == 0) return;
     depths[0] = 0;
-    uint8_t *cur = xmalloc((size_t)depth_cap);
+    uint16_t *cur = xmalloc((size_t)depth_cap * sizeof(uint16_t));
     for (int iter = 0; iter < 10000; iter++) {
         bool changed = false;
         for (size_t pc = 0; pc < n; pc++) {
             if (depths[pc] < 0) continue;
             Instr *in = &fn->instrs[pc];
             int d = depths[pc];
-            memcpy(cur, types + pc * (size_t)depth_cap, (size_t)d);
+            memcpy(cur, types + pc * (size_t)depth_cap,
+                   (size_t)d * sizeof(uint16_t));
             int succ[2]; int nsucc = 0; bool fall = true;
             switch (in->op) {
                 case OP_PUSH_INT: cur[d++] = T_INT; break;
@@ -12138,7 +13278,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_DUP: case OP_CLONE:
                     cur[d] = cur[d - 1]; d++; break;
                 case OP_SWAP: {
-                    uint8_t t = cur[d - 1];
+                    uint16_t t = cur[d - 1];
                     cur[d - 1] = cur[d - 2]; cur[d - 2] = t;
                     break;
                 }
@@ -12157,7 +13297,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     } else if (slot < fn->param_count) {
                         t = fn->param_types[slot];
                     }
-                    cur[d++] = (uint8_t)t;
+                    cur[d++] = (uint16_t)t;
                     break;
                 }
                 case OP_STORE: d--; break;
@@ -12172,7 +13312,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                         find_function(prog, in->ops[0]);
                     d -= (int)in->ops[1];
                     if (callee && callee->return_type != T_VOID)
-                        cur[d++] = (uint8_t)callee->return_type;
+                        cur[d++] = (uint16_t)callee->return_type;
                     break;
                 }
                 case OP_RETURN: case OP_HALT: fall = false; break;
@@ -12289,7 +13429,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     Shape *shape = find_shape(prog, in->ops[0]);
                     int fc = shape ? shape->field_count : 0;
                     d -= fc;
-                    cur[d++] = (uint8_t)(shape
+                    cur[d++] = (uint16_t)(shape
                         ? RECORD_TYPE_BASE + (int)(shape - prog->shapes)
                         : T_INT);
                     break;
@@ -12297,7 +13437,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_RECORD_GET: {
                     int rec = d > 0 ? cur[d - 1] : T_INT;
                     int field_type = T_INT;
-                    if (rec >= RECORD_TYPE_BASE &&
+                    if (is_record(rec) &&
                         rec - RECORD_TYPE_BASE <
                             (int)prog->shape_count) {
                         Shape *shape =
@@ -12308,21 +13448,21 @@ static void propagate_stack_types(Program *prog, Function *fn,
                                 shape->field_types[in->ops[0]];
                         }
                     }
-                    cur[d++] = (uint8_t)field_type;
+                    cur[d++] = (uint16_t)field_type;
                     break;
                 }
                 case OP_RECORD_SET: d--; break;
                 case OP_RECORD_SPLIT: {
                     int rec = d > 0 ? cur[d - 1] : T_INT;
                     d--;
-                    if (rec >= RECORD_TYPE_BASE &&
+                    if (is_record(rec) &&
                         rec - RECORD_TYPE_BASE <
                             (int)prog->shape_count) {
                         Shape *shape =
                             &prog->shapes[rec - RECORD_TYPE_BASE];
                         for (int f = 0; f < shape->field_count; f++) {
                             cur[d++] =
-                                (uint8_t)shape->field_types[f];
+                                (uint16_t)shape->field_types[f];
                         }
                     }
                     break;
@@ -12400,6 +13540,45 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     d--; break;
                 case OP_REFINE_RANGE: break;
                 case OP_CHECK_RANGE: cur[d++] = T_BOOL; break;
+                case OP_THREAD_SPAWN: {
+                    Function *callee =
+                        find_function(prog, in->ops[0]);
+                    d -= (int)in->ops[1];
+                    cur[d++] = (uint16_t)(T_THREAD_BASE +
+                        (callee ? callee->return_type : T_INT));
+                    cur[d++] = T_BOOL;
+                    break;
+                }
+                case OP_THREAD_JOIN: {
+                    int handle = d > 0 ? cur[d - 1] : T_INT;
+                    d--;
+                    if (is_thread_type(handle) &&
+                        param_elem(handle) != T_VOID)
+                        cur[d++] = (uint16_t)param_elem(handle);
+                    cur[d++] = T_BOOL;
+                    break;
+                }
+                case OP_CHAN_NEW: {
+                    int elem = resolve_type(prog, in->ops[0],
+                                            false);
+                    cur[d - 1] = (uint16_t)(T_CHAN_SEND_BASE + elem);
+                    cur[d++] = (uint16_t)(T_CHAN_RECV_BASE + elem);
+                    break;
+                }
+                case OP_CHAN_SEND: case OP_CHAN_TRY_SEND:
+                    cur[d - 1] = T_BOOL; break;
+                case OP_CHAN_RECV: case OP_CHAN_TRY_RECV: {
+                    int end = d > 0 ? cur[d - 1] : T_INT;
+                    cur[d++] = (uint16_t)(
+                        (is_chan_send(end) || is_chan_recv(end))
+                            ? param_elem(end) : T_INT);
+                    cur[d++] = T_BOOL;
+                    break;
+                }
+                case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV:
+                    d--; break;
+                case OP_THREAD_SLEEP_MS: d--; break;
+                case OP_THREAD_YIELD: break;
                 default: break;
             }
             if (fall && pc + 1 < n) succ[nsucc++] = (int)pc + 1;
@@ -12409,7 +13588,7 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 if (depths[s] < 0) {
                     depths[s] = d;
                     memcpy(types + (size_t)s * depth_cap, cur,
-                           (size_t)d);
+                           (size_t)d * sizeof(uint16_t));
                     changed = true;
                 }
             }
@@ -12988,13 +14167,14 @@ static int emit_asm(Program *prog, const char *out_path,
            uses checker-proved slot types for LOAD. */
         size_t n = fn->instr_count;
         int *depths = xmalloc(n * sizeof(int));
-        uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
+        uint16_t *types = xcalloc(n * (size_t)depth_cap,
+                                  sizeof(uint16_t));
         propagate_stack_types(prog, fn, depth_cap, depths,
                               types);
         for (size_t pc = 0; pc < n; pc++) {
             Instr *in = &fn->instrs[pc];
             int d = depths[pc] < 0 ? 0 : depths[pc];
-            uint8_t *cur = types + pc * (size_t)depth_cap;
+            uint16_t *cur = types + pc * (size_t)depth_cap;
             int top = d > 0 ? cur[d - 1] : T_INT;
             fprintf(out, "L%" PRIu64 "_%zu:\n", fn->id, pc);
             switch (in->op) {
@@ -13894,7 +15074,7 @@ enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
        DATA_MSG_ALLOC_FAIL, DATA_MSG_RECORD_DEPTH,
        DATA_MSG_MAP_CAP, DATA_MSG_RANDOM_BOUND, DATA_MSG_FLOAT_RANGE,
        DATA_MSG_CALL_DEPTH, DATA_MSG_STRING_SIZE,
-       DATA_MSG_SET_CAP,
+       DATA_MSG_SET_CAP, DATA_MSG_CHAN_CAP,
        DATA_FIXED_COUNT };
 
 /* Trap stub indexes, in message order from DATA_MSG_OVERFLOW. */
@@ -13904,7 +15084,7 @@ enum { TRAP_OVERFLOW = 0, TRAP_DIVZERO, TRAP_ASSERT, TRAP_REQUIRE,
        TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_RECORD_DEPTH,
        TRAP_MAP_CAP, TRAP_RANDOM_BOUND, TRAP_FLOAT_RANGE,
        TRAP_CALL_DEPTH, TRAP_STRING_SIZE, TRAP_SET_CAP,
-       TRAP_COUNT };
+       TRAP_CHAN_CAP, TRAP_COUNT };
 
 static const char *const bin_messages[] = {
     "true", "false", "\n",
@@ -13928,6 +15108,7 @@ static const char *const bin_messages[] = {
     "machina: R004: call depth above 256\n",
     "machina: R017: string result too large\n",
     "machina: R018: set capacity out of range\n",
+    "machina: R030: channel capacity out of range 1 to 1024\n",
 };
 
 
@@ -13987,6 +15168,25 @@ enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
        HEAP_SET_NEW, HEAP_SET_HASH, HEAP_SET_SLOT, HEAP_SET_GROW,
        HEAP_SET_ADD, HEAP_SET_REMOVE, HEAP_SET_HAS,
        HEAP_COUNT };
+/* Concurrency runtime labels, iteration 29. The same label set
+   serves the ARM64 and x64 emitters; each emits its own code.
+   Helpers take arguments in the first registers of the target
+   convention (x0-x2, or rcx, rdx, r8) and preserve the frame
+   registers, like the heap helpers. */
+enum { CONC_LOCK = 0, CONC_UNLOCK, CONC_MUTEX_LOCK,
+       CONC_MUTEX_UNLOCK, CONC_COND_WAIT, CONC_COND_SIGNAL,
+       CONC_COND_BROADCAST, CONC_DUMMY, CONC_SPAWN, CONC_JOIN,
+       CONC_JOIN_DISCARD, CONC_CHAN_NEW, CONC_SEND, CONC_RECV,
+       CONC_CLOSE_END, CONC_SLEEP, CONC_YIELD, CONC_ENTRY,
+       CONC_TRAP_THREAD, CONC_LOAD, CONC_COUNT };
+/* Concurrency state in the allocator globals page, past every
+   older offset: recursive alloc lock, recursive host lock, live
+   thread and channel counts, then the trap table at 2048: 128
+   entries of [thread id][join slot], so a trap can find its
+   slot and report through join instead of exiting. */
+enum { CG_ALLOC_LOCK = 1024, CG_HOST_LOCK = 1152,
+       CG_LIVE_THREADS = 1280, CG_LIVE_CHANNELS = 1288,
+       CG_TRAP_TABLE = 2048, CG_TRAP_ENTRIES = 128 };
 enum { MATH_ABS_FLOAT = 0, MATH_MIN_FLOAT, MATH_MAX_FLOAT,
        MATH_TRUNC, MATH_FLOOR, MATH_CEIL, MATH_ROUND, MATH_SQRT,
        MATH_SIN_POLY, MATH_COS_POLY, MATH_SIN_COS, MATH_EXP_POLY,
@@ -16715,13 +17915,1346 @@ static void bin_emit_calculus(BinCode *c, uint64_t op,
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Native concurrency runtime, ARM64, iteration 29.                  */
+/*                                                                    */
+/* Linux: clone plus futex syscalls, static ELF, no libc. macOS:     */
+/* pthread through the same dlopen and dlsym binding the window       */
+/* and audio runtimes use, resolved from libSystem by fixed name,    */
+/* only in concurrency programs. Object layout, join slot, dummy     */
+/* result, and lock discipline match the x64 runtime exactly.        */
+/* ------------------------------------------------------------------ */
+
+/* Mac pthread globals in the __DATA page, after the window and
+   audio globals: tried, ok, libSystem handle, then the resolved
+   function pointers. */
+enum { CGM_TRIED = 880, CGM_OK = 888, CGM_HANDLE = 896,
+       CGM_FN = 904, CGM_GLOBALS_SIZE = 904 + 18 * 8 };
+enum { CS_PATH = 0, CS_CREATE, CS_JOIN, CS_EXIT, CS_SELF,
+       CS_MUTEX_INIT, CS_MUTEX_LOCK, CS_MUTEX_UNLOCK,
+       CS_MUTEX_DESTROY, CS_COND_INIT, CS_COND_WAIT,
+       CS_COND_SIGNAL, CS_COND_BROADCAST, CS_COND_DESTROY,
+       CS_ATTR_INIT, CS_ATTR_SETSTACK, CS_ATTR_DESTROY,
+       CS_USLEEP, CS_YIELD, CS_COUNT };
+static const char *const conc_strings[CS_COUNT] = {
+    "/usr/lib/libSystem.B.dylib",
+    "pthread_create", "pthread_join", "pthread_exit",
+    "pthread_self", "pthread_mutex_init", "pthread_mutex_lock",
+    "pthread_mutex_unlock", "pthread_mutex_destroy",
+    "pthread_cond_init", "pthread_cond_wait",
+    "pthread_cond_signal", "pthread_cond_broadcast",
+    "pthread_cond_destroy", "pthread_attr_init",
+    "pthread_attr_setstacksize", "pthread_attr_destroy",
+    "usleep", "sched_yield"
+};
+
+/* ldaxr/stlxr pair for atomic read-modify-write without LSE,
+   so every ARM64 Linux and every Apple Silicon chip runs it. */
+static void bin_ldaxr(BinCode *c, int rt, int rn) {
+    bin_word(c, 0xC85FFC00u | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+static void bin_stlxr(BinCode *c, int rs, int rt, int rn) {
+    bin_word(c, 0xC800FC00u | ((uint32_t)rs << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+/* Atomic add: x9 address, x10 delta, old value in x11.
+   Clobbers x12 and x13. */
+static void bin_atomic_add(BinCode *c) {
+    size_t loop = bin_new_label(c);
+    bin_set_label(c, loop);
+    bin_ldaxr(c, 11, 9);
+    bin_add_reg(c, 12, 11, 10);
+    bin_stlxr(c, 13, 12, 9);
+    bin_cbnz(c, 13, loop);
+}
+
+static void bin_udiv(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9AC00800u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_msub(BinCode *c, int rd, int rn, int rm, int ra) {
+    bin_word(c, 0x9B008000u | ((uint32_t)rm << 16) |
+             ((uint32_t)ra << 10) | ((uint32_t)rn << 5) |
+             (uint32_t)rd);
+}
+static void bin_mul(BinCode *c, int rd, int rn, int rm) {
+    bin_word(c, 0x9B007C00u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+static void bin_conc_frame(BinCode *c, int frame) {
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, frame);
+}
+static void bin_conc_ret(BinCode *c, int frame) {
+    bin_add_imm(c, 31, 31, frame);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+}
+#define BCL(c, reg, idx) bin_ldr_off(c, reg, 31, (idx) * 8)
+#define BCS(c, reg, idx) bin_str_off(c, reg, 31, (idx) * 8)
+
+/* Linux futex: x0 address, x2 value, op 0 wait or 1 wake. */
+static void bin_futex(BinCode *c, int op) {
+    bin_movz(c, 1, (uint64_t)op, 0);
+    bin_movz(c, 3, 0, 0);               /* no timeout */
+    bin_syscall(c, false, 98, 0);
+}
+/* Call a resolved pthread function by CS_ index. */
+static void bin_conc_call_fn(BinCode *c, int cs_index) {
+    bin_adrp_globals(c, 16);
+    bin_ldr_off(c, 16, 16, CGM_FN + (cs_index - 1) * 8);
+    bin_blr(c, 16);
+}
+
+static void bin_emit_concurrency(BinCode *c, bool macos,
+                                 const size_t *heap,
+                                 const size_t *conc,
+                                 const size_t *trap_stub
+                                     __attribute__((unused)),
+                                 size_t shape_meta_label,
+                                 size_t conc_str_base) {
+    /* load: resolve pthread from libSystem on macOS, once, and
+       initialize the allocator and host mutexes. Called from
+       heap init on the main thread. Linux needs nothing: the
+       globals page starts zeroed. */
+    bin_set_label(c, conc[CONC_LOAD]);
+    if (!macos) {
+        bin_ret(c);
+    } else {
+        bin_conc_frame(c, 64);
+        bin_adrp_globals(c, 9);
+        bin_ldr_off(c, 9, 9, CGM_TRIED);
+        size_t load_done = bin_new_label(c);
+        bin_cbnz(c, 9, load_done);
+        bin_adrp_globals(c, 9);
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, CGM_TRIED);
+        bin_adr_data(c, 0, conc_str_base + CS_PATH);
+        bin_movz(c, 1, 2, 0);           /* RTLD_NOW */
+        bin_adrp_globals(c, 16);
+        bin_ldr_off(c, 16, 16, 0);  /* GOT dlopen slot */
+        bin_blr(c, 16);
+        BCS(c, 0, 0);                   /* handle */
+        bin_cbz(c, 0, load_done);
+        for (int i = 0; i < CS_COUNT - 1; i++) {
+            BCL(c, 0, 0);
+            bin_adr_data(c, 1, conc_str_base + CS_CREATE + i);
+            bin_adrp_globals(c, 16);
+            bin_ldr_off(c, 16, 16, 8);  /* GOT dlsym slot */
+            bin_blr(c, 16);
+            bin_cbz(c, 0, load_done);
+            bin_adrp_globals(c, 9);
+            bin_str_off(c, 0, 9, CGM_FN + i * 8);
+        }
+        bin_adrp_globals(c, 9);
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, CGM_OK);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_MUTEX_INIT);
+        bin_add_imm(c, 0, 22, CG_HOST_LOCK);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_MUTEX_INIT);
+        bin_set_label(c, load_done);
+        bin_conc_ret(c, 64);
+    }
+
+    /* lock(x0 address): recursive. Linux keeps [state][owner]
+       [count]; macOS wraps a pthread mutex with owner and
+       count at +64 and +72. */
+    bin_set_label(c, conc[CONC_LOCK]);
+    bin_conc_frame(c, 64);
+    BCS(c, 0, 0);
+    if (!macos) {
+        bin_syscall(c, false, 178, 0);  /* gettid */
+        BCS(c, 0, 1);
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t take = bin_new_label(c);
+        size_t wait = bin_new_label(c);
+        bin_set_label(c, loop);
+        BCL(c, 9, 0);
+        bin_ldr_off(c, 10, 9, 8);       /* owner */
+        BCL(c, 11, 1);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_NE, take);
+        bin_ldr_off(c, 10, 9, 16);
+        bin_add_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 9, 16);
+        bin_b(c, done);
+        bin_set_label(c, take);
+        bin_ldaxr(c, 10, 9);
+        bin_cbnz(c, 10, wait);
+        bin_movz(c, 10, 1, 0);
+        bin_stlxr(c, 12, 10, 9);
+        bin_cbnz(c, 12, loop);
+        BCL(c, 10, 1);
+        bin_str_off(c, 10, 9, 8);       /* owner */
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, 16);      /* count */
+        bin_b(c, done);
+        bin_set_label(c, wait);
+        BCL(c, 0, 0);
+        bin_movz(c, 2, 1, 0);
+        bin_futex(c, 0);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    } else {
+        bin_conc_call_fn(c, CS_SELF);
+        BCS(c, 0, 1);                   /* self */
+        BCL(c, 9, 0);
+        bin_ldr_off(c, 10, 9, 64);      /* owner */
+        bin_cmp_reg(c, 10, 0);
+        size_t take = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_bcond(c, CC_NE, take);
+        bin_ldr_off(c, 10, 9, 72);
+        bin_add_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 9, 72);
+        bin_b(c, done);
+        bin_set_label(c, take);
+        BCL(c, 0, 0);
+        bin_conc_call_fn(c, CS_MUTEX_LOCK);
+        BCL(c, 9, 0);
+        BCL(c, 10, 1);
+        bin_str_off(c, 10, 9, 64);
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, 72);
+        bin_set_label(c, done);
+    }
+    bin_conc_ret(c, 64);
+
+    /* unlock(x0 address) */
+    bin_set_label(c, conc[CONC_UNLOCK]);
+    bin_conc_frame(c, 64);
+    BCS(c, 0, 0);
+    if (!macos) {
+        bin_ldr_off(c, 10, 0, 16);
+        bin_sub_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 0, 16);
+        size_t done = bin_new_label(c);
+        bin_cbnz(c, 10, done);
+        bin_str_off(c, 31, 0, 8);       /* owner */
+        bin_str_off(c, 31, 0, 0);       /* state */
+        bin_movz(c, 2, 1, 0);
+        bin_futex(c, 1);
+        bin_set_label(c, done);
+    } else {
+        bin_ldr_off(c, 10, 0, 72);
+        bin_sub_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 0, 72);
+        size_t done = bin_new_label(c);
+        bin_cbnz(c, 10, done);
+        bin_str_off(c, 31, 0, 64);      /* owner */
+        BCL(c, 0, 0);
+        bin_conc_call_fn(c, CS_MUTEX_UNLOCK);
+        bin_set_label(c, done);
+    }
+    bin_conc_ret(c, 64);
+
+    /* mutex_lock(x0 channel), mutex_unlock(x0 channel): the
+       channel mutex is not recursive. */
+    bin_set_label(c, conc[CONC_MUTEX_LOCK]);
+    bin_conc_frame(c, 64);
+    BCS(c, 0, 0);
+    if (!macos) {
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t wait = bin_new_label(c);
+        bin_set_label(c, loop);
+        BCL(c, 9, 0);
+        bin_ldaxr(c, 10, 9);
+        bin_cbnz(c, 10, wait);
+        bin_movz(c, 10, 1, 0);
+        bin_stlxr(c, 12, 10, 9);
+        bin_cbnz(c, 12, loop);
+        bin_b(c, done);
+        bin_set_label(c, wait);
+        BCL(c, 0, 0);
+        bin_movz(c, 2, 1, 0);
+        bin_futex(c, 0);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    } else {
+        bin_conc_call_fn(c, CS_MUTEX_LOCK);
+    }
+    bin_conc_ret(c, 64);
+
+    bin_set_label(c, conc[CONC_MUTEX_UNLOCK]);
+    bin_conc_frame(c, 64);
+    if (!macos) {
+        bin_str_off(c, 31, 0, 0);
+        bin_movz(c, 2, 1, 0);
+        bin_futex(c, 1);
+    } else {
+        bin_conc_call_fn(c, CS_MUTEX_UNLOCK);
+    }
+    bin_conc_ret(c, 64);
+
+    /* cond_wait(x0 channel, x1 which): 0 not-empty, 1 not-full.
+       The channel mutex is held on entry and on exit. Linux
+       waits on a sequence counter the signal side increments
+       under the mutex, so no wakeup can be lost. */
+    bin_set_label(c, conc[CONC_COND_WAIT]);
+    bin_conc_frame(c, 64);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    if (!macos) {
+        bin_lsl_imm(c, 1, 1, 3);
+        bin_add_imm(c, 1, 1, 8);
+        bin_add_reg(c, 1, 0, 1);        /* seq address */
+        BCS(c, 1, 2);
+        bin_ldr_off(c, 10, 1, 0);
+        BCS(c, 10, 3);                  /* captured seq */
+        BCL(c, 0, 0);
+        bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+        BCL(c, 0, 2);
+        BCL(c, 2, 3);
+        bin_futex(c, 0);
+        BCL(c, 0, 0);
+        bin_bl(c, conc[CONC_MUTEX_LOCK]);
+    } else {
+        bin_lsl_imm(c, 1, 1, 6);        /* which * 64 */
+        bin_add_imm(c, 0, 0, 64);
+        bin_add_reg(c, 0, 0, 1);        /* condition variable */
+        BCL(c, 1, 0);                   /* mutex */
+        bin_conc_call_fn(c, CS_COND_WAIT);
+    }
+    bin_conc_ret(c, 64);
+
+    /* cond_signal / broadcast(x0 channel, x1 which). The
+       caller holds the channel mutex. */
+    for (int broadcast = 0; broadcast < 2; broadcast++) {
+        bin_set_label(c, conc[broadcast ? CONC_COND_BROADCAST
+                                        : CONC_COND_SIGNAL]);
+        bin_conc_frame(c, 64);
+        if (!macos) {
+            bin_lsl_imm(c, 1, 1, 3);
+            bin_add_imm(c, 1, 1, 8);
+            bin_add_reg(c, 9, 0, 1);    /* seq address */
+            bin_movz(c, 10, 1, 0);
+            bin_atomic_add(c);
+            bin_mov_reg(c, 0, 9);
+            bin_imm(c, 2, broadcast ? 0x7fffffff : 1);
+            bin_futex(c, 1);
+        } else {
+            bin_lsl_imm(c, 1, 1, 6);
+            bin_add_imm(c, 0, 0, 64);
+            bin_add_reg(c, 0, 0, 1);
+            bin_conc_call_fn(c, broadcast ? CS_COND_BROADCAST
+                                          : CS_COND_SIGNAL);
+        }
+        bin_conc_ret(c, 64);
+    }
+
+    /* dummy(x0 type) -> x0: the zero value of a type, built
+       with the raw allocator so it never traps on the budget.
+       Records recurse through shape metadata. */
+    bin_set_label(c, conc[CONC_DUMMY]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);                       /* type */
+    {
+        size_t scalar = bin_new_label(c);
+        size_t owned = bin_new_label(c);
+        size_t record = bin_new_label(c);
+        size_t param = bin_new_label(c);
+        bin_cmp_imm(c, 0, T_THREAD_BASE);
+        bin_bcond(c, CC_HS, param);
+        bin_cmp_imm(c, 0, RECORD_TYPE_BASE);
+        bin_bcond(c, CC_HS, record);
+        bin_cmp_imm(c, 0, T_STRING);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_ARRAY);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_BUILDER);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_MAP);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_FARRAY);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_FRAMEBUFFER);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_SET);
+        bin_bcond(c, CC_EQ, owned);
+        bin_set_label(c, scalar);
+        bin_movz(c, 0, 0, 0);
+        bin_conc_ret(c, 128);
+        bin_set_label(c, owned);
+        BCL(c, 9, 0);
+        bin_cmp_imm(c, 9, T_MAP);
+        size_t big = bin_new_label(c);
+        size_t have_size = bin_new_label(c);
+        bin_bcond(c, CC_EQ, big);
+        bin_cmp_imm(c, 9, T_SET);
+        bin_bcond(c, CC_EQ, big);
+        bin_movz(c, 0, 64, 0);
+        bin_b(c, have_size);
+        bin_set_label(c, big);
+        bin_movz(c, 0, 32 + 16 * 16, 0);
+        bin_set_label(c, have_size);
+        BCS(c, 0, 1);                   /* size */
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BCS(c, 0, 2);                   /* object */
+        BCL(c, 1, 1);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BCL(c, 0, 2);
+        BCL(c, 9, 0);
+        bin_str_off(c, 9, 0, 24);       /* kind */
+        bin_cmp_imm(c, 9, T_MAP);
+        size_t set_cap = bin_new_label(c);
+        size_t dummy_done = bin_new_label(c);
+        bin_bcond(c, CC_EQ, set_cap);
+        bin_cmp_imm(c, 9, T_SET);
+        bin_bcond(c, CC_NE, dummy_done);
+        bin_set_label(c, set_cap);
+        bin_movz(c, 9, 16, 0);
+        bin_str_off(c, 9, 0, 8);        /* capacity */
+        bin_set_label(c, dummy_done);
+        BCL(c, 0, 2);
+        bin_conc_ret(c, 128);
+        /* Record: fields are dummies of the field types. */
+        bin_set_label(c, record);
+        bin_sub_imm(c, 9, 0, RECORD_TYPE_BASE);
+        bin_lsl_imm(c, 10, 9, 6);
+        bin_lsl_imm(c, 9, 9, 3);
+        bin_add_reg(c, 9, 10, 9);       /* index * 72 */
+        bin_adr_data(c, 10, shape_meta_label);
+        bin_add_reg(c, 9, 10, 9);
+        BCS(c, 9, 3);                   /* metadata */
+        bin_ldrb_off(c, 9, 9, 0);
+        BCS(c, 9, 4);                   /* field count */
+        bin_lsl_imm(c, 0, 9, 3);
+        bin_add_imm(c, 0, 0, 32);
+        BCS(c, 0, 1);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BCS(c, 0, 2);
+        BCL(c, 1, 1);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BCL(c, 0, 2);
+        BCL(c, 9, 4);
+        bin_str_off(c, 9, 0, 0);        /* field count */
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 0, 16);       /* depth */
+        BCL(c, 9, 0);
+        bin_str_off(c, 9, 0, 24);       /* kind */
+        bin_str_off(c, 31, 31, 40);     /* index local 5 */
+        size_t rec_loop = bin_new_label(c);
+        size_t rec_done = bin_new_label(c);
+        bin_set_label(c, rec_loop);
+        BCL(c, 9, 5);
+        BCL(c, 10, 4);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, rec_done);
+        BCL(c, 11, 3);
+        bin_add_imm(c, 11, 11, 1);
+        bin_ldrb_reg(c, 0, 11, 9);      /* field type */
+        BCS(c, 0, 6);
+        bin_bl(c, conc[CONC_DUMMY]);
+        BCL(c, 9, 5);
+        bin_lsl_imm(c, 9, 9, 3);
+        BCL(c, 11, 2);
+        bin_add_imm(c, 11, 11, 32);
+        bin_add_reg(c, 11, 11, 9);
+        bin_str_off(c, 0, 11, 0);       /* field value */
+        BCS(c, 0, 7);
+        BCL(c, 9, 6);
+        bin_cmp_imm(c, 9, RECORD_TYPE_BASE);
+        size_t depth_done = bin_new_label(c);
+        bin_bcond(c, CC_LO, depth_done);
+        BCL(c, 0, 7);
+        bin_ldr_off(c, 9, 0, 16);
+        bin_add_imm(c, 9, 9, 1);
+        BCL(c, 11, 2);
+        bin_ldr_off(c, 10, 11, 16);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_LS, depth_done);
+        bin_str_off(c, 9, 11, 16);
+        bin_set_label(c, depth_done);
+        BCL(c, 9, 5);
+        bin_add_imm(c, 9, 9, 1);
+        BCS(c, 9, 5);
+        bin_b(c, rec_loop);
+        bin_set_label(c, rec_done);
+        BCL(c, 0, 2);
+        bin_conc_ret(c, 128);
+        /* Parameterized dummy: a handle or end with no thread
+           or channel behind it. */
+        bin_set_label(c, param);
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BCS(c, 0, 2);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BCL(c, 0, 2);
+        BCL(c, 9, 0);
+        bin_str_off(c, 9, 0, 24);       /* kind */
+        bin_movz(c, 9, 3, 0);
+        bin_str_off(c, 9, 0, 0);        /* len */
+        BCL(c, 9, 0);
+        bin_and_mask(c, 9, 9, 8);       /* element type */
+        BCS(c, 9, 6);
+        bin_str_off(c, 9, 0, 48);       /* data[2] */
+        BCL(c, 9, 0);
+        bin_cmp_imm(c, 9, T_CHAN_SEND_BASE);
+        size_t param_done = bin_new_label(c);
+        bin_bcond(c, CC_HS, param_done);
+        BCL(c, 0, 6);
+        bin_bl(c, conc[CONC_DUMMY]);    /* dummy result */
+        BCL(c, 9, 2);
+        bin_str_off(c, 0, 9, 40);       /* data[1] */
+        bin_set_label(c, param_done);
+        BCL(c, 0, 2);
+        bin_conc_ret(c, 128);
+    }
+
+    /* spawn(x0 function address, x1 result type, x2 args
+       pointer, x3 argc) -> x0 handle, x1 ok. On refusal the
+       caller drops the arguments, where their types are known. */
+    bin_set_label(c, conc[CONC_SPAWN]);
+    bin_conc_frame(c, 192);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    BCS(c, 2, 2);
+    BCS(c, 3, 3);
+    bin_movz(c, 0, 64, 0);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    BCS(c, 0, 4);                       /* handle */
+    bin_movz(c, 1, 64, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    BCL(c, 0, 4);
+    bin_movz(c, 9, 3, 0);
+    bin_str_off(c, 9, 0, 0);
+    BCL(c, 9, 1);
+    bin_add_imm(c, 9, 9, T_THREAD_BASE);
+    bin_str_off(c, 9, 0, 24);           /* kind */
+    BCL(c, 9, 1);
+    bin_str_off(c, 9, 0, 48);           /* result type */
+    BCL(c, 0, 1);
+    bin_bl(c, conc[CONC_DUMMY]);
+    BCL(c, 9, 4);
+    bin_str_off(c, 0, 9, 40);           /* dummy result */
+    bin_add_imm(c, 9, 22, CG_LIVE_THREADS);
+    bin_movz(c, 10, 1, 0);
+    bin_atomic_add(c);                  /* old count in x11 */
+    bin_cmp_imm(c, 11, MAX_THREADS);
+    size_t refused = bin_new_label(c);
+    bin_bcond(c, CC_HS, refused);
+    bin_movz(c, 0, 192, 0);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    BCS(c, 0, 5);                       /* slot */
+    bin_movz(c, 1, 192, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    BCL(c, 0, 5);
+    BCL(c, 9, 0);
+    bin_str_off(c, 9, 0, 24);           /* function */
+    BCL(c, 9, 3);
+    bin_str_off(c, 9, 0, 32);           /* argc */
+    BCL(c, 9, 1);
+    bin_str_off(c, 9, 0, 40);           /* result type */
+    bin_str_off(c, 22, 0, 56);          /* globals */
+    bin_str_off(c, 23, 0, 128);         /* envp for window */
+    bin_str_off(c, 31, 31, 48);         /* copy index local 6 */
+    size_t copy_loop = bin_new_label(c);
+    size_t copy_done = bin_new_label(c);
+    bin_set_label(c, copy_loop);
+    BCL(c, 9, 6);
+    BCL(c, 10, 3);
+    bin_cmp_reg(c, 9, 10);
+    bin_bcond(c, CC_HS, copy_done);
+    BCL(c, 11, 2);
+    bin_ldr_stack(c, 12, 11, 9);        /* argument */
+    BCL(c, 11, 5);
+    bin_add_imm(c, 11, 11, 64);
+    bin_str_stack(c, 12, 11, 9);
+    bin_add_imm(c, 9, 9, 1);
+    BCS(c, 9, 6);
+    bin_b(c, copy_loop);
+    bin_set_label(c, copy_done);
+    if (!macos) {
+        /* stack: 8 MiB plus a guard page at the bottom */
+        bin_movz(c, 0, 0, 0);
+        bin_imm(c, 1, THREAD_STACK_BYTES + 4096);
+        bin_movz(c, 2, 3, 0);           /* PROT_READ|WRITE */
+        bin_movz(c, 3, 0x22, 0);        /* PRIVATE|ANON */
+        bin_word(c, 0x92800000u | 4u);  /* fd -1 */
+        bin_movz(c, 5, 0, 0);
+        bin_syscall(c, false, 222, 0);  /* mmap */
+        size_t spawn_fail = bin_new_label(c);
+        bin_add_imm(c, 9, 0, 4095);
+        bin_cmp_imm(c, 9, 4095);
+        bin_bcond(c, CC_LO, spawn_fail);
+        BCS(c, 0, 7);                   /* stack base */
+        BCL(c, 9, 5);
+        bin_str_off(c, 0, 9, 48);
+        bin_movz(c, 1, 4096, 0);
+        bin_movz(c, 2, 0, 0);           /* PROT_NONE */
+        bin_syscall(c, false, 226, 0);  /* mprotect */
+        BCL(c, 0, 7);
+        bin_imm(c, 9, THREAD_STACK_BYTES + 4096 - 16);
+        bin_add_reg(c, 0, 0, 9);
+        BCS(c, 0, 8);                   /* child stack */
+        BCL(c, 9, 5);
+        bin_str_off(c, 9, 0, 0);        /* slot pointer */
+        bin_movz(c, 9, 1, 0);
+        BCL(c, 0, 5);
+        bin_str_off(c, 9, 0, 0);        /* tid placeholder */
+        bin_imm(c, 0, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 |
+                      0x40000 | 0x200000 | 0x1000000);
+        BCL(c, 1, 8);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);           /* tls */
+        BCL(c, 4, 5);                   /* child tid address */
+        bin_syscall(c, false, 220, 0);  /* clone */
+        size_t parent = bin_new_label(c);
+        bin_cbnz(c, 0, parent);
+        /* child: sp is the child stack, slot pointer on top */
+        bin_ldr_off(c, 0, 31, 0);
+        bin_b(c, conc[CONC_ENTRY]);
+        bin_set_label(c, parent);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, spawn_fail);
+        BCL(c, 0, 5);
+        BCL(c, 9, 4);
+        bin_str_off(c, 0, 9, 32);       /* handle data[0] */
+        BCL(c, 0, 4);
+        bin_movz(c, 1, 1, 0);
+        bin_conc_ret(c, 192);
+        bin_set_label(c, spawn_fail);
+        BCL(c, 0, 7);
+        size_t fail_free = bin_new_label(c);
+        bin_cbz(c, 0, fail_free);
+        bin_imm(c, 1, THREAD_STACK_BYTES + 4096);
+        bin_syscall(c, false, 215, 0);  /* munmap */
+        bin_set_label(c, fail_free);
+        BCL(c, 0, 5);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_add_imm(c, 9, 22, CG_LIVE_THREADS);
+        bin_word(c, 0x92800000u | 10u); /* delta -1 */
+        bin_atomic_add(c);
+        BCL(c, 0, 4);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_ret(c, 192);
+    } else {
+        /* pthread_attr_init(attr on stack), setstacksize,
+           pthread_create(&tid, attr, entry, slot) */
+        bin_add_imm(c, 0, 31, 96);      /* attr, 64 bytes */
+        bin_conc_call_fn(c, CS_ATTR_INIT);
+        bin_cmp_imm0(c, 0);
+        size_t spawn_fail = bin_new_label(c);
+        bin_bcond(c, CC_NE, spawn_fail);
+        bin_add_imm(c, 0, 31, 96);
+        bin_imm(c, 1, THREAD_STACK_BYTES);
+        bin_conc_call_fn(c, CS_ATTR_SETSTACK);
+        bin_add_imm(c, 0, 31, 80);      /* tid out */
+        bin_add_imm(c, 1, 31, 96);
+        bin_adr_code(c, 2, conc[CONC_ENTRY]);
+        BCL(c, 3, 5);                   /* slot */
+        bin_conc_call_fn(c, CS_CREATE);
+        BCS(c, 0, 9);                   /* create result */
+        bin_add_imm(c, 0, 31, 96);
+        bin_conc_call_fn(c, CS_ATTR_DESTROY);
+        BCL(c, 0, 9);
+        bin_cbnz(c, 0, spawn_fail);
+        BCL(c, 0, 10);                  /* tid at local 10 */
+        BCL(c, 9, 5);
+        bin_str_off(c, 0, 9, 0);        /* pthread_t */
+        BCL(c, 0, 5);
+        BCL(c, 9, 4);
+        bin_str_off(c, 0, 9, 32);
+        BCL(c, 0, 4);
+        bin_movz(c, 1, 1, 0);
+        bin_conc_ret(c, 192);
+        bin_set_label(c, spawn_fail);
+        BCL(c, 0, 5);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_add_imm(c, 9, 22, CG_LIVE_THREADS);
+        bin_word(c, 0x92800000u | 10u);
+        bin_atomic_add(c);
+        BCL(c, 0, 4);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_ret(c, 192);
+    }
+    bin_set_label(c, refused);
+    bin_add_imm(c, 9, 22, CG_LIVE_THREADS);
+    bin_word(c, 0x92800000u | 10u);
+    bin_atomic_add(c);
+    BCL(c, 0, 4);
+    bin_movz(c, 1, 0, 0);
+    bin_conc_ret(c, 192);
+
+    /* entry: x0 slot. Sets globals and depth, registers in the
+       trap table, calls the function with the moved arguments,
+       stores the result, exits the thread. */
+    bin_set_label(c, conc[CONC_ENTRY]);
+    if (macos) {
+        bin_stp_pre(c, 22, 24);
+    }
+    bin_conc_frame(c, 96);
+    BCS(c, 0, 0);                       /* slot */
+    bin_ldr_off(c, 22, 0, 56);          /* globals */
+    bin_ldr_off(c, 23, 0, 128);         /* envp */
+    bin_movz(c, 24, 0, 0);              /* call depth */
+    if (!macos) {
+        bin_syscall(c, false, 178, 0);  /* gettid */
+    } else {
+        bin_conc_call_fn(c, CS_SELF);
+    }
+    BCS(c, 0, 1);                       /* tid */
+    bin_str_off(c, 31, 31, 16);         /* index local 2 */
+    size_t claim_loop = bin_new_label(c);
+    size_t claim_done = bin_new_label(c);
+    bin_set_label(c, claim_loop);
+    BCL(c, 9, 2);
+    bin_cmp_imm(c, 9, CG_TRAP_ENTRIES);
+    bin_bcond(c, CC_HS, claim_done);
+    bin_lsl_imm(c, 9, 9, 4);
+    bin_add_imm(c, 9, 9, CG_TRAP_TABLE);
+    bin_add_reg(c, 9, 22, 9);           /* entry */
+    BCS(c, 9, 3);
+    bin_ldaxr(c, 10, 9);
+    size_t claim_next = bin_new_label(c);
+    bin_cbnz(c, 10, claim_next);
+    BCL(c, 10, 1);
+    bin_stlxr(c, 12, 10, 9);
+    bin_cbnz(c, 12, claim_loop);
+    BCL(c, 9, 3);
+    BCL(c, 0, 0);
+    bin_str_off(c, 0, 9, 8);            /* join slot */
+    bin_b(c, claim_done);
+    bin_set_label(c, claim_next);
+    BCL(c, 9, 2);
+    bin_add_imm(c, 9, 9, 1);
+    BCS(c, 9, 2);
+    bin_b(c, claim_loop);
+    bin_set_label(c, claim_done);
+    for (int k = 0; k < 8; k++) {
+        BCL(c, 9, 0);
+        bin_ldr_off(c, k, 9, 64 + k * 8);
+    }
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 16, 9, 24);          /* function address */
+    bin_blr(c, 16);
+    BCL(c, 9, 0);
+    bin_str_off(c, 0, 9, 16);           /* result */
+    bin_movz(c, 9, 1, 0);
+    BCL(c, 10, 0);
+    bin_str_off(c, 9, 10, 8);           /* ok */
+    if (!macos) {
+        bin_movz(c, 0, 0, 0);
+        bin_syscall(c, false, 93, 0);   /* exit this thread */
+        bin_word(c, 0xD4200000u);       /* brk */
+    } else {
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ldp_post(c, 22, 24);
+        bin_ret(c);
+    }
+
+    /* join(x0 handle) -> x0 result, x1 ok */
+    bin_set_label(c, conc[CONC_JOIN]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);                       /* handle */
+    bin_ldr_off(c, 9, 0, 32);           /* slot */
+    BCS(c, 9, 1);
+    size_t join_dummy = bin_new_label(c);
+    bin_cbz(c, 9, join_dummy);
+    if (!macos) {
+        size_t wait_loop = bin_new_label(c);
+        size_t wait_done = bin_new_label(c);
+        bin_set_label(c, wait_loop);
+        BCL(c, 9, 1);
+        bin_ldr_w_off(c, 10, 9, 0);     /* tid */
+        bin_cbz(c, 10, wait_done);
+        bin_mov_reg(c, 0, 9);
+        bin_mov_reg(c, 2, 10);
+        bin_futex(c, 0);
+        bin_b(c, wait_loop);
+        bin_set_label(c, wait_done);
+    } else {
+        BCL(c, 9, 1);
+        bin_ldr_off(c, 0, 9, 0);        /* pthread_t */
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_JOIN);
+    }
+    bin_str_off(c, 31, 31, 24);         /* index local 3 */
+    size_t rm_loop = bin_new_label(c);
+    size_t rm_done = bin_new_label(c);
+    bin_set_label(c, rm_loop);
+    BCL(c, 9, 3);
+    bin_cmp_imm(c, 9, CG_TRAP_ENTRIES);
+    bin_bcond(c, CC_HS, rm_done);
+    bin_lsl_imm(c, 9, 9, 4);
+    bin_add_imm(c, 9, 9, CG_TRAP_TABLE);
+    bin_add_reg(c, 9, 22, 9);
+    bin_ldr_off(c, 10, 9, 8);
+    BCL(c, 11, 1);
+    bin_cmp_reg(c, 10, 11);
+    size_t rm_next = bin_new_label(c);
+    bin_bcond(c, CC_NE, rm_next);
+    bin_str_off(c, 31, 9, 8);
+    bin_str_off(c, 31, 9, 0);
+    bin_b(c, rm_done);
+    bin_set_label(c, rm_next);
+    BCL(c, 9, 3);
+    bin_add_imm(c, 9, 9, 1);
+    BCS(c, 9, 3);
+    bin_b(c, rm_loop);
+    bin_set_label(c, rm_done);
+    BCL(c, 9, 1);
+    bin_ldr_off(c, 10, 9, 8);           /* ok */
+    BCS(c, 10, 4);
+    size_t join_failed = bin_new_label(c);
+    bin_cbz(c, 10, join_failed);
+    bin_ldr_off(c, 10, 9, 16);          /* result */
+    BCS(c, 10, 5);
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 0, 9, 40);           /* dummy result */
+    bin_bl(c, heap[HEAP_DROP]);
+    size_t join_cleanup = bin_new_label(c);
+    bin_b(c, join_cleanup);
+    bin_set_label(c, join_failed);
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 10, 9, 40);
+    BCS(c, 10, 5);
+    bin_set_label(c, join_cleanup);
+    if (!macos) {
+        BCL(c, 9, 1);
+        bin_ldr_off(c, 0, 9, 48);       /* stack base */
+        bin_imm(c, 1, THREAD_STACK_BYTES + 4096);
+        bin_syscall(c, false, 215, 0);  /* munmap */
+    }
+    BCL(c, 0, 1);
+    bin_bl(c, heap[HEAP_FREE]);         /* slot */
+    BCL(c, 0, 0);
+    bin_bl(c, heap[HEAP_FREE]);         /* handle */
+    bin_add_imm(c, 9, 22, CG_LIVE_THREADS);
+    bin_word(c, 0x92800000u | 10u);
+    bin_atomic_add(c);
+    BCL(c, 0, 5);
+    BCL(c, 1, 4);
+    bin_conc_ret(c, 128);
+    bin_set_label(c, join_dummy);
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 10, 9, 40);
+    BCS(c, 10, 5);
+    BCL(c, 0, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    BCL(c, 0, 5);
+    bin_movz(c, 1, 0, 0);
+    bin_conc_ret(c, 128);
+
+    /* join_discard(x0 handle): drop joins and discards. */
+    bin_set_label(c, conc[CONC_JOIN_DISCARD]);
+    bin_conc_frame(c, 64);
+    BCS(c, 0, 0);
+    bin_ldr_off(c, 9, 0, 48);           /* result type */
+    BCS(c, 9, 1);
+    bin_bl(c, conc[CONC_JOIN]);
+    BCS(c, 0, 2);
+    BCL(c, 9, 1);
+    bin_cmp_imm(c, 9, T_STRING);
+    size_t discard_drop = bin_new_label(c);
+    size_t discard_done = bin_new_label(c);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_ARRAY);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_BUILDER);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_MAP);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_FARRAY);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, T_SET);
+    bin_bcond(c, CC_EQ, discard_drop);
+    bin_cmp_imm(c, 9, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, discard_done);
+    bin_set_label(c, discard_drop);
+    BCL(c, 0, 2);
+    bin_bl(c, heap[HEAP_DROP]);
+    bin_set_label(c, discard_done);
+    bin_conc_ret(c, 64);
+
+    /* chan_new(x0 capacity, x1 element type) -> x0 send end,
+       x1 receive end. Over the channel limit, both ends are
+       dummy closed ends. */
+    bin_set_label(c, conc[CONC_CHAN_NEW]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    bin_add_imm(c, 9, 22, CG_LIVE_CHANNELS);
+    bin_movz(c, 10, 1, 0);
+    bin_atomic_add(c);
+    bin_cmp_imm(c, 11, MAX_CHANNELS);
+    size_t chan_refused = bin_new_label(c);
+    bin_bcond(c, CC_HS, chan_refused);
+    bin_movz(c, 0, 256, 0);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    BCS(c, 0, 2);                       /* channel */
+    bin_movz(c, 1, 256, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    BCL(c, 0, 0);
+    bin_lsl_imm(c, 0, 0, 3);
+    bin_bl(c, heap[HEAP_ALLOC_RAW]);
+    BCS(c, 0, 3);                       /* queue */
+    BCL(c, 0, 2);
+    BCL(c, 9, 3);
+    bin_str_off(c, 9, 0, 192);
+    BCL(c, 9, 0);
+    bin_str_off(c, 9, 0, 200);          /* capacity */
+    BCL(c, 9, 1);
+    bin_str_off(c, 9, 0, 224);          /* element type */
+    if (macos) {
+        BCL(c, 0, 2);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_MUTEX_INIT);
+        BCL(c, 0, 2);
+        bin_add_imm(c, 0, 0, 64);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_COND_INIT);
+        BCL(c, 0, 2);
+        bin_add_imm(c, 0, 0, 128);
+        bin_movz(c, 1, 0, 0);
+        bin_conc_call_fn(c, CS_COND_INIT);
+    }
+    for (int end = 0; end < 2; end++) {
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BCS(c, 0, 4 + end);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BCL(c, 0, 4 + end);
+        bin_movz(c, 9, 2, 0);
+        bin_str_off(c, 9, 0, 0);        /* len */
+        BCL(c, 9, 1);
+        bin_add_imm(c, 9, 9, end == 0 ? T_CHAN_SEND_BASE
+                                      : T_CHAN_RECV_BASE);
+        bin_str_off(c, 9, 0, 24);       /* kind */
+        BCL(c, 9, 2);
+        bin_str_off(c, 9, 0, 32);       /* channel */
+        BCL(c, 9, 1);
+        bin_str_off(c, 9, 0, 40);       /* element type */
+    }
+    BCL(c, 0, 4);
+    BCL(c, 1, 5);
+    bin_conc_ret(c, 128);
+    bin_set_label(c, chan_refused);
+    bin_add_imm(c, 9, 22, CG_LIVE_CHANNELS);
+    bin_word(c, 0x92800000u | 10u);
+    bin_atomic_add(c);
+    for (int end = 0; end < 2; end++) {
+        BCL(c, 0, 1);
+        bin_add_imm(c, 0, 0, end == 0 ? T_CHAN_SEND_BASE
+                                      : T_CHAN_RECV_BASE);
+        bin_bl(c, conc[CONC_DUMMY]);
+        BCS(c, 0, 4 + end);
+    }
+    BCL(c, 0, 4);
+    BCL(c, 1, 5);
+    bin_conc_ret(c, 128);
+
+    /* chan_send(x0 end, x1 value, x2 blocking) -> x0 ok.
+       The value moves in either way: on refusal it is dropped
+       here, where the element type is known. */
+    bin_set_label(c, conc[CONC_SEND]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    BCS(c, 2, 2);
+    bin_ldr_off(c, 9, 0, 32);           /* channel */
+    BCS(c, 9, 3);
+    size_t send_refuse = bin_new_label(c);
+    bin_cbz(c, 9, send_refuse);
+    bin_mov_reg(c, 0, 9);
+    bin_bl(c, conc[CONC_MUTEX_LOCK]);
+    size_t send_loop = bin_new_label(c);
+    size_t send_closed = bin_new_label(c);
+    size_t send_full = bin_new_label(c);
+    size_t send_store = bin_new_label(c);
+    bin_set_label(c, send_loop);
+    BCL(c, 9, 3);
+    bin_ldr_off(c, 10, 9, 232);         /* send closed */
+    bin_cbnz(c, 10, send_closed);
+    bin_ldr_off(c, 10, 9, 240);         /* recv closed */
+    bin_cbnz(c, 10, send_closed);
+    bin_ldr_off(c, 10, 9, 216);         /* count */
+    bin_ldr_off(c, 11, 9, 200);         /* capacity */
+    bin_cmp_reg(c, 10, 11);
+    bin_bcond(c, CC_LO, send_store);
+    bin_set_label(c, send_full);
+    BCL(c, 9, 2);
+    bin_cbz(c, 9, send_closed);
+    BCL(c, 0, 3);
+    bin_movz(c, 1, 1, 0);               /* not-full */
+    bin_bl(c, conc[CONC_COND_WAIT]);
+    bin_b(c, send_loop);
+    bin_set_label(c, send_store);
+    BCL(c, 9, 3);
+    bin_ldr_off(c, 10, 9, 208);         /* head */
+    bin_ldr_off(c, 11, 9, 216);
+    bin_add_reg(c, 10, 10, 11);         /* tail */
+    bin_ldr_off(c, 11, 9, 200);
+    bin_cmp_reg(c, 10, 11);
+    size_t tail_ok = bin_new_label(c);
+    bin_bcond(c, CC_LO, tail_ok);
+    bin_sub_reg(c, 10, 10, 11);
+    bin_set_label(c, tail_ok);
+    bin_ldr_off(c, 11, 9, 192);         /* queue */
+    BCL(c, 12, 1);
+    bin_str_stack(c, 12, 11, 10);
+    bin_ldr_off(c, 10, 9, 216);
+    bin_add_imm(c, 10, 10, 1);
+    bin_str_off(c, 10, 9, 216);
+    BCL(c, 0, 3);
+    bin_movz(c, 1, 0, 0);               /* not-empty */
+    bin_bl(c, conc[CONC_COND_SIGNAL]);
+    BCL(c, 0, 3);
+    bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+    bin_movz(c, 0, 1, 0);
+    bin_conc_ret(c, 128);
+    bin_set_label(c, send_closed);
+    BCL(c, 0, 3);
+    bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+    bin_set_label(c, send_refuse);
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 9, 9, 40);           /* element type */
+    BCS(c, 9, 4);
+    bin_cmp_imm(c, 9, T_STRING);
+    size_t send_drop = bin_new_label(c);
+    size_t send_done = bin_new_label(c);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_ARRAY);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_BUILDER);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_MAP);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_FARRAY);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, T_SET);
+    bin_bcond(c, CC_EQ, send_drop);
+    bin_cmp_imm(c, 9, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, send_done);
+    bin_set_label(c, send_drop);
+    BCL(c, 0, 1);
+    bin_bl(c, heap[HEAP_DROP]);
+    bin_set_label(c, send_done);
+    bin_movz(c, 0, 0, 0);
+    bin_conc_ret(c, 128);
+
+    /* chan_recv(x0 end, x1 blocking) -> x0 value, x1 ok */
+    bin_set_label(c, conc[CONC_RECV]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    bin_ldr_off(c, 9, 0, 32);
+    BCS(c, 9, 2);
+    size_t recv_dummy = bin_new_label(c);
+    bin_cbz(c, 9, recv_dummy);
+    bin_mov_reg(c, 0, 9);
+    bin_bl(c, conc[CONC_MUTEX_LOCK]);
+    size_t recv_loop = bin_new_label(c);
+    size_t recv_empty = bin_new_label(c);
+    size_t recv_closed = bin_new_label(c);
+    bin_set_label(c, recv_loop);
+    BCL(c, 9, 2);
+    bin_ldr_off(c, 10, 9, 216);         /* count */
+    size_t recv_take = bin_new_label(c);
+    bin_cbnz(c, 10, recv_take);
+    bin_set_label(c, recv_empty);
+    bin_ldr_off(c, 10, 9, 232);         /* send closed */
+    bin_cbnz(c, 10, recv_closed);
+    bin_ldr_off(c, 10, 9, 240);         /* recv closed */
+    bin_cbnz(c, 10, recv_closed);
+    BCL(c, 9, 1);
+    bin_cbz(c, 9, recv_closed);
+    BCL(c, 0, 2);
+    bin_movz(c, 1, 0, 0);               /* not-empty */
+    bin_bl(c, conc[CONC_COND_WAIT]);
+    bin_b(c, recv_loop);
+    bin_set_label(c, recv_take);
+    BCL(c, 9, 2);
+    bin_ldr_off(c, 10, 9, 208);         /* head */
+    bin_ldr_off(c, 11, 9, 192);
+    bin_ldr_stack(c, 12, 11, 10);
+    BCS(c, 12, 3);                      /* value */
+    bin_add_imm(c, 10, 10, 1);
+    bin_ldr_off(c, 11, 9, 200);
+    bin_cmp_reg(c, 10, 11);
+    size_t head_ok = bin_new_label(c);
+    bin_bcond(c, CC_LO, head_ok);
+    bin_movz(c, 10, 0, 0);
+    bin_set_label(c, head_ok);
+    bin_str_off(c, 10, 9, 208);
+    bin_ldr_off(c, 10, 9, 216);
+    bin_sub_imm(c, 10, 10, 1);
+    bin_str_off(c, 10, 9, 216);
+    BCL(c, 0, 2);
+    bin_movz(c, 1, 1, 0);               /* not-full */
+    bin_bl(c, conc[CONC_COND_SIGNAL]);
+    BCL(c, 0, 2);
+    bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+    BCL(c, 0, 3);
+    bin_movz(c, 1, 1, 0);
+    bin_conc_ret(c, 128);
+    bin_set_label(c, recv_closed);
+    BCL(c, 0, 2);
+    bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+    bin_set_label(c, recv_dummy);
+    BCL(c, 9, 0);
+    bin_ldr_off(c, 0, 9, 40);           /* element type */
+    bin_bl(c, conc[CONC_DUMMY]);
+    bin_movz(c, 1, 0, 0);
+    bin_conc_ret(c, 128);
+
+    /* chan_close(x0 end, x1 is_send): consumes the end. The
+       channel is freed once both ends are closed, dropping
+       any values still queued. */
+    bin_set_label(c, conc[CONC_CLOSE_END]);
+    bin_conc_frame(c, 128);
+    BCS(c, 0, 0);
+    BCS(c, 1, 1);
+    bin_ldr_off(c, 9, 0, 32);
+    BCS(c, 9, 2);
+    size_t close_dummy = bin_new_label(c);
+    bin_cbz(c, 9, close_dummy);
+    bin_mov_reg(c, 0, 9);
+    bin_bl(c, conc[CONC_MUTEX_LOCK]);
+    BCL(c, 9, 2);
+    BCL(c, 10, 1);
+    /* is_send selects the closed flag offset */
+    size_t close_recv_flag = bin_new_label(c);
+    size_t close_flag_done = bin_new_label(c);
+    bin_cbz(c, 10, close_recv_flag);
+    bin_movz(c, 10, 1, 0);
+    bin_str_off(c, 10, 9, 232);
+    bin_b(c, close_flag_done);
+    bin_set_label(c, close_recv_flag);
+    bin_movz(c, 10, 1, 0);
+    bin_str_off(c, 10, 9, 240);
+    bin_set_label(c, close_flag_done);
+    BCL(c, 0, 2);
+    bin_movz(c, 1, 0, 0);
+    bin_bl(c, conc[CONC_COND_BROADCAST]);
+    BCL(c, 0, 2);
+    bin_movz(c, 1, 1, 0);
+    bin_bl(c, conc[CONC_COND_BROADCAST]);
+    BCL(c, 9, 2);
+    bin_ldr_off(c, 10, 9, 248);
+    bin_add_imm(c, 10, 10, 1);
+    bin_str_off(c, 10, 9, 248);
+    BCS(c, 10, 3);                      /* closed ends */
+    BCL(c, 0, 2);
+    bin_bl(c, conc[CONC_MUTEX_UNLOCK]);
+    BCL(c, 0, 0);
+    bin_bl(c, heap[HEAP_FREE]);         /* end object */
+    BCL(c, 9, 3);
+    bin_cmp_imm(c, 9, 2);
+    size_t close_done = bin_new_label(c);
+    bin_bcond(c, CC_NE, close_done);
+    /* Both ends closed: drop queued values, free channel. */
+    bin_str_off(c, 31, 31, 32);         /* index local 4 */
+    size_t drain_loop = bin_new_label(c);
+    size_t drain_done = bin_new_label(c);
+    bin_set_label(c, drain_loop);
+    BCL(c, 9, 4);
+    BCL(c, 10, 2);
+    bin_ldr_off(c, 10, 10, 216);
+    bin_cmp_reg(c, 9, 10);
+    bin_bcond(c, CC_HS, drain_done);
+    BCL(c, 10, 2);
+    bin_ldr_off(c, 11, 10, 208);
+    BCL(c, 12, 4);
+    bin_add_reg(c, 11, 11, 12);
+    bin_ldr_off(c, 12, 10, 200);
+    bin_cmp_reg(c, 11, 12);
+    size_t drain_idx_ok = bin_new_label(c);
+    bin_bcond(c, CC_LO, drain_idx_ok);
+    bin_sub_reg(c, 11, 11, 12);
+    bin_set_label(c, drain_idx_ok);
+    bin_ldr_off(c, 12, 10, 192);
+    bin_ldr_stack(c, 0, 12, 11);
+    BCS(c, 0, 5);
+    bin_ldr_off(c, 9, 10, 224);         /* element type */
+    bin_cmp_imm(c, 9, T_STRING);
+    size_t drain_drop = bin_new_label(c);
+    size_t drain_next = bin_new_label(c);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_ARRAY);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_BUILDER);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_MAP);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_FARRAY);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, T_SET);
+    bin_bcond(c, CC_EQ, drain_drop);
+    bin_cmp_imm(c, 9, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, drain_next);
+    bin_set_label(c, drain_drop);
+    BCL(c, 0, 5);
+    bin_bl(c, heap[HEAP_DROP]);
+    bin_set_label(c, drain_next);
+    BCL(c, 9, 4);
+    bin_add_imm(c, 9, 9, 1);
+    BCS(c, 9, 4);
+    bin_b(c, drain_loop);
+    bin_set_label(c, drain_done);
+    if (macos) {
+        BCL(c, 0, 2);
+        bin_conc_call_fn(c, CS_MUTEX_DESTROY);
+        BCL(c, 0, 2);
+        bin_add_imm(c, 0, 0, 64);
+        bin_conc_call_fn(c, CS_COND_DESTROY);
+        BCL(c, 0, 2);
+        bin_add_imm(c, 0, 0, 128);
+        bin_conc_call_fn(c, CS_COND_DESTROY);
+    }
+    BCL(c, 9, 2);
+    bin_ldr_off(c, 0, 9, 192);
+    bin_bl(c, heap[HEAP_FREE]);         /* queue */
+    BCL(c, 0, 2);
+    bin_bl(c, heap[HEAP_FREE]);         /* channel */
+    bin_add_imm(c, 9, 22, CG_LIVE_CHANNELS);
+    bin_word(c, 0x92800000u | 10u);
+    bin_atomic_add(c);
+    bin_set_label(c, close_done);
+    bin_conc_ret(c, 128);
+    bin_set_label(c, close_dummy);
+    BCL(c, 0, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_conc_ret(c, 128);
+
+    /* sleep(x0 ms): clamped to 0..60000 by the caller. */
+    bin_set_label(c, conc[CONC_SLEEP]);
+    bin_conc_frame(c, 64);
+    if (!macos) {
+        BCS(c, 0, 0);
+        bin_movz(c, 9, 1000, 0);
+        bin_udiv(c, 10, 0, 9);          /* seconds */
+        bin_str_off(c, 10, 31, 0);
+        bin_movz(c, 9, 1000, 0);
+        bin_msub(c, 11, 10, 9, 0);      /* ms remainder */
+        bin_imm(c, 9, 1000000);
+        bin_mul(c, 11, 11, 9);
+        bin_str_off(c, 11, 31, 8);
+        bin_mov_reg(c, 0, 31);
+        bin_movz(c, 1, 0, 0);
+        bin_syscall(c, false, 101, 0);  /* nanosleep */
+    } else {
+        bin_movz(c, 9, 1000, 0);
+        bin_mul(c, 0, 0, 9);            /* microseconds */
+        bin_conc_call_fn(c, CS_USLEEP);
+    }
+    bin_conc_ret(c, 64);
+
+    /* yield */
+    bin_set_label(c, conc[CONC_YIELD]);
+    bin_conc_frame(c, 64);
+    if (!macos) {
+        bin_syscall(c, false, 124, 0);  /* sched_yield */
+    } else {
+        bin_conc_call_fn(c, CS_YIELD);
+    }
+    bin_conc_ret(c, 64);
+
+    /* trap_thread() -> x0 1 when this thread is a spawned
+       thread: mark the join slot failed, release the allocator
+       and host locks if this thread holds them, exit only this
+       thread. The main thread answers 0 and the trap helper
+       prints the message and exits the process. */
+    bin_set_label(c, conc[CONC_TRAP_THREAD]);
+    bin_conc_frame(c, 96);
+    if (!macos) {
+        bin_syscall(c, false, 178, 0);  /* gettid */
+    } else {
+        bin_conc_call_fn(c, CS_SELF);
+    }
+    BCS(c, 0, 0);                       /* tid */
+    bin_str_off(c, 31, 31, 8);          /* index local 1 */
+    size_t trap_loop = bin_new_label(c);
+    size_t trap_main = bin_new_label(c);
+    bin_set_label(c, trap_loop);
+    BCL(c, 9, 1);
+    bin_cmp_imm(c, 9, CG_TRAP_ENTRIES);
+    bin_bcond(c, CC_HS, trap_main);
+    bin_lsl_imm(c, 9, 9, 4);
+    bin_add_imm(c, 9, 9, CG_TRAP_TABLE);
+    bin_add_reg(c, 9, 22, 9);
+    bin_ldr_off(c, 10, 9, 0);
+    BCL(c, 11, 0);
+    bin_cmp_reg(c, 10, 11);
+    size_t trap_found = bin_new_label(c);
+    bin_bcond(c, CC_EQ, trap_found);
+    BCL(c, 9, 1);
+    bin_add_imm(c, 9, 9, 1);
+    BCS(c, 9, 1);
+    bin_b(c, trap_loop);
+    bin_set_label(c, trap_found);
+    bin_ldr_off(c, 9, 9, 8);            /* join slot */
+    bin_str_off(c, 31, 9, 8);           /* ok = false */
+    for (int which = 0; which < 2; which++) {
+        bin_add_imm(c, 9, 22, which == 0 ? CG_ALLOC_LOCK
+                                         : CG_HOST_LOCK);
+        BCS(c, 9, 2);
+        if (!macos) {
+            bin_ldr_off(c, 10, 9, 8);   /* owner */
+            BCL(c, 11, 0);
+            bin_cmp_reg(c, 10, 11);
+            size_t rel_done = bin_new_label(c);
+            bin_bcond(c, CC_NE, rel_done);
+            bin_str_off(c, 31, 9, 16);
+            bin_str_off(c, 31, 9, 8);
+            bin_str_off(c, 31, 9, 0);
+            bin_mov_reg(c, 0, 9);
+            bin_movz(c, 2, 1, 0);
+            bin_futex(c, 1);
+            bin_set_label(c, rel_done);
+        } else {
+            bin_ldr_off(c, 10, 9, 64);  /* owner */
+            BCL(c, 11, 0);
+            bin_cmp_reg(c, 10, 11);
+            size_t rel_done = bin_new_label(c);
+            bin_bcond(c, CC_NE, rel_done);
+            bin_str_off(c, 31, 9, 72);
+            bin_str_off(c, 31, 9, 64);
+            BCL(c, 0, 2);
+            bin_conc_call_fn(c, CS_MUTEX_UNLOCK);
+            bin_set_label(c, rel_done);
+        }
+    }
+    if (!macos) {
+        bin_movz(c, 0, 0, 0);
+        bin_syscall(c, false, 93, 0);   /* exit this thread */
+        bin_word(c, 0xD4200000u);
+    } else {
+        bin_movz(c, 0, 0, 0);
+        bin_conc_call_fn(c, CS_EXIT);   /* pthread_exit */
+        bin_word(c, 0xD4200000u);
+    }
+    bin_set_label(c, trap_main);
+    bin_movz(c, 0, 0, 0);
+    bin_conc_ret(c, 96);
+}
+
 static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *trap_stub, size_t *heap,
                           size_t shape_meta_label, bool uses_maps,
                           const size_t *io, bool uses_files,
                           const size_t *win, bool uses_window,
                           const size_t *aud, bool uses_audio,
-                          bool uses_string_power, bool uses_sets) {
+                          bool uses_string_power, bool uses_sets,
+                          const size_t *conc,
+                          bool uses_concurrency) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -16778,10 +19311,23 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_str_off(c, 0, 22, 32);
         bin_set_label(c, seed_nonzero);
     }
+    if (uses_concurrency) {
+        bin_stp_pre(c, 29, 30);
+        bin_bl(c, conc[CONC_LOAD]);
+        bin_ldp_post(c, 29, 30);
+    }
     bin_ret(c);
 
     /* alloc(x0 size) -> x0 object pointer, 16 byte aligned. */
     bin_set_label(c, heap[HEAP_ALLOC]);
+    if (uses_concurrency) {
+        bin_stp_pre(c, 29, 30);
+        bin_sub_imm(c, 31, 31, 48);
+        bin_str_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_LOCK]);
+        bin_ldr_off(c, 0, 31, 0);
+    }
     bin_ldr_off(c, 1, 22, 24);
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 22, 24);
@@ -16793,11 +19339,27 @@ static void bin_emit_heap(BinCode *c, bool macos,
     /* Raw allocation for nested clone copies: the top clone
        already counted one allocation, like the interpreter. */
     bin_set_label(c, heap[HEAP_ALLOC_RAW]);
+    if (uses_concurrency) {
+        bin_stp_pre(c, 29, 30);
+        bin_sub_imm(c, 31, 31, 48);
+        bin_str_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_LOCK]);
+        bin_ldr_off(c, 0, 31, 0);
+    }
     bin_b(c, alloc_body);
     /* Soft allocation for map growth and key copies: counted,
        but the interpreter does not check those two counts, so
        native code does not trap on them either. */
     bin_set_label(c, heap[HEAP_ALLOC_SOFT]);
+    if (uses_concurrency) {
+        bin_stp_pre(c, 29, 30);
+        bin_sub_imm(c, 31, 31, 48);
+        bin_str_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_LOCK]);
+        bin_ldr_off(c, 0, 31, 0);
+    }
     bin_ldr_off(c, 1, 22, 24);
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 22, 24);
@@ -16849,6 +19411,14 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 6, 22, 0);
     bin_set_label(c, alloc_whole);
     bin_add_imm(c, 0, 1, 16);
+    if (uses_concurrency) {
+        bin_str_off(c, 0, 31, 8);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_UNLOCK]);
+        bin_ldr_off(c, 0, 31, 8);
+        bin_add_imm(c, 31, 31, 48);
+        bin_ldp_post(c, 29, 30);
+    }
     bin_ret(c);
     bin_set_label(c, alloc_bump);
     bin_ldr_off(c, 1, 22, 8);
@@ -16885,10 +19455,26 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 3, 22, 8);
     bin_str_off(c, 9, 1, 0);
     bin_add_imm(c, 0, 1, 16);
+    if (uses_concurrency) {
+        bin_str_off(c, 0, 31, 8);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_UNLOCK]);
+        bin_ldr_off(c, 0, 31, 8);
+        bin_add_imm(c, 31, 31, 48);
+        bin_ldp_post(c, 29, 30);
+    }
     bin_ret(c);
 
     /* free(x0 ptr): null is a no-op, else push on the free list. */
     bin_set_label(c, heap[HEAP_FREE]);
+    if (uses_concurrency) {
+        bin_stp_pre(c, 29, 30);
+        bin_sub_imm(c, 31, 31, 48);
+        bin_str_off(c, 0, 31, 0);
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_LOCK]);
+        bin_ldr_off(c, 0, 31, 0);
+    }
     size_t free_done = bin_new_label(c);
     bin_cbz(c, 0, free_done);
     bin_sub_imm(c, 1, 0, 16);
@@ -16896,6 +19482,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 2, 1, 8);
     bin_str_off(c, 1, 22, 0);
     bin_set_label(c, free_done);
+    if (uses_concurrency) {
+        bin_add_imm(c, 0, 22, CG_ALLOC_LOCK);
+        bin_bl(c, conc[CONC_UNLOCK]);
+        bin_add_imm(c, 31, 31, 48);
+        bin_ldp_post(c, 29, 30);
+    }
     bin_ret(c);
 
     /* memcpy(x0 dst, x1 src, x2 len) -> dst */
@@ -17450,6 +20042,20 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 0, 31, 0);             /* source */
     bin_str_off(c, 2, 31, 24);            /* allocation mode */
     bin_ldr_off(c, 3, 0, 24);             /* kind */
+    if (uses_concurrency) {
+        /* The checker refuses cloning a handle or channel end;
+           keep the helper total with a shallow copy. */
+        bin_cmp_imm(c, 3, T_THREAD_BASE);
+        size_t clone_not_param = bin_new_label(c);
+        bin_bcond(c, CC_LO, clone_not_param);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, clone_not_param);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 3, 0, 24);
+    }
     bin_cmp_imm(c, 3, T_MAP);
     size_t clone_not_map = bin_new_label(c);
     size_t clone_table_size = bin_new_label(c);
@@ -17906,6 +20512,29 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_bl(c, aud[AUD_DROP]);
         bin_b(c, drop_done);
         bin_set_label(c, drop_not_audio);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);
+    }
+    if (uses_concurrency) {
+        /* Dropping a thread handle joins it and discards the
+           result. Dropping a channel end closes that end. */
+        bin_cmp_imm(c, 1, T_THREAD_BASE);
+        size_t drop_not_param = bin_new_label(c);
+        bin_bcond(c, CC_LO, drop_not_param);
+        bin_cmp_imm(c, 1, T_CHAN_SEND_BASE);
+        size_t drop_chan = bin_new_label(c);
+        bin_bcond(c, CC_HS, drop_chan);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_bl(c, conc[CONC_JOIN_DISCARD]);
+        bin_b(c, drop_done);
+        bin_set_label(c, drop_chan);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);
+        bin_cmp_imm(c, 1, T_CHAN_RECV_BASE);
+        bin_cset(c, 1, CC_LO);          /* is_send */
+        bin_bl(c, conc[CONC_CLOSE_END]);
+        bin_b(c, drop_done);
+        bin_set_label(c, drop_not_param);
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 1, 0, 24);
     }
@@ -26083,6 +28712,16 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
           identities and slot order never move. */
        XIMP_WAVE_OPEN, XIMP_WAVE_PREPARE, XIMP_WAVE_WRITE,
        XIMP_WAVE_UNPREPARE, XIMP_WAVE_RESET, XIMP_WAVE_CLOSE,
+       /* Concurrency imports, iteration 29: kernel32 again, in
+          their own descriptor group after the older groups, so
+          existing import identities and slot order never move.
+          Only in concurrency programs. */
+       XIMP_CREATE_THREAD, XIMP_WAIT_SINGLE, XIMP_EXIT_THREAD,
+       XIMP_GET_CURRENT_THREAD_ID, XIMP_SWITCH_TO_THREAD,
+       XIMP_INIT_CRITICAL, XIMP_ENTER_CRITICAL,
+       XIMP_LEAVE_CRITICAL, XIMP_DELETE_CRITICAL,
+       XIMP_SLEEP_CONDITION, XIMP_WAKE_CONDITION,
+       XIMP_WAKE_ALL_CONDITION,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
 /* Iteration 23: the x64 emitter serves windows-x64 (PE imports)
@@ -26094,7 +28733,8 @@ static bool g_x64_linux = false;
 enum { XIMP_KERNEL_FIRST = 0,
        XIMP_USER32_FIRST = XIMP_REGISTER_CLASS,
        XIMP_GDI32_FIRST = XIMP_STRETCH_DIBITS,
-       XIMP_WINMM_FIRST = XIMP_WAVE_OPEN };
+       XIMP_WINMM_FIRST = XIMP_WAVE_OPEN,
+       XIMP_CONC_FIRST = XIMP_CREATE_THREAD };
 /* Windows window runtime labels. */
 enum { XWIN_ENQUEUE = 0, XWIN_WNDPROC, XWIN_PUMP,
        XWIN_DESTROY, XWIN_DROP, XWIN_OPEN, XWIN_PRESENT,
@@ -29579,13 +32219,1348 @@ static void x_emit_calculus(X64Code *c, uint64_t op,
     }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Native concurrency runtime, x64, iteration 29.                    */
+/*                                                                    */
+/* Linux: clone plus futex syscalls, static ELF, no libc. Windows:   */
+/* CreateThread plus critical sections and condition variables,      */
+/* imported only for concurrency programs. A thread handle and a     */
+/* channel end are heap objects whose kind is the parameterized      */
+/* type code. The join slot is a separate raw allocation shared      */
+/* with the spawned thread. The dummy result is built by the         */
+/* spawner before the thread starts, so a trapping thread only       */
+/* marks its slot and exits: join answers the dummy and ok false.    */
+/* The allocator and the host singletons sit behind recursive        */
+/* locks; a trap releases a lock its own thread holds, so one        */
+/* thread trapping inside allocation cannot wedge the others.        */
+/* ------------------------------------------------------------------ */
+
+/* lock xadd [base + disp], reg: old value returns in reg. */
+static void x_lock_xadd_mem(X64Code *c, int reg, int base,
+                            int32_t disp) {
+    x_byte(c, 0xF0);
+    x_rex(c, 1, reg >= 8, 0, base >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0xC1);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+
+/* lock cmpxchg [base + disp], reg: compares rax, sets ZF. */
+static void x_lock_cmpxchg_mem(X64Code *c, int reg, int base,
+                               int32_t disp) {
+    x_byte(c, 0xF0);
+    x_rex(c, 1, reg >= 8, 0, base >= 8);
+    x_byte(c, 0x0F); x_byte(c, 0xB1);
+    int mod = disp >= -128 && disp <= 127 ? 1 : 2;
+    if ((base & 7) == 4) {
+        x_byte(c, x_modrm(mod, reg, 4));
+        x_byte(c, 0x24);
+    } else {
+        x_byte(c, x_modrm(mod, reg, base));
+    }
+    if (mod == 1) x_byte(c, (uint8_t)disp);
+    else x_u32(c, (uint32_t)disp);
+}
+
+static void x_conc_frame(X64Code *c, int frame) {
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);                    /* and rsp, -16 */
+    x_alu_ri(c, 5, X_RSP, frame);
+}
+static void x_conc_ret(X64Code *c) {
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+}
+/* Locals start at rsp+32, past the Windows shadow space. */
+#define XCL(c, reg, idx) x_load_mem(c, reg, X_RSP, 32 + (idx) * 8)
+#define XCS(c, reg, idx) x_store_mem(c, reg, X_RSP, 32 + (idx) * 8)
+
+/* Linux futex wait: rdi address, edx expected value. */
+static void x_futex_wait(X64Code *c) {
+    x_mov_ri(c, X_RSI, 0);              /* FUTEX_WAIT */
+    x_mov_ri(c, X_R10, 0);              /* no timeout */
+    x_syscall(c, 202);
+}
+/* Linux futex wake: rdi address, edx count. */
+static void x_futex_wake(X64Code *c) {
+    x_mov_ri(c, X_RSI, 1);              /* FUTEX_WAKE */
+    x_syscall(c, 202);
+}
+
+static void x_emit_concurrency(X64Code *c, const size_t *heap,
+                               const size_t *conc,
+                               const size_t *trap_stub,
+                               size_t shape_meta_label) {
+    /* lock(rcx address): recursive. Linux keeps [state][owner]
+       [count]; Windows uses a critical section at the address,
+       initialized in heap init. */
+    x_set_label(c, conc[CONC_LOCK]);
+    x_conc_frame(c, 64);
+    XCS(c, X_RCX, 0);
+    if (g_x64_linux) {
+        x_syscall(c, 186);              /* gettid */
+        XCS(c, X_RAX, 1);
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t take = x_new_label(c);
+        x_set_label(c, loop);
+        XCL(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 8); /* owner */
+        XCL(c, X_RDX, 1);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, take);
+        x_load_mem(c, X_RAX, X_RCX, 16);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RCX, 16);
+        x_jmp(c, done);
+        x_set_label(c, take);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 1);
+        x_lock_cmpxchg_mem(c, X_RDX, X_RCX, 0);
+        size_t got = x_new_label(c);
+        x_jcc(c, XCC_E, got);
+        x_mov_rr(c, X_RDI, X_RCX);
+        x_mov_ri(c, X_RDX, 1);
+        x_futex_wait(c);
+        x_jmp(c, loop);
+        x_set_label(c, got);
+        XCL(c, X_RCX, 0);
+        XCL(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RCX, 8);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RCX, 16);
+        x_set_label(c, done);
+    } else {
+        x_call_iat(c, XIMP_ENTER_CRITICAL);
+    }
+    x_conc_ret(c);
+
+    /* unlock(rcx address) */
+    x_set_label(c, conc[CONC_UNLOCK]);
+    x_conc_frame(c, 64);
+    if (g_x64_linux) {
+        XCS(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 16);
+        x_alu_ri(c, 5, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RCX, 16);
+        size_t done = x_new_label(c);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, done);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RCX, 8);   /* owner */
+        x_store_mem(c, X_RAX, X_RCX, 0);   /* state */
+        x_mov_rr(c, X_RDI, X_RCX);
+        x_mov_ri(c, X_RDX, 1);
+        x_futex_wake(c);
+        x_set_label(c, done);
+    } else {
+        x_call_iat(c, XIMP_LEAVE_CRITICAL);
+    }
+    x_conc_ret(c);
+
+    /* mutex_lock(rcx channel): the channel mutex is not
+       recursive; one owner thread at a time by construction. */
+    x_set_label(c, conc[CONC_MUTEX_LOCK]);
+    x_conc_frame(c, 64);
+    XCS(c, X_RCX, 0);
+    if (g_x64_linux) {
+        size_t loop = x_new_label(c);
+        x_set_label(c, loop);
+        XCL(c, X_RCX, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 1);
+        x_lock_cmpxchg_mem(c, X_RDX, X_RCX, 0);
+        size_t done = x_new_label(c);
+        x_jcc(c, XCC_E, done);
+        x_mov_rr(c, X_RDI, X_RCX);
+        x_mov_ri(c, X_RDX, 1);
+        x_futex_wait(c);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    } else {
+        x_call_iat(c, XIMP_ENTER_CRITICAL);
+    }
+    x_conc_ret(c);
+
+    x_set_label(c, conc[CONC_MUTEX_UNLOCK]);
+    x_conc_frame(c, 64);
+    if (g_x64_linux) {
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RCX, 0);
+        x_mov_rr(c, X_RDI, X_RCX);
+        x_mov_ri(c, X_RDX, 1);
+        x_futex_wake(c);
+    } else {
+        x_call_iat(c, XIMP_LEAVE_CRITICAL);
+    }
+    x_conc_ret(c);
+
+    /* cond_wait(rcx channel, rdx which): 0 not-empty, 1 not-full.
+       The channel mutex is held on entry and on exit. Linux
+       waits on a sequence counter the signal side increments
+       under the mutex, so no wakeup can be lost. */
+    x_set_label(c, conc[CONC_COND_WAIT]);
+    x_conc_frame(c, 64);
+    XCS(c, X_RCX, 0);
+    XCS(c, X_RDX, 1);
+    if (g_x64_linux) {
+        x_shl_imm(c, X_RDX, 3);
+        x_lea_mem(c, X_RDX, X_RDX, 8);
+        x_alu_rr(c, 0x01, X_RDX, X_RCX);   /* seq address */
+        XCS(c, X_RDX, 2);
+        x_load_mem(c, X_RAX, X_RDX, 0);
+        XCS(c, X_RAX, 3);                  /* captured seq */
+        XCL(c, X_RCX, 0);
+        x_call(c, conc[CONC_MUTEX_UNLOCK]);
+        XCL(c, X_RDI, 2);
+        XCL(c, X_RDX, 3);
+        x_futex_wait(c);
+        XCL(c, X_RCX, 0);
+        x_call(c, conc[CONC_MUTEX_LOCK]);
+    } else {
+        x_shl_imm(c, X_RDX, 6);            /* which * 64 */
+        x_lea_mem(c, X_RCX, X_RCX, 64);
+        x_alu_rr(c, 0x01, X_RCX, X_RDX);   /* condition variable */
+        XCL(c, X_RDX, 0);                  /* critical section */
+        x_mov_ri(c, X_R8, (uint64_t)-1);   /* INFINITE */
+        x_call_iat(c, XIMP_SLEEP_CONDITION);
+    }
+    x_conc_ret(c);
+
+    /* cond_signal / broadcast(rcx channel, rdx which). The
+       caller holds the channel mutex. */
+    for (int broadcast = 0; broadcast < 2; broadcast++) {
+        x_set_label(c, conc[broadcast ? CONC_COND_BROADCAST
+                                      : CONC_COND_SIGNAL]);
+        x_conc_frame(c, 64);
+        if (g_x64_linux) {
+            x_shl_imm(c, X_RDX, 3);
+            x_lea_mem(c, X_RDX, X_RDX, 8);
+            x_alu_rr(c, 0x01, X_RDX, X_RCX);
+            x_mov_ri(c, X_RAX, 1);
+            x_lock_xadd_mem(c, X_RAX, X_RDX, 0);
+            x_mov_rr(c, X_RDI, X_RDX);
+            x_mov_ri(c, X_RDX, broadcast ? 0x7fffffff : 1);
+            x_futex_wake(c);
+        } else {
+            x_shl_imm(c, X_RDX, 6);
+            x_lea_mem(c, X_RCX, X_RCX, 64);
+            x_alu_rr(c, 0x01, X_RCX, X_RDX);
+            x_call_iat(c, broadcast ? XIMP_WAKE_ALL_CONDITION
+                                    : XIMP_WAKE_CONDITION);
+        }
+        x_conc_ret(c);
+    }
+
+    /* dummy(rcx type) -> rax: the zero value of a type, built
+       with the raw allocator so it never traps on the budget.
+       Records recurse through shape metadata. */
+    x_set_label(c, conc[CONC_DUMMY]);
+    x_conc_frame(c, 128);
+    XCS(c, X_RCX, 0);                      /* type */
+    {
+        size_t scalar = x_new_label(c);
+        size_t owned = x_new_label(c);
+        size_t record = x_new_label(c);
+        size_t param = x_new_label(c);
+        x_alu_ri(c, 7, X_RCX, T_THREAD_BASE);
+        x_jcc(c, XCC_AE, param);
+        x_alu_ri(c, 7, X_RCX, RECORD_TYPE_BASE);
+        x_jcc(c, XCC_AE, record);
+        x_alu_ri(c, 7, X_RCX, T_STRING);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_ARRAY);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_BUILDER);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_MAP);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_FARRAY);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_FRAMEBUFFER);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_SET);
+        x_jcc(c, XCC_E, owned);
+        x_set_label(c, scalar);
+        x_mov_ri(c, X_RAX, 0);
+        x_conc_ret(c);
+        /* Owned empty object: size by kind. */
+        x_set_label(c, owned);
+        x_mov_ri(c, X_RCX, 64);
+        XCL(c, X_RAX, 0);
+        x_alu_ri(c, 7, X_RAX, T_MAP);
+        size_t size_ok = x_new_label(c);
+        x_jcc(c, XCC_E, size_ok);
+        x_alu_ri(c, 7, X_RAX, T_SET);
+        x_jcc(c, XCC_NE, size_ok);
+        x_set_label(c, size_ok);
+        /* map and set need 32 + 16 entries * 16; the rest fit
+           in 64. Recompute cleanly: */
+        XCL(c, X_RAX, 0);
+        x_alu_ri(c, 7, X_RAX, T_MAP);
+        size_t big = x_new_label(c);
+        size_t have_size = x_new_label(c);
+        x_jcc(c, XCC_E, big);
+        x_alu_ri(c, 7, X_RAX, T_SET);
+        x_jcc(c, XCC_E, big);
+        x_mov_ri(c, X_RCX, 64);
+        x_jmp(c, have_size);
+        x_set_label(c, big);
+        x_mov_ri(c, X_RCX, 32 + 16 * 16);
+        x_set_label(c, have_size);
+        XCS(c, X_RCX, 1);                  /* size */
+        x_call(c, heap[HEAP_ALLOC_RAW]);
+        XCS(c, X_RAX, 2);                  /* object */
+        x_mov_rr(c, X_RCX, X_RAX);
+        XCL(c, X_RDX, 1);
+        x_call(c, heap[HEAP_MEMSET0]);
+        XCL(c, X_RAX, 2);
+        XCL(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, 24);  /* kind */
+        x_alu_ri(c, 7, X_RDX, T_MAP);
+        size_t cap_done = x_new_label(c);
+        x_jcc(c, XCC_E, cap_done);
+        x_alu_ri(c, 7, X_RDX, T_SET);
+        x_jcc(c, XCC_NE, cap_done);
+        x_set_label(c, cap_done);
+        /* Both branches land here; set cap 16 only for tables. */
+        XCL(c, X_RDX, 0);
+        x_alu_ri(c, 7, X_RDX, T_MAP);
+        size_t set_cap = x_new_label(c);
+        size_t dummy_done = x_new_label(c);
+        x_jcc(c, XCC_E, set_cap);
+        x_alu_ri(c, 7, X_RDX, T_SET);
+        x_jcc(c, XCC_NE, dummy_done);
+        x_set_label(c, set_cap);
+        XCL(c, X_RAX, 2);
+        x_mov_ri(c, X_RDX, 16);
+        x_store_mem(c, X_RDX, X_RAX, 8);   /* capacity */
+        x_set_label(c, dummy_done);
+        XCL(c, X_RAX, 2);
+        x_conc_ret(c);
+        /* Record: fields are dummies of the field types. */
+        x_set_label(c, record);
+        x_alu_ri(c, 5, X_RCX, RECORD_TYPE_BASE);
+        x_mov_rr(c, X_R9, X_RCX);
+        x_shl_imm(c, X_R9, 6);
+        x_shl_imm(c, X_RCX, 3);
+        x_alu_rr(c, 0x01, X_RCX, X_R9);    /* index * 72 */
+        x_lea_data(c, X_R9, shape_meta_label);
+        x_alu_rr(c, 0x01, X_R9, X_RCX);
+        XCS(c, X_R9, 3);                   /* metadata */
+        x_load_byte_disp(c, X_RAX, X_R9, 0);
+        XCS(c, X_RAX, 4);                  /* field count */
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_shl_imm(c, X_RCX, 3);
+        x_alu_ri(c, 0, X_RCX, 32);
+        XCS(c, X_RCX, 1);
+        x_call(c, heap[HEAP_ALLOC_RAW]);
+        XCS(c, X_RAX, 2);
+        x_mov_rr(c, X_RCX, X_RAX);
+        XCL(c, X_RDX, 1);
+        x_call(c, heap[HEAP_MEMSET0]);
+        XCL(c, X_RAX, 2);
+        XCL(c, X_RDX, 4);
+        x_store_mem(c, X_RDX, X_RAX, 0);   /* field count */
+        x_mov_ri(c, X_RDX, 1);
+        x_store_mem(c, X_RDX, X_RAX, 16);  /* depth */
+        XCL(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, 24);  /* kind */
+        x_mov_ri(c, X_RAX, 0);
+        XCS(c, X_RAX, 5);                  /* index */
+        size_t rec_loop = x_new_label(c);
+        size_t rec_done = x_new_label(c);
+        x_set_label(c, rec_loop);
+        XCL(c, X_RAX, 5);
+        XCL(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, rec_done);
+        XCL(c, X_R9, 3);
+        x_lea_mem(c, X_R9, X_R9, 1);
+        XCL(c, X_RDX, 5);
+        x_load_byte(c, X_RCX, X_R9, X_RDX);   /* field type */
+        XCS(c, X_RCX, 6);
+        x_call(c, conc[CONC_DUMMY]);
+        XCL(c, X_RDX, 5);
+        x_shl_imm(c, X_RDX, 3);
+        XCL(c, X_R9, 2);
+        x_lea_mem(c, X_R9, X_R9, 32);
+        x_alu_rr(c, 0x01, X_R9, X_RDX);
+        x_store_mem(c, X_RAX, X_R9, 0);    /* field value */
+        /* depth: record field depth plus one, keep the max */
+        XCL(c, X_RCX, 6);
+        x_alu_ri(c, 7, X_RCX, RECORD_TYPE_BASE);
+        size_t depth_done = x_new_label(c);
+        x_jcc(c, XCC_B, depth_done);
+        x_load_mem(c, X_RDX, X_RAX, 16);
+        x_alu_ri(c, 0, X_RDX, 1);
+        XCL(c, X_R9, 2);
+        x_load_mem(c, X_RAX, X_R9, 16);
+        x_alu_rr(c, 0x39, X_RDX, X_RAX);
+        x_jcc(c, XCC_BE, depth_done);
+        x_store_mem(c, X_RDX, X_R9, 16);
+        x_set_label(c, depth_done);
+        XCL(c, X_RAX, 5);
+        x_alu_ri(c, 0, X_RAX, 1);
+        XCS(c, X_RAX, 5);
+        x_jmp(c, rec_loop);
+        x_set_label(c, rec_done);
+        XCL(c, X_RAX, 2);
+        x_conc_ret(c);
+        /* Parameterized dummy: a handle or end with no thread
+           or channel behind it. */
+        x_set_label(c, param);
+        x_mov_ri(c, X_RCX, 64);
+        x_call(c, heap[HEAP_ALLOC_RAW]);
+        XCS(c, X_RAX, 2);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_mov_ri(c, X_RDX, 64);
+        x_call(c, heap[HEAP_MEMSET0]);
+        XCL(c, X_RAX, 2);
+        XCL(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, 24);  /* kind */
+        x_mov_ri(c, X_RDX, 3);
+        x_store_mem(c, X_RDX, X_RAX, 0);   /* len */
+        /* element type: type mod 256 */
+        XCL(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 255);
+        x_alu_rr(c, 0x21, X_RCX, X_RDX);
+        XCS(c, X_RCX, 6);                  /* element type */
+        x_store_mem(c, X_RCX, X_RAX, 48);  /* data[2] */
+        XCL(c, X_RAX, 0);
+        x_alu_ri(c, 7, X_RAX, T_CHAN_SEND_BASE);
+        size_t param_done = x_new_label(c);
+        x_jcc(c, XCC_AE, param_done);      /* channel end */
+        XCL(c, X_RCX, 6);
+        x_call(c, conc[CONC_DUMMY]);       /* dummy result */
+        XCL(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 40);  /* data[1] */
+        x_set_label(c, param_done);
+        XCL(c, X_RAX, 2);
+        x_conc_ret(c);
+    }
+
+    /* spawn(rcx function address, rdx result type, r8 args
+       pointer, r9 argc) -> rax handle, rdx ok. Arguments are
+       copied out of the caller's value stack; on refusal the
+       caller drops them, because only the caller knows their
+       types. */
+    x_set_label(c, conc[CONC_SPAWN]);
+    x_conc_frame(c, 192);
+    XCS(c, X_RCX, 0);                      /* function */
+    XCS(c, X_RDX, 1);                      /* result type */
+    XCS(c, X_R8, 2);                       /* args */
+    XCS(c, X_R9, 3);                       /* argc */
+    /* handle object with its dummy result, built first */
+    x_mov_ri(c, X_RCX, 64);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    XCS(c, X_RAX, 4);                      /* handle */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 64);
+    x_call(c, heap[HEAP_MEMSET0]);
+    XCL(c, X_RAX, 4);
+    x_mov_ri(c, X_RDX, 3);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    XCL(c, X_RDX, 1);
+    x_alu_ri(c, 0, X_RDX, T_THREAD_BASE);
+    x_store_mem(c, X_RDX, X_RAX, 24);      /* kind */
+    XCL(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 48);      /* result type */
+    XCL(c, X_RCX, 1);
+    x_call(c, conc[CONC_DUMMY]);
+    XCL(c, X_RDX, 4);
+    x_store_mem(c, X_RAX, X_RDX, 40);      /* dummy result */
+    /* live thread limit */
+    x_mov_ri(c, X_RAX, 1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_THREADS);
+    x_alu_ri(c, 7, X_RAX, MAX_THREADS);
+    size_t refused = x_new_label(c);
+    x_jcc(c, XCC_AE, refused);
+    /* join slot */
+    x_mov_ri(c, X_RCX, 192);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    XCS(c, X_RAX, 5);                      /* slot */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 192);
+    x_call(c, heap[HEAP_MEMSET0]);
+    XCL(c, X_RAX, 5);
+    XCL(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 24);      /* function */
+    XCL(c, X_RDX, 3);
+    x_store_mem(c, X_RDX, X_RAX, 32);      /* argc */
+    XCL(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 40);      /* result type */
+    x_store_mem(c, X_R14, X_RAX, 56);      /* globals */
+    x_mov_ri(c, X_RDX, 0);
+    XCS(c, X_RDX, 6);                      /* copy index */
+    size_t copy_loop = x_new_label(c);
+    size_t copy_done = x_new_label(c);
+    x_set_label(c, copy_loop);
+    XCL(c, X_RAX, 6);
+    XCL(c, X_RDX, 3);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, copy_done);
+    XCL(c, X_R9, 2);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shl_imm(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_R9, X_RDX);
+    x_load_mem(c, X_R10, X_R9, 0);         /* argument */
+    XCL(c, X_R9, 5);
+    x_lea_mem(c, X_R9, X_R9, 64);
+    x_alu_rr(c, 0x01, X_R9, X_RDX);
+    x_store_mem(c, X_R10, X_R9, 0);
+    XCL(c, X_RAX, 6);
+    x_alu_ri(c, 0, X_RAX, 1);
+    XCS(c, X_RAX, 6);
+    x_jmp(c, copy_loop);
+    x_set_label(c, copy_done);
+    if (g_x64_linux) {
+        /* stack: 8 MiB plus a guard page at the bottom */
+        x_mov_ri(c, X_RSI, THREAD_STACK_BYTES + 4096);
+        x_linux_mmap(c);
+        size_t spawn_fail = x_new_label(c);
+        x_mov_ri(c, X_R10, (uint64_t)-4096);
+        x_alu_rr(c, 0x39, X_RAX, X_R10);
+        x_jcc(c, XCC_A, spawn_fail);
+        XCS(c, X_RAX, 7);                  /* stack base */
+        XCL(c, X_RDX, 5);
+        x_store_mem(c, X_RAX, X_RDX, 48);
+        x_mov_rr(c, X_RDI, X_RAX);
+        x_mov_ri(c, X_RSI, 4096);
+        x_mov_ri(c, X_RDX, 0);             /* PROT_NONE */
+        x_syscall(c, 10);                  /* mprotect */
+        /* slot pointer at the top of the stack for the child */
+        XCL(c, X_RAX, 7);
+        x_mov_ri(c, X_RDX, THREAD_STACK_BYTES + 4096 - 16);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        XCS(c, X_RAX, 8);                  /* child stack */
+        XCL(c, X_RDX, 5);
+        x_store_mem(c, X_RDX, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 1);
+        XCL(c, X_RAX, 5);
+        x_store_mem(c, X_RDX, X_RAX, 0);   /* tid placeholder */
+        x_mov_ri(c, X_RDI,
+                 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 |
+                 0x40000 | 0x200000 | 0x1000000);
+        XCL(c, X_RSI, 8);
+        x_mov_ri(c, X_RDX, 0);
+        XCL(c, X_R10, 5);                  /* child tid address */
+        x_mov_ri(c, X_R8, 0);
+        x_syscall(c, 56);                  /* clone */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t parent = x_new_label(c);
+        x_jcc(c, XCC_NE, parent);
+        /* child: rsp is the child stack, slot pointer on top */
+        x_pop(c, X_RCX);
+        x_jmp(c, conc[CONC_ENTRY]);
+        x_set_label(c, parent);
+        x_alu_ri(c, 7, X_RAX, 0);
+        x_jcc(c, XCC_L, spawn_fail);
+        XCL(c, X_RAX, 5);
+        XCL(c, X_RDX, 4);
+        x_store_mem(c, X_RAX, X_RDX, 32);  /* handle data[0] */
+        XCL(c, X_RAX, 4);
+        x_mov_ri(c, X_RDX, 1);
+        x_conc_ret(c);
+        x_set_label(c, spawn_fail);
+        XCL(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t fail_free = x_new_label(c);
+        x_jcc(c, XCC_E, fail_free);
+        x_mov_rr(c, X_RDI, X_RAX);
+        x_mov_ri(c, X_RSI, THREAD_STACK_BYTES + 4096);
+        x_syscall(c, 11);                  /* munmap */
+        x_set_label(c, fail_free);
+        XCL(c, X_RCX, 5);
+        x_call(c, heap[HEAP_FREE]);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_THREADS);
+        XCL(c, X_RAX, 4);
+        x_mov_ri(c, X_RDX, 0);
+        x_conc_ret(c);
+    } else {
+        x_mov_ri(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, THREAD_STACK_BYTES);
+        x_lea_code(c, X_R8, conc[CONC_ENTRY]);
+        XCL(c, X_R9, 5);                   /* slot */
+        x_alu_ri(c, 5, X_RSP, 32);
+        x_mov_ri(c, X_RAX, 0x10000);
+        x_store_mem(c, X_RAX, X_RSP, 32);  /* creation flags */
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 40);  /* thread id out */
+        x_call_iat(c, XIMP_CREATE_THREAD);
+        x_alu_ri(c, 0, X_RSP, 32);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t spawn_fail = x_new_label(c);
+        x_jcc(c, XCC_E, spawn_fail);
+        XCL(c, X_RDX, 5);
+        x_store_mem(c, X_RAX, X_RDX, 0);   /* thread handle */
+        XCL(c, X_RAX, 5);
+        XCL(c, X_RDX, 4);
+        x_store_mem(c, X_RAX, X_RDX, 32);
+        XCL(c, X_RAX, 4);
+        x_mov_ri(c, X_RDX, 1);
+        x_conc_ret(c);
+        x_set_label(c, spawn_fail);
+        XCL(c, X_RCX, 5);
+        x_call(c, heap[HEAP_FREE]);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_THREADS);
+        XCL(c, X_RAX, 4);
+        x_mov_ri(c, X_RDX, 0);
+        x_conc_ret(c);
+    }
+    x_set_label(c, refused);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_THREADS);
+    XCL(c, X_RAX, 4);
+    x_mov_ri(c, X_RDX, 0);
+    x_conc_ret(c);
+
+    /* entry: rcx slot. Sets the globals and depth registers,
+       registers in the trap table, calls the function with the
+       moved arguments, stores the result, exits the thread. */
+    x_set_label(c, conc[CONC_ENTRY]);
+    if (!g_x64_linux) {
+        x_push(c, X_R14);
+        x_push(c, X_R15);
+    }
+    x_conc_frame(c, 96);
+    XCS(c, X_RCX, 0);                      /* slot */
+    x_load_mem(c, X_R14, X_RCX, 56);       /* globals */
+    x_mov_ri(c, X_R15, 0);                 /* call depth */
+    if (g_x64_linux) {
+        x_syscall(c, 186);                 /* gettid */
+    } else {
+        x_call_iat(c, XIMP_GET_CURRENT_THREAD_ID);
+    }
+    XCS(c, X_RAX, 1);                      /* tid */
+    /* claim a trap table entry: CAS tid into an empty slot */
+    x_mov_ri(c, X_RDX, 0);
+    XCS(c, X_RDX, 2);                      /* index */
+    size_t claim_loop = x_new_label(c);
+    size_t claim_done = x_new_label(c);
+    x_set_label(c, claim_loop);
+    XCL(c, X_RAX, 2);
+    x_alu_ri(c, 7, X_RAX, CG_TRAP_ENTRIES);
+    x_jcc(c, XCC_AE, claim_done);
+    x_mov_rr(c, X_R9, X_RAX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, CG_TRAP_TABLE);
+    x_alu_rr(c, 0x01, X_R9, X_R14);        /* entry */
+    XCS(c, X_R9, 3);
+    x_mov_ri(c, X_RAX, 0);
+    XCL(c, X_RDX, 1);
+    x_lock_cmpxchg_mem(c, X_RDX, X_R9, 0);
+    size_t claimed = x_new_label(c);
+    x_jcc(c, XCC_E, claimed);
+    XCL(c, X_RAX, 2);
+    x_alu_ri(c, 0, X_RAX, 1);
+    XCS(c, X_RAX, 2);
+    x_jmp(c, claim_loop);
+    x_set_label(c, claimed);
+    XCL(c, X_R9, 3);
+    XCL(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_R9, 8);        /* join slot */
+    x_set_label(c, claim_done);
+    /* arguments in the Machina convention */
+    static const int arg_regs[8] = { X_RCX, X_RDX, X_R8, X_R9,
+                                     X_R10, X_R11, X_RSI, X_RDI };
+    for (int k = 0; k < 8; k++) {
+        XCL(c, X_RAX, 0);
+        x_load_mem(c, arg_regs[k], X_RAX, 64 + k * 8);
+    }
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, 24);       /* function address */
+    x_byte(c, 0xFF); x_byte(c, 0xD0);      /* call rax */
+    XCL(c, X_RDX, 0);
+    x_store_mem(c, X_RAX, X_RDX, 16);      /* result */
+    x_mov_ri(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RDX, 8);       /* ok */
+    if (g_x64_linux) {
+        x_mov_ri(c, X_RDI, 0);
+        x_syscall(c, 60);                  /* exit this thread */
+        x_byte(c, 0xCC);
+    } else {
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_rr(c, X_RSP, X_RBP);
+        x_pop(c, X_RBP);
+        x_pop(c, X_R15);
+        x_pop(c, X_R14);
+        x_ret(c);
+    }
+
+    /* join(rcx handle) -> rax result, rdx ok */
+    x_set_label(c, conc[CONC_JOIN]);
+    x_conc_frame(c, 128);
+    XCS(c, X_RCX, 0);                      /* handle */
+    x_load_mem(c, X_RAX, X_RCX, 32);       /* slot */
+    XCS(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t join_dummy = x_new_label(c);
+    x_jcc(c, XCC_E, join_dummy);
+    if (g_x64_linux) {
+        size_t wait_loop = x_new_label(c);
+        size_t wait_done = x_new_label(c);
+        x_set_label(c, wait_loop);
+        XCL(c, X_RAX, 1);
+        x_load_dword_disp(c, X_RDX, X_RAX, 0);   /* tid */
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        x_jcc(c, XCC_E, wait_done);
+        XCL(c, X_RDI, 1);
+        x_futex_wait(c);
+        x_jmp(c, wait_loop);
+        x_set_label(c, wait_done);
+    } else {
+        XCL(c, X_RAX, 1);
+        x_load_mem(c, X_RCX, X_RAX, 0);    /* thread handle */
+        XCS(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, (uint64_t)-1);
+        x_call_iat(c, XIMP_WAIT_SINGLE);
+        XCL(c, X_RCX, 2);
+        x_call_iat(c, XIMP_CLOSE_HANDLE);
+    }
+    /* remove the trap table entry for this slot */
+    x_mov_ri(c, X_RAX, 0);
+    XCS(c, X_RAX, 3);
+    size_t rm_loop = x_new_label(c);
+    size_t rm_done = x_new_label(c);
+    x_set_label(c, rm_loop);
+    XCL(c, X_RAX, 3);
+    x_alu_ri(c, 7, X_RAX, CG_TRAP_ENTRIES);
+    x_jcc(c, XCC_AE, rm_done);
+    x_mov_rr(c, X_R9, X_RAX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, CG_TRAP_TABLE);
+    x_alu_rr(c, 0x01, X_R9, X_R14);
+    x_load_mem(c, X_RAX, X_R9, 8);
+    XCL(c, X_RDX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t rm_next = x_new_label(c);
+    x_jcc(c, XCC_NE, rm_next);
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_R9, 8);
+    x_store_mem(c, X_RAX, X_R9, 0);
+    x_jmp(c, rm_done);
+    x_set_label(c, rm_next);
+    XCL(c, X_RAX, 3);
+    x_alu_ri(c, 0, X_RAX, 1);
+    XCS(c, X_RAX, 3);
+    x_jmp(c, rm_loop);
+    x_set_label(c, rm_done);
+    XCL(c, X_RAX, 1);
+    x_load_mem(c, X_RDX, X_RAX, 8);        /* ok */
+    XCS(c, X_RDX, 4);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t join_failed = x_new_label(c);
+    x_jcc(c, XCC_E, join_failed);
+    x_load_mem(c, X_RAX, X_RAX, 16);       /* result */
+    XCS(c, X_RAX, 5);
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, 40);       /* dummy result */
+    x_call(c, heap[HEAP_DROP]);
+    size_t join_cleanup = x_new_label(c);
+    x_jmp(c, join_cleanup);
+    x_set_label(c, join_failed);
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, 40);       /* dummy result */
+    XCS(c, X_RAX, 5);
+    x_set_label(c, join_cleanup);
+    if (g_x64_linux) {
+        XCL(c, X_RAX, 1);
+        x_load_mem(c, X_RDI, X_RAX, 48);   /* stack base */
+        x_mov_ri(c, X_RSI, THREAD_STACK_BYTES + 4096);
+        x_syscall(c, 11);                  /* munmap */
+    }
+    XCL(c, X_RCX, 1);
+    x_call(c, heap[HEAP_FREE]);            /* slot */
+    XCL(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);            /* handle */
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_THREADS);
+    XCL(c, X_RAX, 5);
+    XCL(c, X_RDX, 4);
+    x_conc_ret(c);
+    x_set_label(c, join_dummy);
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RAX, X_RAX, 40);
+    XCS(c, X_RAX, 5);
+    XCL(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    XCL(c, X_RAX, 5);
+    x_mov_ri(c, X_RDX, 0);
+    x_conc_ret(c);
+
+    /* join_discard(rcx handle): drop joins and discards. */
+    x_set_label(c, conc[CONC_JOIN_DISCARD]);
+    x_conc_frame(c, 64);
+    XCS(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 48);       /* result type */
+    XCS(c, X_RAX, 1);
+    x_call(c, conc[CONC_JOIN]);
+    XCL(c, X_RDX, 1);
+    x_alu_ri(c, 7, X_RDX, T_STRING);
+    size_t discard_done = x_new_label(c);
+    size_t discard_drop = x_new_label(c);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_ARRAY);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_BUILDER);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_MAP);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_FARRAY);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, T_SET);
+    x_jcc(c, XCC_E, discard_drop);
+    x_alu_ri(c, 7, X_RDX, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, discard_done);
+    x_set_label(c, discard_drop);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, heap[HEAP_DROP]);
+    x_set_label(c, discard_done);
+    x_conc_ret(c);
+
+    /* chan_new(rcx element type, rdx capacity) -> rax send end,
+       rdx receive end */
+    x_set_label(c, conc[CONC_CHAN_NEW]);
+    x_conc_frame(c, 128);
+    XCS(c, X_RCX, 0);
+    XCS(c, X_RDX, 1);
+    x_alu_ri(c, 7, X_RDX, 1);
+    x_jcc(c, XCC_L, trap_stub[TRAP_CHAN_CAP]);
+    x_alu_ri(c, 7, X_RDX, MAX_CHAN_CAP);
+    x_jcc(c, XCC_G, trap_stub[TRAP_CHAN_CAP]);
+    x_mov_ri(c, X_RAX, 1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_CHANNELS);
+    x_alu_ri(c, 7, X_RAX, MAX_CHANNELS);
+    size_t chan_dummy = x_new_label(c);
+    x_jcc(c, XCC_AE, chan_dummy);
+    x_mov_ri(c, X_RCX, 256);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    XCS(c, X_RAX, 2);                      /* channel */
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 256);
+    x_call(c, heap[HEAP_MEMSET0]);
+    XCL(c, X_RCX, 1);
+    x_shl_imm(c, X_RCX, 3);
+    x_call(c, heap[HEAP_ALLOC_RAW]);       /* queue */
+    XCL(c, X_RDX, 2);
+    x_store_mem(c, X_RAX, X_RDX, 192);
+    XCL(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RDX, 200);     /* capacity */
+    XCL(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RDX, 224);     /* element type */
+    if (!g_x64_linux) {
+        XCL(c, X_RCX, 2);
+        x_call_iat(c, XIMP_INIT_CRITICAL);
+    }
+    for (int end = 0; end < 2; end++) {
+        x_mov_ri(c, X_RCX, 64);
+        x_call(c, heap[HEAP_ALLOC_RAW]);
+        XCS(c, X_RAX, 3 + end);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_mov_ri(c, X_RDX, 64);
+        x_call(c, heap[HEAP_MEMSET0]);
+        XCL(c, X_RAX, 3 + end);
+        x_mov_ri(c, X_RDX, 2);
+        x_store_mem(c, X_RDX, X_RAX, 0);
+        XCL(c, X_RDX, 0);
+        x_alu_ri(c, 0, X_RDX,
+                 end == 0 ? T_CHAN_SEND_BASE : T_CHAN_RECV_BASE);
+        x_store_mem(c, X_RDX, X_RAX, 24);  /* kind */
+        XCL(c, X_RDX, 2);
+        x_store_mem(c, X_RDX, X_RAX, 32);  /* channel */
+        XCL(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, 40);  /* element type */
+    }
+    XCL(c, X_RAX, 3);
+    XCL(c, X_RDX, 4);
+    x_conc_ret(c);
+    x_set_label(c, chan_dummy);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_CHANNELS);
+    for (int end = 0; end < 2; end++) {
+        XCL(c, X_RCX, 0);
+        x_alu_ri(c, 0, X_RCX,
+                 end == 0 ? T_CHAN_SEND_BASE : T_CHAN_RECV_BASE);
+        x_call(c, conc[CONC_DUMMY]);
+        XCS(c, X_RAX, 3 + end);
+    }
+    XCL(c, X_RAX, 3);
+    XCL(c, X_RDX, 4);
+    x_conc_ret(c);
+
+    /* send(rcx end, rdx value, r8 blocking) -> rax ok. The
+       value moves even when the answer is false. */
+    x_set_label(c, conc[CONC_SEND]);
+    x_conc_frame(c, 96);
+    XCS(c, X_RCX, 0);
+    XCS(c, X_RDX, 1);
+    XCS(c, X_R8, 2);
+    x_load_mem(c, X_RAX, X_RCX, 32);       /* channel */
+    XCS(c, X_RAX, 3);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t send_drop = x_new_label(c);
+    x_jcc(c, XCC_E, send_drop);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, conc[CONC_MUTEX_LOCK]);
+    size_t send_loop = x_new_label(c);
+    x_set_label(c, send_loop);
+    XCL(c, X_RAX, 3);
+    x_load_mem(c, X_RDX, X_RAX, 240);      /* recv closed */
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t send_closed = x_new_label(c);
+    x_jcc(c, XCC_NE, send_closed);
+    x_load_mem(c, X_RDX, X_RAX, 216);      /* count */
+    x_load_mem(c, X_R9, X_RAX, 200);       /* capacity */
+    x_alu_rr(c, 0x39, X_RDX, X_R9);
+    size_t send_room = x_new_label(c);
+    x_jcc(c, XCC_B, send_room);
+    XCL(c, X_RAX, 2);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t send_full = x_new_label(c);
+    x_jcc(c, XCC_E, send_full);
+    XCL(c, X_RCX, 3);
+    x_mov_ri(c, X_RDX, 1);                 /* not-full */
+    x_call(c, conc[CONC_COND_WAIT]);
+    x_jmp(c, send_loop);
+    x_set_label(c, send_room);
+    XCL(c, X_RAX, 3);
+    x_load_mem(c, X_RDX, X_RAX, 208);      /* head */
+    x_load_mem(c, X_R9, X_RAX, 216);       /* count */
+    x_alu_rr(c, 0x01, X_RDX, X_R9);
+    x_load_mem(c, X_R9, X_RAX, 200);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_udiv(c, X_R9);                       /* remainder rdx */
+    XCL(c, X_RAX, 3);
+    x_load_mem(c, X_R9, X_RAX, 192);       /* queue */
+    x_shl_imm(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_R9, X_RDX);
+    XCL(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_R9, 0);
+    XCL(c, X_RAX, 3);
+    x_load_mem(c, X_RDX, X_RAX, 216);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 216);
+    XCL(c, X_RCX, 3);
+    x_mov_ri(c, X_RDX, 0);                 /* not-empty */
+    x_call(c, conc[CONC_COND_SIGNAL]);
+    XCL(c, X_RCX, 3);
+    x_call(c, conc[CONC_MUTEX_UNLOCK]);
+    x_mov_ri(c, X_RAX, 1);
+    x_conc_ret(c);
+    x_set_label(c, send_closed);
+    x_set_label(c, send_full);
+    XCL(c, X_RCX, 3);
+    x_call(c, conc[CONC_MUTEX_UNLOCK]);
+    x_set_label(c, send_drop);
+    /* drop the value when its type is owned */
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RDX, X_RAX, 40);       /* element type */
+    x_alu_ri(c, 7, X_RDX, T_STRING);
+    size_t send_drop_it = x_new_label(c);
+    size_t send_done = x_new_label(c);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_ARRAY);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_BUILDER);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_MAP);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_FARRAY);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, T_SET);
+    x_jcc(c, XCC_E, send_drop_it);
+    x_alu_ri(c, 7, X_RDX, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, send_done);
+    x_set_label(c, send_drop_it);
+    XCL(c, X_RCX, 1);
+    x_call(c, heap[HEAP_DROP]);
+    x_set_label(c, send_done);
+    x_mov_ri(c, X_RAX, 0);
+    x_conc_ret(c);
+
+    /* recv(rcx end, rdx blocking) -> rax value, rdx ok */
+    x_set_label(c, conc[CONC_RECV]);
+    x_conc_frame(c, 96);
+    XCS(c, X_RCX, 0);
+    XCS(c, X_RDX, 1);
+    x_load_mem(c, X_RAX, X_RCX, 32);
+    XCS(c, X_RAX, 2);                      /* channel */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t recv_dummy = x_new_label(c);
+    x_jcc(c, XCC_E, recv_dummy);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, conc[CONC_MUTEX_LOCK]);
+    size_t recv_loop = x_new_label(c);
+    x_set_label(c, recv_loop);
+    XCL(c, X_RAX, 2);
+    x_load_mem(c, X_RDX, X_RAX, 216);      /* count */
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t recv_have = x_new_label(c);
+    x_jcc(c, XCC_NE, recv_have);
+    x_load_mem(c, X_RDX, X_RAX, 232);      /* send closed */
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t recv_closed = x_new_label(c);
+    x_jcc(c, XCC_NE, recv_closed);
+    XCL(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, recv_closed);
+    XCL(c, X_RCX, 2);
+    x_mov_ri(c, X_RDX, 0);
+    x_call(c, conc[CONC_COND_WAIT]);
+    x_jmp(c, recv_loop);
+    x_set_label(c, recv_have);
+    XCL(c, X_RAX, 2);
+    x_load_mem(c, X_RDX, X_RAX, 208);      /* head */
+    XCS(c, X_RDX, 3);
+    x_load_mem(c, X_R9, X_RAX, 192);
+    x_mov_rr(c, X_R10, X_RDX);
+    x_shl_imm(c, X_R10, 3);
+    x_alu_rr(c, 0x01, X_R9, X_R10);
+    x_load_mem(c, X_RAX, X_R9, 0);         /* value */
+    XCS(c, X_RAX, 4);
+    XCL(c, X_RAX, 2);
+    XCL(c, X_RDX, 3);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_load_mem(c, X_R9, X_RAX, 200);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_udiv(c, X_R9);
+    XCL(c, X_RAX, 2);
+    x_store_mem(c, X_RDX, X_RAX, 208);     /* head */
+    x_load_mem(c, X_RDX, X_RAX, 216);
+    x_alu_ri(c, 5, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 216);     /* count */
+    XCL(c, X_RCX, 2);
+    x_mov_ri(c, X_RDX, 1);
+    x_call(c, conc[CONC_COND_SIGNAL]);
+    XCL(c, X_RCX, 2);
+    x_call(c, conc[CONC_MUTEX_UNLOCK]);
+    XCL(c, X_RAX, 4);
+    x_mov_ri(c, X_RDX, 1);
+    x_conc_ret(c);
+    x_set_label(c, recv_closed);
+    XCL(c, X_RCX, 2);
+    x_call(c, conc[CONC_MUTEX_UNLOCK]);
+    x_set_label(c, recv_dummy);
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RCX, X_RAX, 40);       /* element type */
+    x_call(c, conc[CONC_DUMMY]);
+    x_mov_ri(c, X_RDX, 0);
+    x_conc_ret(c);
+
+    /* close_end(rcx end): close exactly once, free the end.
+       The last end to close frees the channel and drops any
+       values still queued. */
+    x_set_label(c, conc[CONC_CLOSE_END]);
+    x_conc_frame(c, 128);
+    XCS(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 32);
+    XCS(c, X_RAX, 1);                      /* channel */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t close_free_end = x_new_label(c);
+    x_jcc(c, XCC_E, close_free_end);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, conc[CONC_MUTEX_LOCK]);
+    XCL(c, X_RAX, 0);
+    x_load_mem(c, X_RDX, X_RAX, 24);       /* kind */
+    x_alu_ri(c, 7, X_RDX, T_CHAN_RECV_BASE);
+    size_t close_recv = x_new_label(c);
+    x_jcc(c, XCC_AE, close_recv);
+    XCL(c, X_RAX, 1);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 232);     /* send closed */
+    XCL(c, X_RCX, 1);
+    x_mov_ri(c, X_RDX, 0);
+    x_call(c, conc[CONC_COND_BROADCAST]);
+    size_t close_count = x_new_label(c);
+    x_jmp(c, close_count);
+    x_set_label(c, close_recv);
+    XCL(c, X_RAX, 1);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 240);     /* recv closed */
+    XCL(c, X_RCX, 1);
+    x_mov_ri(c, X_RDX, 1);
+    x_call(c, conc[CONC_COND_BROADCAST]);
+    x_set_label(c, close_count);
+    XCL(c, X_RAX, 1);
+    x_load_mem(c, X_RDX, X_RAX, 248);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 248);     /* closed ends */
+    XCS(c, X_RDX, 2);
+    XCL(c, X_RCX, 1);
+    x_call(c, conc[CONC_MUTEX_UNLOCK]);
+    XCL(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);            /* end */
+    XCL(c, X_RAX, 2);
+    x_alu_ri(c, 7, X_RAX, 2);
+    size_t close_done = x_new_label(c);
+    x_jcc(c, XCC_NE, close_done);
+    /* last end: drop queued values, free queue and channel */
+    XCL(c, X_RAX, 1);
+    x_load_mem(c, X_RDX, X_RAX, 224);
+    XCS(c, X_RDX, 3);                      /* element type */
+    x_load_mem(c, X_RDX, X_RAX, 192);
+    XCS(c, X_RDX, 4);                      /* queue */
+    x_load_mem(c, X_RDX, X_RAX, 208);
+    XCS(c, X_RDX, 5);                      /* head */
+    x_load_mem(c, X_RDX, X_RAX, 216);
+    XCS(c, X_RDX, 6);                      /* count */
+    x_load_mem(c, X_RDX, X_RAX, 200);
+    XCS(c, X_RDX, 7);                      /* capacity */
+    x_mov_ri(c, X_RAX, 0);
+    XCS(c, X_RAX, 8);                      /* index */
+    size_t drain_loop = x_new_label(c);
+    size_t drain_done = x_new_label(c);
+    x_set_label(c, drain_loop);
+    XCL(c, X_RAX, 8);
+    XCL(c, X_RDX, 6);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, drain_done);
+    XCL(c, X_RAX, 3);
+    x_alu_ri(c, 7, X_RAX, T_STRING);
+    size_t drain_drop = x_new_label(c);
+    size_t drain_next = x_new_label(c);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_ARRAY);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_BUILDER);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_MAP);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_FARRAY);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, T_SET);
+    x_jcc(c, XCC_E, drain_drop);
+    x_alu_ri(c, 7, X_RAX, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, drain_next);
+    x_set_label(c, drain_drop);
+    XCL(c, X_RAX, 5);
+    XCL(c, X_RDX, 8);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    XCL(c, X_R9, 7);
+    x_udiv(c, X_R9);
+    XCL(c, X_R9, 4);
+    x_shl_imm(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_R9, X_RDX);
+    x_load_mem(c, X_RCX, X_R9, 0);
+    x_call(c, heap[HEAP_DROP]);
+    x_set_label(c, drain_next);
+    XCL(c, X_RAX, 8);
+    x_alu_ri(c, 0, X_RAX, 1);
+    XCS(c, X_RAX, 8);
+    x_jmp(c, drain_loop);
+    x_set_label(c, drain_done);
+    XCL(c, X_RCX, 4);
+    x_call(c, heap[HEAP_FREE]);            /* queue */
+    if (!g_x64_linux) {
+        XCL(c, X_RCX, 1);
+        x_call_iat(c, XIMP_DELETE_CRITICAL);
+    }
+    XCL(c, X_RCX, 1);
+    x_call(c, heap[HEAP_FREE]);            /* channel */
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_lock_xadd_mem(c, X_RAX, X_R14, CG_LIVE_CHANNELS);
+    x_set_label(c, close_done);
+    x_conc_ret(c);
+    x_set_label(c, close_free_end);
+    XCL(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_conc_ret(c);
+
+    /* sleep(rcx milliseconds), clamped like the interpreter */
+    x_set_label(c, conc[CONC_SLEEP]);
+    x_conc_frame(c, 96);
+    x_alu_ri(c, 7, X_RCX, 0);
+    size_t sleep_pos = x_new_label(c);
+    x_jcc(c, XCC_GE, sleep_pos);
+    x_mov_ri(c, X_RCX, 0);
+    x_set_label(c, sleep_pos);
+    x_alu_ri(c, 7, X_RCX, 60000);
+    size_t sleep_ok = x_new_label(c);
+    x_jcc(c, XCC_LE, sleep_ok);
+    x_mov_ri(c, X_RCX, 60000);
+    x_set_label(c, sleep_ok);
+    XCS(c, X_RCX, 0);
+    if (g_x64_linux) {
+        size_t sleep_loop = x_new_label(c);
+        size_t sleep_done = x_new_label(c);
+        x_set_label(c, sleep_loop);
+        XCL(c, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, sleep_done);
+        x_mov_ri(c, X_RDX, 1000);
+        x_udiv(c, X_RDX);                  /* rax sec, rdx ms */
+        x_store_mem(c, X_RAX, X_RSP, 40);  /* timespec sec */
+        x_mov_ri(c, X_R9, 1000000);
+        x_imul_rr(c, X_RDX, X_R9);
+        x_store_mem(c, X_RDX, X_RSP, 48);  /* timespec nsec */
+        x_lea_mem(c, X_RDI, X_RSP, 40);
+        x_lea_mem(c, X_RSI, X_RSP, 56);    /* remainder */
+        x_syscall(c, 35);                  /* nanosleep */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, sleep_done);
+        /* interrupted: remaining ms = sec * 1000 + nsec / 1e6,
+           rounded up so the sleep is never short */
+        x_load_mem(c, X_RAX, X_RSP, 64);   /* remainder nsec */
+        x_alu_ri(c, 0, X_RAX, 999999);
+        x_mov_ri(c, X_R9, 1000000);
+        x_udiv(c, X_R9);                   /* rax whole ms */
+        x_load_mem(c, X_RDX, X_RSP, 56);   /* remainder sec */
+        x_mov_ri(c, X_R9, 1000);
+        x_imul_rr(c, X_RDX, X_R9);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        XCS(c, X_RDX, 0);
+        x_jmp(c, sleep_loop);
+        x_set_label(c, sleep_done);
+    } else {
+        x_call_iat(c, XIMP_SLEEP);
+    }
+    x_conc_ret(c);
+
+    /* yield */
+    x_set_label(c, conc[CONC_YIELD]);
+    x_conc_frame(c, 64);
+    if (g_x64_linux) {
+        x_syscall(c, 24);                  /* sched_yield */
+    } else {
+        x_call_iat(c, XIMP_SWITCH_TO_THREAD);
+    }
+    x_conc_ret(c);
+
+    /* load: nothing to resolve on x64. */
+    x_set_label(c, conc[CONC_LOAD]);
+    x_ret(c);
+
+    /* trap_thread(rcx message, rdx length) -> rax 1 when this
+       thread is a spawned thread: its slot is marked failed,
+       locks it holds are released, and the thread exits here,
+       never returning. Returns 0 on the main thread, where the
+       caller prints the message and exits the process. */
+    x_set_label(c, conc[CONC_TRAP_THREAD]);
+    x_conc_frame(c, 96);
+    if (g_x64_linux) {
+        x_syscall(c, 186);                 /* gettid */
+    } else {
+        x_call_iat(c, XIMP_GET_CURRENT_THREAD_ID);
+    }
+    XCS(c, X_RAX, 0);                      /* tid */
+    x_mov_ri(c, X_RAX, 0);
+    XCS(c, X_RAX, 1);                      /* index */
+    size_t trap_loop = x_new_label(c);
+    size_t trap_main = x_new_label(c);
+    x_set_label(c, trap_loop);
+    XCL(c, X_RAX, 1);
+    x_alu_ri(c, 7, X_RAX, CG_TRAP_ENTRIES);
+    x_jcc(c, XCC_AE, trap_main);
+    x_mov_rr(c, X_R9, X_RAX);
+    x_shl_imm(c, X_R9, 4);
+    x_lea_mem(c, X_R9, X_R9, CG_TRAP_TABLE);
+    x_alu_rr(c, 0x01, X_R9, X_R14);
+    x_load_mem(c, X_RAX, X_R9, 0);         /* entry tid */
+    XCL(c, X_RDX, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t trap_next = x_new_label(c);
+    x_jcc(c, XCC_NE, trap_next);
+    x_load_mem(c, X_RAX, X_R9, 8);         /* join slot */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, trap_next);
+    XCS(c, X_RAX, 2);                      /* slot */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);       /* ok false */
+    /* release recursive locks this thread holds */
+    for (int lock = 0; lock < 2; lock++) {
+        int off = lock == 0 ? CG_ALLOC_LOCK : CG_HOST_LOCK;
+        if (g_x64_linux) {
+            x_lea_mem(c, X_R9, X_R14, off);
+            XCS(c, X_R9, 3);
+            x_load_mem(c, X_RAX, X_R9, 8); /* owner */
+            XCL(c, X_RDX, 0);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            size_t not_held = x_new_label(c);
+            x_jcc(c, XCC_NE, not_held);
+            x_mov_ri(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_R9, 16);
+            x_store_mem(c, X_RAX, X_R9, 8);
+            x_store_mem(c, X_RAX, X_R9, 0);
+            x_mov_rr(c, X_RDI, X_R9);
+            x_mov_ri(c, X_RDX, 1);
+            x_futex_wake(c);
+            x_set_label(c, not_held);
+        } else {
+            x_lea_mem(c, X_R9, X_R14, off);
+            XCS(c, X_R9, 3);
+            x_load_mem(c, X_RAX, X_R9, 16);   /* owning thread */
+            XCL(c, X_RDX, 0);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            size_t not_held = x_new_label(c);
+            x_jcc(c, XCC_NE, not_held);
+            x_load_dword_disp(c, X_RAX, X_R9, 12);
+            XCS(c, X_RAX, 4);                 /* recursion count */
+            size_t leave_loop = x_new_label(c);
+            size_t leave_done = x_new_label(c);
+            x_set_label(c, leave_loop);
+            XCL(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, leave_done);
+            XCL(c, X_RCX, 3);
+            x_call_iat(c, XIMP_LEAVE_CRITICAL);
+            XCL(c, X_RAX, 4);
+            x_alu_ri(c, 5, X_RAX, 1);
+            XCS(c, X_RAX, 4);
+            x_jmp(c, leave_loop);
+            x_set_label(c, leave_done);
+            x_set_label(c, not_held);
+        }
+    }
+    if (g_x64_linux) {
+        x_mov_ri(c, X_RDI, 0);
+        x_syscall(c, 60);                  /* exit this thread */
+        x_byte(c, 0xCC);
+    } else {
+        x_mov_ri(c, X_RCX, 0);
+        x_call_iat(c, XIMP_EXIT_THREAD);
+        x_byte(c, 0xCC);
+    }
+    x_set_label(c, trap_next);
+    XCL(c, X_RAX, 1);
+    x_alu_ri(c, 0, X_RAX, 1);
+    XCS(c, X_RAX, 1);
+    x_jmp(c, trap_loop);
+    x_set_label(c, trap_main);
+    x_mov_ri(c, X_RAX, 0);
+    x_conc_ret(c);
+#undef XCL
+#undef XCS
+}
+
+
 static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         size_t *heap, size_t shape_meta_label,
                         bool uses_maps, const size_t *io,
                         bool uses_files, const size_t *win,
                         bool uses_window, const size_t *aud,
                         bool uses_audio, bool uses_string_power,
-                        bool uses_sets) {
+                        bool uses_sets, const size_t *conc,
+                        bool uses_concurrency) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -29611,6 +33586,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RCX, X_R14, 8);
     x_lea_mem(c, X_RCX, X_RAX, 1048576);
     x_store_mem(c, X_RCX, X_R14, 16);
+    if (uses_concurrency && !g_x64_linux) {
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call_iat(c, XIMP_INIT_CRITICAL);
+        x_lea_mem(c, X_RCX, X_R14, CG_HOST_LOCK);
+        x_call_iat(c, XIMP_INIT_CRITICAL);
+    }
     if (uses_maps) {
         /* Seed the map hash from the operating system.
            BCryptGenRandom with a null algorithm handle and
@@ -29668,6 +33649,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
     x_byte(c, 0xF0);
     x_alu_ri(c, 5, X_RSP, 64);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_LOCK]);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+    }
     /* locals: [rsp+32] need, [rsp+40] chunk */
     x_load_mem(c, X_RAX, X_R14, 24);
     x_alu_ri(c, 0, X_RAX, 1);
@@ -29685,6 +33672,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
     x_byte(c, 0xF0);
     x_alu_ri(c, 5, X_RSP, 64);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_LOCK]);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+    }
     x_jmp(c, alloc_body);
     /* Soft allocation for map growth and key copies: counted,
        but the interpreter does not check those two counts, so
@@ -29695,6 +33688,13 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
     x_byte(c, 0xF0);
     x_alu_ri(c, 5, X_RSP, 64);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RCX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_LOCK]);
+        x_load_mem(c, X_RCX, X_RSP, 48);
+    }
+
     x_load_mem(c, X_RAX, X_R14, 24);
     x_alu_ri(c, 0, X_RAX, 1);
     x_store_mem(c, X_RAX, X_R14, 24);
@@ -29737,6 +33737,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 1, X_RCX, 1);
     x_store_mem(c, X_RCX, X_RAX, 0);
     x_lea_mem(c, X_RAX, X_RAX, 16);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RAX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_UNLOCK]);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+    }
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -29781,6 +33787,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_R10, X_R14, 0);
     x_set_label(c, alloc_whole);
     x_lea_mem(c, X_RAX, X_RAX, 16);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RAX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_UNLOCK]);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+    }
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -29833,6 +33845,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RDX, X_R14, 8);
     x_store_mem(c, X_RCX, X_RAX, 0);
     x_lea_mem(c, X_RAX, X_RAX, 16);
+    if (uses_concurrency) {
+        x_store_mem(c, X_RAX, X_RSP, 48);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_UNLOCK]);
+        x_load_mem(c, X_RAX, X_RSP, 48);
+    }
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -29840,6 +33858,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     /* free(rcx ptr): null no-op, direct blocks to VirtualFree,
        else push on the free list. */
     x_set_label(c, heap[HEAP_FREE]);
+    if (uses_concurrency) {
+        x_push(c, X_RCX);
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_LOCK]);
+        x_pop(c, X_RCX);
+    }
     x_alu_rr(c, 0x85, X_RCX, X_RCX);
     size_t free_done = x_new_label(c);
     x_jcc(c, XCC_E, free_done);
@@ -29867,6 +33891,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_mov_ri(c, X_R8, 0x8000);      /* MEM_RELEASE */
         x_call_iat(c, XIMP_VIRTUAL_FREE);
     }
+    if (uses_concurrency) {
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_UNLOCK]);
+    }
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -29875,6 +33903,10 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RDX, X_RAX, 8);
     x_store_mem(c, X_RAX, X_R14, 0);
     x_set_label(c, free_done);
+    if (uses_concurrency) {
+        x_lea_mem(c, X_RCX, X_R14, CG_ALLOC_LOCK);
+        x_call(c, conc[CONC_UNLOCK]);
+    }
     x_ret(c);
 
     /* memcpy(rcx dst, rdx src, r8 len) -> rax dst */
@@ -30471,10 +34503,18 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R9, T_MAP);
     size_t clone_map = x_new_label(c);
     x_jcc(c, XCC_E, clone_map);
+    x_alu_ri(c, 7, X_R9, T_THREAD_BASE);
+    size_t clone_param = x_new_label(c);
+    x_jcc(c, XCC_AE, clone_param);
     x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
     size_t clone_record = x_new_label(c);
     x_jcc(c, XCC_AE, clone_record);
     size_t clone_done = x_new_label(c);
+    size_t clone_text = x_new_label(c);
+    x_jmp(c, clone_text);
+    x_set_label(c, clone_param);
+    x_jmp(c, clone_done);
+    x_set_label(c, clone_text);
     x_alu_ri(c, 7, X_R9, T_FRAMEBUFFER);
     x_jcc(c, XCC_E, clone_done);          /* width stays in cap */
     x_load_mem(c, X_RDX, X_RAX, 0);
@@ -30872,6 +34912,36 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_call(c, aud[AUD_DROP]);
         x_jmp(c, drop_done);
         x_set_label(c, drop_not_audio);
+        x_load_mem(c, X_R8, X_RSP, 0);
+        x_load_mem(c, X_R8, X_R8, 24);
+    }
+    if (uses_concurrency) {
+        /* Dropping a handle joins it; dropping an end closes
+           it. Both exactly once, here and nested in records
+           (records cannot hold them, the checker forbids). */
+        x_alu_ri(c, 7, X_R8, T_THREAD_BASE);
+        size_t drop_param = x_new_label(c);
+        size_t drop_not_param = x_new_label(c);
+        x_jcc(c, XCC_AE, drop_param);
+        x_jmp(c, drop_not_param);
+        x_set_label(c, drop_param);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_load_mem(c, X_R8, X_RCX, 24);
+        x_alu_ri(c, 7, X_R8, T_CHAN_SEND_BASE);
+        size_t drop_end = x_new_label(c);
+        x_jcc(c, XCC_AE, drop_end);
+        x_call(c, conc[CONC_JOIN_DISCARD]);
+        x_jmp(c, drop_done);
+        x_set_label(c, drop_end);
+        x_alu_ri(c, 7, X_R8, T_CHAN_RECV_BASE);
+        x_mov_ri(c, X_RDX, 0);
+        size_t drop_recv_end = x_new_label(c);
+        x_jcc(c, XCC_AE, drop_recv_end);
+        x_mov_ri(c, X_RDX, 1);          /* is_send */
+        x_set_label(c, drop_recv_end);
+        x_call(c, conc[CONC_CLOSE_END]);
+        x_jmp(c, drop_done);
+        x_set_label(c, drop_not_param);
         x_load_mem(c, X_R8, X_RSP, 0);
         x_load_mem(c, X_R8, X_R8, 24);
     }
@@ -42710,10 +46780,12 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     bool uses_random = prog_uses_random(prog);
     bool uses_window = prog_uses_window(prog);
     bool uses_audio = prog_uses_audio(prog);
+    bool uses_concurrency = prog_uses_concurrency(prog);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
-    bool uses_heap = prog_uses_heap(prog) || uses_io;
+    bool uses_heap = prog_uses_heap(prog) || uses_io ||
+                     uses_concurrency;
     /* Import surface grows only with the features used. The base
        five kernel32 names are always present, as before. */
     bool imp_enabled[XIMP_COUNT] = { false };
@@ -42746,12 +46818,19 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     }
     if (uses_audio) {
         imp_enabled[XIMP_SLEEP] = true;
-        for (int i = XIMP_WAVE_OPEN; i < XIMP_COUNT; i++) {
+        for (int i = XIMP_WAVE_OPEN; i < XIMP_CONC_FIRST; i++) {
             imp_enabled[i] = true;
         }
     }
     if (uses_maps || uses_random) {
         imp_enabled[XIMP_BCRYPT_GEN_RANDOM] = true;
+    }
+    if (uses_concurrency) {
+        imp_enabled[XIMP_CLOSE_HANDLE] = true;
+        imp_enabled[XIMP_SLEEP] = true;
+        for (int i = XIMP_CONC_FIRST; i < XIMP_COUNT; i++) {
+            imp_enabled[i] = true;
+        }
     }
     if (linux) {
         /* No imports at all: raw syscalls only. */
@@ -42761,16 +46840,17 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        user32 and gdi32 for window programs, then bcrypt. Each
        group ends with a null terminator. A plain program keeps
        the exact old layout: kernel names, null, bcrypt, null. */
-    static const int imp_groups[5][2] = {
+    static const int imp_groups[6][2] = {
         {XIMP_KERNEL_FIRST, XIMP_USER32_FIRST},
         {XIMP_USER32_FIRST, XIMP_GDI32_FIRST},
         {XIMP_GDI32_FIRST, XIMP_BCRYPT_GEN_RANDOM},
-        {XIMP_WINMM_FIRST, XIMP_COUNT},
-        {XIMP_BCRYPT_GEN_RANDOM, XIMP_WINMM_FIRST}
+        {XIMP_WINMM_FIRST, XIMP_CONC_FIRST},
+        {XIMP_BCRYPT_GEN_RANDOM, XIMP_WINMM_FIRST},
+        {XIMP_CONC_FIRST, XIMP_COUNT}
     };
-    int imp_group_first[5] = {-1, -1, -1, -1, -1};
+    int imp_group_first[6] = {-1, -1, -1, -1, -1, -1};
     int imp_entries_total = 0;
-    for (int g = 0; g < 5; g++) {
+    for (int g = 0; g < 6; g++) {
         int first = -1;
         for (int i = imp_groups[g][0]; i < imp_groups[g][1];
              i++) {
@@ -42805,6 +46885,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     for (int i = 0; i < XWIN_COUNT; i++) win[i] = x_new_label(&c);
     size_t aud[AUD_COUNT];
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = x_new_label(&c);
+    size_t conc[CONC_COUNT];
+    for (int i = 0; i < CONC_COUNT; i++) conc[i] = x_new_label(&c);
     size_t lbl_stats = x_new_label(&c);
     size_t lbl_cli = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -42875,7 +46957,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_call(&c, heap[HEAP_INIT]);
     }
     x_call(&c, lbl_fn[entry_index]);
-    x_exit_with(&c, X_RAX);
+    if (linux && uses_concurrency) {
+        /* exit_group: no thread outlives the entry return */
+        x_mov_rr(&c, X_RDI, X_RAX);
+        x_syscall(&c, 231);
+        x_byte(&c, 0xCC);
+    } else {
+        x_exit_with(&c, X_RAX);
+    }
 
     /* Write helper: rcx buffer, rdx length, r8d standard handle
        id (-11 stdout, -12 stderr). GetStdHandle then WriteFile.
@@ -42958,9 +47047,19 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     }
     x_jmp(&c, lbl_write_to);
 
-    /* Trap helper: rcx message, rdx length. Write to stderr,
-       exit 1. */
+    /* Trap helper: rcx message, rdx length. In a spawned
+       thread the trap is reported through join and the thread
+       exits quietly; on the main thread, write to stderr and
+       exit 1 (the whole process, with exit_group on Linux
+       concurrency programs). */
     x_set_label(&c, lbl_trap);
+    if (uses_concurrency) {
+        x_push(&c, X_RCX);
+        x_push(&c, X_RDX);
+        x_call(&c, conc[CONC_TRAP_THREAD]);
+        x_pop(&c, X_RDX);
+        x_pop(&c, X_RCX);
+    }
     if (linux) x_mov_ri(&c, X_R8, 2);
     else {
         x_byte(&c, 0x41); x_byte(&c, 0xB8);
@@ -42968,7 +47067,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     }
     x_call(&c, lbl_write_to);
     x_mov_ri(&c, X_RAX, 1);
-    x_exit_with(&c, X_RAX);
+    if (linux && uses_concurrency) {
+        x_mov_rr(&c, X_RDI, X_RAX);
+        x_syscall(&c, 231);              /* exit_group */
+        x_byte(&c, 0xCC);
+    } else {
+        x_exit_with(&c, X_RAX);
+    }
 
     /* Print int helper: rax value, decimal, no newline. Digits
        are built backwards in a stack buffer. INT64_MIN negates
@@ -43039,7 +47144,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
                     aud, uses_audio, prog_uses_string_power(prog) || prog_uses_cli(prog),
-                    prog_uses_sets(prog));
+                    prog_uses_sets(prog), conc, uses_concurrency);
+    }
+    if (uses_concurrency) {
+        x_emit_concurrency(&c, heap, conc, lbl_trap_stub,
+                           shape_meta_label);
     }
     if (prog_uses_stats(prog)) {
         x_emit_stats(&c, lbl_stats, heap);
@@ -43120,13 +47229,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
            uses checker-proved slot types for LOAD. */
         size_t n = fn->instr_count;
         int *depths = xmalloc(n * sizeof(int));
-        uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
+        uint16_t *types = xcalloc(n * (size_t)depth_cap,
+                                  sizeof(uint16_t));
         propagate_stack_types(prog, fn, depth_cap, depths,
                               types);
         for (size_t pc = 0; pc < n; pc++) {
             Instr *in = &fn->instrs[pc];
             int d = depths[pc] < 0 ? 0 : depths[pc];
-            uint8_t *cur = types + pc * (size_t)depth_cap;
+            uint16_t *cur = types + pc * (size_t)depth_cap;
             int top = d > 0 ? cur[d - 1] : T_INT;
             int second = d > 1 ? cur[d - 2] : T_INT;
             (void)second;
@@ -43432,7 +47542,22 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     break;
                 case OP_HALT:
                     x_mov_ri(&c, X_RAX, 0);
-                    x_exit_with(&c, X_RAX);
+                    if (uses_concurrency) {
+                        /* HALT returns void from the current
+                           function, like the interpreter, so a
+                           spawned thread halting joins cleanly.
+                           At the entry point the caller exits. */
+                        x_alu_ri(&c, 5, X_R15, 1);
+                        x_alu_ri(&c, 0, X_RSP, frame);
+                        x_pop(&c, X_R14);
+                        x_pop(&c, X_R13);
+                        x_pop(&c, X_R12);
+                        x_pop(&c, X_RBX);
+                        x_pop(&c, X_RBP);
+                        x_ret(&c);
+                    } else {
+                        x_exit_with(&c, X_RAX);
+                    }
                     break;
                 case OP_PRINT_INT:
                     x_pop_val(&c, X_RAX);
@@ -44027,13 +48152,39 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_store_top(&c, X_RAX);
                     break;
                 case OP_READ_LINE:
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_mov_ri(&c, X_RCX, 0);
                     x_call(&c, io[IO_READ_STDIN]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_push_val(&c, X_RAX);
                     x_push_val(&c, X_RDX);
                     break;
                 case OP_READ_INT:
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_call(&c, io[IO_READ_INT]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_push_val(&c, X_RAX);
                     x_push_val(&c, X_RDX);
                     break;
@@ -44174,10 +48325,23 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                 case OP_GFX_WINDOW_OPEN:
                     /* Title stays; width and height slots become
                        window and ok. */
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_load_at(&c, X_RCX, 3);
                     x_load_at(&c, X_RDX, 2);
                     x_load_at(&c, X_R8, 1);
                     x_call(&c, win[XWIN_OPEN]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_store_at(&c, X_RAX, 2);
                     x_store_at(&c, X_RDX, 1);
                     break;
@@ -44194,8 +48358,21 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_push_val(&c, X_RDX);
                     break;
                 case OP_GFX_WINDOW_CLOSE:
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_top_val(&c, X_RCX);
                     x_call(&c, win[XWIN_CLOSE]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_store_top(&c, X_RAX);
                     break;
                 case OP_GFX_SLEEP_MS:
@@ -44204,9 +48381,22 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_alu_ri(&c, 5, X_R12, 1);
                     break;
                 case OP_AUDIO_OPEN:
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
                     x_call(&c, aud[AUD_OPEN]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_store_at(&c, X_RAX, 2);
                     x_store_at(&c, X_RDX, 1);
                     break;
@@ -44222,8 +48412,21 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_push_val(&c, X_RAX);
                     break;
                 case OP_AUDIO_CLOSE:
+                    if (uses_concurrency) {
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_LOCK]);
+                    }
                     x_top_val(&c, X_RCX);
                     x_call(&c, aud[AUD_CLOSE]);
+                    if (uses_concurrency) {
+                        x_push(&c, X_RAX);
+                        x_push(&c, X_RDX);
+                        x_lea_mem(&c, X_RCX, X_R14, CG_HOST_LOCK);
+                        x_call(&c, conc[CONC_UNLOCK]);
+                        x_pop(&c, X_RDX);
+                        x_pop(&c, X_RAX);
+                    }
+
                     x_store_top(&c, X_RAX);
                     break;
                 case OP_AUDIO_TONE:
@@ -44234,6 +48437,95 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_call(&c, aud[AUD_TONE]);
                     x_alu_ri(&c, 5, X_R12, 3);
                     x_push_val(&c, X_RAX);
+                    break;
+                case OP_THREAD_SPAWN: {
+                    Function *callee =
+                        find_function(prog, in->ops[0]);
+                    int argc_ = (int)in->ops[1];
+                    size_t callee_index =
+                        (size_t)(callee - prog->funcs);
+                    x_lea_code(&c, X_RCX, lbl_fn[callee_index]);
+                    x_mov_ri(&c, X_RDX,
+                             (uint64_t)callee->return_type);
+                    x_mov_rr(&c, X_R8, X_R12);
+                    x_alu_ri(&c, 5, X_R8, argc_);
+                    /* lea r8, [rbx + r8*8] : first argument */
+                    x_rex(&c, 1, 1, 1, 0);
+                    x_byte(&c, 0x8D);
+                    x_byte(&c, x_modrm(0, X_R8, 4));
+                    x_byte(&c, (uint8_t)((3 << 6) | (0 << 3) |
+                                         X_RBX));
+                    x_mov_ri(&c, X_R9, (uint64_t)argc_);
+                    x_call(&c, conc[CONC_SPAWN]);
+                    x_push(&c, X_RAX);
+                    x_push(&c, X_RDX);
+                    x_alu_rr(&c, 0x85, X_RDX, X_RDX);
+                    size_t spawn_ok = x_new_label(&c);
+                    x_jcc(&c, XCC_NE, spawn_ok);
+                    /* Refused: drop the moved arguments here,
+                       where their types are known. */
+                    for (int k = 0; k < argc_; k++) {
+                        if (is_native_heap(
+                                callee->param_types[k])) {
+                            x_load_at(&c, X_RCX, argc_ - k);
+                            x_call(&c, heap[HEAP_DROP]);
+                        }
+                    }
+                    x_set_label(&c, spawn_ok);
+                    x_pop(&c, X_RDX);
+                    x_pop(&c, X_RAX);
+                    x_alu_ri(&c, 5, X_R12, argc_);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                }
+                case OP_THREAD_JOIN: {
+                    int result_type = is_thread_type(top)
+                        ? param_elem(top) : T_INT;
+                    x_pop_val(&c, X_RCX);
+                    x_call(&c, conc[CONC_JOIN]);
+                    if (result_type != T_VOID) {
+                        x_push_val(&c, X_RAX);
+                    }
+                    x_push_val(&c, X_RDX);
+                    break;
+                }
+                case OP_CHAN_NEW: {
+                    int elem = resolve_type(prog, in->ops[0],
+                                            false);
+                    x_pop_val(&c, X_RDX);
+                    x_mov_ri(&c, X_RCX, (uint64_t)elem);
+                    x_call(&c, conc[CONC_CHAN_NEW]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                }
+                case OP_CHAN_SEND: case OP_CHAN_TRY_SEND:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_mov_ri(&c, X_R8,
+                             in->op == OP_CHAN_SEND ? 1 : 0);
+                    x_call(&c, conc[CONC_SEND]);
+                    x_store_at(&c, X_RAX, 1);   /* value slot -> ok */
+                    break;
+                case OP_CHAN_RECV: case OP_CHAN_TRY_RECV:
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX,
+                             in->op == OP_CHAN_RECV ? 1 : 0);
+                    x_call(&c, conc[CONC_RECV]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV:
+                    x_pop_val(&c, X_RCX);
+                    x_call(&c, conc[CONC_CLOSE_END]);
+                    break;
+                case OP_THREAD_SLEEP_MS:
+                    x_pop_val(&c, X_RCX);
+                    x_call(&c, conc[CONC_SLEEP]);
+                    break;
+                case OP_THREAD_YIELD:
+                    x_call(&c, conc[CONC_YIELD]);
                     break;
                 default:
                     break;
@@ -44488,7 +48780,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        random instruction. */
     const uint32_t imp_desc_off = 0;
     int imp_desc_count = 1;                /* null descriptor */
-    for (int g = 0; g < 5; g++) {
+    for (int g = 0; g < 6; g++) {
         if (imp_group_first[g] >= 0) imp_desc_count++;
     }
     const uint32_t imp_desc_size = (uint32_t)imp_desc_count * 20;
@@ -44516,11 +48808,17 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         "StretchDIBits",
         "BCryptGenRandom",
         "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite",
-        "waveOutUnprepareHeader", "waveOutReset", "waveOutClose"
+        "waveOutUnprepareHeader", "waveOutReset", "waveOutClose",
+        "CreateThread", "WaitForSingleObject", "ExitThread",
+        "GetCurrentThreadId", "SwitchToThread",
+        "InitializeCriticalSection", "EnterCriticalSection",
+        "LeaveCriticalSection", "DeleteCriticalSection",
+        "SleepConditionVariableCS", "WakeConditionVariable",
+        "WakeAllConditionVariable"
     };
-    static const char *const imp_dll_names[5] = {
+    static const char *const imp_dll_names[6] = {
         "kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll",
-        "bcrypt.dll"
+        "bcrypt.dll", "kernel32.dll"
     };
     uint32_t imp_name_off[XIMP_COUNT] = { 0 };
     uint32_t cursor = imp_iat_off + imp_entries * 8;
@@ -44530,8 +48828,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
-    uint32_t imp_dll_off[5] = {0, 0, 0, 0, 0};
-    for (int g = 0; g < 5; g++) {
+    uint32_t imp_dll_off[6] = {0, 0, 0, 0, 0, 0};
+    for (int g = 0; g < 6; g++) {
         if (imp_group_first[g] < 0) continue;
         imp_dll_off[g] = cursor;
         cursor += (uint32_t)strlen(imp_dll_names[g]) + 1;
@@ -44691,7 +48989,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
            with real addresses. */
         size_t rd = rdata_file_off;
         int desc_index = 0;
-        for (int g = 0; g < 5; g++) {
+        for (int g = 0; g < 6; g++) {
             if (imp_group_first[g] < 0) continue;
             uint32_t first = (uint32_t)imp_group_first[g];
             size_t desc = rd + imp_desc_off +
@@ -44712,7 +49010,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
-        for (int g = 0; g < 5; g++) {
+        for (int g = 0; g < 6; g++) {
             if (imp_group_first[g] < 0) continue;
             memcpy(image + rd + imp_dll_off[g], imp_dll_names[g],
                    strlen(imp_dll_names[g]) + 1);
@@ -44781,7 +49079,9 @@ static int emit_bin(Program *prog, const char *out_path,
 
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
-    bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog);
+    bool uses_concurrency = prog_uses_concurrency(prog);
+    bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog) ||
+                     uses_concurrency;
     /* Window runtime on both ARM targets: AppKit binding in the
        macos-arm64 Mach-O, X11 wire protocol in the linux-arm64
        ELF. mac_window gates the Mach-O layout changes only. */
@@ -44791,7 +49091,8 @@ static int emit_bin(Program *prog, const char *out_path,
        dlsym binding, for a window, for audio, or for both. The
        layout is the window layout from iteration 19; audio
        globals sit after the window globals in the same page. */
-    bool mac_window = macos && (uses_window || uses_audio);
+    bool mac_window = macos && (uses_window || uses_audio ||
+                                uses_concurrency);
     BinCode c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = bin_new_label(&c);
@@ -44811,6 +49112,8 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < WIN_COUNT; i++) win[i] = bin_new_label(&c);
     size_t aud[AUD_COUNT];
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = bin_new_label(&c);
+    size_t conc[CONC_COUNT];
+    for (int i = 0; i < CONC_COUNT; i++) conc[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t lbl_stats = bin_new_label(&c);
@@ -44884,16 +49187,38 @@ static int emit_bin(Program *prog, const char *out_path,
         }
     }
     bin_bl(&c, lbl_fn[entry_index]);
-    bin_syscall(&c, macos, 93, 1);   /* exit(x0) */
+    if (uses_concurrency && !macos) {
+        bin_syscall(&c, macos, 94, 1);  /* exit_group(x0) */
+    } else {
+        bin_syscall(&c, macos, 93, 1);   /* exit(x0) */
+    }
 
     /* Trap helper: x0 message, x1 length. Write to stderr, exit 1. */
     bin_set_label(&c, lbl_trap);
+    if (uses_concurrency) {
+        /* A spawned thread that traps exits alone; join
+           reports the failure. The main thread falls through
+           to the message and process exit below. */
+        bin_stp_pre(&c, 29, 30);
+        bin_sub_imm(&c, 31, 31, 32);
+        bin_str_off(&c, 0, 31, 0);
+        bin_str_off(&c, 1, 31, 8);
+        bin_bl(&c, conc[CONC_TRAP_THREAD]);
+        bin_ldr_off(&c, 0, 31, 0);
+        bin_ldr_off(&c, 1, 31, 8);
+        bin_add_imm(&c, 31, 31, 32);
+        bin_ldp_post(&c, 29, 30);
+    }
     bin_mov_reg(&c, 2, 1);
     bin_mov_reg(&c, 1, 0);
     bin_movz(&c, 0, 2, 0);
     bin_syscall(&c, macos, 64, 4);   /* write(2, msg, len) */
     bin_movz(&c, 0, 1, 0);
-    bin_syscall(&c, macos, 93, 1);   /* exit(1) */
+    if (uses_concurrency && !macos) {
+        bin_syscall(&c, macos, 94, 1);  /* exit_group(1) */
+    } else {
+        bin_syscall(&c, macos, 93, 1);   /* exit(1) */
+    }
 
     /* Write helper: x0 buffer, x1 length, to stdout. */
     bin_set_label(&c, lbl_write);
@@ -44968,13 +49293,15 @@ static int emit_bin(Program *prog, const char *out_path,
         (uses_window ? (macos ? WS_COUNT : LS_COUNT) : 0);
     size_t sine_label = aud_str_base +
         (uses_audio ? (macos ? AS_COUNT : 1) : 0);
+    size_t conc_str_base = sine_label + (uses_audio ? 1 : 0);
     if (uses_heap) {
         bin_emit_heap(&c, macos, lbl_trap_stub, heap,
                       shape_meta_label, prog_uses_maps(prog),
                       io, prog_uses_files(prog),
                       win, uses_window, aud, uses_audio,
                       prog_uses_string_power(prog) || prog_uses_cli(prog),
-                      prog_uses_sets(prog));
+                      prog_uses_sets(prog), conc,
+                      uses_concurrency);
     }
     /* Input, files, clock, and random helpers, only when used.
        Input and files imply the heap runtime above. The graphics
@@ -44998,6 +49325,11 @@ static int emit_bin(Program *prog, const char *out_path,
     if (uses_audio) {
         bin_emit_audio(&c, macos, heap, aud, aud_str_base,
                        sine_label);
+    }
+    if (uses_concurrency) {
+        bin_emit_concurrency(&c, macos, heap, conc,
+                             lbl_trap_stub, shape_meta_label,
+                             conc_str_base);
     }
     if (prog_uses_cli(prog)) {
         Ce ce = { macos ? CE_ARM_MAC : CE_ARM_LINUX, &c, NULL,
@@ -45051,12 +49383,13 @@ static int emit_bin(Program *prog, const char *out_path,
            so arithmetic and ownership know each slot type. */
         size_t n = fn->instr_count;
         int *depths = xmalloc(n * sizeof(int));
-        uint8_t *types = xcalloc(n * (size_t)depth_cap, 1);
+        uint16_t *types = xcalloc(n * (size_t)depth_cap,
+                                  sizeof(uint16_t));
         propagate_stack_types(prog, fn, depth_cap, depths, types);
         for (size_t pc = 0; pc < n; pc++) {
             Instr *in = &fn->instrs[pc];
             int d = depths[pc] < 0 ? 0 : depths[pc];
-            uint8_t *cur = types + pc * (size_t)depth_cap;
+            uint16_t *cur = types + pc * (size_t)depth_cap;
             int top = d > 0 ? cur[d - 1] : T_INT;
             int second = d > 1 ? cur[d - 2] : T_INT;
             (void)second;
@@ -45355,8 +49688,21 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_ret(&c);
                     break;
                 case OP_HALT:
-                    bin_movz(&c, 0, 0, 0);
-                    bin_syscall(&c, macos, 93, 1);   /* exit(0) */
+                    if (uses_concurrency) {
+                        /* Halt ends the current thread like a
+                           void return; the entry caller exits
+                           the process. */
+                        bin_movz(&c, 0, 0, 0);
+                        bin_sub_imm(&c, 24, 24, 1);
+                        bin_sp_adjust(&c, frame, false);
+                        bin_ldp_post(&c, 21, 22);
+                        bin_ldp_post(&c, 19, 20);
+                        bin_ldp_post(&c, 29, 30);
+                        bin_ret(&c);
+                    } else {
+                        bin_movz(&c, 0, 0, 0);
+                        bin_syscall(&c, macos, 93, 1);
+                    }
                     break;
                 case OP_PRINT_INT:
                     bin_sub_imm(&c, 20, 20, 1);
@@ -46097,15 +50443,45 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_stack(&c, 0, 19, 9);
                     break;
                 case OP_READ_LINE:
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_movz(&c, 0, 0, 0);
                     bin_bl(&c, io[IO_READ_STDIN]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     bin_str_stack(&c, 1, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
                 case OP_READ_INT:
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_bl(&c, io[IO_READ_INT]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     bin_str_stack(&c, 1, 19, 20);
@@ -46271,6 +50647,10 @@ static int emit_bin(Program *prog, const char *out_path,
                 case OP_GFX_WINDOW_OPEN:
                     /* Title stays; width and height slots become
                        window and ok. */
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_sub_imm(&c, 9, 20, 3);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 2);
@@ -46278,6 +50658,17 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 2, 19, 9);
                     bin_bl(&c, win[WIN_OPEN]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_str_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -46302,9 +50693,24 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_add_imm(&c, 20, 20, 1);
                     break;
                 case OP_GFX_WINDOW_CLOSE:
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_bl(&c, win[WIN_CLOSE]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
@@ -46315,11 +50721,26 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 20, 20, 1);
                     break;
                 case OP_AUDIO_OPEN:
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 1, 19, 9);
                     bin_bl(&c, aud[AUD_OPEN]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_str_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -46342,9 +50763,24 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_add_imm(&c, 20, 20, 1);
                     break;
                 case OP_AUDIO_CLOSE:
+                    if (uses_concurrency) {
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_LOCK]);
+                    }
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_bl(&c, aud[AUD_CLOSE]);
+                    if (uses_concurrency) {
+                        bin_sub_imm(&c, 31, 31, 32);
+                        bin_str_off(&c, 0, 31, 0);
+                        bin_str_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 0, 22, CG_HOST_LOCK);
+                        bin_bl(&c, conc[CONC_UNLOCK]);
+                        bin_ldr_off(&c, 0, 31, 0);
+                        bin_ldr_off(&c, 1, 31, 8);
+                        bin_add_imm(&c, 31, 31, 32);
+                    }
+
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
@@ -46361,6 +50797,136 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 20, 20, 3);
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_THREAD_SPAWN: {
+                    Function *callee = find_function(prog,
+                                                     in->ops[0]);
+                    int argc_ = (int)in->ops[1];
+                    size_t callee_index =
+                        (size_t)(callee - prog->funcs);
+                    bin_adr_code(&c, 0, lbl_fn[callee_index]);
+                    bin_movz(&c, 1,
+                             (uint64_t)callee->return_type, 0);
+                    bin_sub_imm(&c, 9, 20, argc_);
+                    bin_lsl_imm(&c, 9, 9, 3);
+                    bin_add_reg(&c, 2, 19, 9); /* args pointer */
+                    bin_movz(&c, 3, (uint64_t)argc_, 0);
+                    bin_bl(&c, conc[CONC_SPAWN]);
+                    bin_sub_imm(&c, 31, 31, 32);
+                    bin_str_off(&c, 0, 31, 0);  /* handle */
+                    bin_str_off(&c, 1, 31, 8);  /* ok */
+                    size_t spawn_done = bin_new_label(&c);
+                    bin_cbnz(&c, 1, spawn_done);
+                    /* Refused: drop the moved arguments here,
+                       where their types are known. */
+                    for (int k = 0; k < argc_; k++) {
+                        if (!is_native_heap(
+                                callee->param_types[k])) {
+                            continue;
+                        }
+                        bin_sub_imm(&c, 9, 20, argc_ - k);
+                        bin_ldr_stack(&c, 0, 19, 9);
+                        bin_bl(&c, heap[HEAP_DROP]);
+                    }
+                    bin_set_label(&c, spawn_done);
+                    bin_ldr_off(&c, 0, 31, 0);
+                    bin_ldr_off(&c, 1, 31, 8);
+                    bin_add_imm(&c, 31, 31, 32);
+                    bin_sub_imm(&c, 20, 20, argc_);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_THREAD_JOIN: {
+                    int result_type = top >= T_THREAD_BASE
+                        ? top - T_THREAD_BASE : T_VOID;
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, conc[CONC_JOIN]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    if (result_type != T_VOID) {
+                        bin_str_stack(&c, 0, 19, 20);
+                        bin_add_imm(&c, 20, 20, 1);
+                    }
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_CHAN_NEW: {
+                    int elem = resolve_type(prog, in->ops[0], false);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_cmp_imm(&c, 0, 1);
+                    bin_bcond(&c, CC_LT,
+                              lbl_trap_stub[TRAP_CHAN_CAP]);
+                    bin_cmp_imm(&c, 0, MAX_CHAN_CAP);
+                    bin_bcond(&c, CC_HI,
+                              lbl_trap_stub[TRAP_CHAN_CAP]);
+                    bin_movz(&c, 1, (uint64_t)elem, 0);
+                    bin_bl(&c, conc[CONC_CHAN_NEW]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_CHAN_SEND: case OP_CHAN_TRY_SEND:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_movz(&c, 2,
+                             in->op == OP_CHAN_SEND ? 1 : 0, 0);
+                    bin_bl(&c, conc[CONC_SEND]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_CHAN_RECV: case OP_CHAN_TRY_RECV:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1,
+                             in->op == OP_CHAN_RECV ? 1 : 0, 0);
+                    bin_bl(&c, conc[CONC_RECV]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_CHAN_CLOSE_SEND:
+                case OP_CHAN_CLOSE_RECV:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1,
+                             in->op == OP_CHAN_CLOSE_SEND
+                                 ? 1 : 0, 0);
+                    bin_bl(&c, conc[CONC_CLOSE_END]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    break;
+                case OP_THREAD_SLEEP_MS: {
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    size_t sleep_lo = bin_new_label(&c);
+                    size_t sleep_go = bin_new_label(&c);
+                    bin_cmp_imm0(&c, 0);
+                    bin_bcond(&c, CC_GE, sleep_lo);
+                    bin_movz(&c, 0, 0, 0);
+                    bin_b(&c, sleep_go);
+                    bin_set_label(&c, sleep_lo);
+                    bin_imm(&c, 9, 60000);
+                    bin_cmp_reg(&c, 0, 9);
+                    size_t sleep_hi = bin_new_label(&c);
+                    bin_bcond(&c, CC_LE, sleep_hi);
+                    bin_mov_reg(&c, 0, 9);
+                    bin_set_label(&c, sleep_hi);
+                    bin_set_label(&c, sleep_go);
+                    bin_bl(&c, conc[CONC_SLEEP]);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    break;
+                }
+                case OP_THREAD_YIELD:
+                    bin_bl(&c, conc[CONC_YIELD]);
                     break;
                 default:
                     break;
@@ -46392,7 +50958,9 @@ static int emit_bin(Program *prog, const char *out_path,
                         (uses_window
                              ? (macos ? WS_COUNT : LS_COUNT) : 0) +
                         (uses_audio
-                             ? (macos ? AS_COUNT : 1) + 1 : 0);
+                             ? (macos ? AS_COUNT : 1) + 1 : 0) +
+                        ((uses_concurrency && macos)
+                             ? CS_COUNT : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -46463,6 +51031,16 @@ static int emit_bin(Program *prog, const char *out_path,
             uint16_t v = (uint16_t)AUDIO_SINE_TABLE[i];
             DATA_PUSH(v & 0xff);
             DATA_PUSH((v >> 8) & 0xff);
+        }
+    }
+    /* Concurrency strings, only in macOS concurrency binaries:
+       the libSystem path and the pthread symbol names. */
+    if (uses_concurrency && macos) {
+        for (int i = 0; i < CS_COUNT; i++) {
+            data_offset[conc_str_base + (size_t)i] = data_len;
+            const char *str = conc_strings[i];
+            for (const char *q = str; *q; q++) DATA_PUSH(*q);
+            DATA_PUSH(0);
         }
     }
     #undef DATA_PUSH
@@ -46677,8 +51255,11 @@ static int emit_bin(Program *prog, const char *out_path,
                 memcpy(image + lc + 152, "__data", 7);
                 memcpy(image + lc + 168, "__DATA", 7);
                 PUT64(lc + 184, vm_base + text_size + 16);
-                PUT64(lc + 192, (uses_audio ? AG_GLOBALS_SIZE
-                                             : WG_GLOBALS_SIZE) - 16);
+                PUT64(lc + 192, (uses_concurrency
+                                     ? CGM_GLOBALS_SIZE
+                                     : uses_audio ? AG_GLOBALS_SIZE
+                                                  : WG_GLOBALS_SIZE)
+                                - 16);
                 PUT32(lc + 200, text_size + 16);
                 PUT32(lc + 204, 3);
                 PUT32(lc + 208, 0); PUT32(lc + 212, 0);
@@ -47853,6 +52434,16 @@ static void tok_emit(TokBuf *buf, uint64_t value) {
    look-alike shapes from different modules stay different types. */
 static int linked_type_token(LoadedModule *from, int code,
                              uint64_t *out) {
+    if (is_parameterized(code)) {
+        uint64_t elem;
+        if (linked_type_token(from, param_elem(code), &elem) != 0)
+            return -1;
+        uint64_t base = is_thread_type(code) ? TOKEN_THREAD_BASE
+            : is_chan_send(code) ? TOKEN_CHAN_SEND_BASE
+                                 : TOKEN_CHAN_RECV_BASE;
+        *out = base + elem;
+        return 0;
+    }
     if (code < RECORD_TYPE_BASE) {
         *out = (uint64_t)code;
         return 0;
@@ -48061,6 +52652,7 @@ static int link_manifest_tokens(const char *manifest_path, Tokens *out,
                 for (int o = 0; o < oc; o++) {
                     uint64_t operand = in->ops[o];
                     if (o == 0 && (in->op == OP_CALL ||
+                                   in->op == OP_THREAD_SPAWN ||
                                    (in->op >= OP_DERIVATIVE &&
                                     in->op <= OP_MINIMIZE))) {
                         LoadedModule *origin;
@@ -48078,6 +52670,14 @@ static int link_manifest_tokens(const char *manifest_path, Tokens *out,
                             goto done;
                         }
                         operand = origin->shape_new[index];
+                    } else if (o == 0 && in->op == OP_CHAN_NEW) {
+                        int elem = resolve_type(&lm->mod.prog,
+                                                operand, false);
+                        if (elem < 0) goto done;
+                        if (linked_type_token(lm, elem,
+                                              &operand) != 0) {
+                            goto done;
+                        }
                     }
                     tok_emit(&merged, operand);
                 }
@@ -48126,6 +52726,7 @@ static int link_manifest_tokens(const char *manifest_path, Tokens *out,
             Function *fn = &prog->funcs[work[--work_count]];
             for (size_t pc = 0; pc < fn->instr_count; pc++) {
                 if (fn->instrs[pc].op != OP_CALL &&
+                    fn->instrs[pc].op != OP_THREAD_SPAWN &&
                     (fn->instrs[pc].op < OP_DERIVATIVE ||
                      fn->instrs[pc].op > OP_MINIMIZE)) continue;
                 Function *callee =
@@ -48144,19 +52745,31 @@ static int link_manifest_tokens(const char *manifest_path, Tokens *out,
             if (!reachable[i]) continue;
             Function *fn = &prog->funcs[i];
             for (int p = 0; p < fn->param_count; p++) {
-                if (fn->param_types[p] >= RECORD_TYPE_BASE) {
-                    shape_used[fn->param_types[p] -
-                               RECORD_TYPE_BASE] = true;
+                int t = fn->param_types[p];
+                if (is_parameterized(t)) t = param_elem(t);
+                if (is_record(t)) {
+                    shape_used[t - RECORD_TYPE_BASE] = true;
                 }
             }
-            if (fn->return_type >= RECORD_TYPE_BASE) {
-                shape_used[fn->return_type - RECORD_TYPE_BASE] = true;
+            {
+                int t = fn->return_type;
+                if (is_parameterized(t)) t = param_elem(t);
+                if (is_record(t)) {
+                    shape_used[t - RECORD_TYPE_BASE] = true;
+                }
             }
             for (size_t pc = 0; pc < fn->instr_count; pc++) {
                 if (fn->instrs[pc].op == OP_RECORD_NEW) {
                     Shape *shape =
                         find_shape(prog, fn->instrs[pc].ops[0]);
                     shape_used[shape - prog->shapes] = true;
+                }
+                if (fn->instrs[pc].op == OP_CHAN_NEW) {
+                    int t = resolve_type(prog,
+                                         fn->instrs[pc].ops[0],
+                                         false);
+                    if (is_record(t))
+                        shape_used[t - RECORD_TYPE_BASE] = true;
                 }
             }
         }
@@ -48383,6 +52996,7 @@ static int cmd_pack(const char *in_path, const char *out_path) {
         Function *fn = &prog.funcs[work[--work_count]];
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             if (fn->instrs[pc].op != OP_CALL &&
+                fn->instrs[pc].op != OP_THREAD_SPAWN &&
                 (fn->instrs[pc].op < OP_DERIVATIVE ||
                  fn->instrs[pc].op > OP_MINIMIZE)) continue;
             Function *callee = find_function(&prog, fn->instrs[pc].ops[0]);
@@ -48417,17 +53031,29 @@ static int cmd_pack(const char *in_path, const char *out_path) {
         if (!reachable[i]) continue;
         Function *fn = &prog.funcs[i];
         for (int pi = 0; pi < fn->param_count; pi++) {
-            if (fn->param_types[pi] >= RECORD_TYPE_BASE) {
-                shape_used[fn->param_types[pi] - RECORD_TYPE_BASE] = true;
+            int t = fn->param_types[pi];
+            if (is_parameterized(t)) t = param_elem(t);
+            if (is_record(t)) {
+                shape_used[t - RECORD_TYPE_BASE] = true;
             }
         }
-        if (fn->return_type >= RECORD_TYPE_BASE) {
-            shape_used[fn->return_type - RECORD_TYPE_BASE] = true;
+        {
+            int t = fn->return_type;
+            if (is_parameterized(t)) t = param_elem(t);
+            if (is_record(t)) {
+                shape_used[t - RECORD_TYPE_BASE] = true;
+            }
         }
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             if (fn->instrs[pc].op == OP_RECORD_NEW) {
                 Shape *shape = find_shape(&prog, fn->instrs[pc].ops[0]);
                 shape_used[shape - prog.shapes] = true;
+            }
+            if (fn->instrs[pc].op == OP_CHAN_NEW) {
+                int t = resolve_type(&prog, fn->instrs[pc].ops[0],
+                                     false);
+                if (is_record(t))
+                    shape_used[t - RECORD_TYPE_BASE] = true;
             }
         }
     }
@@ -48823,7 +53449,8 @@ static void usage(void) {
            "  machina unpack  <file.machbin> <file.machina>\n"
            "  machina version\n\n"
            "Effects: 1 console, 2 input, 4 clock, 8 random, 16 file,\n"
-           "32 graphics, 64 network, 128 audio. A run grants console,\n"
+           "32 graphics, 64 network, 128 audio, 256 concurrency.\n"
+           "A run grants console,\n"
            "clock and random by default; stronger effects need an\n"
            "explicit --allow-effects grant. File effects are confined\n"
            "to --allow-dir, default the current directory.\n");
@@ -48930,6 +53557,13 @@ int main(int argc, char **argv) {
                    declared);
         } else {
             printf("  effects          PASS  within default grant\n");
+        }
+        if (declared & E_CONCURRENCY) {
+            printf("  concurrency      NOTE  threads and channels; "
+                   "needs an\n"
+                   "                   explicit runner grant "
+                   "(--allow-effects\n"
+                   "                   with 256 set)\n");
         }
         /* Native parity is about emit-bin, which covers the heap
            types and window opcodes on all four targets. Name
@@ -49157,7 +53791,9 @@ int main(int argc, char **argv) {
             if (want_stats) {
                 fprintf(stderr, "stats: %" PRIu64 " steps, %" PRIu64
                         " allocations, %" PRIu64 " bytes allocated\n",
-                        g_steps, g_allocs, g_alloc_bytes);
+                        atomic_load(&g_steps),
+                        atomic_load(&g_allocs),
+                        atomic_load(&g_alloc_bytes));
             }
         }
     } else {

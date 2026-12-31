@@ -143,7 +143,8 @@ int sets, string slicing, search, trim, case, parse, repeat and
 replace, math including sin, cos, atan2, exp, log, and pow with
 one definition on every backend and no libm, functions,
 recursion, loops, modules and local packages linked into one
-sealed program, compile-time ownership with no
+sealed program, threads and typed channels that cannot race
+because values cross only by moving, compile-time ownership with no
 garbage collector and no reference counting, declared effects with
 explicit run-time grants, instruction and allocation budgets, a
 SHA-256 integrity seal, and a packed distribution form about 2.4

@@ -122,9 +122,10 @@ everything Python and Rust are useful for, not just for one
 game. The beautiful car racing game built in Machina on a
 MacBook is a proof demo, not the limit. Roadmap domains: CLI
 and automation, data and text processing, servers under the
-locked network rule, concurrency, JSON and dates, GUI, and
+locked network rule, JSON and dates, GUI, and
 systems programs. Modules and local packages landed in
-iteration 28; a registry is end work with hosting. The racing game lives in
+iteration 28; a registry is end work with hosting.
+Concurrency landed in iteration 29. The racing game lives in
 its own separate GitHub repository, never in this repo.
 Bigyan creates that repository himself; agents build the game
 using Machina, the language, and upload it into that repository.

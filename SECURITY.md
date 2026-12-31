@@ -322,6 +322,25 @@ source is a security bug, not a cosmetic bug.
   A native binary has no runner grant, so the declared
   graphics effect and the explain output are the gate a
   human reads before running it.
+- **Concurrency cannot race by construction.** Threads share
+  no mutable state. A value crosses only by moving: spawn
+  arguments in, join result back, channel send to receive.
+  The checker proves the sending side cannot touch a moved
+  value, and file, window, audio, and thread handles are not
+  sendable at all. Handles and channel ends are linear:
+  joined or closed exactly once, never cloned, one producer
+  and one consumer per channel. Effect 256 needs an explicit
+  runner grant and explain names it before anyone runs the
+  program. Limits bound the blast radius: 64 live threads,
+  1024 live channels, capacity 1 to 1024, 8 MiB stack each,
+  and the instruction and allocation budgets are shared
+  across threads so spawning cannot multiply them. A trapped
+  thread exits alone and join reports ok false. The honest
+  risks: blocking send and receive can deadlock by design
+  error, with no detection; print lines from two threads can
+  interleave; a native trapped thread may leak its frame
+  values until process end. Native concurrency imports and
+  pthread binding appear only in concurrency programs.
 - **Audio is a capability, not a general door.** Sound plays
   only when the program declares the audio effect (128) and
   the runner grants it explicitly; it is not in the default

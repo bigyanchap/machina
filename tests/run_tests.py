@@ -172,7 +172,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 20,
+          explain_ok == len(example_files) == 21,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -2310,7 +2310,7 @@ def main():
               and b"WM_PROTOCOLS" in elf
               and b"WM_DELETE_WINDOW" in elf
               and b"DISPLAY=" in elf
-              and len(elf) == 63824,
+              and len(elf) == 63896,
               got.stdout + got.stderr + f" ph {ph_types} "
               f"len {len(elf)}")
         win_linux2 = tmp / "win-linux2.bin"
@@ -2818,7 +2818,7 @@ def main():
             for i in range(phnum)]
         check("emit-bin audio linux static OSS ELF",
               elf[:4] == b"\x7fELF" and ph_types == [1]
-              and b"/dev/dsp" in elf and len(elf) == 10354,
+              and b"/dev/dsp" in elf and len(elf) == 10418,
               f"ph {ph_types} len {len(elf)}")
         mac = aud_bins["macos-arm64"]
         ncmds, sizeofcmds = _struct.unpack_from("<2I", mac, 16)
@@ -2841,22 +2841,23 @@ def main():
                                 "waveOutReset", "waveOutClose"]}
               and len(aud_bins["windows-x64"]) == 15872,
               str(aud_imports))
-        # Pins updated in iteration 25: R017 and R018 trap stubs
-        # joined every native binary, and set clone and drop
-        # handling joined the heap runtime.
+        # Pins updated in iteration 29: the R030 channel
+        # capacity trap stub joined every native binary.
+        # Concurrency runtime code itself is emitted only in
+        # concurrency programs.
         pinned = {
-            ("fib", "linux-arm64"): (1976,
-                "6e79ae5ea52d453d23e9852f3ee6ca7342dec05f133514b8151114aa9ddd2b0c"),
+            ("fib", "linux-arm64"): (2040,
+                "4d78bd8ef94aa766dc27c9b4959ac96bc5d44b4a298353ccf1f527c1480d22fe"),
             ("fib", "macos-arm64"): (16540,
-                "953a16b210e54aa30faacfe0491e5cf5ae7cb3c70f6248cb24798bd2e4495f2f"),
+                "52bb32aadbb0a7987bd43698de84ba22f1c86a8c89c2cb8e857c31fc0b0ca6d7"),
             ("fib", "windows-x64"): (4096,
-                "4ec43afd8e5244fe7eff5cdf679cc05c59373997f0c41028b9e73d55ad5c9dd2"),
-            ("hello", "linux-arm64"): (6560,
-                "07234157e3fece2f32a939b5b063e1cbf55eb9e9f79172f445185caaf08e9e2d"),
+                "9e2da548f54ddd4ae10e636cd602791807e9a73a3951e043f88bef43049d9a8f"),
+            ("hello", "linux-arm64"): (6624,
+                "10bb770daade003205b0dfdca7983cd2b21cf8c36c34ee17903e0fbbe02223fe"),
             ("hello", "macos-arm64"): (16540,
-                "918a01fe4d65004a2df55d8df9b3f7d4d04e0690d27882938b2d9d9b53d1faa9"),
-            ("hello", "windows-x64"): (8704,
-                "4f783521ea574b54331007cbe7807ca4afd2a7d1fed448c3738ab37da553262b"),
+                "e455b1c6938b7f37b5ea97acd568493e03e5b8feddb964bd8f5cf9da656c0560"),
+            ("hello", "windows-x64"): (9216,
+                "7ab44ff5ab3bf0e2379a7a0e5dd50273d9855fd43bb136773f2735edb47199ec"),
         }
         for (name, target), (size, digest) in pinned.items():
             out = tmp / f"pin-{name}-{target}.bin"
@@ -3093,10 +3094,10 @@ def main():
         # The formatter is emitted only when PRINT_FLOAT is used:
         # hello and fib keep their exact pre-iteration sizes.
         pinned_sizes = {
-            ("hello", "linux-arm64"): 6560,
+            ("hello", "linux-arm64"): 6624,
             ("hello", "macos-arm64"): 16540,
-            ("hello", "windows-x64"): 8704,
-            ("fib", "linux-arm64"): 1976,
+            ("hello", "windows-x64"): 9216,
+            ("fib", "linux-arm64"): 2040,
             ("fib", "macos-arm64"): 16540,
             ("fib", "windows-x64"): 4096,
         }
@@ -5310,6 +5311,244 @@ def main():
         manifest = write_manifest(case)
         expect_link_reject("program entry function zero refused",
                            manifest, "E326")
+
+        # Concurrency (iteration 29): threads and channels.
+        def multi_program(funcs, entry=1, shapes=()):
+            lines = [f"1001 3 {entry} {len(funcs)} {len(shapes)}"
+                     " 0 0 0 0", ""]
+            for shape_id, field_types in shapes:
+                lines.append(" ".join(map(
+                    str, [3001, shape_id, len(field_types)]
+                    + list(field_types))))
+            for fid, params, locals_, ret, effects, body in funcs:
+                lines.append(" ".join(map(
+                    str, [2001, fid, len(params)] + list(params)
+                    + [locals_, ret, effects, len(body)])))
+                lines += ["  " + " ".join(map(str, ins))
+                          for ins in body]
+                lines.append("2999")
+            return "\n".join(lines) + "\n"
+
+        def seal_run_grant(name, text, grant="257"):
+            path = tmp / f"{name}.machina"
+            path.write_text(text)
+            sealed = run(["seal", str(path)])
+            if sealed.returncode != 0:
+                return sealed, None
+            return sealed, run(["run", "--allow-effects", grant,
+                                str(path)])
+
+        threads_path = ROOT / "examples" / "threads.machina"
+        got = run(["check", str(threads_path)])
+        check("threads example checks", got.returncode == 0,
+              got.stderr)
+        outputs = set()
+        for _ in range(20):
+            got = run(["run", "--allow-effects", "257",
+                       str(threads_path)])
+            outputs.add(got.stdout)
+        check("threads example 385 twenty runs",
+              outputs == {"385\n"}, f"{outputs!r}")
+        got = run(["run", str(threads_path)])
+        check("threads example needs grant",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        got = run(["verify", str(threads_path)])
+        check("threads verify notes concurrency",
+              "concurrency" in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        got = run(["explain", str(threads_path)])
+        check("threads explain in words",
+              "start threads and pass values between them"
+              in got.stdout
+              and "channel send end of integer" in got.stdout,
+              got.stdout)
+
+        square = (2, (1,), 0, 1, 0,
+                  [[401, 0], [401, 0], [203], [504]])
+        _, got = seal_run_grant("spawn-square", multi_program([
+            (1, (), 2, 0, 257,
+             [push_int(21), [930, 2, 1], [402, 1], [402, 0],
+              [401, 0], [931], [402, 1], [701], [705],
+              [401, 1], [703], [705], [505]]),
+            square]))
+        check("spawn join result",
+              got is not None and got.stdout == "441\ntrue\n",
+              f"{got.stdout if got else None!r}")
+
+        # A moved spawn argument cannot be used after spawn.
+        expect_seal_reject(
+            tmp, "spawn moved arg reuse", multi_program([
+                (1, (), 1, 0, 257,
+                 [[104, 1, 65], [402, 0], [401, 0], [930, 2, 1],
+                  [105], [401, 0], [105], [931], [105], [105],
+                  [505]]),
+                (2, (4,), 0, 1, 0,
+                 [[401, 0], [105], push_int(0), [504]])]),
+            "E214")
+
+        # Non-sendable channel element and thread return.
+        expect_seal_reject(
+            tmp, "channel of file refused", multi_program([
+                (1, (), 2, 0, 257,
+                 [push_int(1), [932, 7], [402, 1], [402, 0],
+                  [404, 0], [404, 1], [505]])]),
+            "E336")
+        expect_seal_reject(
+            tmp, "thread returning file refused", multi_program([
+                (1, (), 0, 0, 257,
+                 [[930, 2, 0], [105], [931], [105], [105],
+                  [505]]),
+                (2, (), 0, 7, 0, [push_int(0), [504]])]),
+            "E334")
+        # Spawn target effects must be declared by the spawner.
+        expect_seal_reject(
+            tmp, "spawn effect subset refused", multi_program([
+                (1, (), 0, 0, 256,
+                 [[930, 2, 0], [105], [931], [105], [505]]),
+                (2, (), 0, 0, 1, [[504]])]),
+            "E332")
+        # Concurrency opcode without the effect declared.
+        expect_seal_reject(
+            tmp, "spawn without effect refused", multi_program([
+                (1, (), 0, 0, 1,
+                 [push_int(1), [930, 2, 1], [105], [931], [105],
+                  [105], [505]]),
+                square]),
+            "E120")
+
+        # Channel order, bounded try-send, close semantics.
+        # Locals: 0 send end, 1 recv end, 2 value, 3 ok.
+        chan_body = [push_int(2), [932, 1], [402, 1], [402, 0]]
+        for value in (10, 20, 30):
+            chan_body += [[401, 0], push_int(value), [935],
+                          [402, 3], [402, 0], [401, 3], [703],
+                          [705]]
+        for _ in range(3):
+            chan_body += [[401, 1], [934], [402, 3], [402, 2],
+                          [402, 1], [401, 2], [701], [705],
+                          [401, 3], [703], [705]]
+            if _ == 1:
+                chan_body += [[401, 0], [937]]
+        chan_body += [[404, 1], [505]]
+        _, got = seal_run_grant("channel-order", multi_program([
+            (1, (), 4, 0, 257, chan_body)]))
+        check("channel order bounded close",
+              got is not None and got.stdout ==
+              "true\ntrue\nfalse\n10\ntrue\n20\ntrue\n0\nfalse\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else ''!r}")
+
+        # Native channel order and drop-close of both ends
+        # (regressions: clone fallthrough and close is_send).
+        chan_path = tmp / "channel-order.machina"
+        native_chan = tmp / "channel-order.native"
+        got = run(["emit-bin", "--target", "linux-x64",
+                   str(chan_path), str(native_chan)])
+        result = subprocess.run([str(native_chan)],
+                                capture_output=True, text=True,
+                                timeout=30) \
+            if got.returncode == 0 else None
+        check("channel order native",
+              result is not None and result.stdout ==
+              "true\ntrue\nfalse\n10\ntrue\n20\ntrue\n"
+              "0\nfalse\n",
+              f"{result.stdout if result else got.stderr!r}")
+
+        # A trapped thread is reported by join, process lives.
+        _, got = seal_run_grant("thread-trap", multi_program([
+            (1, (), 2, 0, 257,
+             [push_int(0), [930, 2, 1], [402, 1], [402, 0],
+              [401, 0], [931],
+              [402, 1], [401, 1], [703], [705], [701], [705],
+              push_int(7), [701], [705], [505]]),
+            (2, (1,), 0, 1, 0,
+             [push_int(1), [401, 0], [204], [504]])]))
+        check("thread trap reported by join",
+              got is not None
+              and got.stdout == "false\n0\n7\n",
+              f"{got.stdout if got else None!r}")
+
+        # Thread limit: the 65th live spawn is refused as a
+        # value, the first 64 join cleanly.
+        sleeper = (2, (1,), 0, 1, 256,
+                   [push_int(200), [939], [401, 0], [504]])
+        limit_body = []
+        for i in range(65):
+            limit_body += [push_int(i), [930, 2, 1]]
+            if i == 64:
+                limit_body += [[402, 65]]
+            else:
+                limit_body += [[105]]
+            limit_body += [[402, i]]
+        limit_body += [[401, 65], [703], [705]]
+        for i in range(65):
+            limit_body += [[401, i], [931], [105], [105]]
+        limit_body += [[505]]
+        _, got = seal_run_grant("thread-limit", multi_program([
+            (1, (), 66, 0, 257, limit_body), sleeper]))
+        check("thread limit refused as value",
+              got is not None and got.stdout == "false\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else ''!r}")
+
+        # A huge mutated type token is refused, never recursed
+        # on (fuzz regression, iteration 29).
+        expect_seal_reject(
+            tmp, "huge type token refused", multi_program([
+                (1, (), 0, 999999999999, 1, [[505]])]),
+            "E019")
+
+        # Module-linked spawn: the linker rewrites the spawn
+        # operand like a call.
+        conc_case = mod_root / "conc"
+        write_module(conc_case, "worker.machina", 2, 0,
+                     [(5, (1,), 0, 1, 0,
+                       [[401, 0], [401, 0], [203], [504]])],
+                     exports=[(1, 5)])
+        write_module(conc_case, "main.machina", 1, 1,
+                     [(1, (), 2, 0, 257,
+                       [push_int(9), [930, 9001, 1], [402, 1],
+                        [402, 0], [401, 0], [931], [402, 1],
+                        [701], [705], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        conc_manifest = write_manifest(
+            conc_case, modules=[(2, "worker.machina")])
+        got = run(["run", "--allow-effects", "257",
+                   str(conc_manifest)])
+        check("module-linked spawn",
+              got.stdout == "81\n",
+              f"{got.stdout!r} {got.stderr!r}")
+
+        # Native parity: emit-bin all four targets, linux-x64
+        # run agrees with the interpreter twenty times.
+        for target in ("linux-x64", "linux-arm64",
+                       "macos-arm64", "windows-x64"):
+            out = tmp / f"threads-{target}"
+            got = run(["emit-bin", "--target", target,
+                       str(threads_path), str(out)])
+            check(f"threads emit-bin {target}",
+                  got.returncode == 0 and out.exists(),
+                  got.stderr)
+        native = tmp / "threads-linux-x64"
+        outputs = set()
+        for _ in range(20):
+            result = subprocess.run([str(native)],
+                                    capture_output=True,
+                                    text=True, timeout=30)
+            outputs.add(result.stdout)
+        check("threads native 385 twenty runs",
+              outputs == {"385\n"}, f"{outputs!r}")
+        check("threads windows imports",
+              b"CreateThread" in
+              (tmp / "threads-windows-x64").read_bytes()
+              and b"SleepConditionVariableCS" in
+              (tmp / "threads-windows-x64").read_bytes(),
+              "concurrency imports missing")
+        check("threads mac pthread symbols",
+              b"pthread_create" in
+              (tmp / "threads-macos-arm64").read_bytes(),
+              "pthread symbols missing")
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

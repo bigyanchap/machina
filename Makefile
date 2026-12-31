@@ -2,6 +2,8 @@ CC ?= cc
 # No fused multiply-add contraction: interpreter math must match
 # the emitted native math operation for operation (iteration 25).
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
+# Threads (iteration 29) use pthread on POSIX and the Windows
+# thread API on Windows; -pthread is accepted by mingw too.
 # dlopen: the macOS interpreter window loads AppKit at run time.
 # Harmless on Linux, where dlopen is in the C library or libdl.
 # The Linux interpreter window speaks X11 over a Unix socket and
@@ -12,13 +14,13 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 DL_LIBS ?= -ldl
 
 machina: src/machina.c
-	$(CC) $(CFLAGS) -o machina src/machina.c -lm $(DL_LIBS)
+	$(CC) $(CFLAGS) -pthread -o machina src/machina.c -lm $(DL_LIBS)
 
 test: machina
 	python3 tests/run_tests.py
 
 machina-asan: src/machina.c
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -pthread -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
 
 test-asan: machina-asan
 	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py

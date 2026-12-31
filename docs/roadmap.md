@@ -12,9 +12,9 @@ are useful for. The beautiful car racing game as a Mac desktop
 app is a proof demo, not the limit. Roadmap domains, named
 honestly as future work and not claimed as done: CLI and
 automation, data and text processing, servers under the locked
-network rule below, concurrency, JSON and dates, GUI, and
+network rule below, JSON and dates, GUI, and
 systems programs. Modules and local packages landed in
-iteration 28.
+iteration 28. Concurrency landed in iteration 29.
 
 ## Done so far
 
@@ -215,6 +215,19 @@ iteration 28.
   and installation stay end work. Example
   examples/modules/demo.manifest prints the greeting, 81, 42,
   interpreter and linux-x64 native identical.
+- Concurrency (iteration 29): real threads and typed bounded
+  channels, data-race-free by ownership, no shared mutable
+  state and no locks exposed. Spawn moves arguments in, join
+  returns the result plus ok, a trapped thread is reported by
+  join. One producer and one consumer per channel, ends
+  linear, sendable types checked, effect 256 explicit grant
+  only. Limits 64 live threads, 1024 live channels, capacity
+  1 to 1024, 8 MiB stack each. Native on all four targets:
+  clone and futex on Linux, pthread through libSystem on
+  Mac, CreateThread and condition variables on Windows, only
+  in concurrency programs. Example threads prints 385,
+  interpreter and linux-x64 native identical over repeated
+  runs. 21 examples, 202 opcodes.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -231,7 +244,7 @@ iteration 28.
 ## Next iterations
 
 1. **General-purpose power, continued.** Map values beyond int,
-   string split and join, concurrency, data and text
+   string split and join, data and text
    processing, GUI depth, systems programs, and servers only
    under the locked network rule in item 3. A package registry
    and version ranges wait for the hosting end work.

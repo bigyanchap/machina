@@ -91,13 +91,15 @@ A function declares what it touches outside itself, as a sum of:
 | 32 | graphics |
 | 64 | network |
 | 128 | audio |
+| 256 | concurrency |
 
-Console, input, clock, random, file, graphics, and audio have
+Console, input, clock, random, file, graphics, audio, and
+concurrency have
 instructions. Network is a reserved number so programs written
 today keep their meaning when those instructions arrive. A
 caller must declare every effect its callees use. A run grants
 console, clock, and random by default; input, file, graphics,
-and audio need an explicit
+audio, and concurrency need an explicit
 `--allow-effects` grant, and file access is confined to the
 `--allow-dir` subtree, default the current directory.
 
@@ -679,6 +681,38 @@ name (E300).
 | 922 | `audio -> audio int` | Free frames in the queue. Borrows. Dummy answers 0. The exact number is the backend queue room, not a promise across platforms. |
 | 923 | `audio -> bool` | Close, consuming the device exactly once. Waits for queued sound to finish first, bounded. Closing a dummy succeeds. |
 | 924 | `audio int int int -> audio bool` | Queue a generated sine tone: frequency hertz, milliseconds, volume permille. Borrows the device. Frequency clamps to 20 to 20000 and to half the sample rate, length to 0 to 10000 milliseconds, volume to 0 to 1000. The tone fades in and out over the first and last 5 milliseconds, or half the tone when shorter, so it does not click. Stereo duplicates the sample to both channels. True only when every frame was queued; dummy answers false. A zero-length tone on a real device answers true. |
+
+### Concurrency
+
+Threads and channels, effect 256, explicit runner grant only.
+Values cross threads only by moving. Handle type token is
+1000000 plus the result type token. Send end token is 2000000
+plus the element token, receive end 3000000 plus the element
+token. One producer, one consumer: ends are linear, never
+cloned. Sendable types: int, float, bool, string, array,
+builder, map, float array, framebuffer, set, records of
+sendable fields, and channel ends as spawn arguments. File,
+window, audio, and thread handles never cross. Limits: 64 live
+unjoined threads, 1024 live channels, capacity 1 to 1024,
+8 MiB stack per thread. Spawn refusal and channel refusal are
+ok false values with dummy handles and ends. A trapped thread
+is reported by join with a dummy result and ok false.
+Blocking send and receive can deadlock by design error; close
+wakes waiters. Full rules: manual chapter 24.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 930 | `args... -> thread bool` | Spawn function operand on a new thread, moving arguments in. Effects of the spawned function must be a subset of the spawner effects. |
+| 931 | `thread -> result bool` | Join, consuming the handle. Result omitted when void. Trap answers dummy result, ok false. |
+| 932 | `int -> send-end recv-end` | New bounded channel, element type operand, capacity 1 to 1024 else trap R030. |
+| 933 | `send-end value -> send-end bool` | Send, waiting while full. Borrows the end. Value moves either way. |
+| 934 | `recv-end -> recv-end value bool` | Receive in send order, waiting while empty and open. Borrows the end. |
+| 935 | `send-end value -> send-end bool` | Try-send, never waits. |
+| 936 | `recv-end -> recv-end value bool` | Try-receive, never waits. |
+| 937 | `send-end ->` | Close send end. Receiver drains, then sees closed. |
+| 938 | `recv-end ->` | Close receive end. Waiting senders wake with ok false. |
+| 939 | `int ->` | Sleep current thread, clamped 0 to 60000 milliseconds. |
+| 940 | | Yield the processor. |
 
 Tone generation is one definition on every backend: a
 256-entry sine table with linear interpolation, a 32-bit
