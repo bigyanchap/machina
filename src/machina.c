@@ -6,7 +6,9 @@
  *
  * This file is the reference implementation: lexer, parser, static
  * checker, stack virtual machine, and command line tool in one C file.
- * No dependencies beyond the C standard library and POSIX clock.
+ * No dependencies beyond the C standard library and POSIX clock,
+ * plus dlopen on macOS so the interpreter can open a window
+ * through AppKit without linking it at build time.
  *
  * Commands:
  *   machina check   <file>           verify seal, types, effects
@@ -33,6 +35,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Language constants. These numbers are the language. See docs.       */
@@ -51,7 +56,7 @@
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
     T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9,
-    T_FRAMEBUFFER = 10
+    T_FRAMEBUFFER = 10, T_WINDOW = 11
 };
 
 enum {
@@ -96,7 +101,10 @@ enum {
     OP_GFX_NEW = 901, OP_GFX_CLEAR = 902, OP_GFX_SET = 903,
     OP_GFX_RECT = 904, OP_GFX_LINE = 905, OP_GFX_DISC = 906,
     OP_GFX_GET = 907, OP_GFX_WIDTH = 908, OP_GFX_HEIGHT = 909,
-    OP_GFX_SAVE_PPM = 910, OP_GFX_BLIT = 911
+    OP_GFX_SAVE_PPM = 910, OP_GFX_BLIT = 911,
+    OP_GFX_WINDOW_OPEN = 912, OP_GFX_PRESENT = 913,
+    OP_GFX_POLL_KEY = 914, OP_GFX_WINDOW_CLOSE = 915,
+    OP_GFX_SLEEP_MS = 916
 };
 
 #define MAX_PARAMS        16
@@ -160,6 +168,7 @@ static const char *type_name(int t) {
         case T_MAP: return "map";
         case T_FARRAY: return "float array";
         case T_FRAMEBUFFER: return "framebuffer";
+        case T_WINDOW: return "window";
         default: return t >= RECORD_TYPE_BASE ? "record" : "unknown";
     }
 }
@@ -169,13 +178,14 @@ static const char *type_name(int t) {
 static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
-           t == T_FRAMEBUFFER ||
+           t == T_FRAMEBUFFER || t == T_WINDOW ||
            t >= RECORD_TYPE_BASE;
 }
 
-/* Linear types must be consumed exactly once: a file handle is
-   closed, moved, stored, or returned, never copied or discarded. */
-static bool is_linear(int t) { return t == T_FILE; }
+/* Linear types must be consumed exactly once: a file handle or a
+   window is closed, moved, stored, or returned, never copied or
+   discarded. */
+static bool is_linear(int t) { return t == T_FILE || t == T_WINDOW; }
 
 static const char *opcode_name(uint64_t op) {
     switch (op) {
@@ -273,6 +283,11 @@ static const char *opcode_name(uint64_t op) {
         case OP_GFX_HEIGHT: return "GFX_HEIGHT";
         case OP_GFX_SAVE_PPM: return "GFX_SAVE_PPM";
         case OP_GFX_BLIT: return "GFX_BLIT";
+        case OP_GFX_WINDOW_OPEN: return "GFX_WINDOW_OPEN";
+        case OP_GFX_PRESENT: return "GFX_PRESENT";
+        case OP_GFX_POLL_KEY: return "GFX_POLL_KEY";
+        case OP_GFX_WINDOW_CLOSE: return "GFX_WINDOW_CLOSE";
+        case OP_GFX_SLEEP_MS: return "GFX_SLEEP_MS";
         default: return "UNKNOWN";
     }
 }
@@ -319,6 +334,9 @@ static int operand_count(uint64_t op) {
         case OP_GFX_RECT: case OP_GFX_LINE: case OP_GFX_DISC:
         case OP_GFX_GET: case OP_GFX_WIDTH: case OP_GFX_HEIGHT:
         case OP_GFX_SAVE_PPM: case OP_GFX_BLIT:
+        case OP_GFX_WINDOW_OPEN: case OP_GFX_PRESENT:
+        case OP_GFX_POLL_KEY: case OP_GFX_WINDOW_CLOSE:
+        case OP_GFX_SLEEP_MS:
             return 0;
         default: return -2;
     }
@@ -663,7 +681,7 @@ static Shape *find_shape(Program *p, uint64_t id) {
 /* Source type token to internal type code, or -1 if invalid.
    Base types are 0-9; a record shape is 100 + shape id. */
 static int resolve_type(Program *p, uint64_t token, bool allow_void) {
-    if (token <= T_FRAMEBUFFER) {
+    if (token <= T_WINDOW) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -1219,8 +1237,9 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             case OP_POP:
                 CPOP(a);
                 if (holds_linear(prog, a)) {
-                    check_fail(fn, pc, "E228: a file is linear; close "
-                        "it with FILE_CLOSE (713), do not POP it");
+                    check_fail(fn, pc, "E228: a %s is linear; close "
+                        "it explicitly, do not POP it",
+                        type_name(a));
                     goto done;
                 }
                 break;
@@ -1242,8 +1261,8 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     { check_fail(fn, pc, "E111: stack underflow"); goto done; }
                 a = work.stack[work.depth - 1];
                 if (holds_linear(prog, a)) {
-                    check_fail(fn, pc, "E229: a file is linear and "
-                        "cannot be cloned");
+                    check_fail(fn, pc, "E229: a %s is linear and "
+                        "cannot be cloned", type_name(a));
                     goto done;
                 }
                 if (!is_owned(a)) {
@@ -1311,6 +1330,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 CPOP(b); CPOP(a);
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
                     a == T_MAP || a == T_FARRAY || a == T_FRAMEBUFFER ||
+                    a == T_WINDOW ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -1655,8 +1675,8 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 } else {
                     if (is_linear(field_type)) {
                         check_fail(fn, pc, "E228: field %" PRIu64 " is "
-                            "linear; split the record and close the "
-                            "file explicitly", in->ops[0]);
+                            "linear; split the record and close it "
+                            "explicitly", in->ops[0]);
                         goto done;
                     }
                     CPOP(a); CPOP(b);
@@ -1859,6 +1879,56 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         "x int, y int"); goto done;
                 }
                 work.depth -= 2;
+                break;
+            case OP_GFX_WINDOW_OPEN:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_STRING ||
+                    work.stack[work.depth - 2] != T_INT ||
+                    work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E260: GFX_WINDOW_OPEN needs "
+                        "title string, width int, height int");
+                    goto done;
+                }
+                work.depth -= 2;
+                CPUSH(T_WINDOW); CPUSH(T_BOOL); break;
+            case OP_GFX_PRESENT:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_WINDOW ||
+                    work.stack[work.depth - 1] != T_FRAMEBUFFER) {
+                    check_fail(fn, pc, "E261: GFX_PRESENT needs "
+                        "window, framebuffer"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_GFX_POLL_KEY:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_WINDOW) {
+                    check_fail(fn, pc, "E262: GFX_POLL_KEY needs a "
+                        "window"); goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL); break;
+            case OP_GFX_WINDOW_CLOSE:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_WINDOW) {
+                    check_fail(fn, pc, "E263: GFX_WINDOW_CLOSE needs "
+                        "a window"); goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_GFX_SLEEP_MS:
+                if (require_effect(fn, pc, E_GRAPHICS, "graphics") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E264: GFX_SLEEP_MS needs an "
+                        "int millisecond count"); goto done;
+                }
                 break;
             case OP_READ_LINE:
                 if (require_effect(fn, pc, E_INPUT, "input") != 0)
@@ -2170,6 +2240,25 @@ typedef struct {
     unsigned char pixels[];
 } MFramebuffer;
 
+/* A linear window handle. One owner, consumed exactly once by
+   GFX_WINDOW_CLOSE or a drop; the checker forbids copying or
+   discarding it. A dummy window is what a refused open returns:
+   present and poll fail on it, close succeeds. Pixels are red,
+   green, blue, skipped byte, the layout the macOS drawing code
+   hands to CoreGraphics. Platform pointers are opaque here. */
+typedef struct {
+    bool dummy;
+    bool closed;
+    int64_t width;
+    int64_t height;
+    unsigned char *pixels;
+    int64_t keys[64];
+    int key_head;
+    int key_tail;
+    void *ns_window;
+    void *ns_view;
+} MWindow;
+
 typedef struct {
     int type;
     union {
@@ -2184,6 +2273,7 @@ typedef struct {
         MMap *map;
         MFArray *fa;
         MFramebuffer *fb;
+        MWindow *win;
     } v;
 } Value;
 
@@ -2198,6 +2288,8 @@ static Value value_float(double f) { Value x = { T_FLOAT, { .f = f } }; return x
 static Value value_bool(bool b) { Value x = { T_BOOL, { .b = b } }; return x; }
 static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 
+static void window_destroy(MWindow *win);
+
 /* Free an owned value. The checker guarantees this runs exactly
    once per allocation: no leaks, no double free, no counting. */
 static void value_drop(Value x) {
@@ -2210,6 +2302,7 @@ static void value_drop(Value x) {
     }
     else if (x.type == T_FARRAY) free(x.v.fa);
     else if (x.type == T_FRAMEBUFFER) free(x.v.fb);
+    else if (x.type == T_WINDOW) window_destroy(x.v.win);
     else if (x.type == T_MAP) {
         for (size_t i = 0; i < x.v.map->cap; i++) {
             MString *key = x.v.map->entries[i].key;
@@ -2229,7 +2322,15 @@ static void value_drop(Value x) {
 /* Deep copy for CLONE (108): the only way to get a second owner,
    and the cost is explicit in the program. */
 static Value value_clone(Value x) {
-    /* Linear files never reach clone; the checker forbids it. */
+    /* Linear files and windows never reach clone; the checker
+       forbids it. A dummy keeps this total anyway. */
+    if (x.type == T_WINDOW) {
+        MWindow *win = xcalloc(1, sizeof(MWindow));
+        win->dummy = true;
+        win->closed = true;
+        Value y = { T_WINDOW, { .win = win } };
+        return y;
+    }
     if (x.type == T_FILE) {
         MFile *mf = xmalloc(sizeof(MFile));
         mf->f = NULL;
@@ -2679,6 +2780,519 @@ static void gfx_disc(MFramebuffer *fb, int64_t cx, int64_t cy,
                 gfx_put(fb, xx, yy, color);
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Window presentation (iteration 18). The language API is portable;  */
+/* the interpreter opens a real window on macOS through AppKit,       */
+/* loaded with dlopen at run time so the build needs no framework     */
+/* link flags and the same source builds on Linux. On other           */
+/* platforms, and on any failure, open returns a dummy window and     */
+/* ok false, the same shape as a refused file open. One window at a   */
+/* time: a second open while one is live returns a dummy. Native      */
+/* emit-bin window binding is a later iteration; window opcodes are   */
+/* refused there by name (E300), never faked.                         */
+/* ------------------------------------------------------------------ */
+
+static MWindow *g_open_window = NULL;
+
+static MWindow *window_dummy(void) {
+    MWindow *win = xcalloc(1, sizeof(MWindow));
+    win->dummy = true;
+    win->closed = true;
+    return win;
+}
+
+#ifdef __APPLE__
+static void window_enqueue_key(MWindow *win, int64_t key) {
+    int next = (win->key_tail + 1) % 64;
+    if (next == win->key_head) return; /* queue full: drop newest */
+    win->keys[win->key_tail] = key;
+    win->key_tail = next;
+}
+#endif
+
+#ifdef __APPLE__
+/* AppKit through dlopen and the Objective-C runtime. Every symbol
+   is resolved and checked; a missing symbol means dummy window,
+   never a crash. objc_msgSend is always cast to the exact
+   signature of the message being sent, which is the ARM64 ABI
+   rule: arguments and returns travel in the registers the cast
+   describes. NSRect is four doubles, returned in vector
+   registers, and the struct definition below lets the compiler
+   generate that correctly. BOOL is a signed char. */
+typedef void *MacId;
+typedef void *MacSel;
+typedef void *MacClass;
+typedef struct { double x, y; } MacPoint;
+typedef struct { double width, height; } MacSize;
+typedef struct { MacPoint origin; MacSize size; } MacRect;
+
+typedef struct {
+    bool tried;
+    bool ok;
+    MacClass (*get_class)(const char *);
+    MacSel (*sel)(const char *);
+    void *msg_send;
+    MacClass (*alloc_class_pair)(MacClass, const char *, size_t);
+    bool (*add_method)(MacClass, MacSel, void *, const char *);
+    void (*register_class_pair)(MacClass);
+    void *(*cg_color_space_create_device_rgb)(void);
+    void *(*cg_data_provider_create)(void *, const void *, size_t,
+                                     void *);
+    void *(*cg_image_create)(size_t, size_t, size_t, size_t, size_t,
+                             void *, uint32_t, void *, const double *,
+                             bool, int);
+    void (*cg_image_release)(void *);
+    void (*cg_data_provider_release)(void *);
+    void (*cg_color_space_release)(void *);
+    void (*cg_context_draw_image)(void *, MacRect, void *);
+    MacClass cls_application, cls_window, cls_view, cls_object;
+    MacClass cls_string, cls_date, cls_graphics_context;
+    MacClass cls_pool, cls_machina_view, cls_machina_delegate;
+    MacId app;
+    MacId delegate;
+    bool launched;
+} MacApi;
+static MacApi g_mac;
+
+#define MAC_SEL(name) g_mac.sel(name)
+static MacId mac_msg_id(MacId obj, MacSel sel) {
+    return ((MacId (*)(MacId, MacSel))g_mac.msg_send)(obj, sel);
+}
+static void mac_msg_void(MacId obj, MacSel sel) {
+    ((void (*)(MacId, MacSel))g_mac.msg_send)(obj, sel);
+}
+static void mac_msg_void_id(MacId obj, MacSel sel, MacId arg) {
+    ((void (*)(MacId, MacSel, MacId))g_mac.msg_send)(obj, sel, arg);
+}
+static void mac_msg_void_bool(MacId obj, MacSel sel, signed char arg) {
+    ((void (*)(MacId, MacSel, signed char))g_mac.msg_send)(obj, sel,
+                                                           arg);
+}
+static MacId mac_string(const char *utf8) {
+    return ((MacId (*)(MacId, MacSel, const char *))g_mac.msg_send)(
+        (MacId)g_mac.cls_string, MAC_SEL("stringWithUTF8String:"),
+        utf8);
+}
+static MacId mac_pool_new(void) {
+    MacId pool = mac_msg_id((MacId)g_mac.cls_pool, MAC_SEL("alloc"));
+    return pool ? mac_msg_id(pool, MAC_SEL("init")) : NULL;
+}
+static void mac_pool_drain(MacId pool) {
+    if (pool) mac_msg_void(pool, MAC_SEL("drain"));
+}
+
+/* drawRect: for the runtime-created NSView subclass. The current
+   window pixels become a CGImage and are drawn into the view
+   bounds. The view is not flipped, and Quartz draws the image
+   with its first row at the top, so framebuffer row 0 stays the
+   top row. Drawing is in points; the image scales to the window,
+   including on Retina displays. */
+static void mac_draw_rect(MacId self, MacSel cmd, MacRect dirty) {
+    (void)cmd;
+    MWindow *win = g_open_window;
+    if (!win || win->dummy || !win->pixels || win->width <= 0 ||
+        win->height <= 0) return;
+    MacRect bounds = ((MacRect (*)(MacId, MacSel))g_mac.msg_send)(
+        self, MAC_SEL("bounds"));
+    if (bounds.size.width <= 0 || bounds.size.height <= 0)
+        bounds = dirty;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+    MacId ctx = mac_msg_id((MacId)g_mac.cls_graphics_context,
+                           MAC_SEL("currentContext"));
+    if (!ctx) return;
+    void *cg = mac_msg_id(ctx, MAC_SEL("CGContext"));
+    if (!cg) return;
+    void *space = g_mac.cg_color_space_create_device_rgb();
+    void *provider = g_mac.cg_data_provider_create(
+        NULL, win->pixels,
+        (size_t)win->width * (size_t)win->height * 4, NULL);
+    if (!space || !provider) {
+        if (provider) g_mac.cg_data_provider_release(provider);
+        if (space) g_mac.cg_color_space_release(space);
+        return;
+    }
+    /* Bitmap info 5 is kCGImageAlphaNoneSkipLast: red, green,
+       blue, skipped byte, matching the pixel buffer layout. */
+    void *image = g_mac.cg_image_create(
+        (size_t)win->width, (size_t)win->height, 8, 32,
+        (size_t)win->width * 4, space, 5, provider, NULL, true, 0);
+    if (image) {
+        g_mac.cg_context_draw_image(cg, bounds, image);
+        g_mac.cg_image_release(image);
+    }
+    g_mac.cg_data_provider_release(provider);
+    g_mac.cg_color_space_release(space);
+}
+
+/* windowShouldClose: for the runtime-created delegate class.
+   Records the close so present and poll report false, then lets
+   AppKit close the window. */
+static signed char mac_window_should_close(MacId self, MacSel cmd,
+                                           MacId sender) {
+    (void)self; (void)cmd; (void)sender;
+    if (g_open_window) g_open_window->closed = true;
+    return 1;
+}
+
+static bool mac_load_api(void) {
+    if (g_mac.tried) return g_mac.ok;
+    g_mac.tried = true;
+    void *appkit = dlopen(
+        "/System/Library/Frameworks/AppKit.framework/AppKit",
+        RTLD_NOW | RTLD_GLOBAL);
+    void *core_graphics = dlopen(
+        "/System/Library/Frameworks/CoreGraphics.framework/"
+        "CoreGraphics", RTLD_NOW | RTLD_GLOBAL);
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib",
+                        RTLD_NOW | RTLD_GLOBAL);
+    if (!appkit || !core_graphics || !objc) return false;
+    g_mac.get_class = (MacClass (*)(const char *))
+        dlsym(objc, "objc_getClass");
+    g_mac.sel = (MacSel (*)(const char *))
+        dlsym(objc, "sel_registerName");
+    g_mac.msg_send = dlsym(objc, "objc_msgSend");
+    g_mac.alloc_class_pair =
+        (MacClass (*)(MacClass, const char *, size_t))
+        dlsym(objc, "objc_allocateClassPair");
+    g_mac.add_method =
+        (bool (*)(MacClass, MacSel, void *, const char *))
+        dlsym(objc, "class_addMethod");
+    g_mac.register_class_pair = (void (*)(MacClass))
+        dlsym(objc, "objc_registerClassPair");
+    g_mac.cg_color_space_create_device_rgb =
+        (void *(*)(void))dlsym(core_graphics,
+                               "CGColorSpaceCreateDeviceRGB");
+    g_mac.cg_data_provider_create =
+        (void *(*)(void *, const void *, size_t, void *))
+        dlsym(core_graphics, "CGDataProviderCreateWithData");
+    g_mac.cg_image_create =
+        (void *(*)(size_t, size_t, size_t, size_t, size_t, void *,
+                   uint32_t, void *, const double *, bool, int))
+        dlsym(core_graphics, "CGImageCreate");
+    g_mac.cg_image_release = (void (*)(void *))
+        dlsym(core_graphics, "CGImageRelease");
+    g_mac.cg_data_provider_release = (void (*)(void *))
+        dlsym(core_graphics, "CGDataProviderRelease");
+    g_mac.cg_color_space_release = (void (*)(void *))
+        dlsym(core_graphics, "CGColorSpaceRelease");
+    g_mac.cg_context_draw_image =
+        (void (*)(void *, MacRect, void *))
+        dlsym(core_graphics, "CGContextDrawImage");
+    if (!g_mac.get_class || !g_mac.sel || !g_mac.msg_send ||
+        !g_mac.alloc_class_pair || !g_mac.add_method ||
+        !g_mac.register_class_pair ||
+        !g_mac.cg_color_space_create_device_rgb ||
+        !g_mac.cg_data_provider_create || !g_mac.cg_image_create ||
+        !g_mac.cg_image_release || !g_mac.cg_data_provider_release ||
+        !g_mac.cg_color_space_release ||
+        !g_mac.cg_context_draw_image) return false;
+    g_mac.cls_application = g_mac.get_class("NSApplication");
+    g_mac.cls_window = g_mac.get_class("NSWindow");
+    g_mac.cls_view = g_mac.get_class("NSView");
+    g_mac.cls_object = g_mac.get_class("NSObject");
+    g_mac.cls_string = g_mac.get_class("NSString");
+    g_mac.cls_date = g_mac.get_class("NSDate");
+    g_mac.cls_graphics_context =
+        g_mac.get_class("NSGraphicsContext");
+    g_mac.cls_pool = g_mac.get_class("NSAutoreleasePool");
+    if (!g_mac.cls_application || !g_mac.cls_window ||
+        !g_mac.cls_view || !g_mac.cls_object || !g_mac.cls_string ||
+        !g_mac.cls_date || !g_mac.cls_graphics_context ||
+        !g_mac.cls_pool) return false;
+    /* Runtime subclasses, created once and reused if a second
+       window opens later in the same process. */
+    g_mac.cls_machina_view = g_mac.get_class("MachinaWindowView");
+    if (!g_mac.cls_machina_view) {
+        g_mac.cls_machina_view = g_mac.alloc_class_pair(
+            g_mac.cls_view, "MachinaWindowView", 0);
+        if (!g_mac.cls_machina_view) return false;
+        if (!g_mac.add_method(
+                g_mac.cls_machina_view, MAC_SEL("drawRect:"),
+                (void *)mac_draw_rect,
+                "v@:{CGRect={CGPoint=dd}{CGSize=dd}}")) return false;
+        g_mac.register_class_pair(g_mac.cls_machina_view);
+    }
+    g_mac.cls_machina_delegate =
+        g_mac.get_class("MachinaWindowDelegate");
+    if (!g_mac.cls_machina_delegate) {
+        g_mac.cls_machina_delegate = g_mac.alloc_class_pair(
+            g_mac.cls_object, "MachinaWindowDelegate", 0);
+        if (!g_mac.cls_machina_delegate) return false;
+        if (!g_mac.add_method(g_mac.cls_machina_delegate,
+                              MAC_SEL("windowShouldClose:"),
+                              (void *)mac_window_should_close,
+                              "c@:@")) return false;
+        g_mac.register_class_pair(g_mac.cls_machina_delegate);
+    }
+    g_mac.ok = true;
+    return true;
+}
+
+/* macOS keyCode to the portable Machina key number. Escape,
+   return, tab, backspace, and space are their ASCII codes,
+   letters and digits are lowercase ASCII, arrows are 1001 to
+   1004, anything else is 0. */
+static int64_t mac_map_key(unsigned short code) {
+    switch (code) {
+        case 53: return 27;   /* escape */
+        case 36: case 76: return 13; /* return, keypad enter */
+        case 48: return 9;    /* tab */
+        case 51: return 8;    /* backspace */
+        case 49: return 32;   /* space */
+        case 123: return 1001; /* left arrow */
+        case 124: return 1002; /* right arrow */
+        case 126: return 1003; /* up arrow */
+        case 125: return 1004; /* down arrow */
+        case 0: return 'a'; case 11: return 'b'; case 8: return 'c';
+        case 2: return 'd'; case 14: return 'e'; case 3: return 'f';
+        case 5: return 'g'; case 4: return 'h'; case 34: return 'i';
+        case 38: return 'j'; case 40: return 'k'; case 37: return 'l';
+        case 46: return 'm'; case 45: return 'n'; case 31: return 'o';
+        case 35: return 'p'; case 12: return 'q'; case 15: return 'r';
+        case 1: return 's'; case 17: return 't'; case 32: return 'u';
+        case 9: return 'v'; case 13: return 'w'; case 7: return 'x';
+        case 16: return 'y'; case 6: return 'z';
+        case 18: return '1'; case 19: return '2'; case 20: return '3';
+        case 21: return '4'; case 23: return '5'; case 22: return '6';
+        case 26: return '7'; case 28: return '8'; case 25: return '9';
+        case 29: return '0';
+        default: return 0;
+    }
+}
+
+/* Pump pending AppKit events without blocking. Key-down events
+   are captured into the queue and consumed, so they never beep;
+   every other event goes to the application as usual. */
+static void mac_pump_events(MWindow *win) {
+    if (!g_mac.app) return;
+    MacId pool = mac_pool_new();
+    MacId mode = mac_string("kCFRunLoopDefaultMode");
+    for (int i = 0; i < 64; i++) {
+        MacId past = mac_msg_id((MacId)g_mac.cls_date,
+                                MAC_SEL("distantPast"));
+        MacId event = ((MacId (*)(MacId, MacSel, unsigned long,
+                                  MacId, MacId, signed char))
+                       g_mac.msg_send)(
+            g_mac.app,
+            MAC_SEL("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+            ~0UL, past, mode, 1);
+        if (!event) break;
+        long type = ((long (*)(MacId, MacSel))g_mac.msg_send)(
+            event, MAC_SEL("type"));
+        if (type == 10) { /* NSEventTypeKeyDown */
+            unsigned short code =
+                ((unsigned short (*)(MacId, MacSel))g_mac.msg_send)(
+                    event, MAC_SEL("keyCode"));
+            window_enqueue_key(win, mac_map_key(code));
+        } else {
+            mac_msg_void_id(g_mac.app, MAC_SEL("sendEvent:"), event);
+        }
+    }
+    mac_pool_drain(pool);
+}
+
+static bool mac_window_open(MWindow *win, const char *title) {
+    if (!mac_load_api()) return false;
+    MacId pool = mac_pool_new();
+    bool ok = false;
+    if (!g_mac.app) {
+        g_mac.app = mac_msg_id((MacId)g_mac.cls_application,
+                               MAC_SEL("sharedApplication"));
+        if (!g_mac.app) goto done;
+        /* Regular activation policy: a command line process that
+           shows a window and takes keyboard focus. */
+        ((void (*)(MacId, MacSel, long))g_mac.msg_send)(
+            g_mac.app, MAC_SEL("setActivationPolicy:"), 0);
+    }
+    if (!g_mac.launched) {
+        mac_msg_void(g_mac.app, MAC_SEL("finishLaunching"));
+        g_mac.launched = true;
+    }
+    mac_msg_void_bool(g_mac.app,
+                      MAC_SEL("activateIgnoringOtherApps:"), 1);
+    {
+        MacRect rect = { { 100.0, 100.0 },
+                         { (double)win->width,
+                           (double)win->height } };
+        MacId ns_window = mac_msg_id((MacId)g_mac.cls_window,
+                                     MAC_SEL("alloc"));
+        if (!ns_window) goto done;
+        /* Style mask 15: titled, closable, miniaturizable,
+           resizable. Backing 2: buffered. Defer: no. */
+        ns_window = ((MacId (*)(MacId, MacSel, MacRect,
+                                unsigned long, unsigned long,
+                                signed char))g_mac.msg_send)(
+            ns_window,
+            MAC_SEL("initWithContentRect:styleMask:backing:defer:"),
+            rect, 15UL, 2UL, 0);
+        if (!ns_window) goto done;
+        win->ns_window = ns_window;
+        mac_msg_void_bool(ns_window,
+                          MAC_SEL("setReleasedWhenClosed:"), 0);
+        mac_msg_void_id(ns_window, MAC_SEL("setTitle:"),
+                        mac_string(title));
+        if (!g_mac.delegate) {
+            MacId delegate = mac_msg_id(
+                (MacId)g_mac.cls_machina_delegate, MAC_SEL("alloc"));
+            g_mac.delegate = delegate
+                ? mac_msg_id(delegate, MAC_SEL("init")) : NULL;
+        }
+        if (g_mac.delegate) {
+            mac_msg_void_id(ns_window, MAC_SEL("setDelegate:"),
+                            g_mac.delegate);
+        }
+        MacRect view_rect = { { 0.0, 0.0 },
+                              { (double)win->width,
+                                (double)win->height } };
+        MacId view = mac_msg_id((MacId)g_mac.cls_machina_view,
+                                MAC_SEL("alloc"));
+        if (!view) goto done;
+        view = ((MacId (*)(MacId, MacSel, MacRect))g_mac.msg_send)(
+            view, MAC_SEL("initWithFrame:"), view_rect);
+        if (!view) goto done;
+        win->ns_view = view;
+        mac_msg_void_id(ns_window, MAC_SEL("setContentView:"), view);
+        mac_msg_void(view, MAC_SEL("release"));
+        g_open_window = win;
+        mac_msg_void_id(ns_window,
+                        MAC_SEL("makeKeyAndOrderFront:"), NULL);
+        mac_pump_events(win);
+        ok = !win->closed;
+    }
+done:
+    if (!ok && win->ns_window) {
+        MacId ns_window = win->ns_window;
+        win->ns_window = NULL;
+        win->ns_view = NULL;
+        if (g_open_window == win) g_open_window = NULL;
+        mac_msg_void_id(ns_window, MAC_SEL("setDelegate:"), NULL);
+        mac_msg_void_id(ns_window, MAC_SEL("orderOut:"), NULL);
+        mac_msg_void(ns_window, MAC_SEL("release"));
+    }
+    mac_pool_drain(pool);
+    return ok;
+}
+
+/* Fallback close detection if the delegate ever failed to
+   install: a window that is neither visible nor miniaturized
+   was closed by the user. Miniaturizing keeps the program
+   running; restoring the window resumes presentation. */
+static void mac_refresh_closed(MWindow *win) {
+    if (!win->ns_window || win->closed) return;
+    signed char visible = ((signed char (*)(MacId, MacSel))
+        g_mac.msg_send)(win->ns_window, MAC_SEL("isVisible"));
+    signed char mini = ((signed char (*)(MacId, MacSel))
+        g_mac.msg_send)(win->ns_window, MAC_SEL("isMiniaturized"));
+    if (!visible && !mini) win->closed = true;
+}
+
+static void mac_window_destroy(MWindow *win) {
+    if (!win->ns_window) return;
+    MacId pool = mac_pool_new();
+    MacId ns_window = win->ns_window;
+    win->ns_window = NULL;
+    win->ns_view = NULL;
+    if (g_open_window == win) g_open_window = NULL;
+    mac_msg_void_id(ns_window, MAC_SEL("setDelegate:"), NULL);
+    mac_msg_void_id(ns_window, MAC_SEL("orderOut:"), NULL);
+    mac_msg_void(ns_window, MAC_SEL("release"));
+    mac_pool_drain(pool);
+}
+#endif /* __APPLE__ */
+
+static void window_destroy(MWindow *win) {
+    if (!win) return;
+#ifdef __APPLE__
+    mac_window_destroy(win);
+#endif
+    if (g_open_window == win) g_open_window = NULL;
+    free(win->pixels);
+    free(win);
+}
+
+/* Open a window. Sizes are points on macOS: each side 64 to
+   4096, at most 16777216 pixels, one window at a time. Any
+   refusal returns a dummy and ok false. The title is borrowed;
+   an embedded NUL ends it early, as with any C string. */
+static MWindow *window_open(const MString *title, int64_t width,
+                            int64_t height, bool *ok) {
+    *ok = false;
+    if (g_open_window || width < 64 || height < 64 ||
+        width > MAX_FRAMEBUFFER_DIM ||
+        height > MAX_FRAMEBUFFER_DIM ||
+        width * height > MAX_FRAMEBUFFER_PIXELS) {
+        return window_dummy();
+    }
+    MWindow *win = xcalloc(1, sizeof(MWindow));
+    win->width = width;
+    win->height = height;
+    win->pixels = xcalloc((size_t)width * (size_t)height, 4);
+#ifdef __APPLE__
+    if (mac_window_open(win, title->bytes)) {
+        *ok = true;
+        return win;
+    }
+#else
+    (void)title;
+#endif
+    window_destroy(win);
+    return window_dummy();
+}
+
+/* Present a framebuffer: copy its pixels into the window buffer,
+   scaling nearest-neighbor when sizes differ, pump events, and
+   redraw. False when the window is a dummy, already closed, or
+   the user closed it. */
+static bool window_present(MWindow *win, MFramebuffer *fb) {
+    if (!win || win->dummy || win->closed || !fb ||
+        fb->width <= 0 || fb->height <= 0) return false;
+#ifdef __APPLE__
+    mac_pump_events(win);
+    mac_refresh_closed(win);
+    if (win->closed) return false;
+#endif
+    for (int64_t y = 0; y < win->height; y++) {
+        int64_t sy = y * fb->height / win->height;
+        for (int64_t x = 0; x < win->width; x++) {
+            int64_t sx = x * fb->width / win->width;
+            const unsigned char *sp = fb->pixels +
+                ((size_t)sy * (size_t)fb->width + (size_t)sx) * 3;
+            unsigned char *dp = win->pixels +
+                ((size_t)y * (size_t)win->width + (size_t)x) * 4;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+            dp[3] = 255;
+        }
+    }
+#ifdef __APPLE__
+    if (win->ns_view) {
+        MacId pool = mac_pool_new();
+        mac_msg_void_bool(win->ns_view,
+                          MAC_SEL("setNeedsDisplay:"), 1);
+        mac_msg_void(win->ns_view, MAC_SEL("displayIfNeeded"));
+        mac_pool_drain(pool);
+    }
+    mac_pump_events(win);
+#endif
+    return !win->closed;
+}
+
+/* Non-blocking key poll. Pumps events, then returns the oldest
+   queued key, or -1 and ok false when none is waiting or the
+   window is a dummy or closed. */
+static bool window_poll_key(MWindow *win, int64_t *key) {
+    *key = -1;
+    if (!win || win->dummy || win->closed) return false;
+#ifdef __APPLE__
+    mac_pump_events(win);
+    mac_refresh_closed(win);
+    if (win->closed) return false;
+#endif
+    if (win->key_head == win->key_tail) return false;
+    *key = win->keys[win->key_head];
+    win->key_head = (win->key_head + 1) % 64;
+    return true;
 }
 
 static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
@@ -3558,6 +4172,60 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 }
                 break;
             }
+            case OP_GFX_WINDOW_OPEN: {
+                Value hh = VPOP(); Value ww = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool size_ok = ww.v.i >= 64 && hh.v.i >= 64 &&
+                    ww.v.i <= MAX_FRAMEBUFFER_DIM &&
+                    hh.v.i <= MAX_FRAMEBUFFER_DIM &&
+                    ww.v.i * hh.v.i <= MAX_FRAMEBUFFER_PIXELS;
+                uint64_t bytes = sizeof(MWindow) +
+                    (size_ok ? (uint64_t)ww.v.i *
+                               (uint64_t)hh.v.i * 4 : 0);
+                if (!count_alloc(bytes)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                bool ok = false;
+                MWindow *win = window_open(a.v.s, ww.v.i, hh.v.i,
+                                           &ok);
+                Value y = { T_WINDOW, { .win = win } };
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_GFX_PRESENT: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                VPUSH(value_bool(window_present(a.v.win,
+                                                b.v.fb)));
+                break;
+            }
+            case OP_GFX_POLL_KEY: {
+                a = frame->stack[frame->depth - 1];
+                int64_t key = -1;
+                bool ok = window_poll_key(a.v.win, &key);
+                VPUSH(value_int(key)); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_GFX_WINDOW_CLOSE: {
+                a = VPOP();
+                window_destroy(a.v.win);
+                VPUSH(value_bool(true));
+                break;
+            }
+            case OP_GFX_SLEEP_MS: {
+                a = VPOP();
+                int64_t ms = a.v.i < 0 ? 0
+                           : a.v.i > 60000 ? 60000 : a.v.i;
+                if (ms > 0) {
+                    struct timespec ts;
+                    ts.tv_sec = (time_t)(ms / 1000);
+                    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+                    nanosleep(&ts, NULL);
+                }
+                break;
+            }
             case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
                 a = VPOP();
                 if (!a.v.b) {
@@ -3724,6 +4392,7 @@ static char *x_type_words(Program *prog, int t) {
         case T_MAP: return x_strdup("map from string to integer");
         case T_FARRAY: return x_strdup("array of floats");
         case T_FRAMEBUFFER: return x_strdup("framebuffer picture");
+        case T_WINDOW: return x_strdup("window");
         default:
             if (t >= RECORD_TYPE_BASE &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
@@ -3746,7 +4415,8 @@ static const struct XEffectWord X_EFFECTS[] = {
     { E_RANDOM,   "use randomness", "use randomness" },
     { E_FILE,     "read and write files inside the allowed folder only",
                   "touch files" },
-    { E_GRAPHICS, "draw pictures into a framebuffer", "draw graphics" },
+    { E_GRAPHICS, "draw pictures into a framebuffer and open a window",
+                  "draw graphics or open a window" },
     { E_NETWORK,  "use the network", "use the network" },
     { E_AUDIO,    "play audio", "play audio" },
 };
@@ -5008,6 +5678,71 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_stack_push(stack, src);
             return 0;
         }
+        case OP_GFX_WINDOW_OPEN: {
+            XExpr *h = x_stack_pop(stack);
+            XExpr *w = x_stack_pop(stack);
+            XExpr *title = x_stack_pop(stack);
+            if (!title->simple) x_materialize(ctx, indent, title);
+            XExpr *e = x_expr(x_fmt("a window titled %s, %s by %s",
+                                    title->text, w->text, h->text),
+                              5, T_WINDOW);
+            e->side_effect = true;
+            x_expr_free(w); x_expr_free(h);
+            title->silent_drop = true;
+            x_stack_push(stack, title);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("that window opened"),
+                        NULL, "window open flag ignored", true);
+            return 0;
+        }
+        case OP_GFX_PRESENT: {
+            XExpr *fb = x_stack_pop(stack);
+            XExpr *win = x_stack_pop(stack);
+            if (!win->simple) x_materialize(ctx, indent, win);
+            if (!fb->simple) x_materialize(ctx, indent, fb);
+            char *statement = x_fmt("show picture %s in window %s",
+                                    fb->text, win->text);
+            char *flag_text = x_fmt("window %s is still open",
+                                    win->text);
+            fb->silent_drop = true;
+            win->silent_drop = true;
+            x_stack_push(stack, win);
+            x_stack_push(stack, fb);
+            x_push_flag(stack, flag_text, statement,
+                        "window closed flag ignored", false);
+            return 0;
+        }
+        case OP_GFX_POLL_KEY: {
+            XExpr *win = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, win);
+            XExpr *e = x_expr(x_fmt("next key pressed in window %s",
+                                    win->text), 5, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, win);
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                        x_strdup("a key was waiting"),
+                        NULL, "key waiting flag ignored", true);
+            return 0;
+        }
+        case OP_GFX_WINDOW_CLOSE: {
+            XExpr *win = x_stack_pop(stack);
+            if (!win->simple) x_materialize(ctx, indent, win);
+            char *statement = x_fmt("close window %s", win->text);
+            char *flag_text = x_fmt("closing window %s succeeded",
+                                    win->text);
+            x_expr_free(win);
+            x_push_flag(stack, flag_text, statement,
+                        "success flag ignored", false);
+            return 0;
+        }
+        case OP_GFX_SLEEP_MS: {
+            XExpr *ms = x_stack_pop(stack);
+            x_line(ctx, indent, "wait %s milliseconds", ms->text);
+            x_expr_free(ms);
+            return 0;
+        }
         case OP_INT_TO_FLOAT: case OP_FLOAT_TO_INT: {
             XExpr *a = x_stack_pop(stack);
             bool to_float = op == OP_INT_TO_FLOAT;
@@ -5217,10 +5952,11 @@ static void explain_program(Program *prog, const char *path) {
                "yet, so declaring one does nothing today.\n");
     }
     if (effects & E_GRAPHICS) {
-        printf("  Graphics draws into a framebuffer in memory. "
-               "No window\n        opens yet; saving a picture "
-               "needs the file effect too\n        and stays "
-               "inside the allowed folder.\n");
+        printf("  Graphics draws into a framebuffer in memory "
+               "and can\n        open a window on macOS in the "
+               "interpreter. Saving a\n        picture needs the "
+               "file effect too and stays inside\n        the "
+               "allowed folder.\n");
     }
     if (effects & E_FILE) {
         printf("  Files need an explicit grant when run, and stay "
@@ -5457,7 +6193,11 @@ static bool emit_supported(uint64_t op) {
    scaffolding. PRINT_FLOAT remains interpreter-only and is
    refused by name (E300), because the interpreter prints with
    %.15g and a native formatter with exact parity is not built
-   yet; a wrong digit would be worse than an honest refusal. */
+   yet; a wrong digit would be worse than an honest refusal.
+   Window opcodes (912 to 916) are interpreter-only too: the
+   interpreter opens a real macOS window, and native window
+   binding inside hand-written binaries is a later iteration.
+   Verify names them; emit-bin and emit-asm refuse by name. */
 static bool emit_bin_supported(uint64_t op) {
     if (emit_supported(op)) return true;
     switch (op) {

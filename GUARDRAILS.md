@@ -53,8 +53,10 @@ stranger test.
   emit-bin targets since iteration 14, records and maps
   since iteration 15, input, files, clock, and random
   since iteration 16, and the graphics framebuffer since
-  iteration 17. No window opens yet; frames are saved as
-  PPM images through the same file confinement. Float printing is still named
+  iteration 17. The interpreter opens a real macOS window
+  since iteration 18; window opcodes are named
+  interpreter-only by verify and refused by name in native
+  emit, never faked. Float printing is still named
   interpreter-only by verify. Two differences are documented,
   never silent: native files are confined to the current
   directory subtree always, stricter than a wider interpreter

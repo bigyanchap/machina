@@ -1,14 +1,17 @@
 CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra
+# dlopen: the macOS interpreter window loads AppKit at run time.
+# Harmless on Linux, where dlopen is in the C library or libdl.
+DL_LIBS ?= -ldl
 
 machina: src/machina.c
-	$(CC) $(CFLAGS) -o machina src/machina.c -lm
+	$(CC) $(CFLAGS) -o machina src/machina.c -lm $(DL_LIBS)
 
 test: machina
 	python3 tests/run_tests.py
 
 machina-asan: src/machina.c
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=address,undefined -o machina-asan src/machina.c -lm
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
 
 test-asan: machina-asan
 	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py

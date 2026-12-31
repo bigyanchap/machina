@@ -156,7 +156,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 14,
+          explain_ok == len(example_files) == 15,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -1918,6 +1918,156 @@ def main():
               and race_ppm.stat().st_size
                   == len(b"P6\n960 540\n255\n") + 960 * 540 * 3,
               got.stdout + got.stderr)
+
+
+        # Window presentation (iteration 18). The interpreter opens
+        # a real window on macOS; on other platforms open returns a
+        # dummy and ok false. Native emit refuses by name for now.
+        def win_program(body, effects=33, locals_=0, shapes=()):
+            return program(body, locals_=locals_, effects=effects,
+                           shapes=shapes)
+        # Bad size dummy on every platform: present and poll fail,
+        # close succeeds, nothing crashes.
+        win_body = []
+        win_body += [push_str("T"), push_int(10), push_int(10),
+                     [912], [703], [705]]
+        win_body += [push_int(64), push_int(64), [901], [703],
+                     [705], [913], [703], [705], [402, 0]]
+        win_body += [[914], [703], [705], [701], [705],
+                     [915], [703], [705], [105], [404, 0], [505]]
+        win_path = tmp / "win-dummy.machina"
+        win_path.write_text(win_program(win_body, locals_=1))
+        run(["seal", str(win_path)])
+        got = run(["run", "--allow-effects", "33", str(win_path)])
+        check("window dummy behavior",
+              got.returncode == 0
+              and got.stdout == "false\ntrue\nfalse\nfalse\n"
+                                "-1\ntrue\n",
+              got.stdout + got.stderr)
+        # Normal open: real window on macOS, dummy elsewhere.
+        open_body = []
+        open_body += [push_str("T"), push_int(320), push_int(200),
+                      [912], [703], [705]]
+        open_body += [push_int(64), push_int(64), [901], [105],
+                      [913], [703], [705], [402, 0]]
+        open_body += [[914], [703], [705], [701], [705],
+                      [915], [703], [705], [105], [404, 0], [505]]
+        open_path = tmp / "win-open.machina"
+        open_path.write_text(win_program(open_body, locals_=1))
+        run(["seal", str(open_path)])
+        got = run(["run", "--allow-effects", "33", str(open_path)])
+        want_open = ("true\ntrue\nfalse\n-1\ntrue\n"
+                     if sys.platform == "darwin" else
+                     "false\nfalse\nfalse\n-1\ntrue\n")
+        check("window open platform behavior",
+              got.returncode == 0 and got.stdout == want_open,
+              got.stdout + got.stderr)
+        # Sleep clamps and returns.
+        sleep_body = [push_int(-5), [916], push_int(1), [916],
+                      [103, 1], [703], [705], [505]]
+        sleep_path = tmp / "win-sleep.machina"
+        sleep_path.write_text(win_program(sleep_body))
+        run(["seal", str(sleep_path)])
+        got = run(["run", "--allow-effects", "33", str(sleep_path)])
+        check("window sleep clamps",
+              got.returncode == 0 and got.stdout == "true\n",
+              got.stdout + got.stderr)
+        # Checker rejections for the linear window.
+        open_ok = [push_str("T"), push_int(320), push_int(200),
+                   [912], [105]]
+        expect_seal_reject(
+            tmp, "win-clone",
+            win_program(open_ok + [[108], [105], [105], [105],
+                                   [505]]), "E229")
+        expect_seal_reject(
+            tmp, "win-pop",
+            win_program(open_ok + [[105], [105], [505]]), "E228")
+        expect_seal_reject(
+            tmp, "win-held",
+            win_program(open_ok + [[402, 0], [105], [505]],
+                        locals_=1), "E212")
+        expect_seal_reject(
+            tmp, "win-double-close",
+            win_program(open_ok + [[402, 0], [401, 0], [915],
+                                   [105], [401, 0], [915], [105],
+                                   [105], [505]], locals_=1),
+            "E214")
+        expect_seal_reject(
+            tmp, "win-open-type",
+            win_program([push_int(1), push_int(320), push_int(200),
+                         [912], [105], [105], [505]]), "E260")
+        expect_seal_reject(
+            tmp, "win-present-type",
+            win_program([push_int(64), push_int(64), [901], [105],
+                         push_int(64), push_int(64), [901], [105],
+                         [913], [105], [105], [105], [505]]),
+            "E261")
+        expect_seal_reject(
+            tmp, "win-poll-type",
+            win_program([push_int(1), [914], [105], [105],
+                         [505]]), "E262")
+        expect_seal_reject(
+            tmp, "win-close-type",
+            win_program([push_int(1), [915], [105], [505]]),
+            "E263")
+        expect_seal_reject(
+            tmp, "win-sleep-type",
+            win_program([[103, 1], [916], [505]]), "E264")
+        expect_seal_reject(
+            tmp, "win-needs-graphics-effect",
+            win_program(open_ok + [[915], [105], [105], [505]],
+                        effects=1), "E120")
+        expect_seal_reject(
+            tmp, "win-record-clone",
+            win_program(open_ok + [[620, 1], [108], [105], [105],
+                                   [105], [505]],
+                        shapes=((1, (11,)),)), "E229")
+        expect_seal_reject(
+            tmp, "win-record-pop",
+            win_program(open_ok + [[620, 1], [105], [105],
+                                   [505]],
+                        shapes=((1, (11,)),)), "E228")
+        # Window demo: verify names interpreter-only opcodes, emit
+        # refuses by name, explain speaks plainly, headless run
+        # prints false and exits cleanly. On macOS the demo would
+        # animate until ESC, so it is not run there.
+        win_demo = ROOT / "examples" / "window.machina"
+        got = run(["verify", str(win_demo)])
+        check("verify window interpreter only note",
+              got.returncode == 0 and "verify: PASS" in got.stdout
+              and "GFX_WINDOW_OPEN (912)" in got.stdout
+              and "GFX_PRESENT (913)" in got.stdout
+              and "GFX_POLL_KEY (914)" in got.stdout
+              and "GFX_WINDOW_CLOSE (915)" in got.stdout
+              and "GFX_SLEEP_MS (916)" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(win_demo), str(tmp / "win.bin")])
+        check("emit-bin window refused by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
+        got = run(["emit-asm", str(win_demo), str(tmp / "win.s")])
+        check("emit-asm window refused by name",
+              got.returncode != 0 and "E300" in got.stderr
+              and "GFX_WINDOW_OPEN" in got.stderr, got.stderr)
+        got = run(["explain", str(win_demo)])
+        check("explain window in words",
+              got.returncode == 0
+              and "open a window" in got.stdout
+              and "Machina Window" in got.stdout
+              and "wait 16 milliseconds" in got.stdout
+              and "unknown" not in got.stdout,
+              got.stdout[:400] + got.stderr)
+        got = run(["run", str(win_demo)])
+        check("window grant refused without mask",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        if sys.platform != "darwin":
+            got = run(["run", "--allow-effects", "33",
+                       str(win_demo)])
+            check("window demo headless prints false",
+                  got.returncode == 0 and got.stdout == "false\n",
+                  got.stdout + got.stderr)
 
 
         # New graphics instruction forms against clang.

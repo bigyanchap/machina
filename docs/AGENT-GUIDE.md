@@ -60,7 +60,7 @@ numbers that run are exactly the numbers that were checked.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
 `6` builder, `7` file, `8` map, `9` float array,
-`10` framebuffer, and
+`10` framebuffer, `11` window, and
 `100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
@@ -247,7 +247,9 @@ that returns an int exit code.
   (901-911) are native too. The framebuffer touches no
   operating system except saving a PPM, which goes through
   the same confined file open, so native saves stay inside
-  the current directory subtree. No window opens yet. Native files are confined to the current directory
+  the current directory subtree. Window opcodes (912-916) are
+  interpreter-only for now and refused by name (E300) in
+  emit-bin and emit-asm; verify names them. Native files are confined to the current directory
   subtree always; there is no grant and the program cannot
   widen it. On Linux and macOS every path component is
   opened with openat and O_NOFOLLOW, so any symlink in the
@@ -345,8 +347,9 @@ that returns an int exit code.
   file effect (16) declared, because it writes a file through
   the same confinement as FILE_OPEN. The runner grants
   graphics only with `--allow-effects`; it is not in the
-  default mask. No window opens yet; saving the frame is how
-  a picture is seen. See `examples/race.machina`. Exact steps
+  default mask. Saving the frame is one way a picture is seen;
+  presenting it in a window is the other. See
+  `examples/race.machina`. Exact steps
   to draw the race picture. If a step is done, you can skip it:
   1. Build the tool: `make`.
   2. Run the demo:
@@ -360,6 +363,44 @@ that returns an int exit code.
      taillights, a diffuser, and twin exhausts.
   The grant mask 49 is console (1) plus file (16) plus
   graphics (32).
+- Window: GFX_WINDOW_OPEN (912) borrows a title string and takes
+  width and height, each side 64 to 4096, at most 16777216
+  pixels, one window at a time. It returns a linear window and
+  an ok bool. The interpreter opens a real window on macOS. On
+  other platforms, and on any failure, it returns a dummy
+  window and ok false. Close the dummy too, exactly once.
+  GFX_PRESENT (913) borrows window and framebuffer, shows the
+  picture scaled to the window, pumps events, and answers
+  false when the user closed the window. GFX_POLL_KEY (914)
+  borrows the window and answers a key number and an ok bool
+  without blocking: escape 27, return 13, space 32, letters
+  and digits as lowercase ASCII, arrows 1001 left, 1002 right,
+  1003 up, 1004 down, other keys 0, no key -1 and false.
+  GFX_WINDOW_CLOSE (915) consumes the window exactly once;
+  never POP or CLONE it, including inside a record.
+  GFX_SLEEP_MS (916) sleeps, clamped to 0 to 60000. All five
+  need the graphics effect (32) declared and granted. Native
+  emit-bin and emit-asm refuse them by name (E300) for now;
+  native window binding is a later iteration. See
+  `examples/window.machina`. Exact steps on Bigyan's MacBook.
+  If a step is done, you can skip it. One idea per step:
+  1. Open Terminal.
+  2. Go to the machina folder: `cd path/to/machina`.
+  3. Build the tool: `make`.
+  4. Run the window demo:
+     `./machina run --allow-effects 33 examples/window.machina`
+  5. Expected: it prints `true` and a window titled Machina
+     Window opens with an animated sunset highway and a lime
+     supercar. The road bands rush toward you.
+  6. Press left and right arrow keys, or A and D. The car
+     steers.
+  7. Press ESC, or click the window close button. The program
+     exits cleanly.
+  The grant mask 33 is console (1) plus graphics (32). If it
+  prints `false`, no window opened; copy the exact output and
+  any error message. That message is the verdict this
+  iteration is waiting for. On Linux the same command prints
+  `false` and exits, because no Linux window exists yet.
 - Declare the smallest effect mask that covers what the function and
   its callees do. Declaring effects you do not use is allowed;
   using effects you did not declare is rejected.

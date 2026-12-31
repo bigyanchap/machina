@@ -48,6 +48,7 @@ return becomes the process exit code.
 | 8 | map | String keys to int values. Open addressing, keyed hash. |
 | 9 | float array | Growable array of floats. |
 | 10 | framebuffer | Owned picture in memory, red green blue bytes per pixel. |
+| 11 | window | Linear window handle. Close exactly once. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
 
 ## Effects
@@ -76,11 +77,12 @@ need an explicit
 
 ## Ownership
 
-Strings, arrays, builders, records, files, maps, float arrays, and
-framebuffers are owned types.
-Files are linear: a file must be closed exactly once with
-FILE_CLOSE, never copied, cloned, or discarded, including inside
-a record. Every owned value has exactly
+Strings, arrays, builders, records, files, maps, float arrays,
+framebuffers, and windows are owned types.
+Files and windows are linear: each must be closed exactly once,
+with FILE_CLOSE or GFX_WINDOW_CLOSE, never copied, cloned, or
+discarded, including inside a record. Dropping a window local or
+a record holding one also closes it exactly once. Every owned value has exactly
 one owner at a time: a stack position, a local slot, or a parameter.
 Ints, floats, and bools are copy types and copy freely.
 
@@ -237,9 +239,14 @@ Each requires its effect declared in the function.
 
 ### Graphics
 
-A framebuffer is a picture in memory. No window opens yet; window
-presentation is a later iteration per platform. Frames are
-observable by saving them as PPM images. Colors are packed ints,
+A framebuffer is a picture in memory. Frames are observable by
+saving them as PPM images, or by presenting them in a window.
+The interpreter opens a real window on macOS. On other platforms
+window open returns a dummy and ok false for now; Linux and
+Windows windows are later iterations. Native emit-bin window
+binding is also a later iteration: window opcodes are refused
+there by name (E300), and verify names them interpreter-only.
+That refusal is honest scope, not a fake. Colors are packed ints,
 0xRRGGBB, masked to 24 bits. Drawing clips always: coordinates
 clamp to a fixed window first, then clip to the framebuffer, so
 hostile coordinates cannot write outside the picture or loop
@@ -265,6 +272,16 @@ touches no operating system except when saving.
 | 909 | `framebuffer -> framebuffer int` | Height. Borrows. |
 | 910 | `framebuffer string -> framebuffer string bool` | Save as binary PPM (P6) at path. Borrows both. Needs graphics and file effects. Bool false on refusal, including a dummy framebuffer. |
 | 911 | `framebuffer framebuffer int int -> framebuffer framebuffer` | Copy the source picture onto the destination at x, y. Borrows the source. Clipped. |
+| 912 | `string int int -> string window bool` | Open a window with title, width, height. Borrows the title. Each side 64 to 4096, at most 16777216 pixels, one window at a time. A refused size, a second window, an unsupported platform, or a failed open returns a dummy window and ok false; the dummy must still be closed once. Interpreter on macOS only for now. |
+| 913 | `window framebuffer -> window framebuffer bool` | Present the picture in the window, scaling it to the window size, and pump operating system events. Borrows both. Bool false when the window is a dummy, already closed, or the user closed it. |
+| 914 | `window -> window int bool` | Poll one key without blocking. Borrows the window. Key and ok true when a key was waiting; -1 and ok false when none was, or the window is a dummy or closed. Key numbers: escape 27, return 13, tab 9, backspace 8, space 32, letters and digits as lowercase ASCII, left arrow 1001, right arrow 1002, up arrow 1003, down arrow 1004, any other key 0. |
+| 915 | `window -> bool` | Close the window, consuming it exactly once. Closing a dummy succeeds. |
+| 916 | `int ->` | Sleep that many milliseconds, clamped to 0 to 60000. Needs the graphics effect, so a frame loop declares one permission for window, present, keys, and pacing. |
+
+Window size is in points on macOS. Present draws the picture
+scaled to the window bounds, framebuffer row 0 at the top,
+including on Retina displays. Resizing the window stretches the
+picture; the program decides the framebuffer size each frame.
 
 ### Conversion
 
@@ -281,6 +298,8 @@ touches no operating system except when saving.
 - 100000 instructions per function, stack depth 1024, call depth 256
 - Array length at most 10000000
 - Framebuffer side at most 4096, at most 16777216 pixels
+- Window side 64 to 4096, at most 16777216 pixels, one window
+  at a time
 - Default instruction budget 100000000 per run, set with
   `machina run --max-steps N`. A program that exceeds it stops with
   error R001 instead of running forever.

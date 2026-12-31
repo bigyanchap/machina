@@ -909,3 +909,74 @@ Verification:
   yet, and no window opens yet. The picture was rendered
   by the interpreter and checked pixel by pixel in tests.
   Not pushed.
+
+## Iteration 18: Mac window presentation
+
+- Honest scope: the window API joins the language, and the
+  interpreter opens a real macOS window, so a Machina program
+  can animate on a MacBook, take arrow keys, and close
+  cleanly. Native emit-bin window binding, dyld binding to
+  AppKit and libobjc inside hand-written Mach-O and the
+  Linux and Windows equivalents, is a later iteration.
+  Window opcodes refuse E300 by name in emit-bin and
+  emit-asm, and verify names them interpreter-only. Nothing
+  is faked.
+- New linear type 11, window, with the file discipline: one
+  owner, consumed exactly once by GFX_WINDOW_CLOSE or a
+  drop, never cloned, never POP-discarded, held at exit is
+  E212, and a record holding one is linear too. A refused
+  open returns a dummy that must still close once; present
+  and poll on a dummy answer false and -1, close succeeds.
+  Checker errors E260 to E264 continue the sequence.
+- New opcodes 912 to 916: GFX_WINDOW_OPEN borrows the title
+  string, GFX_PRESENT borrows window and framebuffer and
+  pumps events, GFX_POLL_KEY borrows the window and never
+  blocks, GFX_WINDOW_CLOSE consumes, GFX_SLEEP_MS clamps to
+  0 to 60000. Sizes: each side 64 to 4096, at most
+  16777216 pixels, one window at a time; a second open
+  returns a dummy. Keys: escape 27, return 13, tab 9,
+  backspace 8, space 32, letters and digits as lowercase
+  ASCII, arrows 1001 to 1004, other keys 0. The graphics
+  effect (32) is required for all five and granted only
+  explicitly in the interpreter. Allocation counting
+  matches the other heap types: open counts one allocation,
+  present, poll, and sleep count none.
+- macOS interpreter implementation loads AppKit,
+  CoreGraphics, and libobjc with dlopen from fixed system
+  paths, no framework link flags, plain make on Mac and
+  Linux. Every symbol is resolved and checked; a missing
+  symbol means a dummy window, never a crash. An NSView
+  subclass and a window delegate are created at run time
+  through the Objective-C runtime. drawRect turns the
+  window pixel buffer into a CGImage and draws it into the
+  view bounds, framebuffer row 0 at the top, scaled to the
+  window including Retina. Present and poll pump events
+  without blocking; key-down events are captured into a
+  queue and consumed; the delegate records a user close so
+  present answers false. objc_msgSend is cast to the exact
+  signature of every message, which is the ARM64 ABI rule.
+- Demo: examples/window.machina, sealed, 1889 instructions.
+  A 960 by 540 animated sunset highway: gradient sky, sun,
+  clouds, mountains, cacti, road bands rushing toward the
+  viewer, rumble strips, lane dashes, guardrail posts, and
+  the lime wedge supercar bobbing, steered by arrow keys
+  or A and D, ESC or the close button quits, sleep 16
+  milliseconds a frame. It prints true when the window
+  opens. Where no window exists it prints false and exits
+  cleanly, which is what the tests here run.
+- Tests grew from 219 to 240, passing under
+  AddressSanitizer and UndefinedBehaviorSanitizer: dummy
+  behavior, platform open behavior, sleep clamp, checker
+  rejections for clone, pop, held, double close, wrong
+  types, missing effect, and records holding a window,
+  verify naming the five interpreter-only opcodes, emit
+  refusal by name, explain in plain words, grant refusal,
+  and the headless demo run.
+- Honest limit: the macOS window code has not run on a Mac
+  yet. This machine is Linux. The AppKit block was checked
+  by extracting it into a stub harness and syntax-checking
+  it for the host and for ARM64 with clang, and by careful
+  review of every message signature. That is not run proof.
+  The verdict waits on Bigyan's MacBook: exact steps are in
+  docs/AGENT-GUIDE.md. Linux and Windows windows, and
+  native window binding, are next. Not pushed.

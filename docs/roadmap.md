@@ -82,9 +82,13 @@ blueprint is in [blueprint.md](blueprint.md).
    Machina itself, incremental rechecking of only the functions
    that changed, guard-based refinement on paths.
 3. **Window presentation, keyboard, and audio.** The
-   framebuffer core landed in iteration 17. Next: present
-   frames in a real window per platform, keyboard input
-   behind its own declared effect discipline, then audio.
+   framebuffer core landed in iteration 17, and the
+   interpreter opens a real macOS window with keyboard
+   polling since iteration 18. Next: native window binding
+   inside hand-written binaries, dyld binding to AppKit and
+   libobjc in the Mach-O writer first, then Linux and
+   Windows windows in the interpreter and native code, then
+   audio.
    Network comes later, after graphics and the racing game,
    and never as a general unrestricted socket like Node or
    Go. Network is a locked capability: the program declares
@@ -100,7 +104,9 @@ blueprint is in [blueprint.md](blueprint.md).
    and maps compile on all three (iteration 15), and input,
    files, clock, and random compile on all three
    (iteration 16), and the graphics framebuffer compiles on
-   all three (iteration 17). Next: run all three on real hardware and
+   all three (iteration 17). Window opcodes are
+   interpreter-only since iteration 18, refused by name in
+   native emit. Next: native window binding, run all three on real hardware and
    prove parity with the interpreter, then float printing
    with exact formatting parity. Split the heap
    runtime by feature so a string program does not carry map
@@ -109,9 +115,10 @@ blueprint is in [blueprint.md](blueprint.md).
    memory use, and speed against Python, Rust, and other modern
    languages on the same demo programs.
 5. **Window, audio, and the racing game.** Graphics draws
-   into a framebuffer and saves PPM frames today. A real
-   window, keyboard input, and audio instructions come
-   next. Final proof: a beautiful car
+   into a framebuffer, saves PPM frames, and presents in a
+   real macOS interpreter window with keyboard polling
+   today. Native window binding, Linux and Windows
+   windows, and audio instructions come next. Final proof: a beautiful car
    racing game as a Mac desktop app, written in Machina numbers,
    in its own separate GitHub repository, never in this repo,
    sealed, checked, and shipped.

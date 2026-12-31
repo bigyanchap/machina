@@ -158,7 +158,11 @@ emitted instructions and the same allocation budget as the
 interpreter. Input, files, clock, and random compile too. So does the
 graphics framebuffer: programs draw into a picture in
 memory, clipped always, and save it as a PPM image through
-the same file confinement. No window opens yet; the race
+the same file confinement. The interpreter also opens a real
+window on macOS and presents frames in it, with keyboard
+polling; the window example animates a sunset highway and
+steers with the arrow keys. Native binaries cannot open a
+window yet and refuse those instructions by name. The race
 example draws a road and a car and saves race.ppm.
 Native files are confined to the current directory subtree,
 always; the interpreter can be pointed at a narrower folder

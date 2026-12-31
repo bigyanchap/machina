@@ -178,7 +178,8 @@ source is a security bug, not a cosmetic bug.
   ASCII case-insensitive and exact otherwise. A failed open
   still returns a linear dummy file that must be closed
   exactly once, on every backend.
-- **Graphics is a framebuffer, not a window.** Drawing writes
+- **Graphics is a framebuffer, and now a macOS window.**
+  Drawing writes
   only inside one owned allocation. Coordinates clamp to a
   fixed window, then clip to the framebuffer, on every
   backend, so hostile coordinates cannot write outside the
@@ -194,8 +195,30 @@ source is a security bug, not a cosmetic bug.
   A native binary has no runner grant, so the declared
   effects are the whole gate there, and the framebuffer
   itself touches no operating system except when saving.
-  No window opens yet, and no new Windows imports arrive
-  with graphics: saving reuses the file imports.
+  No new Windows imports arrive with graphics: saving
+  reuses the file imports.
+- **The window is a capability, not a general door.** A window
+  opens only when the program declares the graphics effect
+  (32) and the runner grants it; explain says so in plain
+  words before anyone runs the program. One window at a
+  time, size capped like the framebuffer, and the handle is
+  linear: closed exactly once, never copied or discarded,
+  including inside a record. Present copies pixels into the
+  window buffer with bounds from the two allocations, never
+  from program-supplied coordinates. Keys are read only from
+  that window, only while it is open. On macOS the
+  interpreter loads AppKit, CoreGraphics, and the
+  Objective-C runtime with dlopen at run time, from their
+  fixed system paths, and checks every resolved symbol; a
+  missing symbol means a dummy window and ok false, never a
+  crash and never a fallback to some other library. That is
+  trust in the operating system libraries, stated plainly:
+  AppKit code runs in the interpreter process. The build
+  links no framework; plain make works on Mac and Linux.
+  On other platforms open returns a dummy today. Native
+  binaries cannot open a window yet: window opcodes are
+  refused by name (E300) in emit-bin and emit-asm, and
+  verify names them interpreter-only.
 - **Native clock and random differ, stated plainly.** The
   clock is monotonic milliseconds on every backend, but the
   epoch differs: the interpreter uses CLOCK_MONOTONIC, Linux
