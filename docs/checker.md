@@ -4,7 +4,7 @@ Machina code is written by machines and read by no human, so the
 checker is the safety net. It runs before sealing and before running.
 A program that fails a check does not run and cannot be sealed.
 
-The design follows the spirit of the Blood programming language: a
+The design follows modern checked languages: a
 complete verdict, fast, covering types, what a function touches, and
 the contracts between functions, before the program runs at all.
 
@@ -56,7 +56,7 @@ Unreachable instructions produce a warning, not an error, in version 3.
 Honest list, in roadmap order: refinement types such as
 "int between 1 and 12", incremental rechecking of only what changed,
 property-based tests inside the language, and model checking. These
-are the Blood mechanisms Machina adopts next. See
+are the checking mechanisms Machina adopts next. See
 [roadmap.md](roadmap.md).
 
 ## Error codes

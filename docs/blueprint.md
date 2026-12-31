@@ -6,8 +6,8 @@ Source: Bigyan's handwritten page, shared 2026-12-31. This is a transcription an
 
 1. Write a programming language, Machina, in full numbers, such that AI only understands it.
    - The goal is to make fast, memory efficient, lightweight softwares.
-   - This programming language's goal is to replace programming languages like Python, Rust, and Blood.
-2. Have checking mechanisms like the Blood programming language.
+   - This programming language's goal is to replace programming languages like Python and Rust.
+2. Have strong checking mechanisms.
 3. This programming language is not for humans to write code, but for machines.
 4. Put the README in human readable form. The other AI agents learn how to use Machina using the docs files (documentation) in Markdown.
 5. Iterate over and over by:
@@ -27,10 +27,10 @@ Source: Bigyan's handwritten page, shared 2026-12-31. This is a transcription an
 
 - Machina source code is numbers only. It is written and maintained by AI agents, not by humans.
 - Humans read the README. AI agents learn the language from Markdown documentation in the repo.
-- The checker is central, in the spirit of Blood: the language must catch wrong code by itself, fast, before the program runs.
+- The checker is central: the language must catch wrong code by itself, fast, before the program runs.
 - Proof comes from iteration: write demo programs in Machina, run them, look at the output, fix the language, repeat at least 100 times.
 - Final proof: a beautiful car racing game as a MacBook desktop app, made using Machina.
-- Ambition: fast, memory efficient, lightweight software, as a replacement for Python, Rust, and Blood.
+- Ambition: fast, memory efficient, lightweight software, as a replacement for Python and Rust.
 
 ## Open questions for Bigyan
 

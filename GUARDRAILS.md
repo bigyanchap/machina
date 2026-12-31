@@ -63,7 +63,7 @@ stranger test.
 An agent working on Machina keeps going until the whole goal is
 met, not until one task feels finished. The goal, from Bigyan's
 blueprint: a numeric language only AI understands, fast, memory
-efficient, lightweight, checking like Blood, working on Mac,
+efficient, lightweight, strong checking, working on Mac,
 Linux, and Windows, iterated at least 100 times with demo
 programs proving each step, ending with a beautiful car racing
 game built in Machina on a MacBook. The racing game lives in

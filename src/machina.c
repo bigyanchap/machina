@@ -608,8 +608,8 @@ typedef struct {
 } Function;
 
 /* A record shape: numbered fields with fixed types, declared once.
-   Like a Blood struct, but the field names are numbers and the
-   declaration is part of the sealed program. */
+   Like a struct in a checked language, but field names are numbers
+   and the declaration is part of the sealed program. */
 typedef struct {
     uint64_t id;
     int field_count;
@@ -657,7 +657,7 @@ static uint64_t type_token(Program *p, int code) {
 }
 
 /* Function ids are numbers, so lookup is a hash probe, never a scan.
-   Blood's perf guide says replace loop scans with a map; here the
+   Performance guidance says replace loop scans with a map; here the
    map is tiny because identity is already numeric. */
 static Function *find_function(Program *p, uint64_t id) {
     if (p->index) {
@@ -906,7 +906,7 @@ static void free_program(Program *p) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Checker. In the spirit of Blood: types, stack shape, definite      */
+/* Checker. Strong checking: types, stack shape, definite            */
 /* assignment, declared effects, and call contracts are all verified  */
 /* before the program is allowed to run.                               */
 /* ------------------------------------------------------------------ */
@@ -1978,7 +1978,7 @@ static int check_program(Program *prog, const Tokens *tokens) {
 /* frees a value exactly when its owner drops it.                    */
 /* ------------------------------------------------------------------ */
 
-/* Header and payload in one allocation, like Blood's small values:
+/* Header and payload in one allocation, like small values elsewhere:
    one malloc, one free, no separate buffer to chase. */
 typedef struct {
     size_t byte_len;
@@ -2442,7 +2442,7 @@ static int compare_int64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Allocation budget and stats, after Blood's @budget and profile:
+/* Allocation budget and stats, after budget and profile mechanisms:
    a run can be capped on heap allocations, and --stats reports what
    it actually allocated. Counting is two integer adds per alloc. */
 static uint64_t g_max_allocs = DEFAULT_MAX_ALLOCS;

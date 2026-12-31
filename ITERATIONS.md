@@ -36,14 +36,14 @@ exactly.
 Next iteration candidates: string building, float arrays, records,
 input effect, refinement types. See docs/roadmap.md.
 
-## Iteration 2: 2026-12-31, study Blood, go lighter, harden security
+## Iteration 2: 2026-12-31, study prior art, go lighter, harden security
 
-Studied how Blood is made from its own repository: the verdict loop,
+Studied prior art privately, from its own repository: the verdict loop,
 incremental checking over a content-addressed store, ownership
 without lifetimes, effects and failures in signatures, built-in
 property testing and model checking, agent-tested syntax, and an
 honest security policy. Full study kept in private notes, including
-where numbers genuinely help Machina be lighter than Blood and where
+where numbers genuinely help Machina be lighter than prior art and where
 they do not. Decimal text is not small; the packed form is the size
 win. Agent token cost must be measured, not assumed.
 
@@ -77,7 +77,7 @@ the packed form. Recorded here per the lightness budget.
 
 ## Iteration 3: 2026-12-31, ownership, no reference counting
 
-Blood was revisited first, as ordered: the performance guide and
+Prior art was revisited first, as ordered: the performance guide and
 runtime defaults this time. Measure first with interleaved old and
 new runs, budgets on steps and allocations, replace scans with a
 map, avoid hidden clones, small values in one allocation. The
@@ -121,7 +121,7 @@ the lightness budget.
 
 ## Iteration 4: 2026-12-31, richer data, string building and records
 
-Blood's language reference was revisited first: build text in place
+The prior art language reference was revisited first: build text in place
 with push, no plus on strings, a growable Bytes buffer for hot
 loops, structs with fields declared once, copy versus affine
 declared once per type.
@@ -156,7 +156,7 @@ builder, and records. Recorded here per the lightness budget.
 
 ## Iteration 5: 2026-12-31, input and files behind effect grants
 
-Blood's services and failures sections were revisited first:
+Prior art services and failures sections were revisited first:
 narrowest capability, failures declared and propagated as values,
 linear types consumed exactly once with file descriptors as the
 example.
@@ -188,7 +188,7 @@ per the lightness budget.
 
 ## Iteration 6: 2026-12-31, maps and richer arrays
 
-Blood's collections and security guidance were revisited first:
+Prior art collections and security guidance were revisited first:
 replace scans with a map, secure hashing for untrusted keys,
 growable buffers with capacity beside length. Recorded in
 private notes.
@@ -215,7 +215,7 @@ native compilation claims are made.
 
 ## Iteration 7: 2026-12-31, stronger checking, refinement and contracts
 
-Blood's refinement and contract rules were revisited first: where
+Prior art refinement and contract rules were revisited first: where
 traps at the constructor while the checker proves literals,
 requires blames the caller, ensures blames the callee, contracts
 are not a general proof system.

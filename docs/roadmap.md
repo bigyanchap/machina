@@ -2,7 +2,7 @@
 
 The goal, in the founder's words: a programming language in full
 numbers such that AI only understands it, fast, memory efficient,
-lightweight software, with checking mechanisms like Blood, iterated at
+lightweight software, with strong checking mechanisms, iterated at
 least 100 times through demo programs, ending with a beautiful car
 racing game as a Mac desktop app made using Machina. The full
 blueprint is in [blueprint.md](blueprint.md).
@@ -66,9 +66,10 @@ blueprint is in [blueprint.md](blueprint.md).
    ELF (iteration 10) and Mac Mach-O with ad-hoc signing
    (iteration 11) directly. Next: run both on real ARM64 and on
    Bigyan's MacBook and prove parity with the interpreter, then
-   PE for Windows, then wider opcode coverage. This is where fast, memory efficient, lightweight
-   becomes a measurement: binary size, memory use, and speed
-   against Python, Rust, and Blood on the same demo programs.
+   PE for Windows, then wider opcode coverage. This is where fast,
+   memory efficient, lightweight becomes a measurement: binary size,
+   memory use, and speed against Python, Rust, and other modern
+   languages on the same demo programs.
 5. **Graphics, audio, and the racing game.** The reserved graphics and
    audio effects get instructions. Final proof: a beautiful car
    racing game as a Mac desktop app, written in Machina numbers,

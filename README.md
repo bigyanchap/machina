@@ -90,8 +90,8 @@ nothing to argue about in review.
 
 ## The checker
 
-Machina has checking mechanisms in the spirit of the Blood programming
-language. Before a program runs, the checker verifies:
+Machina has strong checking mechanisms. Before a program runs, the
+checker verifies:
 
 - the source is numbers only, and the SHA-256 seal matches
 - every opcode is known and every operand is in range
