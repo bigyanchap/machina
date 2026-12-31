@@ -17,6 +17,13 @@ source is a security bug, not a cosmetic bug.
   run grants console, clock, and random by default. Stronger effects
   run only with an explicit `--allow-effects` grant from the person
   running the program.
+- **Contracts trap, and literals are proven.** ASSERT, REQUIRE, and
+  ENSURE trap at run time with blame in the message; REFINE_RANGE
+  traps outside its range. The checker tracks known constants
+  through arithmetic, comparisons, locals, and path merges, and
+  rejects a provably false contract, a literal outside its refined
+  range, and division by a literal zero before the program runs.
+  Contracts are not proofs for unknown values.
 - **Map hashing is keyed.** Map keys hash with a per-process seed,
   so untrusted keys cannot be precomputed to collide and degrade
   lookups. Iteration order is not exposed, so outputs stay
@@ -35,7 +42,7 @@ source is a security bug, not a cosmetic bug.
   collector, no reference counting, no use after move, no leak at
   return, no double free. Cloning is explicit and visible in the
   program.
-- **No unsafe, no FFI.** Version 0.5 has no unsafe instruction and no
+- **No unsafe, no FFI.** Version 0.6 has no unsafe instruction and no
   foreign function interface. There is no way for a Machina program
   to create or dereference a raw pointer.
 - **Checked arithmetic.** Integer overflow, division by zero, and

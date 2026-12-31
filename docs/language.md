@@ -204,6 +204,11 @@ written on every path to the read.
 | 643 | `float array -> float array int` | Length. Borrows. |
 | 644 | `float array float -> float array` | Push, growing by doubling. |
 | 645 | `float array -> float array float bool` | Pop. Bool false when empty. |
+| 810 | `bool ->` | Assert. Traps if false. Provably false is a check error. |
+| 811 | `bool ->` | Require: entry contract, traps blaming the caller. |
+| 812 | `bool ->` | Ensure: exit contract, traps blaming the function. |
+| 813 | lo sign, lo, hi sign, hi | `int -> int` | Refine to a range. Traps outside; a known value outside is a check error. |
+| 814 | lo sign, lo, hi sign, hi | `int -> int bool` | Check a range without trapping. |
 
 Index out of bounds is a runtime error.
 

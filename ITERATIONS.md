@@ -212,3 +212,29 @@ docs/blood-study.md.
 Toolchain binary is now about 96 KB, up from 71 KB. The jump is
 recorded here per the lightness budget; a size pass is owed before
 native compilation claims are made.
+
+## Iteration 7: 2026-12-31, stronger checking, refinement and contracts
+
+Blood's refinement and contract rules were revisited first: where
+traps at the constructor while the checker proves literals,
+requires blames the caller, ensures blames the callee, contracts
+are not a general proof system. Recorded in docs/blood-study.md.
+
+- Contracts: ASSERT (810), REQUIRE (811), ENSURE (812) take a bool
+  and trap with blame in the message. REFINE_RANGE (813) refines an
+  int to a range and traps outside it; CHECK_RANGE (814) answers a
+  bool instead.
+- The checker tracks known constants through arithmetic,
+  comparisons, logic, dup, swap, locals, and path merges. A
+  constant survives a merge only if both paths agree. A literal or
+  folded value outside its refined range, a provably false
+  contract, and division by a literal zero are now check errors
+  (E251-E253), proven before the program runs. Unknown values still
+  trap at run time; contracts are not proofs.
+- The constant tracking caught a real bug during development: an
+  uninitialized checker state field segfaulted at -O2 while the
+  sanitizer build passed. The test suite caught it, the field is
+  initialized, and both builds pass.
+- New demo: examples/contracts.machina. Tests grew to 89, passing
+  under AddressSanitizer and UndefinedBehaviorSanitizer. Language
+  stays version 3, tool is 0.6. Binary about 92 KB.

@@ -76,6 +76,7 @@ def main():
         "ownership": "ownedowned\n24\n",
         "records": "30\nBigyan 2026\n",
         "maps": "3\n2\n10\n",
+        "contracts": "84\n",
     }
     for name, want in expected.items():
         path = ROOT / "examples" / f"{name}.machina"
@@ -138,10 +139,14 @@ def main():
             [103, 1], [502, 3], push_int(1), [505]]), "E101")
 
         # Runtime errors in programs the checker rightly accepts.
+        expect_seal_reject(tmp, "literal division by zero", program([
+            push_int(1), push_int(0), [204], [701], [505]]), "E251")
         _, got = seal_and_run(tmp, "divzero", program([
-            push_int(1), push_int(0), [204], [701], [505]]))
-        check("division by zero", got.returncode != 0
-              and "R002" in got.stderr, got.stderr)
+            push_int(1), [706], [706], [202], [204], [701], [505]],
+            effects=5))
+        check("division by zero", got is not None
+              and got.returncode != 0 and "R002" in got.stderr,
+              got.stderr if got else "no run")
         _, got = seal_and_run(tmp, "overflow", program([
             push_int(9223372036854775807), push_int(1), [201],
             [701], [505]]))
@@ -366,6 +371,35 @@ def main():
         expect_seal_reject(tmp, "map put wrong types", program([
             push_int(4), [630], push_int(1), push_int(2), [631],
             [105], [105], [505]]), "E238")
+
+        # Refinement and contracts.
+        expect_seal_reject(tmp, "literal outside refined range", program([
+            push_int(150), [813, 0, 0, 0, 100], [701], [505]]), "E253")
+        expect_seal_reject(tmp, "folded value outside refined range",
+                           program([
+            push_int(60), push_int(60), [201], [813, 0, 0, 0, 100],
+            [701], [505]]), "E253")
+        expect_seal_reject(tmp, "provably false assert", program([
+            push_int(1), push_int(2), [305], [810], [505]]), "E252")
+        _, got = seal_and_run(tmp, "proven assert and refine", program([
+            push_int(42), [813, 0, 0, 0, 100],
+            push_int(42), [301], [810],
+            push_int(7), [814, 0, 0, 0, 100], [703], [705],
+            [701], [705], [505]]))
+        check("proven assert and refine", got is not None
+              and got.stdout == "true\n7\n", got.stdout if got else "no")
+        _, got = seal_and_run(tmp, "runtime refine trap", program([
+            [706], [706], [202], push_int(5), [201],
+            [813, 0, 0, 0, 0], [701], [505]], effects=5))
+        check("runtime refine trap", got is not None
+              and got.returncode != 0 and "R023" in got.stderr,
+              got.stderr if got else "no run")
+        _, got = seal_and_run(tmp, "runtime require trap", program([
+            [706], [706], [202], push_int(0), [305], [811], [505]],
+            effects=5))
+        check("runtime require trap", got is not None
+              and got.returncode != 0 and "R021" in got.stderr,
+              got.stderr if got else "no run")
 
         # Packed form: roundtrip, tamper, non-canonical rejection.
         fib = ROOT / "examples" / "fib.machina"

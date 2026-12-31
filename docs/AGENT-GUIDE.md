@@ -142,6 +142,13 @@ This program is `examples/fib.machina`. It prints `6765`.
   record. RECORD_SET (622) replaces a field and drops the old value.
   RECORD_SPLIT (623) consumes the record and moves every field out;
   it is the way to take an owned field.
+- Contracts: ASSERT (810), REQUIRE (811, entry, blames the caller),
+  ENSURE (812, exit, blames the function) take a bool and trap if
+  false. REFINE_RANGE (813) takes lo sign, lo, hi sign, hi operands
+  and traps outside the range; CHECK_RANGE (814) answers a bool.
+  The checker proves known constants: a literal outside its range
+  or a provably false contract is rejected before running. See
+  `examples/contracts.machina`.
 - Maps and arrays: MAP_NEW (630) takes a capacity hint. MAP_PUT
   (631), MAP_GET (632), and MAP_REMOVE (633) borrow the key string
   and return an ok or replaced bool; MAP_LEN is 634. Arrays grow:

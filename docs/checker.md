@@ -85,6 +85,7 @@ opcode when it can.
 | E190-E198 | Array, string, print, random, or conversion on wrong types. |
 | E210-E214 | Ownership: DUP of an owned value, CLONE of a copy type, owned local still held at return or halt, ownership disagreement between paths, use after move or drop. |
 | E215-E227 | String building, builder, and record operations on wrong types, unknown shape, field type mismatch, or copying an owned field out. |
+| E247-E253 | Contract and range operations on wrong types, bad range operands, provably false contract, division by a literal zero, known value outside a refined range. The checker tracks known constants through arithmetic, comparisons, logic, locals, and path merges; a constant survives a merge only if both paths agree. |
 | E234-E246 | Array, map, and float array operations on wrong types. |
 | E228-E233 | Linear file discarded, cloned, or set over; input and file operations on wrong types. File and input operations also need their declared effect (E120) and a run grant (E200). |
 | R001 | Instruction budget exceeded. |

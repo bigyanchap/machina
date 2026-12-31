@@ -258,3 +258,22 @@ maps and richer arrays:
 - **Growable buffers.** Blood Vec wraps a growable buffer with
   capacity beside length. Machina arrays and float arrays now carry
   capacity and double on push (615-617, 640-645).
+
+## Revisit, iteration 7: refinement and contracts
+
+Blood's refinement and contract rules were revisited:
+
+- **Refinement traps at the constructor, literals are proven.**
+  Blood's where clause traps when broken, and the checker proves
+  the rule for a literal or a guarded value. Machina REFINE_RANGE
+  (813) traps outside its range, and the checker rejects a known
+  value outside the range before the program runs.
+- **Contracts blame.** Blood requires traps blaming the caller,
+  ensures traps blaming the callee, and neither is a general proof
+  system. Machina REQUIRE (811) and ENSURE (812) carry the same
+  blame in their trap messages, beside ASSERT (810).
+- **Known values feed the checker.** The checker now tracks known
+  constants through arithmetic, comparisons, logic, locals, and
+  path merges. A constant survives a merge only if both paths
+  agree. Division by a literal zero and a provably false contract
+  are check errors, not run-time surprises.

@@ -1,5 +1,5 @@
 /*
- * Machina v0.5
+ * Machina v0.6
  *
  * A programming language written in full numbers, for AI agents and
  * machines, not for humans to write by hand.
@@ -88,7 +88,9 @@ enum {
     OP_MAP_REMOVE = 633, OP_MAP_LEN = 634,
     OP_FARRAY_NEW = 640, OP_FARRAY_GET = 641, OP_FARRAY_SET = 642,
     OP_FARRAY_LEN = 643, OP_FARRAY_PUSH = 644, OP_FARRAY_POP = 645,
-    OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802
+    OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802,
+    OP_ASSERT = 810, OP_REQUIRE = 811, OP_ENSURE = 812,
+    OP_REFINE_RANGE = 813, OP_CHECK_RANGE = 814
 };
 
 #define MAX_PARAMS        16
@@ -245,6 +247,11 @@ static const char *opcode_name(uint64_t op) {
         case OP_FARRAY_PUSH: return "FARRAY_PUSH";
         case OP_FARRAY_POP: return "FARRAY_POP";
         case OP_FLOAT_TO_INT: return "FLOAT_TO_INT";
+        case OP_ASSERT: return "ASSERT";
+        case OP_REQUIRE: return "REQUIRE";
+        case OP_ENSURE: return "ENSURE";
+        case OP_REFINE_RANGE: return "REFINE_RANGE";
+        case OP_CHECK_RANGE: return "CHECK_RANGE";
         default: return "UNKNOWN";
     }
 }
@@ -253,6 +260,7 @@ static const char *opcode_name(uint64_t op) {
 static int operand_count(uint64_t op) {
     switch (op) {
         case OP_PUSH_INT: return 2;
+        case OP_REFINE_RANGE: case OP_CHECK_RANGE: return 4;
         case OP_PUSH_FLOAT: return 3;
         case OP_PUSH_BOOL: return 1;
         case OP_PUSH_STRING: return -1;
@@ -281,6 +289,7 @@ static int operand_count(uint64_t op) {
         case OP_MAP_REMOVE: case OP_MAP_LEN:
         case OP_FARRAY_NEW: case OP_FARRAY_GET: case OP_FARRAY_SET:
         case OP_FARRAY_LEN: case OP_FARRAY_PUSH: case OP_FARRAY_POP:
+        case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
         case OP_PRINT_INT: case OP_PRINT_FLOAT: case OP_PRINT_BOOL:
         case OP_PRINT_STRING: case OP_PRINT_NEWLINE:
         case OP_CLOCK_MS: case OP_RANDOM_INT:
@@ -565,7 +574,7 @@ static int unpack_tokens(const char *src, size_t len, Tokens *out) {
 
 typedef struct {
     uint64_t op;
-    uint64_t ops[3];
+    uint64_t ops[4];
     uint64_t *str;      /* PUSH_STRING codepoints */
     size_t str_len;
     size_t token_pos;   /* index of opcode token, for error messages */
@@ -894,7 +903,11 @@ typedef struct {
     int depth;
     int stack_cap;     /* allocated size of stack, grows with depth */
     uint8_t *stack;    /* type codes, sized by actual depth */
+    int64_t *consts;   /* known constant per stack entry, if known */
+    uint8_t *known;
     uint16_t *locals;  /* total_slots: type | (assigned ? 256 : 0) */
+    int64_t *local_consts;
+    uint8_t *local_known;
 } CheckState;
 
 static int slot_type(const CheckState *s, int i) {
@@ -928,8 +941,14 @@ static void state_init(CheckState *s, Function *fn) {
     s->depth = 0;
     s->stack_cap = 0;
     s->stack = NULL;
+    s->consts = NULL;
+    s->known = NULL;
     s->locals = xcalloc((size_t)(fn->total_slots ? fn->total_slots : 1),
                         sizeof(uint16_t));
+    s->local_consts = xcalloc(
+        (size_t)(fn->total_slots ? fn->total_slots : 1), sizeof(int64_t));
+    s->local_known = xcalloc(
+        (size_t)(fn->total_slots ? fn->total_slots : 1), 1);
 }
 
 /* Grow the type stack only as deep as the program actually goes.
@@ -940,6 +959,8 @@ static void state_ensure_stack(CheckState *s, int need) {
     int cap = s->stack_cap ? s->stack_cap : 4;
     while (cap < need) cap *= 2;
     s->stack = xrealloc(s->stack, (size_t)cap);
+    s->consts = xrealloc(s->consts, (size_t)cap * sizeof(int64_t));
+    s->known = xrealloc(s->known, (size_t)cap);
     s->stack_cap = cap;
 }
 
@@ -948,9 +969,16 @@ static void state_copy(CheckState *dst, const CheckState *src, Function *fn) {
     state_ensure_stack(dst, src->depth);
     if (src->depth > 0) {
         memcpy(dst->stack, src->stack, (size_t)src->depth);
+        memcpy(dst->consts, src->consts,
+               (size_t)src->depth * sizeof(int64_t));
+        memcpy(dst->known, src->known, (size_t)src->depth);
     }
     memcpy(dst->locals, src->locals,
            (size_t)fn->total_slots * sizeof(uint16_t));
+    memcpy(dst->local_consts, src->local_consts,
+           (size_t)fn->total_slots * sizeof(int64_t));
+    memcpy(dst->local_known, src->local_known,
+           (size_t)fn->total_slots);
 }
 
 /* Merge src into dst. Returns 1 if dst changed, 0 if same, -1 on error. */
@@ -975,7 +1003,18 @@ static int state_merge(CheckState *dst, const CheckState *src,
         }
     }
     int changed = 0;
+    for (int i = 0; i < dst->depth; i++) {
+        bool both = dst->known[i] && src->known[i] &&
+                    dst->consts[i] == src->consts[i];
+        if (dst->known[i] != both) { dst->known[i] = both; changed = 1; }
+    }
     for (int i = 0; i < fn->total_slots; i++) {
+        bool both_known = dst->local_known[i] && src->local_known[i] &&
+                          dst->local_consts[i] == src->local_consts[i];
+        if (dst->local_known[i] != both_known) {
+            dst->local_known[i] = both_known;
+            changed = 1;
+        }
         if (slot_type(dst, i) != T_VOID && slot_type(src, i) != T_VOID &&
             slot_type(dst, i) != slot_type(src, i)) {
             return check_fail(fn, pc,
@@ -1013,6 +1052,7 @@ static int state_merge(CheckState *dst, const CheckState *src,
     if (work.depth >= MAX_STACK) \
         return check_fail(fn, pc, "E110: stack deeper than %d", MAX_STACK); \
     state_ensure_stack(&work, work.depth + 1); \
+    work.known[work.depth] = 0; \
     work.stack[work.depth++] = (t); \
     if (work.depth > fn->max_depth) fn->max_depth = work.depth; \
 } while (0)
@@ -1100,6 +1140,11 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
         int nsucc = 0;
         bool falls_through = true;
         int a, b, c;
+        bool top_known = work.depth >= 1 && work.known[work.depth - 1];
+        int64_t top_val = top_known ? work.consts[work.depth - 1] : 0;
+        bool second_known = work.depth >= 2 && work.known[work.depth - 2];
+        int64_t second_val = second_known
+                                 ? work.consts[work.depth - 2] : 0;
 
         switch (in->op) {
             case OP_PUSH_INT:
@@ -1107,7 +1152,12 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     { check_fail(fn, pc, "E130: sign must be 0 or 1"); goto done; }
                 if (in->ops[1] > 9223372036854775807ULL)
                     { check_fail(fn, pc, "E131: integer magnitude too large"); goto done; }
-                CPUSH(T_INT); break;
+                CPUSH(T_INT);
+                work.known[work.depth - 1] = 1;
+                work.consts[work.depth - 1] =
+                    in->ops[0] ? -(int64_t)in->ops[1]
+                               : (int64_t)in->ops[1];
+                break;
             case OP_PUSH_FLOAT:
                 if (in->ops[0] > 1)
                     { check_fail(fn, pc, "E130: sign must be 0 or 1"); goto done; }
@@ -1117,7 +1167,10 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
             case OP_PUSH_BOOL:
                 if (in->ops[0] > 1)
                     { check_fail(fn, pc, "E133: bool must be 0 or 1"); goto done; }
-                CPUSH(T_BOOL); break;
+                CPUSH(T_BOOL);
+                work.known[work.depth - 1] = 1;
+                work.consts[work.depth - 1] = (int64_t)in->ops[0];
+                break;
             case OP_PUSH_STRING: CPUSH(T_STRING); break;
             case OP_POP:
                 CPOP(a);
@@ -1136,7 +1189,10 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                         "%s; use CLONE (108) to pay for a copy, or move "
                         "the one owner", type_name(a)); goto done;
                 }
-                CPUSH(a); break;
+                CPUSH(a);
+                work.known[work.depth - 1] = top_known;
+                work.consts[work.depth - 1] = top_val;
+                break;
             case OP_CLONE:
                 if (work.depth <= 0)
                     { check_fail(fn, pc, "E111: stack underflow"); goto done; }
@@ -1158,6 +1214,10 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 a = work.stack[work.depth - 1];
                 work.stack[work.depth - 1] = work.stack[work.depth - 2];
                 work.stack[work.depth - 2] = a;
+                work.known[work.depth - 1] = second_known;
+                work.consts[work.depth - 1] = second_val;
+                work.known[work.depth - 2] = top_known;
+                work.consts[work.depth - 2] = top_val;
                 break;
             case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
                 CPOP(b); CPOP(a);
@@ -1169,7 +1229,34 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 if (in->op == OP_MOD && a != T_INT) {
                     check_fail(fn, pc, "E141: MOD is int only"); goto done;
                 }
-                CPUSH(a); break;
+                if ((in->op == OP_DIV || in->op == OP_MOD) &&
+                    a == T_INT && top_known && top_val == 0) {
+                    check_fail(fn, pc, "E251: division by a literal "
+                        "zero"); goto done;
+                }
+                CPUSH(a);
+                if (a == T_INT && second_known && top_known) {
+                    __int128 r = 0;
+                    bool ok = true;
+                    switch (in->op) {
+                        case OP_ADD: r = (__int128)second_val + top_val; break;
+                        case OP_SUB: r = (__int128)second_val - top_val; break;
+                        case OP_MUL: r = (__int128)second_val * top_val; break;
+                        case OP_DIV:
+                            if (top_val == 0) ok = false;
+                            else r = second_val / top_val;
+                            break;
+                        default:
+                            if (top_val == 0) ok = false;
+                            else r = second_val % top_val;
+                            break;
+                    }
+                    if (ok && r >= INT64_MIN && r <= INT64_MAX) {
+                        work.known[work.depth - 1] = 1;
+                        work.consts[work.depth - 1] = (int64_t)r;
+                    }
+                }
+                break;
             case OP_NEG:
                 CPOP(a);
                 if (a != T_INT && a != T_FLOAT) {
@@ -1184,27 +1271,54 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
                 }
-                CPUSH(T_BOOL); break;
+                CPUSH(T_BOOL);
+                if (second_known && top_known) {
+                    work.known[work.depth - 1] = 1;
+                    work.consts[work.depth - 1] =
+                        (second_val == top_val) == (in->op == OP_EQ);
+                }
+                break;
             case OP_LT: case OP_LE: case OP_GT: case OP_GE:
                 CPOP(b); CPOP(a);
                 if (a != b || (a != T_INT && a != T_FLOAT)) {
                     check_fail(fn, pc, "E143: comparison needs two ints or "
                         "two floats"); goto done;
                 }
-                CPUSH(T_BOOL); break;
+                CPUSH(T_BOOL);
+                if (a == T_INT && second_known && top_known) {
+                    bool r = in->op == OP_LT ? second_val < top_val
+                           : in->op == OP_LE ? second_val <= top_val
+                           : in->op == OP_GT ? second_val > top_val
+                                             : second_val >= top_val;
+                    work.known[work.depth - 1] = 1;
+                    work.consts[work.depth - 1] = r;
+                }
+                break;
             case OP_AND: case OP_OR:
                 CPOP(b); CPOP(a);
                 if (a != T_BOOL || b != T_BOOL) {
                     check_fail(fn, pc, "E144: logic needs two bools");
                     goto done;
                 }
-                CPUSH(T_BOOL); break;
+                CPUSH(T_BOOL);
+                if (second_known && top_known) {
+                    work.known[work.depth - 1] = 1;
+                    work.consts[work.depth - 1] =
+                        in->op == OP_AND ? (second_val && top_val)
+                                         : (second_val || top_val);
+                }
+                break;
             case OP_NOT:
                 CPOP(a);
                 if (a != T_BOOL) {
                     check_fail(fn, pc, "E144: NOT needs a bool"); goto done;
                 }
-                CPUSH(T_BOOL); break;
+                CPUSH(T_BOOL);
+                if (top_known) {
+                    work.known[work.depth - 1] = 1;
+                    work.consts[work.depth - 1] = !top_val;
+                }
+                break;
             case OP_LOAD: {
                 uint64_t slot = in->ops[0];
                 if (slot >= (uint64_t)fn->total_slots) {
@@ -1226,7 +1340,10 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 /* Loading an owned value moves it: the slot is empty
                    until something is stored again. Copy types stay. */
                 if (is_owned(a)) slot_set_assigned(&work, (int)slot, false);
-                CPUSH(a); break;
+                CPUSH(a);
+                work.known[work.depth - 1] = work.local_known[slot];
+                work.consts[work.depth - 1] = work.local_consts[slot];
+                break;
             }
             case OP_DROP_LOCAL: {
                 uint64_t slot = in->ops[0];
@@ -1257,6 +1374,8 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 slot_set_type(&work, (int)slot, a);
                 slot_set_assigned(&work, (int)slot, true);
+                work.local_known[slot] = top_known;
+                work.local_consts[slot] = top_val;
                 break;
             }
             case OP_JMP:
@@ -1661,6 +1780,53 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     goto done;
                 }
                 CPUSH(T_BOOL); break;
+            case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
+                CPOP(a);
+                if (a != T_BOOL) {
+                    check_fail(fn, pc, "E247: contract needs a bool");
+                    goto done;
+                }
+                if (top_known && !top_val) {
+                    check_fail(fn, pc, "E252: contract is provably "
+                        "false for the known value"); goto done;
+                }
+                break;
+            case OP_REFINE_RANGE: case OP_CHECK_RANGE: {
+                if (in->ops[0] > 1 || in->ops[2] > 1 ||
+                    in->ops[1] > 9223372036854775807ULL ||
+                    in->ops[3] > 9223372036854775807ULL) {
+                    check_fail(fn, pc, "E248: bad range operands");
+                    goto done;
+                }
+                int64_t lo = in->ops[0] ? -(int64_t)in->ops[1]
+                                        : (int64_t)in->ops[1];
+                int64_t hi = in->ops[2] ? -(int64_t)in->ops[3]
+                                        : (int64_t)in->ops[3];
+                if (lo > hi) {
+                    check_fail(fn, pc, "E249: range low above high");
+                    goto done;
+                }
+                if (work.depth < 1 || work.stack[work.depth - 1] != T_INT) {
+                    check_fail(fn, pc, "E250: range refinement needs "
+                        "an int"); goto done;
+                }
+                if (top_known && (top_val < lo || top_val > hi) &&
+                    in->op == OP_REFINE_RANGE) {
+                    check_fail(fn, pc, "E253: known value %" PRId64
+                        " is outside the refined range [%" PRId64
+                        ", %" PRId64 "]", top_val, lo, hi);
+                    goto done;
+                }
+                if (in->op == OP_CHECK_RANGE) {
+                    CPUSH(T_BOOL);
+                    if (top_known) {
+                        work.known[work.depth - 1] = 1;
+                        work.consts[work.depth - 1] =
+                            top_val >= lo && top_val <= hi;
+                    }
+                }
+                break;
+            }
             case OP_PRINT_INT: case OP_PRINT_FLOAT:
             case OP_PRINT_BOOL: case OP_PRINT_STRING: {
                 if (require_effect(fn, pc, E_CONSOLE, "the console") != 0)
@@ -1752,11 +1918,13 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
 
 done:
     for (size_t i = 0; i < n; i++) {
-        free(states[i].stack);
-        free(states[i].locals);
+        free(states[i].stack); free(states[i].consts);
+        free(states[i].known); free(states[i].locals);
+        free(states[i].local_consts); free(states[i].local_known);
     }
     free(states);
-    free(work.stack); free(work.locals);
+    free(work.stack); free(work.consts); free(work.known);
+    free(work.locals); free(work.local_consts); free(work.local_known);
     free(queue);
     return rc;
 }
@@ -3007,6 +3175,40 @@ static int run_program(Program *prog, uint64_t max_steps, int *exit_code) {
                 VPUSH(value_bool(ok));
                 break;
             }
+            case OP_ASSERT: case OP_REQUIRE: case OP_ENSURE:
+                a = VPOP();
+                if (!a.v.b) {
+                    fail(in->op == OP_ASSERT
+                             ? "R020: assertion failed in function %"
+                               PRIu64
+                             : in->op == OP_REQUIRE
+                             ? "R021: requirement failed; the caller "
+                               "broke the contract of function %" PRIu64
+                             : "R022: promise failed; function %"
+                               PRIu64 " broke its contract",
+                         frame->fn->id);
+                    goto done;
+                }
+                break;
+            case OP_REFINE_RANGE: case OP_CHECK_RANGE: {
+                a = frame->stack[frame->depth - 1];
+                int64_t lo = in->ops[0] ? -(int64_t)in->ops[1]
+                                        : (int64_t)in->ops[1];
+                int64_t hi = in->ops[2] ? -(int64_t)in->ops[3]
+                                        : (int64_t)in->ops[3];
+                bool inside = a.v.i >= lo && a.v.i <= hi;
+                if (in->op == OP_REFINE_RANGE) {
+                    if (!inside) {
+                        fail("R023: value %" PRId64 " outside refined "
+                             "range [%" PRId64 ", %" PRId64 "]",
+                             a.v.i, lo, hi);
+                        goto done;
+                    }
+                } else {
+                    VPUSH(value_bool(inside));
+                }
+                break;
+            }
             case OP_PRINT_INT:
                 a = VPOP(); printf("%" PRId64, a.v.i); break;
             case OP_PRINT_FLOAT:
@@ -3374,7 +3576,7 @@ static int cmd_seal(const char *path) {
 }
 
 static void usage(void) {
-    printf("Machina 0.5, a programming language in full numbers,\n"
+    printf("Machina 0.6, a programming language in full numbers,\n"
            "understood and maintained by AI.\n\n"
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
@@ -3397,7 +3599,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0) {
-        printf("machina 0.5 (language version 3)\n");
+        printf("machina 0.6 (language version 3)\n");
         return 0;
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
