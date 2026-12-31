@@ -9,7 +9,7 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # The Linux interpreter window speaks X11 over a Unix socket and
 # needs no X library. On Windows, build with a Windows C compiler
 # and link user32, gdi32, and winmm instead, for example with mingw:
-#   make DL_LIBS="-luser32 -lgdi32 -lwinmm"
+#   make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
 # The Windows interpreter build is not verified yet.
 DL_LIBS ?= -ldl
 

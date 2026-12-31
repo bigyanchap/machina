@@ -3,10 +3,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 29. It is
+This manual covers everything built through iteration 30. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-202 opcodes.
+209 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -41,7 +41,8 @@ the truth, and the document that is wrong gets fixed.
 - [21. Roadmap](#21-roadmap)
 - [23. Modules and local packages](#23-modules-and-local-packages)
 - [24. Concurrency: threads and channels](#24-concurrency-threads-and-channels)
-- [25. Glossary](#25-glossary)
+- [25. Locked network: plain TCP servers and clients](#25-locked-network-plain-tcp-servers-and-clients)
+- [26. Glossary](#26-glossary)
 
 ## 1. What Machina is
 
@@ -406,6 +407,8 @@ chapter 23.
 | 11 | window | linear | Window handle. Close exactly once. |
 | 12 | audio | linear | Audio device. Close exactly once. |
 | 13 | set | owned | Set of distinct ints. Open addressing, keyed hash. |
+| 14 | listener | linear | Network listener. Close exactly once. Not sendable. |
+| 15 | connection | linear | Network connection. Close exactly once. Not sendable. |
 | 100 + shape id | record | owned | Record of the declared shape. Fields numbered from 0. A record holding a linear value, directly or nested, is linear too. |
 
 Copy types are int, float, and bool. They copy freely. Owned
@@ -431,7 +434,7 @@ A function declares what it touches outside itself, as a sum of:
 | 8 | random | random int: 707 |
 | 16 | file | file open, read, write, close: 710 to 713; framebuffer save 910 also needs it |
 | 32 | graphics | framebuffer, window, present, keys, sleep: 901 to 916 |
-| 64 | network | reserved. No instructions yet. See the locked network rule in the roadmap chapter. |
+| 64 | network | connect, listen, accept, read, write, close, bound port: 950 to 957. Plain TCP only, only to a runner grant. |
 | 128 | audio | audio open, write, space, close, tone: 920 to 924 |
 | 256 | concurrency | thread spawn and join, channels, sleep, yield: 930 to 940 |
 
@@ -445,13 +448,17 @@ Rules:
 - Declaring effects you do not use is allowed. Declare the
   smallest mask that covers the work.
 - A run grants console, clock, and random by default, mask 13.
-  Input, file, graphics, and audio need an explicit
-  `--allow-effects` grant. A program that declares effects the run
+  Input, file, graphics, network, and audio need an explicit
+  `--allow-effects` grant. Network also needs one exact
+  `--allow-net` or `--allow-listen` grant per destination; both
+  grants are required, and no destination grant means no
+  network. A program that declares effects the run
   did not grant is refused before running with E200.
 - Example grant masks: echo needs 3 (console plus input). Files
   needs 17 (console plus file). Window needs 33 (console plus
   graphics). Race needs 49 (console plus file plus graphics).
-  Audio needs 129 (console plus audio).
+  Audio needs 129 (console plus audio). Server needs 65
+  (console plus network) and grant flags, chapter 25.
 
 File confinement: the interpreter confines file access to the
 `--allow-dir` subtree, default the current directory. Absolute
@@ -491,9 +498,11 @@ frees memory immediately.
 - Deep clone and recursive drop walk nested records, maps, sets,
   strings, arrays, builders, float arrays, and framebuffers.
 
-Linear values are files (7), windows (11), and audio devices
-(12). Each must be closed exactly once: FILE_CLOSE (713),
-GFX_WINDOW_CLOSE (915), or AUDIO_CLOSE (923). Dropping a linear
+Linear values are files (7), windows (11), audio devices (12),
+listeners (14), and connections (15). Each must be closed
+exactly once: FILE_CLOSE (713), GFX_WINDOW_CLOSE (915),
+AUDIO_CLOSE (923), NET_CLOSE_CONN (955), or
+NET_CLOSE_LISTENER (956). Dropping a linear
 local, or a record holding one, also closes it exactly once.
 Linear values are never cloned and never discarded with POP.
 POP or CLONE of a linear value, or of a record holding one
@@ -541,13 +550,13 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 202 opcodes. Stack effect is written as `before -> after`,
+All 209 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
 windows-x64, and linux-x64, plus emit-asm support where named.
 Every opcode is native in emit-bin. There are no interpreter-only
-opcodes. Network effect 64 is reserved and has no opcodes yet.
+opcodes, network included.
 
 #### Constants and stack
 
@@ -850,6 +859,19 @@ chapter 12.
 | 938 | CHAN_CLOSE_RECV | `recv-end ->` | Close the receive end, consuming it. Waiting senders wake and answer ok false. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 | 939 | THREAD_SLEEP_MS | `int ->` | Sleep the current thread, clamped to 0 to 60000 milliseconds. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 | 940 | THREAD_YIELD | | Offer the processor to other threads. | concurrency 256 | emit-bin all 4; emit-asm E300 |
+
+#### Locked network: plain TCP only
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 950 | NET_CONNECT | `string int -> connection bool` | Connect plain TCP to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tcp:HOST:PORT` and effect 64 is granted. The grant is checked before DNS or any socket. Refused, timed out, or failed answers a dummy connection and ok false. Port 0 is refused, except the ephemeral self-connect rule in chapter 25. | network 64 | emit-bin all 4; emit-asm E300 |
+| 951 | NET_LISTEN | `string int -> listener bool` | Listen plain TCP on the host and port, only when the runner granted that exact host, port, and protocol with `--allow-listen tcp:HOST:PORT` and effect 64 is granted. Port 0 asks the operating system for a free port, only under a port 0 grant. Refused or failed answers a dummy listener and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 952 | NET_ACCEPT | `listener -> listener connection bool` | Wait up to 5 seconds for the next connection. Borrows the listener. Timeout or failure answers a dummy connection and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 953 | NET_READ | `connection int -> connection string bool` | Read up to the given byte count, 1 to 65536. Borrows the connection. End of stream, timeout after 5 seconds, error, or a bad count answers an empty string and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 954 | NET_WRITE | `connection string -> connection int bool` | Write all string bytes, looping over partial writes, bounded by a 5 second write timeout. Borrows the connection, consumes the string, answers bytes written and ok. A write past the per-connection byte cap writes nothing and answers 0 and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 955 | NET_CLOSE_CONN | `connection -> bool` | Close, consuming the connection exactly once. Closing a dummy succeeds. | network 64 | emit-bin all 4; emit-asm E300 |
+| 956 | NET_CLOSE_LISTENER | `listener -> bool` | Close, consuming the listener exactly once. Closing a dummy succeeds. | network 64 | emit-bin all 4; emit-asm E300 |
+| 957 | NET_LISTENER_PORT | `listener -> listener int` | Bound port of the listener. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -922,7 +944,7 @@ These are roadmap items.
 Parse and form errors are E0xx. Checker errors are E1xx and E2xx.
 Native emission errors are E300 to E303. Module, manifest, and
 link errors are E310 to E329. Concurrency checker errors are
-E330 to E339. Runtime errors are R0xx. The
+E330 to E339. Network checker errors are E340 to E345. Runtime errors are R0xx. The
 message names the function, instruction index, and opcode when it
 can. Error messages report numbers and never echo raw untrusted
 bytes.
@@ -1012,6 +1034,12 @@ bytes.
 | E337 | Send or receive end or element type mismatch. |
 | E338 | Close given the wrong channel end. |
 | E339 | Sleep needs an int. |
+| E340 | Connect or listen needs a host string and a port int. |
+| E341 | Accept needs a listener. |
+| E342 | Read needs a connection and a max int. |
+| E343 | Write needs a connection and a string. |
+| E344 | Close given the wrong handle type. |
+| E345 | Bound port needs a listener. |
 
 ### 10.2 Runtime errors
 
@@ -1627,7 +1655,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 612 tests at iteration 29, including a
+Make test is the suite, 655 tests at iteration 30, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1667,7 +1695,7 @@ and its opcode dictionary complete against the source table.
 
 ## 19. All examples
 
-Twenty-one sealed single-file examples, plus one modules example
+Twenty-two sealed single-file examples, plus one modules example
 made of three sealed module files and a local package. Run
 commands assume the tool is built with make. Outputs below are
 exact, verified by running.
@@ -1696,6 +1724,7 @@ exact, verified by running.
 | cli.machina | Args, env, folder list, JSON, date, standard error | `./machina run --allow-effects 23 examples/cli.machina -- first second` with MACHINA_DEMO=hello set | Lines: `2`, `true`, `first`, `true`, `hello`, `true`, the sorted names in the current folder, `true`, `machina`, `true`, `42`, `true`, `true`, `true`, `2026-01-01T00:00:00.000Z`, `4`, `true`; standard error gets `cli demo stderr` |
 
 | threads.machina | Producer thread sends squares 1 to 10 through a bounded channel, entry sums them | `./machina run --allow-effects 257 examples/threads.machina` | `385` |
+| server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
 
 Every example verifies PASS with `./machina verify
@@ -1746,13 +1775,14 @@ platform notes stated honestly.
 
 ## 21. Roadmap
 
-Done through iteration 29: numeric source and dictionary, seal,
+Done through iteration 30: numeric source and dictionary, seal,
 packed form, checker, ownership, records, builder, input, confined
 files, maps, sets, float arrays, contracts and refinement, string
 power, math, statistics, calculus, CLI power with args, env, JSON,
 and dates, modules and local packages with link-time checking and
 dead stripping, threads and channels with ownership-proved
-race freedom, native binaries for linux-arm64, macos-arm64,
+race freedom, locked plain TCP network with runner grants,
+ native binaries for linux-arm64, macos-arm64,
 windows-x64, and linux-x64 with run proof on linux-x64, graphics
 framebuffer, window on Mac, Linux, and Windows, audio, explain,
 verify, guardrails, differential fuzzing.
@@ -1764,12 +1794,9 @@ Next domains, toward everything Python and Rust are useful for:
 - Package registry and version ranges, with the hosting and
   installation end work. Local packages with exact versions are
   done; downloading is not.
-- Network, locked capability only: the program declares network
-  effect 64, the runner grants only an approved host, port, and
-  protocol, explain shows the permission in plain words before
-  running, with limits on time, response size, and connection
-  count. No grant means no network. Never a general unrestricted
-  socket.
+- Network depth: TLS and UDP later, under the same locked
+  grant rule. Plain TCP only today. Never a general
+  unrestricted socket.
 - Database access under the same capability discipline.
 - Graphics: triangle fill, gradient, text rendering, more window
   events.
@@ -2159,7 +2186,110 @@ channels. No deadlock detection. Thread result cannot be a
 channel end. Handles and ends cannot be record fields.
 
 
-## 25. Glossary
+
+## 25. Locked network: plain TCP servers and clients
+
+Iteration 30 adds network, locked. Never a general unrestricted
+socket. The program declares network effect 64. The runner grants
+only an approved host, port, and protocol. Explain shows the
+permission in plain words before running. Limits apply to time,
+response size, and connection count. No grant means no network.
+
+Grant syntax, exact:
+
+```sh
+--allow-net tcp:HOST:PORT
+--allow-listen tcp:HOST:PORT
+```
+
+Both grants are required together: effect 64 in
+`--allow-effects`, and one exact destination grant per connect
+or listen destination. Multiple grants are allowed, at most 16.
+Parsing is strict: the protocol word is `tcp`, the host is a
+hostname or a strict IPv4 literal, the port is decimal with no
+leading zeros, 0 to 65535. No wildcards. Host matching is exact
+after ASCII lowercasing. An invalid grant is a runner error
+before the program starts, exit 2. A listen grant never allows
+connecting, and a connect grant never allows listening.
+
+Plain TCP only. No TLS claim; TLS is later. No UDP this
+iteration. IPv4 only. HTTP is program level, built from strings
+and JSON already in the language; there is no HTTP stack. The
+server example writes a tiny HTTP response by hand.
+
+The runtime checks the grant before DNS and before any socket.
+An ungranted destination answers ok false, with no connection
+attempted and no DNS lookup leaked. A granted hostname is
+resolved once, and the connection goes to the resolved address;
+there is no second lookup. A granted hostname may resolve to a
+private address: granting the name is the runner trusting that
+name, and local network grants are the runner choice. IP literal
+grants need no DNS. Native binaries do not resolve hostnames:
+native grants match by name, but native connect and listen
+answer ok false for a non-IP host. Use IP literals natively.
+
+Port 0 is ephemeral, and only when the grant itself says port 0.
+A listen grant `tcp:127.0.0.1:0` lets the operating system pick
+a free port; NET_LISTENER_PORT (957) reads it back. A connect
+grant `tcp:127.0.0.1:0` allows connecting only to a live
+listener this same run created under a port 0 listen grant on
+the same host, at its actual bound port. It never reaches a
+port another process opened. That is how the example and the
+tests run on loopback with no fixed port and no broad grant.
+
+Types: listener is 14, connection is 15. Both are owned and
+linear: close exactly once with 955 or 956, or drop, which
+closes. A record can hold one and is linear too. Clone and POP
+are refused by the checker. A failed or refused open answers a
+dummy handle and ok false; the dummy must still be closed once,
+and closing it succeeds. Operations on a dummy answer ok false.
+
+Limits, enforced in the interpreter and in native binaries:
+at most 64 live connections, 16 live listeners, 1024 total
+connections per run counting connect and accept, 16 grants,
+read chunk 1 to 65536 bytes, 16 MiB in and 16 MiB out per
+connection. Connect, accept, read, and write each time out
+after 5 seconds. End of stream, timeout, and errors are ok
+false values, never silent. Partial writes are looped until
+done, timeout, or error, and the count says how many bytes
+left before failure.
+
+A connection or listener is not sendable across threads. The
+checker refuses it as a spawn argument, a thread result, and a
+channel element, including inside a record. Each thread may
+open its own connections. A server handling many clients either
+serves one connection at a time in an accept loop, or accepts
+on one thread and passes request and response strings through
+channels to worker threads that never hold the connection. Read
+until your protocol says the request is complete, for example
+the double carriage return line feed of HTTP, or ok false; one
+read is not a whole request in general.
+
+Native binaries receive grants the same way: the emitted
+runtime parses `--allow-effects`, `--allow-net`, and
+`--allow-listen` from its own command line with the same
+strictness, and a bad grant exits 2 before the entry function.
+Grant flags stay visible in the native argument list. Linux
+uses raw socket syscalls in the static ELF. Mac uses direct
+socket syscalls, no library binding needed. Windows imports
+ws2_32 only in network programs. Non-network binaries carry
+none of this runtime.
+
+Redirects are the program problem: a redirect is bytes the
+program reads, and following it to a new host needs a grant for
+that host too. The program cannot widen its own grant.
+
+Example:
+
+```sh
+./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina
+```
+
+It prints the tiny HTTP response it served itself on loopback.
+Without the destination grants it prints an empty line: every
+open is refused as a value, and no socket is touched.
+
+## 26. Glossary
 
 - Affine: an owned value that may be dropped but never copied
   silently. Records and heap values are affine; linear values are

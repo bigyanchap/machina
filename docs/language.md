@@ -93,24 +93,26 @@ A function declares what it touches outside itself, as a sum of:
 | 128 | audio |
 | 256 | concurrency |
 
-Console, input, clock, random, file, graphics, audio, and
-concurrency have
-instructions. Network is a reserved number so programs written
-today keep their meaning when those instructions arrive. A
-caller must declare every effect its callees use. A run grants
-console, clock, and random by default; input, file, graphics,
-audio, and concurrency need an explicit
-`--allow-effects` grant, and file access is confined to the
-`--allow-dir` subtree, default the current directory.
+Every effect has instructions. A caller must declare every
+effect its callees use. A run grants console, clock, and random
+by default; input, file, graphics, network, audio, and
+concurrency need an explicit `--allow-effects` grant, and file
+access is confined to the `--allow-dir` subtree, default the
+current directory. Network also needs one exact destination
+grant per connect or listen, `--allow-net tcp:HOST:PORT` or
+`--allow-listen tcp:HOST:PORT`. Both grants are required. No
+destination grant means no network.
 
 ## Ownership
 
 Strings, arrays, builders, records, files, maps, float arrays,
-framebuffers, windows, audio devices, and sets are owned types.
-Files, windows, and audio devices are linear: each must be
-closed exactly once, with FILE_CLOSE, GFX_WINDOW_CLOSE, or
-AUDIO_CLOSE, never copied, cloned, or discarded, including
-inside a record. Dropping a window or audio local, or a record
+framebuffers, windows, audio devices, sets, listeners, and
+connections are owned types. Files, windows, audio devices,
+listeners (type 14), and connections (type 15) are linear: each
+must be closed exactly once, with FILE_CLOSE, GFX_WINDOW_CLOSE,
+AUDIO_CLOSE, NET_CLOSE_CONN (955), or NET_CLOSE_LISTENER (956),
+never copied, cloned, or discarded, including inside a record.
+Listeners and connections are not sendable across threads. Dropping a window or audio local, or a record
 holding one, also closes it exactly once. Every owned value has exactly
 one owner at a time: a stack position, a local slot, or a parameter.
 Ints, floats, and bools are copy types and copy freely.
@@ -774,3 +776,31 @@ recorded by the maintainer. Version 2 broke version 1 for ownership, and version
 shape count to the header for records. From 1.0,
 a number that means something keeps that meaning in every later
 version, so sealed programs stay valid.
+
+## Locked network
+
+Plain TCP only, locked. Never a general unrestricted socket.
+Opcodes 950 to 957: NET_CONNECT, NET_LISTEN, NET_ACCEPT,
+NET_READ, NET_WRITE, NET_CLOSE_CONN, NET_CLOSE_LISTENER,
+NET_LISTENER_PORT. Connect and listen take a host string and a
+port int and answer a handle and ok. Accept, read, write, and
+bound port borrow the handle, leaving it below the results.
+Close consumes the handle exactly once. A refused or failed
+open answers a dummy handle and ok false; close the dummy once.
+
+The runner grants destinations exactly, `--allow-net
+tcp:HOST:PORT` for connect and `--allow-listen tcp:HOST:PORT`
+for listen, at most 16 grants, strict parsing, no wildcards,
+exact host match. The grant is checked before DNS or any
+socket. Port 0 listen is ephemeral only under a port 0 grant;
+a port 0 connect grant reaches only a live listener this same
+run created under a port 0 listen grant on the same host.
+Limits: 64 live connections, 16 live listeners, 1024 total
+connections per run, read chunk 1 to 65536 bytes, 16 MiB in
+and out per connection, 5 second timeouts. No TLS, no UDP,
+IPv4 only. Native binaries parse the same grant flags and do
+not resolve hostnames; use IP literals natively. A server
+serves one connection at a time in an accept loop, or passes
+strings through channels to workers; the connection itself
+never crosses a thread. See `examples/server.machina` and the
+manual chapter 25.

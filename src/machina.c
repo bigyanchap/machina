@@ -49,16 +49,23 @@
 #ifdef __APPLE__
 #include <dlfcn.h>
 #endif
-#ifdef __linux__
+#ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/un.h>
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 #endif
@@ -80,7 +87,8 @@
 enum {
     T_VOID = 0, T_INT = 1, T_FLOAT = 2, T_BOOL = 3, T_STRING = 4,
     T_ARRAY = 5, T_BUILDER = 6, T_FILE = 7, T_MAP = 8, T_FARRAY = 9,
-    T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12, T_SET = 13
+    T_FRAMEBUFFER = 10, T_WINDOW = 11, T_AUDIO = 12, T_SET = 13,
+    T_LISTENER = 14, T_CONNECTION = 15
 };
 
 /* Parameterized concurrency types, iteration 29. The element or
@@ -200,7 +208,13 @@ enum {
     OP_CHAN_NEW = 932, OP_CHAN_SEND = 933, OP_CHAN_RECV = 934,
     OP_CHAN_TRY_SEND = 935, OP_CHAN_TRY_RECV = 936,
     OP_CHAN_CLOSE_SEND = 937, OP_CHAN_CLOSE_RECV = 938,
-    OP_THREAD_SLEEP_MS = 939, OP_THREAD_YIELD = 940
+    OP_THREAD_SLEEP_MS = 939, OP_THREAD_YIELD = 940,
+    /* Locked network, iteration 30: plain TCP only, and only to
+       a host, port, and protocol the runner granted. */
+    OP_NET_CONNECT = 950, OP_NET_LISTEN = 951,
+    OP_NET_ACCEPT = 952, OP_NET_READ = 953, OP_NET_WRITE = 954,
+    OP_NET_CLOSE_CONN = 955, OP_NET_CLOSE_LISTENER = 956,
+    OP_NET_LISTENER_PORT = 957
 };
 
 #define MAX_PARAMS        16
@@ -226,6 +240,18 @@ enum {
    largest frame size need about 2.6 MiB. */
 #define MAX_THREADS      64
 #define MAX_CHANNELS     1024
+/* Locked network limits, iteration 30. Live connections and
+   listeners are capped, total connections per run are capped,
+   one read chunk and the bytes each way on one connection are
+   capped, and every blocking network wait times out. Grants
+   come only from the runner, at most this many. */
+#define MAX_NET_CONNECTIONS 64
+#define MAX_NET_LISTENERS   16
+#define MAX_NET_TOTAL       1024
+#define MAX_NET_GRANTS      16
+#define MAX_NET_READ_CHUNK  65536LL
+#define MAX_NET_BYTES       (16LL * 1024 * 1024)
+#define NET_TIMEOUT_MS      5000
 #define MAX_CHAN_CAP     1024LL
 #define THREAD_STACK_BYTES (8ULL * 1024 * 1024)
 
@@ -817,6 +843,8 @@ static const char *type_name(int t) {
         case T_WINDOW: return "window";
         case T_AUDIO: return "audio";
         case T_SET: return "set";
+        case T_LISTENER: return "network listener";
+        case T_CONNECTION: return "network connection";
         default:
             if (is_record(t)) return "record";
             if (is_thread_type(t)) return "thread handle";
@@ -833,7 +861,8 @@ static bool is_owned(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
-           t == T_SET || is_record(t) || is_parameterized(t);
+           t == T_SET || t == T_LISTENER || t == T_CONNECTION ||
+           is_record(t) || is_parameterized(t);
 }
 
 /* Linear types must be consumed exactly once: a file handle, a
@@ -843,6 +872,7 @@ static bool is_owned(int t) {
    channel end is closed exactly once (a drop closes it). */
 static bool is_linear(int t) {
     return t == T_FILE || t == T_WINDOW || t == T_AUDIO ||
+           t == T_LISTENER || t == T_CONNECTION ||
            is_parameterized(t);
 }
 
@@ -1050,6 +1080,14 @@ static const char *opcode_name(uint64_t op) {
         case OP_CHAN_CLOSE_RECV: return "CHAN_CLOSE_RECV";
         case OP_THREAD_SLEEP_MS: return "THREAD_SLEEP_MS";
         case OP_THREAD_YIELD: return "THREAD_YIELD";
+        case OP_NET_CONNECT: return "NET_CONNECT";
+        case OP_NET_LISTEN: return "NET_LISTEN";
+        case OP_NET_ACCEPT: return "NET_ACCEPT";
+        case OP_NET_READ: return "NET_READ";
+        case OP_NET_WRITE: return "NET_WRITE";
+        case OP_NET_CLOSE_CONN: return "NET_CLOSE_CONN";
+        case OP_NET_CLOSE_LISTENER: return "NET_CLOSE_LISTENER";
+        case OP_NET_LISTENER_PORT: return "NET_LISTENER_PORT";
         default: return "UNKNOWN";
     }
 }
@@ -1134,6 +1172,10 @@ static int operand_count(uint64_t op) {
         case OP_CHAN_TRY_SEND: case OP_CHAN_TRY_RECV:
         case OP_CHAN_CLOSE_SEND: case OP_CHAN_CLOSE_RECV:
         case OP_THREAD_SLEEP_MS: case OP_THREAD_YIELD:
+        case OP_NET_CONNECT: case OP_NET_LISTEN:
+        case OP_NET_ACCEPT: case OP_NET_READ: case OP_NET_WRITE:
+        case OP_NET_CLOSE_CONN: case OP_NET_CLOSE_LISTENER:
+        case OP_NET_LISTENER_PORT:
             return 0;
         default: return -2;
     }
@@ -1519,7 +1561,7 @@ static bool is_chan_elem(Program *p, int t) {
 }
 
 /* Source type token to internal type code, or -1 if invalid.
-   Base types are 0-13; a record shape is 100 + shape id. The
+   Base types are 0-15; a record shape is 100 + shape id. The
    parameterized concurrency tokens add 1000000 (thread),
    2000000 (channel send end), or 3000000 (channel receive end)
    to the element token. The element of a channel must be a
@@ -1552,7 +1594,7 @@ static int resolve_type(Program *p, uint64_t token, bool allow_void) {
             return -1;
         return T_THREAD_BASE + elem;
     }
-    if (token <= T_SET) {
+    if (token <= T_CONNECTION) {
         if (token == T_VOID && !allow_void) return -1;
         return (int)token;
     }
@@ -2223,6 +2265,7 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 if (a != b || a == T_ARRAY || a == T_BUILDER || a == T_FILE ||
                     a == T_MAP || a == T_FARRAY || a == T_FRAMEBUFFER ||
                     a == T_WINDOW || a == T_AUDIO || a == T_SET ||
+                    a == T_LISTENER || a == T_CONNECTION ||
                     a >= RECORD_TYPE_BASE) {
                     check_fail(fn, pc, "E142: equality needs two values of "
                         "the same non-array type"); goto done;
@@ -2317,6 +2360,13 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 if (is_parameterized(slot_type(&work, (int)slot)) &&
                     require_effect(fn, pc, E_CONCURRENCY,
                                    "concurrency") != 0)
+                    goto done;
+                /* Dropping a listener or connection closes it,
+                   so the drop itself is network use. */
+                if ((slot_type(&work, (int)slot) == T_LISTENER ||
+                     slot_type(&work, (int)slot) == T_CONNECTION) &&
+                    require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
                     goto done;
                 slot_set_assigned(&work, (int)slot, false);
                 break;
@@ -3583,6 +3633,105 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                                    "concurrency") != 0)
                     goto done;
                 break;
+            /* Locked network, iteration 30. Every operation
+               needs effect 64 declared, and at run time a
+               runner grant for the exact host and port. The
+               checker proves the shapes; the grant proves the
+               destination. Listener and connection are linear
+               and never sendable, so they stay in one thread. */
+            case OP_NET_CONNECT: case OP_NET_LISTEN:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_INT) {
+                    check_fail(fn, pc, "E340: %s needs host "
+                        "string, port int", opcode_name(in->op));
+                    goto done;
+                }
+                CPUSH(in->op == OP_NET_CONNECT ? T_CONNECTION
+                                               : T_LISTENER);
+                CPUSH(T_BOOL);
+                break;
+            case OP_NET_ACCEPT:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_LISTENER) {
+                    check_fail(fn, pc, "E341: NET_ACCEPT needs "
+                        "a network listener");
+                    goto done;
+                }
+                CPUSH(T_CONNECTION); CPUSH(T_BOOL);
+                break;
+            case OP_NET_READ:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_CONNECTION ||
+                    b != T_INT) {
+                    check_fail(fn, pc, "E342: NET_READ needs "
+                        "a network connection, max bytes int");
+                    goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL);
+                break;
+            case OP_NET_WRITE:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_CONNECTION ||
+                    b != T_STRING) {
+                    check_fail(fn, pc, "E343: NET_WRITE needs "
+                        "a network connection, string");
+                    goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL);
+                break;
+            case OP_NET_CLOSE_CONN:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_CONNECTION) {
+                    check_fail(fn, pc, "E344: NET_CLOSE_CONN "
+                        "needs a network connection, got %s",
+                        type_name(a));
+                    goto done;
+                }
+                CPUSH(T_BOOL);
+                break;
+            case OP_NET_CLOSE_LISTENER:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(a);
+                if (a != T_LISTENER) {
+                    check_fail(fn, pc, "E344: "
+                        "NET_CLOSE_LISTENER needs a network "
+                        "listener, got %s", type_name(a));
+                    goto done;
+                }
+                CPUSH(T_BOOL);
+                break;
+            case OP_NET_LISTENER_PORT:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_LISTENER) {
+                    check_fail(fn, pc, "E345: "
+                        "NET_LISTENER_PORT needs a network "
+                        "listener");
+                    goto done;
+                }
+                CPUSH(T_INT);
+                break;
             default:
                 check_fail(fn, pc, "E199: unhandled opcode"); goto done;
         }
@@ -3902,6 +4051,21 @@ typedef struct {
 typedef struct MThread MThread;
 typedef struct MChanEnd MChanEnd;
 
+/* A linear network listener or connection, iteration 30. One
+   owner, consumed exactly once by its close or a drop. A dummy
+   is what a refused open returns: every operation on it fails
+   with ok false and close succeeds. fd is the socket, -1 for a
+   dummy. port is the bound port of a listener. host is the
+   granted host string a listener was opened with. */
+typedef struct {
+    int kind;                   /* 0 connection, 1 listener */
+    int64_t fd;
+    int64_t port;
+    int64_t bytes_in;
+    int64_t bytes_out;
+    char host[254];
+} MNet;
+
 typedef struct {
     int type;
     union {
@@ -3921,6 +4085,7 @@ typedef struct {
         MAudio *audio;
         MThread *thread;
         MChanEnd *chan;
+        MNet *net;
     } v;
 } Value;
 
@@ -3937,6 +4102,7 @@ static Value value_void(void) { Value x = { T_VOID, { .i = 0 } }; return x; }
 
 static void window_destroy(MWindow *win);
 static void audio_destroy(MAudio *audio);
+static bool net_destroy(MNet *net);
 static void thread_drop(MThread *thread);
 static void chan_end_drop(MChanEnd *end);
 static Value dummy_thread_value(int type);
@@ -3967,6 +4133,10 @@ static void value_drop(Value x) {
     else if (x.type == T_SET) {
         free(x.v.set->entries);
         free(x.v.set);
+    }
+    else if (x.type == T_LISTENER || x.type == T_CONNECTION) {
+        /* Dropping closes, exactly once. */
+        net_destroy(x.v.net);
     }
     else if (is_thread_type(x.type)) {
         /* Dropping a handle joins the thread and discards its
@@ -4010,6 +4180,13 @@ static Value value_clone(Value x) {
         MFile *mf = xmalloc(sizeof(MFile));
         mf->f = NULL;
         Value y = { T_FILE, { .file = mf } };
+        return y;
+    }
+    if (x.type == T_LISTENER || x.type == T_CONNECTION) {
+        MNet *net = xcalloc(1, sizeof(MNet));
+        net->kind = x.type == T_LISTENER ? 1 : 0;
+        net->fd = -1;
+        Value y = { x.type, { .net = net } };
         return y;
     }
     if (is_thread_type(x.type)) return dummy_thread_value(x.type);
@@ -5261,6 +5438,633 @@ static bool count_alloc(uint64_t bytes) {
     uint64_t n = atomic_fetch_add(&g_allocs, 1) + 1;
     atomic_fetch_add(&g_alloc_bytes, bytes);
     return n <= g_max_allocs;
+}
+
+/* ------------------------------------------------------------------ */
+/* Locked network, iteration 30. Plain TCP only. No TLS, no UDP.     */
+/*                                                                    */
+/* The program declares effect 64, and the runner grants exact       */
+/* destinations with --allow-net tcp:HOST:PORT (connect) and         */
+/* --allow-listen tcp:HOST:PORT (listen). Both are required: the     */
+/* effect gate refuses the whole run without 64 granted, and each    */
+/* connect or listen is checked against the grants before any DNS    */
+/* lookup or socket exists. No grant means no network, and an        */
+/* ungranted destination is an ok false value, never a connection    */
+/* attempt and never a DNS query. The program cannot widen a grant:  */
+/* host matching is exact after ASCII lowercasing, there are no      */
+/* wildcards, and a redirect is just bytes the program reads, so      */
+/* following one to a new host needs a grant for that host too.      */
+/*                                                                    */
+/* A connect grant with port 0 is special and narrow: it allows      */
+/* connecting only to a listener this same run created under a       */
+/* port 0 listen grant on the same host, at the ephemeral port the   */
+/* operating system chose. That is how a program serves itself on    */
+/* loopback without a fixed port and without a broad any-port        */
+/* grant. It never reaches a port some other process opened.         */
+/*                                                                    */
+/* Hostnames: only a granted hostname is resolved, once, and the     */
+/* connection goes to the resolved address, never a second lookup.   */
+/* A granted name may still resolve to a private address; granting   */
+/* the name is the runner trusting that name, stated in SECURITY.    */
+/* IPv4 only this iteration. Native binaries take the same flags     */
+/* and the same strictness, but connect and listen there accept IP   */
+/* literals only, because a static binary has no resolver.           */
+/*                                                                    */
+/* Limits: 64 live connections, 16 live listeners, 1024 total        */
+/* connections per run, one read chunk at most 65536 bytes, 16 MiB   */
+/* in and 16 MiB out per connection, and a 5000 millisecond timeout  */
+/* on connect, accept, read, and write. Listener and connection      */
+/* are linear and not sendable, so they stay in one thread.          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool listen;                /* false connect, true listen */
+    char host[254];             /* lowercased, exact match */
+    int64_t port;               /* 0 only as documented */
+    bool is_ip;
+    uint32_t ip;                /* host order a.b.c.d packed */
+} NetGrant;
+
+static NetGrant g_net_grants[MAX_NET_GRANTS];
+static int g_net_grant_count = 0;
+static _Atomic int64_t g_net_live_conns = 0;
+static _Atomic int64_t g_net_live_listeners = 0;
+static _Atomic int64_t g_net_total_conns = 0;
+/* Ephemeral listeners live in this run, for the port 0 connect
+   grant. Guarded by the host lock. */
+static struct { char host[254]; int64_t port; }
+    g_net_ephemeral[MAX_NET_LISTENERS];
+static int g_net_ephemeral_count = 0;
+
+#ifdef _WIN32
+typedef SOCKET NetSocket;
+#define NET_INVALID_SOCKET INVALID_SOCKET
+static bool g_wsa_ready = false;
+static bool net_platform_init(void) {
+    if (g_wsa_ready) return true;
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    g_wsa_ready = true;
+    return true;
+}
+static void net_close_socket(NetSocket s) { closesocket(s); }
+#else
+typedef int NetSocket;
+#define NET_INVALID_SOCKET (-1)
+static bool net_platform_init(void) {
+    /* A write to a closed connection must be an ok false value,
+       never a signal that kills the process. */
+    signal(SIGPIPE, SIG_IGN);
+    return true;
+}
+static void net_close_socket(NetSocket s) { close(s); }
+#endif
+
+/* Strict IPv4 literal: four decimal parts, no leading zeros
+   except zero itself, so no octal reading can differ. */
+static bool net_parse_ipv4(const char *s, size_t len,
+                           uint32_t *out) {
+    uint32_t parts[4];
+    size_t i = 0;
+    for (int part = 0; part < 4; part++) {
+        if (i >= len || s[i] < '0' || s[i] > '9') return false;
+        size_t start = i;
+        uint32_t value = 0;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            value = value * 10 + (uint32_t)(s[i] - '0');
+            if (value > 255) return false;
+            i++;
+        }
+        if (i - start > 1 && s[start] == '0') return false;
+        parts[part] = value;
+        if (part < 3) {
+            if (i >= len || s[i] != '.') return false;
+            i++;
+        }
+    }
+    if (i != len) return false;
+    *out = (parts[0] << 24) | (parts[1] << 16) |
+           (parts[2] << 8) | parts[3];
+    return true;
+}
+
+/* Host shape shared by grants and program requests: letters,
+   digits, dot, hyphen. Labels are 1 to 63, never start or end
+   with a hyphen, the whole name is at most 253, and a name made
+   only of digits and dots must be a strict IPv4 literal, so a
+   malformed address cannot slip through as a hostname. Output
+   is lowercased. Returns false on any other shape. */
+static bool net_normalize_host(const char *s, size_t len,
+                               char out[254], bool *is_ip,
+                               uint32_t *ip) {
+    if (len == 0 || len > 253) return false;
+    bool digits_dots = true;
+    size_t label = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        bool alnum = (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9');
+        if (!alnum && c != '.' && c != '-') return false;
+        if (!(c >= '0' && c <= '9') && c != '.')
+            digits_dots = false;
+        if (c == '.') {
+            if (label == 0 || label > 63) return false;
+            if (out[i - 1] == '-') return false;
+            label = 0;
+        } else {
+            if (label == 0 && c == '-') return false;
+            label++;
+        }
+        out[i] = (char)c;
+    }
+    if (label == 0 || label > 63) return false;
+    if (out[len - 1] == '-') return false;
+    out[len] = '\0';
+    *is_ip = false;
+    *ip = 0;
+    if (digits_dots) {
+        if (!net_parse_ipv4(out, len, ip)) return false;
+        *is_ip = true;
+    }
+    return true;
+}
+
+/* Parse one runner grant: tcp:HOST:PORT exactly. Strict: the
+   protocol word is tcp, the host has the shape above, the port
+   is decimal with no leading zeros except zero itself. A bad
+   grant is a runner error before the program starts. */
+static int net_add_grant(bool listen, const char *text) {
+    if (g_net_grant_count >= MAX_NET_GRANTS)
+        return fail("bad network grant: too many, at most %d",
+                    MAX_NET_GRANTS);
+    size_t len = strlen(text);
+    if (len < 9 || memcmp(text, "tcp:", 4) != 0)
+        return fail("bad network grant; want tcp:HOST:PORT");
+    const char *colon = strrchr(text, ':');
+    if (colon == text + 3)
+        return fail("bad network grant; want tcp:HOST:PORT");
+    size_t host_len = (size_t)(colon - (text + 4));
+    const char *port_text = colon + 1;
+    if (!*port_text) return fail("bad network grant port");
+    if (port_text[0] == '0' && port_text[1] != '\0')
+        return fail("bad network grant port");
+    int64_t port = 0;
+    for (const char *p = port_text; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return fail("bad network grant port");
+        port = port * 10 + (*p - '0');
+        if (port > 65535) return fail("bad network grant port");
+    }
+    NetGrant *grant = &g_net_grants[g_net_grant_count];
+    memset(grant, 0, sizeof(*grant));
+    grant->listen = listen;
+    grant->port = port;
+    if (!net_normalize_host(text + 4, host_len, grant->host,
+                            &grant->is_ip, &grant->ip))
+        return fail("bad network grant host");
+    g_net_grant_count++;
+    return 0;
+}
+
+/* Is this exact destination granted? Checked before DNS and
+   before any socket. The port 0 connect grant matches only a
+   live ephemeral listener from this same run on the same host. */
+static bool net_granted(bool listen, const char *host,
+                        int64_t port) {
+    for (int i = 0; i < g_net_grant_count; i++) {
+        NetGrant *grant = &g_net_grants[i];
+        if (grant->listen != listen) continue;
+        if (strcmp(grant->host, host) != 0) continue;
+        if (grant->port == port) return true;
+        if (!listen && grant->port == 0 && port != 0) {
+            host_lock();
+            bool live = false;
+            for (int k = 0; k < g_net_ephemeral_count; k++) {
+                if (g_net_ephemeral[k].port == port &&
+                    strcmp(g_net_ephemeral[k].host, host) == 0)
+                    live = true;
+            }
+            host_unlock();
+            if (live) return true;
+        }
+    }
+    return false;
+}
+
+static MNet *net_dummy(int kind) {
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = kind;
+    net->fd = -1;
+    return net;
+}
+
+/* Reserve one live slot and, for connections, one total slot.
+   Returns false at a cap; the caller answers ok false. */
+static bool net_reserve(bool listener) {
+    if (listener) {
+        int64_t live = atomic_fetch_add(&g_net_live_listeners, 1);
+        if (live >= MAX_NET_LISTENERS) {
+            atomic_fetch_sub(&g_net_live_listeners, 1);
+            return false;
+        }
+        return true;
+    }
+    int64_t live = atomic_fetch_add(&g_net_live_conns, 1);
+    int64_t total = atomic_fetch_add(&g_net_total_conns, 1);
+    if (live >= MAX_NET_CONNECTIONS ||
+        total >= MAX_NET_TOTAL) {
+        atomic_fetch_sub(&g_net_live_conns, 1);
+        atomic_fetch_sub(&g_net_total_conns, 1);
+        return false;
+    }
+    return true;
+}
+
+static void net_release(bool listener) {
+    if (listener) atomic_fetch_sub(&g_net_live_listeners, 1);
+    else atomic_fetch_sub(&g_net_live_conns, 1);
+}
+
+/* Close exactly once and free. A dummy frees quietly. Dropping
+   a value and NET_CLOSE both land here; the checker guarantees
+   one of them, never both, never neither. */
+static bool net_destroy(MNet *net) {
+    bool ok = true;
+    if (net->fd >= 0) {
+        if (net->kind == 1 && net->port != 0) {
+            host_lock();
+            for (int i = 0; i < g_net_ephemeral_count; i++) {
+                if (g_net_ephemeral[i].port == net->port &&
+                    strcmp(g_net_ephemeral[i].host,
+                           net->host) == 0) {
+                    g_net_ephemeral[i] =
+                        g_net_ephemeral[--g_net_ephemeral_count];
+                    break;
+                }
+            }
+            host_unlock();
+        }
+#ifdef _WIN32
+        if (closesocket((SOCKET)net->fd) != 0) ok = false;
+#else
+        if (close((int)net->fd) != 0) ok = false;
+#endif
+        net_release(net->kind == 1);
+    }
+    free(net);
+    return ok;
+}
+
+static bool net_set_timeouts(NetSocket s) {
+#ifdef _WIN32
+    DWORD ms = NET_TIMEOUT_MS;
+    return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                      (const char *)&ms, sizeof(ms)) == 0 &&
+           setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+                      (const char *)&ms, sizeof(ms)) == 0;
+#else
+    struct timeval tv;
+    tv.tv_sec = NET_TIMEOUT_MS / 1000;
+    tv.tv_usec = (NET_TIMEOUT_MS % 1000) * 1000;
+    return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                      sizeof(tv)) == 0 &&
+           setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv,
+                      sizeof(tv)) == 0;
+#endif
+}
+
+static bool net_set_nonblocking(NetSocket s, bool on) {
+#ifdef _WIN32
+    u_long mode = on ? 1 : 0;
+    return ioctlsocket(s, FIONBIO, &mode) == 0;
+#else
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    flags = on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
+    return fcntl(s, F_SETFL, flags) == 0;
+#endif
+}
+
+/* Wait until writable or readable, bounded by the timeout. */
+static bool net_wait(NetSocket s, bool writable) {
+#ifdef _WIN32
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(s, &set);
+    struct timeval tv;
+    tv.tv_sec = NET_TIMEOUT_MS / 1000;
+    tv.tv_usec = (NET_TIMEOUT_MS % 1000) * 1000;
+    int rc = select(0, writable ? NULL : &set,
+                    writable ? &set : NULL, NULL, &tv);
+    return rc > 0;
+#else
+    struct pollfd pfd;
+    pfd.fd = s;
+    pfd.events = writable ? POLLOUT : POLLIN;
+    pfd.revents = 0;
+    int rc;
+    do {
+        rc = poll(&pfd, 1, NET_TIMEOUT_MS);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0 && (pfd.revents &
+                      (writable ? POLLOUT : POLLIN)) != 0;
+#endif
+}
+
+static void net_fill_addr(struct sockaddr_in *addr, uint32_t ip,
+                          int64_t port) {
+    memset(addr, 0, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons((uint16_t)port);
+    addr->sin_addr.s_addr = htonl(ip);
+}
+
+/* Connect to one already resolved address with a timeout. */
+static NetSocket net_connect_addr(uint32_t ip, int64_t port) {
+    NetSocket s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == NET_INVALID_SOCKET) return NET_INVALID_SOCKET;
+    struct sockaddr_in addr;
+    net_fill_addr(&addr, ip, port);
+    if (!net_set_nonblocking(s, true)) {
+        net_close_socket(s);
+        return NET_INVALID_SOCKET;
+    }
+    int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0) {
+#ifdef _WIN32
+        bool pending = WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+        bool pending = errno == EINPROGRESS;
+#endif
+        if (!pending || !net_wait(s, true)) {
+            net_close_socket(s);
+            return NET_INVALID_SOCKET;
+        }
+        int error = 0;
+#ifdef _WIN32
+        int error_len = sizeof(error);
+#else
+        socklen_t error_len = sizeof(error);
+#endif
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR,
+#ifdef _WIN32
+                       (char *)&error,
+#else
+                       &error,
+#endif
+                       &error_len) != 0 || error != 0) {
+            net_close_socket(s);
+            return NET_INVALID_SOCKET;
+        }
+    }
+    if (!net_set_nonblocking(s, false) ||
+        !net_set_timeouts(s)) {
+        net_close_socket(s);
+        return NET_INVALID_SOCKET;
+    }
+    return s;
+}
+
+/* NET_CONNECT and NET_LISTEN share the grant gate. The host
+   string is consumed by the caller either way. On any refusal
+   the result is a dummy handle and ok false. */
+static Value net_open(bool is_listen, MString *host_text,
+                      int64_t port, bool *ok_out) {
+    int type = is_listen ? T_LISTENER : T_CONNECTION;
+    int kind = is_listen ? 1 : 0;
+    *ok_out = false;
+    char host[254];
+    bool is_ip = false;
+    uint32_t ip = 0;
+    bool shape = !memchr(host_text->bytes, '\0',
+                         host_text->byte_len) &&
+        net_normalize_host(host_text->bytes, host_text->byte_len,
+                           host, &is_ip, &ip);
+    if (!shape || port < 0 || port > 65535 ||
+        (!is_listen && port == 0)) {
+        Value y = { type, { .net = net_dummy(kind) } };
+        return y;
+    }
+    /* The grant check comes before DNS and before any socket.
+       An ungranted destination leaks nothing. */
+    if (!net_granted(is_listen, host, port) ||
+        !net_platform_init() || !net_reserve(is_listen)) {
+        Value y = { type, { .net = net_dummy(kind) } };
+        return y;
+    }
+    NetSocket s = NET_INVALID_SOCKET;
+    int64_t bound_port = port;
+    if (is_listen) {
+        /* A is_listen host must be an address this machine owns,
+           so a hostname is resolved once and bound by address.
+           The grant still names the exact host string. */
+        uint32_t bind_ip = ip;
+        if (!is_ip) {
+            struct addrinfo hints;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo *result = NULL;
+            if (getaddrinfo(host, NULL, &hints, &result) != 0 ||
+                !result) {
+                if (result) freeaddrinfo(result);
+                net_release(true);
+                Value y = { type, { .net = net_dummy(kind) } };
+                return y;
+            }
+            bind_ip = ntohl(((struct sockaddr_in *)
+                             result->ai_addr)->sin_addr.s_addr);
+            freeaddrinfo(result);
+        }
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        bool good = s != NET_INVALID_SOCKET;
+        if (good) {
+            int one = 1;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+#ifdef _WIN32
+                       (const char *)&one,
+#else
+                       &one,
+#endif
+                       sizeof(one));
+            struct sockaddr_in addr;
+            net_fill_addr(&addr, bind_ip, port);
+            good = bind(s, (struct sockaddr *)&addr,
+                        sizeof(addr)) == 0 &&
+                   listen(s, 16) == 0 && net_set_timeouts(s);
+            if (good && port == 0) {
+                struct sockaddr_in bound;
+#ifdef _WIN32
+                int bound_len = sizeof(bound);
+#else
+                socklen_t bound_len = sizeof(bound);
+#endif
+                good = getsockname(s,
+                                   (struct sockaddr *)&bound,
+                                   &bound_len) == 0;
+                if (good) bound_port = ntohs(bound.sin_port);
+            }
+        }
+        if (!good) {
+            if (s != NET_INVALID_SOCKET) net_close_socket(s);
+            net_release(true);
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+    } else if (is_ip) {
+        s = net_connect_addr(ip, port);
+        if (s == NET_INVALID_SOCKET) {
+            net_release(false);
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+    } else {
+        /* Resolve the granted name once, then connect to the
+           resolved addresses directly. No second lookup, so a
+           name cannot change its answer between check and
+           connect. Each address gets the connect timeout. */
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo *result = NULL;
+        if (getaddrinfo(host, NULL, &hints, &result) != 0) {
+            net_release(false);
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+        for (struct addrinfo *at = result; at; at = at->ai_next) {
+            uint32_t addr_ip = ntohl(((struct sockaddr_in *)
+                at->ai_addr)->sin_addr.s_addr);
+            s = net_connect_addr(addr_ip, port);
+            if (s != NET_INVALID_SOCKET) break;
+        }
+        freeaddrinfo(result);
+        if (s == NET_INVALID_SOCKET) {
+            net_release(false);
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+    }
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = kind;
+    net->fd = (int64_t)s;
+    net->port = bound_port;
+    snprintf(net->host, sizeof(net->host), "%s", host);
+    if (is_listen && port == 0) {
+        host_lock();
+        if (g_net_ephemeral_count < MAX_NET_LISTENERS) {
+            snprintf(g_net_ephemeral[g_net_ephemeral_count].host,
+                     254, "%s", host);
+            g_net_ephemeral[g_net_ephemeral_count].port =
+                bound_port;
+            g_net_ephemeral_count++;
+        }
+        host_unlock();
+    }
+    *ok_out = true;
+    Value y = { type, { .net = net } };
+    return y;
+}
+
+/* NET_ACCEPT: wait bounded, then one linear connection. */
+static Value net_accept(MNet *listener, bool *ok_out) {
+    *ok_out = false;
+    if (listener->fd < 0 || !net_reserve(false)) {
+        Value y = { T_CONNECTION, { .net = net_dummy(0) } };
+        return y;
+    }
+    if (!net_wait((NetSocket)listener->fd, false)) {
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(0) } };
+        return y;
+    }
+    NetSocket s = accept((NetSocket)listener->fd, NULL, NULL);
+    if (s == NET_INVALID_SOCKET || !net_set_timeouts(s)) {
+        if (s != NET_INVALID_SOCKET) net_close_socket(s);
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(0) } };
+        return y;
+    }
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = 0;
+    net->fd = (int64_t)s;
+    *ok_out = true;
+    Value y = { T_CONNECTION, { .net = net } };
+    return y;
+}
+
+/* NET_READ: at most max bytes, at most the remaining byte cap.
+   The bytes are raw. A string keeps them as bytes; the
+   codepoint count counts non-continuation bytes, the same
+   rough count raw bytes get elsewhere. End of stream, timeout,
+   and error are empty string and ok false. */
+static MString *net_read(MNet *conn, int64_t max_bytes,
+                         bool *ok_out) {
+    *ok_out = false;
+    if (conn->fd < 0 || max_bytes < 1 ||
+        max_bytes > MAX_NET_READ_CHUNK) {
+        return make_string_bytes("", 0, 0);
+    }
+    int64_t remaining = MAX_NET_BYTES - conn->bytes_in;
+    if (remaining <= 0) return make_string_bytes("", 0, 0);
+    if (max_bytes > remaining) max_bytes = remaining;
+    char *buf = xmalloc((size_t)max_bytes);
+#ifdef _WIN32
+    int got = recv((NetSocket)conn->fd, buf, (int)max_bytes, 0);
+#else
+    ssize_t got;
+    do {
+        got = recv((int)conn->fd, buf, (size_t)max_bytes, 0);
+    } while (got < 0 && errno == EINTR);
+#endif
+    if (got <= 0) {
+        free(buf);
+        return make_string_bytes("", 0, 0);
+    }
+    conn->bytes_in += got;
+    size_t cps = 0;
+    for (int64_t i = 0; i < got; i++) {
+        if (((unsigned char)buf[i] & 0xC0) != 0x80) cps++;
+    }
+    MString *str = make_string_bytes(buf, (size_t)got, cps);
+    free(buf);
+    *ok_out = true;
+    return str;
+}
+
+/* NET_WRITE: all bytes or an honest count. A write that would
+   pass the byte cap writes nothing and answers 0, false.
+   Partial sends loop until done, timeout, or error; the count
+   says how many bytes left before a failure. */
+static int64_t net_write(MNet *conn, MString *data,
+                         bool *ok_out) {
+    *ok_out = false;
+    if (conn->fd < 0) return 0;
+    if ((int64_t)data->byte_len >
+        MAX_NET_BYTES - conn->bytes_out) return 0;
+    size_t sent = 0;
+    while (sent < data->byte_len) {
+#ifdef _WIN32
+        int n = send((NetSocket)conn->fd, data->bytes + sent,
+                     (int)(data->byte_len - sent), 0);
+#else
+        ssize_t n;
+        do {
+            n = send((int)conn->fd, data->bytes + sent,
+                     data->byte_len - sent, 0);
+        } while (n < 0 && errno == EINTR);
+#endif
+        if (n <= 0) {
+            conn->bytes_out += (int64_t)sent;
+            return (int64_t)sent;
+        }
+        sent += (size_t)n;
+    }
+    conn->bytes_out += (int64_t)sent;
+    *ok_out = true;
+    return (int64_t)sent;
 }
 
 
@@ -7555,6 +8359,13 @@ static Value dummy_value(Program *prog, int type) {
         case T_FRAMEBUFFER: {
             MFramebuffer *fb = xcalloc(1, sizeof(MFramebuffer));
             Value y = { T_FRAMEBUFFER, { .fb = fb } };
+            return y;
+        }
+        case T_LISTENER: case T_CONNECTION: {
+            MNet *net = xcalloc(1, sizeof(MNet));
+            net->kind = type == T_LISTENER ? 1 : 0;
+            net->fd = -1;
+            Value y = { type, { .net = net } };
             return y;
         }
         default:
@@ -10046,6 +10857,66 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             case OP_THREAD_YIELD:
                 thread_yield();
                 break;
+            case OP_NET_CONNECT: case OP_NET_LISTEN: {
+                b = VPOP(); a = VPOP();
+                if (!count_alloc(sizeof(MNet))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    value_drop(a);
+                    goto done;
+                }
+                bool ok;
+                Value handle = net_open(
+                    in->op == OP_NET_LISTEN, a.v.s, b.v.i, &ok);
+                value_drop(a);
+                VPUSH(handle);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_NET_ACCEPT: {
+                a = frame->stack[frame->depth - 1];
+                if (!count_alloc(sizeof(MNet))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                bool ok;
+                Value conn = net_accept(a.v.net, &ok);
+                VPUSH(conn);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_NET_READ: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool ok;
+                MString *str = net_read(a.v.net, b.v.i, &ok);
+                count_alloc(sizeof(MString) + str->byte_len + 1);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_NET_WRITE: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool ok;
+                int64_t written = net_write(a.v.net, b.v.s, &ok);
+                value_drop(b);
+                VPUSH(value_int(written));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_NET_CLOSE_CONN:
+            case OP_NET_CLOSE_LISTENER:
+                a = VPOP();
+                VPUSH(value_bool(net_destroy(a.v.net)));
+                break;
+            case OP_NET_LISTENER_PORT:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int(a.v.net->fd < 0 ? 0
+                                                : a.v.net->port));
+                break;
             default:
                 fail("R010: unhandled opcode %" PRIu64, in->op);
                 goto done;
@@ -10170,6 +11041,8 @@ static char *x_type_words(Program *prog, int t) {
         case T_WINDOW: return x_strdup("window");
         case T_AUDIO: return x_strdup("audio device");
         case T_SET: return x_strdup("set of integers");
+        case T_LISTENER: return x_strdup("network listener");
+        case T_CONNECTION: return x_strdup("network connection");
         default:
             if (is_record(t) &&
                 t - RECORD_TYPE_BASE < (int)prog->shape_count) {
@@ -10214,7 +11087,10 @@ static const struct XEffectWord X_EFFECTS[] = {
                   "touch files" },
     { E_GRAPHICS, "draw pictures into a framebuffer and open a window",
                   "draw graphics or open a window" },
-    { E_NETWORK,  "use the network", "use the network" },
+    { E_NETWORK,  "use plain TCP only to a host and port the "
+                  "runner granted with --allow-net or "
+                  "--allow-listen; no grant means no network",
+                  "use the network" },
     { E_AUDIO,    "play audio through the one audio device",
                   "play audio" },
     { E_CONCURRENCY, "start threads and pass values between them "
@@ -12386,6 +13262,96 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
         case OP_THREAD_YIELD:
             x_line(ctx, indent, "yield the processor to other threads");
             return 0;
+        case OP_NET_CONNECT: case OP_NET_LISTEN: {
+            XExpr *port = x_stack_pop(stack);
+            XExpr *host = x_stack_pop(stack);
+            XExpr *e = x_expr(
+                x_fmt("%s plain TCP %s %s port %s, only if the "
+                      "runner granted that exact host and port "
+                      "(a dummy handle if refused)",
+                      op == OP_NET_CONNECT ? "connect" : "listen",
+                      op == OP_NET_CONNECT ? "to" : "on",
+                      host->text, port->text),
+                8, op == OP_NET_CONNECT ? T_CONNECTION
+                                        : T_LISTENER);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack,
+                x_strdup(op == OP_NET_CONNECT
+                             ? "the connection opened"
+                             : "the listener opened"),
+                NULL, "network refusal ignored", false);
+            x_expr_free(host); x_expr_free(port);
+            return 0;
+        }
+        case OP_NET_ACCEPT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("next connection accepted from %s, "
+                      "waiting up to 5 seconds (a dummy "
+                      "connection if none came)", owner->text),
+                8, T_CONNECTION);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("a connection was "
+                                        "accepted"),
+                        NULL, "accept refusal ignored", true);
+            return 0;
+        }
+        case OP_NET_READ: {
+            XExpr *max = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("up to %s bytes read from %s (empty at "
+                      "end of stream, timeout, or error)",
+                      max->text, owner->text),
+                8, T_STRING);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("bytes were read"),
+                        NULL, "read end ignored", true);
+            x_expr_free(max);
+            return 0;
+        }
+        case OP_NET_WRITE: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("bytes of %s written to %s",
+                      value->text, owner->text),
+                8, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("all bytes were "
+                                        "written"),
+                        NULL, "write failure ignored", true);
+            x_expr_free(value);
+            return 0;
+        }
+        case OP_NET_CLOSE_CONN: case OP_NET_CLOSE_LISTENER: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(
+                x_fmt("close %s", a->text), 8, T_BOOL);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_expr_free(a);
+            return 0;
+        }
+        case OP_NET_LISTENER_PORT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, x_expr(
+                x_fmt("bound port of %s", owner->text),
+                8, T_INT));
+            return 0;
+        }
         default:
             x_line(ctx, indent, "instruction %" PRIu64 " (%s)", op,
                    opcode_name(op));
@@ -12563,9 +13529,9 @@ static void explain_program(Program *prog, const char *path) {
         if (!any) printf("    - nothing; every effect is declared\n");
     }
     if (effects & E_NETWORK) {
-        printf("  Note: network is a reserved permission;\n"
-               "        no instruction for it exists yet, so "
-               "declaring\n        it does nothing today.\n");
+        printf("  Note: network destinations come only from "
+               "the runner\n        grant. This program cannot "
+               "choose a new host or port\n        on its own.\n");
     }
     if (effects & E_AUDIO) {
         printf("  Audio needs an explicit grant when run. One "
@@ -12854,6 +13820,8 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         return true;
     if (op >= OP_THREAD_SPAWN && op <= OP_THREAD_YIELD)
         return true;
+    if (op >= OP_NET_CONNECT && op <= OP_NET_LISTENER_PORT)
+        return true;
     if (emit_supported(op)) return true;
     switch (op) {
         case OP_CLONE:
@@ -12919,7 +13887,8 @@ static bool is_native_heap(int t) {
     return t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
-           t == T_SET || t >= RECORD_TYPE_BASE;
+           t == T_SET || t == T_LISTENER || t == T_CONNECTION ||
+           t >= RECORD_TYPE_BASE;
 }
 
 /* Which host services a program needs natively. Imports and
@@ -13141,6 +14110,38 @@ static bool prog_uses_concurrency(Program *prog) {
                 return true;
         }
     }
+    return false;
+}
+
+/* Network opcodes, or a listener or connection in a signature,
+   slot, or shape field. Brings the heap runtime and the locked
+   network runtime; grants are parsed at entry from the command
+   line flags, and no grant means no network. */
+static bool prog_uses_network(Program *prog) {
+    for (size_t i = 0; i < prog->func_count; i++) {
+        Function *fn = &prog->funcs[i];
+        if (fn->return_type == T_LISTENER ||
+            fn->return_type == T_CONNECTION) return true;
+        for (int p = 0; p < fn->param_count; p++)
+            if (fn->param_types[p] == T_LISTENER ||
+                fn->param_types[p] == T_CONNECTION) return true;
+        if (fn->slot_types)
+            for (int sl = 0; sl < fn->total_slots; sl++)
+                if (fn->slot_types[sl] == T_LISTENER ||
+                    fn->slot_types[sl] == T_CONNECTION)
+                    return true;
+        for (size_t pc = 0; pc < fn->instr_count; pc++) {
+            uint64_t op = fn->instrs[pc].op;
+            if (op >= OP_NET_CONNECT &&
+                op <= OP_NET_LISTENER_PORT)
+                return true;
+        }
+    }
+    for (size_t i = 0; i < prog->shape_count; i++)
+        for (int f = 0; f < prog->shapes[i].field_count; f++)
+            if (prog->shapes[i].field_types[f] == T_LISTENER ||
+                prog->shapes[i].field_types[f] == T_CONNECTION)
+                return true;
     return false;
 }
 
@@ -13579,6 +14580,26 @@ static void propagate_stack_types(Program *prog, Function *fn,
                     d--; break;
                 case OP_THREAD_SLEEP_MS: d--; break;
                 case OP_THREAD_YIELD: break;
+                case OP_NET_CONNECT: case OP_NET_LISTEN:
+                    cur[d - 2] = (uint16_t)(
+                        in->op == OP_NET_CONNECT ? T_CONNECTION
+                                                 : T_LISTENER);
+                    cur[d - 1] = T_BOOL;
+                    break;
+                case OP_NET_ACCEPT:
+                    cur[d++] = T_CONNECTION; cur[d++] = T_BOOL;
+                    break;
+                case OP_NET_READ:
+                    d--; cur[d++] = T_STRING; cur[d++] = T_BOOL;
+                    break;
+                case OP_NET_WRITE:
+                    d--; cur[d++] = T_INT; cur[d++] = T_BOOL;
+                    break;
+                case OP_NET_CLOSE_CONN:
+                case OP_NET_CLOSE_LISTENER:
+                    cur[d - 1] = T_BOOL; break;
+                case OP_NET_LISTENER_PORT:
+                    cur[d++] = T_INT; break;
                 default: break;
             }
             if (fall && pc + 1 < n) succ[nsucc++] = (int)pc + 1;
@@ -15187,6 +16208,24 @@ enum { CONC_LOCK = 0, CONC_UNLOCK, CONC_MUTEX_LOCK,
 enum { CG_ALLOC_LOCK = 1024, CG_HOST_LOCK = 1152,
        CG_LIVE_THREADS = 1280, CG_LIVE_CHANNELS = 1288,
        CG_TRAP_TABLE = 2048, CG_TRAP_ENTRIES = 128 };
+/* Locked network runtime labels, iteration 30. Same label set
+   for ARM64 and x64; each emitter writes its own code. State
+   sits in the allocator globals page between the concurrency
+   counts and the trap table: a spinlock, live and total counts,
+   the grant table (16 entries of 32 bytes: kind, port, packed
+   address and host length, host pointer into the command line),
+   then ephemeral listener entries (16 packed address and port
+   words). A network object is 64 bytes: socket at 0, bound
+   port at 8, bytes in at 16, kind at 24, bytes out at 32,
+   bound address at 40. A dummy socket is -1. */
+enum { NET_INIT = 0, NET_LOCK, NET_UNLOCK, NET_DUMMY,
+       NET_MATCH, NET_OPEN, NET_ACCEPT, NET_READ, NET_WRITE,
+       NET_CLOSE, NET_DROP, NET_COUNT };
+enum { NG_LOCK = 1296, NG_LIVE_CONNS = 1312,
+       NG_LIVE_LISTENERS = 1320, NG_TOTAL_CONNS = 1328,
+       NG_GRANT_COUNT = 1336, NG_EFFECTS_OK = 1344,
+       NG_GRANTS = 1352, NG_EPH_COUNT = 1864,
+       NG_EPHEMERAL = 1872 };
 enum { MATH_ABS_FLOAT = 0, MATH_MIN_FLOAT, MATH_MAX_FLOAT,
        MATH_TRUNC, MATH_FLOOR, MATH_CEIL, MATH_ROUND, MATH_SQRT,
        MATH_SIN_POLY, MATH_COS_POLY, MATH_SIN_COS, MATH_EXP_POLY,
@@ -19254,7 +20293,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
                           const size_t *aud, bool uses_audio,
                           bool uses_string_power, bool uses_sets,
                           const size_t *conc,
-                          bool uses_concurrency) {
+                          bool uses_concurrency,
+                          const size_t *net, bool uses_network) {
     int mmap_flags = macos ? 0x1002 : 0x22;
     /* init: mmap the first chunk, x22 points at its first page. */
     bin_set_label(c, heap[HEAP_INIT]);
@@ -20056,6 +21096,30 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 3, 0, 24);
     }
+    if (uses_network) {
+        /* The checker refuses cloning a listener or connection;
+           keep the helper total with a dummy. */
+        bin_cmp_imm(c, 3, T_LISTENER);
+        size_t clone_net_listener = bin_new_label(c);
+        bin_bcond(c, CC_EQ, clone_net_listener);
+        bin_cmp_imm(c, 3, T_CONNECTION);
+        size_t clone_not_net = bin_new_label(c);
+        bin_bcond(c, CC_NE, clone_not_net);
+        bin_movz(c, 0, 0, 0);
+        bin_bl(c, net[NET_DUMMY]);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, clone_net_listener);
+        bin_movz(c, 0, 1, 0);
+        bin_bl(c, net[NET_DUMMY]);
+        bin_add_imm(c, 31, 31, 96);
+        bin_ldp_post(c, 29, 30);
+        bin_ret(c);
+        bin_set_label(c, clone_not_net);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 3, 0, 24);
+    }
     bin_cmp_imm(c, 3, T_MAP);
     size_t clone_not_map = bin_new_label(c);
     size_t clone_table_size = bin_new_label(c);
@@ -20538,6 +21602,24 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 31, 0);
         bin_ldr_off(c, 1, 0, 24);
     }
+    if (uses_network) {
+        /* A listener or connection closes exactly once on
+           drop, like a file, including nested in a record. */
+        bin_cmp_imm(c, 1, T_LISTENER);
+        size_t drop_net = bin_new_label(c);
+        bin_bcond(c, CC_EQ, drop_net);
+        bin_cmp_imm(c, 1, T_CONNECTION);
+        bin_bcond(c, CC_EQ, drop_net);
+        size_t drop_not_net = bin_new_label(c);
+        bin_b(c, drop_not_net);
+        bin_set_label(c, drop_net);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_bl(c, net[NET_DROP]);
+        bin_b(c, drop_done);
+        bin_set_label(c, drop_not_net);
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 1, 0, 24);
+    }
     bin_cmp_imm(c, 1, T_MAP);
     size_t drop_map = bin_new_label(c);
     bin_bcond(c, CC_EQ, drop_map);
@@ -20612,6 +21694,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bcond(c, CC_EQ, drop_field_owned);
     if (uses_audio) {
         bin_cmp_imm(c, 3, T_AUDIO);
+        bin_bcond(c, CC_EQ, drop_field_owned);
+    }
+    if (uses_network) {
+        bin_cmp_imm(c, 3, T_LISTENER);
+        bin_bcond(c, CC_EQ, drop_field_owned);
+        bin_cmp_imm(c, 3, T_CONNECTION);
         bin_bcond(c, CC_EQ, drop_field_owned);
     }
     bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
@@ -28722,6 +29810,16 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_LEAVE_CRITICAL, XIMP_DELETE_CRITICAL,
        XIMP_SLEEP_CONDITION, XIMP_WAKE_CONDITION,
        XIMP_WAKE_ALL_CONDITION,
+       /* Network imports, iteration 30: ws2_32, only in network
+          programs, plus GetCommandLineA in its own kernel32
+          group so the grant flags can be parsed. Appended after
+          every older identity, so slot order never moves. */
+       XIMP_WSA_STARTUP, XIMP_SOCKET, XIMP_CONNECT, XIMP_BIND,
+       XIMP_LISTEN, XIMP_ACCEPT, XIMP_CLOSE_SOCKET, XIMP_RECV,
+       XIMP_SEND, XIMP_SET_SOCK_OPT, XIMP_GET_SOCK_OPT,
+       XIMP_GET_SOCK_NAME, XIMP_IOCTL_SOCKET, XIMP_SELECT,
+       XIMP_WSA_GET_LAST_ERROR,
+       XIMP_GET_COMMAND_LINE_A,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
 /* Iteration 23: the x64 emitter serves windows-x64 (PE imports)
@@ -28734,7 +29832,9 @@ enum { XIMP_KERNEL_FIRST = 0,
        XIMP_USER32_FIRST = XIMP_REGISTER_CLASS,
        XIMP_GDI32_FIRST = XIMP_STRETCH_DIBITS,
        XIMP_WINMM_FIRST = XIMP_WAVE_OPEN,
-       XIMP_CONC_FIRST = XIMP_CREATE_THREAD };
+       XIMP_CONC_FIRST = XIMP_CREATE_THREAD,
+       XIMP_WS2_FIRST = XIMP_WSA_STARTUP,
+       XIMP_NET_KERNEL_FIRST = XIMP_GET_COMMAND_LINE_A };
 /* Windows window runtime labels. */
 enum { XWIN_ENQUEUE = 0, XWIN_WNDPROC, XWIN_PUMP,
        XWIN_DESTROY, XWIN_DROP, XWIN_OPEN, XWIN_PRESENT,
@@ -33560,7 +34660,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
                         bool uses_window, const size_t *aud,
                         bool uses_audio, bool uses_string_power,
                         bool uses_sets, const size_t *conc,
-                        bool uses_concurrency) {
+                        bool uses_concurrency,
+                        const size_t *net, bool uses_network) {
     /* init: VirtualAlloc the first chunk, r14 points at it. */
     x_set_label(c, heap[HEAP_INIT]);
     x_push(c, X_RBP);
@@ -34436,6 +35537,30 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RCX, X_RSP, 0);      /* source */
     x_store_mem(c, X_R8, X_RSP, 24);      /* allocation mode */
     x_load_mem(c, X_R9, X_RCX, 24);       /* kind */
+    if (uses_network) {
+        /* The checker refuses cloning a listener or connection;
+           keep the helper total with a dummy. */
+        x_alu_ri(c, 7, X_R9, T_LISTENER);
+        size_t clone_net_listener = x_new_label(c);
+        x_jcc(c, XCC_E, clone_net_listener);
+        x_alu_ri(c, 7, X_R9, T_CONNECTION);
+        size_t clone_not_net = x_new_label(c);
+        x_jcc(c, XCC_NE, clone_not_net);
+        x_mov_ri(c, X_RCX, 0);
+        x_call(c, net[NET_DUMMY]);
+        x_mov_rr(c, X_RSP, X_RBP);
+        x_pop(c, X_RBP);
+        x_ret(c);
+        x_set_label(c, clone_net_listener);
+        x_mov_ri(c, X_RCX, 1);
+        x_call(c, net[NET_DUMMY]);
+        x_mov_rr(c, X_RSP, X_RBP);
+        x_pop(c, X_RBP);
+        x_ret(c);
+        x_set_label(c, clone_not_net);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_load_mem(c, X_R9, X_RCX, 24);
+    }
     x_alu_ri(c, 7, X_R9, T_MAP);
     size_t clone_not_map = x_new_label(c);
     size_t clone_table_size = x_new_label(c);
@@ -34945,6 +36070,24 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_R8, X_RSP, 0);
         x_load_mem(c, X_R8, X_R8, 24);
     }
+    if (uses_network) {
+        /* A listener or connection closes exactly once on
+           drop, like a file, including nested in a record. */
+        x_alu_ri(c, 7, X_R8, T_LISTENER);
+        size_t drop_net = x_new_label(c);
+        x_jcc(c, XCC_E, drop_net);
+        x_alu_ri(c, 7, X_R8, T_CONNECTION);
+        x_jcc(c, XCC_E, drop_net);
+        size_t drop_not_net = x_new_label(c);
+        x_jmp(c, drop_not_net);
+        x_set_label(c, drop_net);
+        x_load_mem(c, X_RCX, X_RSP, 0);
+        x_call(c, net[NET_DROP]);
+        x_jmp(c, drop_done);
+        x_set_label(c, drop_not_net);
+        x_load_mem(c, X_R8, X_RSP, 0);
+        x_load_mem(c, X_R8, X_R8, 24);
+    }
     x_alu_ri(c, 7, X_R8, T_MAP);
     size_t drop_map = x_new_label(c);
     x_jcc(c, XCC_E, drop_map);
@@ -35023,6 +36166,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     }
     if (uses_audio) {
         x_alu_ri(c, 7, X_R10, T_AUDIO);
+        x_jcc(c, XCC_E, drop_field_owned);
+    }
+    if (uses_network) {
+        x_alu_ri(c, 7, X_R10, T_LISTENER);
+        x_jcc(c, XCC_E, drop_field_owned);
+        x_alu_ri(c, 7, X_R10, T_CONNECTION);
         x_jcc(c, XCC_E, drop_field_owned);
     }
     x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
@@ -46770,6 +47919,1863 @@ static void ce_emit_all(Ce *e, size_t cli_label) {
     ce_emit_cli(e, &lb);
 }
 
+
+/* Locked network runtime for x64, iteration 30. Plain TCP only.
+   Grants come from the command line flags --allow-effects,
+   --allow-net tcp:HOST:PORT, and --allow-listen tcp:HOST:PORT,
+   parsed strictly at entry; a bad grant writes one line to
+   standard error and exits 2 before the entry function runs.
+   No grant means no network: every open answers a dummy handle
+   and ok false, and no socket is created. Native connect and
+   listen accept IP literals only, because a static binary has
+   no resolver; a hostname grant parses and matches by name,
+   then the open refuses. The interpreter resolves granted
+   hostnames. Helpers take rcx, rdx, r8, return rax with a
+   second result in rdx, and preserve rbx, r12 to r15. */
+static void xn_state_load(X64Code *c, int reg, int off) {
+    x_load_mem(c, reg, X_R14, off);
+}
+static void xn_state_store(X64Code *c, int reg, int off) {
+    x_store_mem(c, reg, X_R14, off);
+}
+static void xn_cmp_imm(X64Code *c, int reg, int64_t imm) {
+    x_alu_ri(c, 7, reg, imm);
+}
+/* Compare token rcx ptr, rdx len with a literal. Branch to yes
+   on equality, fall through otherwise. Preserves rcx and rdx. */
+static void xn_tok_eq(X64Code *c, const char *lit, size_t yes) {
+    size_t len = strlen(lit);
+    size_t no = x_new_label(c);
+    xn_cmp_imm(c, X_RDX, (int64_t)len);
+    x_jcc(c, XCC_NE, no);
+    for (size_t i = 0; i < len; i++) {
+        x_load_byte_disp(c, X_RAX, X_RCX, (int32_t)i);
+        xn_cmp_imm(c, X_RAX, (unsigned char)lit[i]);
+        x_jcc(c, XCC_NE, no);
+    }
+    x_jmp(c, yes);
+    x_set_label(c, no);
+}
+/* lea reg, [rsp + index_reg*16 + disp] for token pairs. */
+static void xn_lea_pair(X64Code *c, int reg, int index,
+                        int32_t disp) {
+    /* Pairs are 16 bytes; x86 scale stops at 8, so shift the
+       index into the destination first, then lea scale 1. */
+    x_mov_rr(c, reg, index);
+    x_shl_imm(c, reg, 4);
+    x_rex(c, 1, reg >= 8, reg >= 8, 0);
+    x_byte(c, 0x8D);
+    x_byte(c, x_modrm(2, reg, 4));
+    x_byte(c, (uint8_t)(((reg & 7) << 3) | X_RSP));
+    x_u32(c, (uint32_t)disp);
+}
+
+static void x_emit_network(X64Code *c, const size_t *heap,
+                           size_t *net) {
+    size_t lbl_parse_dec = x_new_label(c);
+    size_t lbl_host_check = x_new_label(c);
+    size_t lbl_bad_grant = x_new_label(c);
+    size_t lbl_release = x_new_label(c);
+    size_t lbl_timeouts = x_new_label(c);
+    size_t lbl_wait = x_new_label(c);
+    size_t lbl_close_sock = x_new_label(c);
+
+    /* lock: spin on the state page word. Held only for counts
+       and the ephemeral registry, never across a socket call. */
+    x_set_label(c, net[NET_LOCK]);
+    {
+        size_t spin = x_new_label(c);
+        size_t got = x_new_label(c);
+        x_set_label(c, spin);
+        x_mov_ri(c, X_RAX, 1);
+        x_byte(c, 0xF0);                 /* lock xchg */
+        x_rex(c, 0, 0, 0, 1);
+        x_byte(c, 0x87);
+        x_byte(c, x_modrm(2, X_RAX, X_R14));
+        x_u32(c, NG_LOCK);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, got);
+        x_byte(c, 0xF3); x_byte(c, 0x90);   /* pause */
+        x_jmp(c, spin);
+        x_set_label(c, got);
+        x_ret(c);
+    }
+    x_set_label(c, net[NET_UNLOCK]);
+    x_store_dword_imm(c, X_R14, NG_LOCK, 0);
+    x_ret(c);
+
+    /* dummy(rcx kind 0 connection, 1 listener) -> rax object.
+       Socket -1, every operation on it fails, close succeeds. */
+    x_set_label(c, net[NET_DUMMY]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_byte(c, 0x48); x_byte(c, 0x83); x_byte(c, 0xE4);
+    x_byte(c, 0xF0);
+    x_alu_ri(c, 5, X_RSP, 128);
+    x_loc_store(c, X_RCX, 0);
+    x_mov_ri(c, X_RCX, 64);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 1);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 64);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_loc_load(c, X_RAX, 1);
+    x_mov_ri(c, X_RDX, (uint64_t)-1);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_loc_load(c, X_RDX, 0);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t dummy_conn = x_new_label(c);
+    size_t dummy_done = x_new_label(c);
+    x_jcc(c, XCC_E, dummy_conn);
+    x_mov_ri(c, X_RDX, T_LISTENER);
+    x_jmp(c, dummy_done);
+    x_set_label(c, dummy_conn);
+    x_mov_ri(c, X_RDX, T_CONNECTION);
+    x_set_label(c, dummy_done);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_io_epilogue(c);
+
+    /* parse_dec(rcx ptr, rdx len) -> rax value or -1. Digits
+       only, no leading zero unless the value is zero itself,
+       at most 65535. */
+    x_set_label(c, lbl_parse_dec);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 2);                    /* i */
+    x_loc_zero(c, 3);                    /* value */
+    size_t pd_bad = x_new_label(c);
+    size_t pd_loop = x_new_label(c);
+    size_t pd_done = x_new_label(c);
+    x_loc_load(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, pd_bad);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, pd_loop);
+    x_loc_load(c, X_RCX, 0);
+    x_load_byte_disp(c, X_RAX, X_RCX, 0);
+    xn_cmp_imm(c, X_RAX, '0');
+    x_jcc(c, XCC_E, pd_bad);
+    x_set_label(c, pd_loop);
+    x_loc_load(c, X_R8, 2);
+    x_loc_load(c, X_R9, 1);
+    x_alu_rr(c, 0x39, X_R8, X_R9);
+    x_jcc(c, XCC_AE, pd_done);
+    x_loc_load(c, X_RCX, 0);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    xn_cmp_imm(c, X_RAX, '0');
+    x_jcc(c, XCC_B, pd_bad);
+    xn_cmp_imm(c, X_RAX, '9');
+    x_jcc(c, XCC_A, pd_bad);
+    x_alu_ri(c, 5, X_RAX, '0');
+    x_loc_load(c, X_RDX, 3);
+    x_mov_ri(c, X_R9, 10);
+    x_imul_rr(c, X_RDX, X_R9);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    xn_cmp_imm(c, X_RDX, 65535);
+    x_jcc(c, XCC_A, pd_bad);
+    x_loc_store(c, X_RDX, 3);
+    x_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, pd_loop);
+    x_set_label(c, pd_done);
+    x_loc_load(c, X_RAX, 3);
+    x_io_epilogue(c);
+    x_set_label(c, pd_bad);
+    x_mov_ri(c, X_RAX, (uint64_t)-1);
+    x_io_epilogue(c);
+
+    /* host_check(rcx ptr, rdx len, r8 lower in place) ->
+       rax ok, rdx packed address, r8 is IP literal. Same host
+       shape as the interpreter: letters, digits, dot, hyphen,
+       labels 1 to 63, no hyphen at a label edge, and a name of
+       digits and dots only must be a strict IPv4 literal. */
+    x_set_label(c, lbl_host_check);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    x_loc_zero(c, 3);                    /* i */
+    x_loc_zero(c, 4);                    /* label length */
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 5);            /* digits and dots */
+    x_loc_zero(c, 6);                    /* packed address */
+    size_t hc_bad = x_new_label(c);
+    size_t hc_loop = x_new_label(c);
+    size_t hc_after = x_new_label(c);
+    x_loc_load(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, hc_bad);
+    xn_cmp_imm(c, X_RAX, 253);
+    x_jcc(c, XCC_A, hc_bad);
+    x_set_label(c, hc_loop);
+    x_loc_load(c, X_R8, 3);
+    x_loc_load(c, X_R9, 1);
+    x_alu_rr(c, 0x39, X_R8, X_R9);
+    x_jcc(c, XCC_AE, hc_after);
+    x_loc_load(c, X_RCX, 0);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    /* lower the byte in rax, and in place when asked */
+    xn_cmp_imm(c, X_RAX, 'A');
+    size_t hc_not_upper = x_new_label(c);
+    x_jcc(c, XCC_B, hc_not_upper);
+    xn_cmp_imm(c, X_RAX, 'Z');
+    x_jcc(c, XCC_A, hc_not_upper);
+    x_alu_ri(c, 0, X_RAX, 32);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t hc_no_store = x_new_label(c);
+    x_jcc(c, XCC_E, hc_no_store);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_R8, 3);
+    x_store_byte(c, X_RAX, X_RCX, X_R8);
+    x_set_label(c, hc_no_store);
+    x_set_label(c, hc_not_upper);
+    x_loc_store(c, X_RAX, 7);            /* ch */
+    /* digits and dots tracking */
+    xn_cmp_imm(c, X_RAX, '0');
+    size_t hc_dd_digit = x_new_label(c);
+    size_t hc_dd_check = x_new_label(c);
+    x_jcc(c, XCC_B, hc_dd_check);
+    xn_cmp_imm(c, X_RAX, '9');
+    x_jcc(c, XCC_BE, hc_dd_digit);
+    x_set_label(c, hc_dd_check);
+    xn_cmp_imm(c, X_RAX, '.');
+    x_jcc(c, XCC_E, hc_dd_digit);
+    x_loc_zero(c, 5);
+    x_set_label(c, hc_dd_digit);
+    /* character class */
+    x_loc_load(c, X_RAX, 7);
+    xn_cmp_imm(c, X_RAX, '.');
+    size_t hc_dot = x_new_label(c);
+    x_jcc(c, XCC_E, hc_dot);
+    xn_cmp_imm(c, X_RAX, '-');
+    size_t hc_hyphen = x_new_label(c);
+    x_jcc(c, XCC_E, hc_hyphen);
+    xn_cmp_imm(c, X_RAX, 'a');
+    size_t hc_digit = x_new_label(c);
+    x_jcc(c, XCC_B, hc_digit);
+    xn_cmp_imm(c, X_RAX, 'z');
+    x_jcc(c, XCC_A, hc_bad);
+    size_t hc_alnum = x_new_label(c);
+    x_jmp(c, hc_alnum);
+    x_set_label(c, hc_digit);
+    xn_cmp_imm(c, X_RAX, '0');
+    x_jcc(c, XCC_B, hc_bad);
+    xn_cmp_imm(c, X_RAX, '9');
+    x_jcc(c, XCC_A, hc_bad);
+    x_set_label(c, hc_alnum);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 4);
+    size_t hc_next = x_new_label(c);
+    x_jmp(c, hc_next);
+    x_set_label(c, hc_hyphen);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, hc_bad);             /* label starts hyphen */
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 4);
+    x_jmp(c, hc_next);
+    x_set_label(c, hc_dot);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, hc_bad);
+    xn_cmp_imm(c, X_RAX, 63);
+    x_jcc(c, XCC_A, hc_bad);
+    /* previous byte hyphen? */
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_R8, 3);
+    x_alu_ri(c, 5, X_R8, 1);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    xn_cmp_imm(c, X_RAX, '-');
+    x_jcc(c, XCC_E, hc_bad);
+    x_loc_zero(c, 4);
+    x_set_label(c, hc_next);
+    x_loc_load(c, X_RAX, 3);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 3);
+    x_jmp(c, hc_loop);
+    x_set_label(c, hc_after);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, hc_bad);
+    xn_cmp_imm(c, X_RAX, 63);
+    x_jcc(c, XCC_A, hc_bad);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_R8, 1);
+    x_alu_ri(c, 5, X_R8, 1);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    xn_cmp_imm(c, X_RAX, '-');
+    x_jcc(c, XCC_E, hc_bad);
+    /* hostname, or strict IPv4 when digits and dots only */
+    x_loc_load(c, X_RAX, 5);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t hc_hostname = x_new_label(c);
+    x_jcc(c, XCC_E, hc_hostname);
+    x_loc_zero(c, 3);                    /* i */
+    x_loc_zero(c, 8);                    /* part */
+    /* part loop: value 9, part length 10, first char 11 */
+    {
+        size_t ip_loop = x_new_label(c);
+        size_t ip_part = x_new_label(c);
+        size_t ip_done = x_new_label(c);
+        x_set_label(c, ip_part);
+        x_loc_zero(c, 9);
+        x_loc_zero(c, 10);
+        x_loc_zero(c, 11);
+        x_set_label(c, ip_loop);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, ip_done);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, '.');
+        x_jcc(c, XCC_E, ip_done);
+        xn_cmp_imm(c, X_RAX, '0');
+        x_jcc(c, XCC_B, hc_bad);
+        xn_cmp_imm(c, X_RAX, '9');
+        x_jcc(c, XCC_A, hc_bad);
+        x_loc_load(c, X_RDX, 10);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        size_t ip_not_first = x_new_label(c);
+        x_jcc(c, XCC_NE, ip_not_first);
+        x_loc_store(c, X_RAX, 11);
+        x_set_label(c, ip_not_first);
+        x_alu_ri(c, 5, X_RAX, '0');
+        x_loc_load(c, X_RDX, 9);
+        x_mov_ri(c, X_R9, 10);
+        x_imul_rr(c, X_RDX, X_R9);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        xn_cmp_imm(c, X_RDX, 255);
+        x_jcc(c, XCC_A, hc_bad);
+        x_loc_store(c, X_RDX, 9);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 10);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, ip_loop);
+        x_set_label(c, ip_done);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, hc_bad);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t ip_len_ok = x_new_label(c);
+        x_jcc(c, XCC_E, ip_len_ok);
+        x_loc_load(c, X_RAX, 11);
+        xn_cmp_imm(c, X_RAX, '0');
+        x_jcc(c, XCC_E, hc_bad);         /* leading zero */
+        x_set_label(c, ip_len_ok);
+        x_loc_load(c, X_RAX, 6);
+        x_shl_imm(c, X_RAX, 8);
+        x_loc_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_loc_store(c, X_RAX, 6);
+        x_loc_load(c, X_RAX, 8);
+        xn_cmp_imm(c, X_RAX, 3);
+        size_t ip_last = x_new_label(c);
+        x_jcc(c, XCC_E, ip_last);
+        /* expect the dot, consume it, next part */
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, hc_bad);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_loc_load(c, X_RAX, 8);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 8);
+        x_jmp(c, ip_part);
+        x_set_label(c, ip_last);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_NE, hc_bad);
+        x_loc_load(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 1);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+    }
+    x_set_label(c, hc_hostname);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_mov_ri(c, X_RAX, 1);
+    x_io_epilogue(c);
+    x_set_label(c, hc_bad);
+    x_mov_ri(c, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_io_epilogue(c);
+
+    /* bad grant: one line to standard error, exit 2. The text
+       is built on the stack so no data bytes grow for other
+       programs. */
+    x_set_label(c, lbl_bad_grant);
+    {
+        const char *msg = "machina: bad network grant\n";
+        size_t msg_len = strlen(msg);
+        x_io_prologue(c, 128);
+        for (size_t i = 0; i < msg_len; i++) {
+            x_mov_ri(c, X_RAX, (unsigned char)msg[i]);
+            x_store_byte_imm(c, X_RSP, 64 + (int32_t)i, X_RAX);
+        }
+        if (g_x64_linux) {
+            x_mov_ri(c, X_RDI, 2);
+            x_lea_mem(c, X_RSI, X_RSP, 64);
+            x_mov_ri(c, X_RDX, msg_len);
+            x_syscall(c, 1);             /* write */
+            x_mov_ri(c, X_RDI, 2);
+            x_syscall(c, 60);            /* exit */
+            x_byte(c, 0xCC);
+        } else {
+            x_mov_ri(c, X_RCX, (uint64_t)-12);
+            x_call_iat(c, XIMP_GET_STD_HANDLE);
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_lea_mem(c, X_RDX, X_RSP, 64);
+            x_mov_ri(c, X_R8, msg_len);
+            x_lea_mem(c, X_R9, X_RSP, 96);
+            x_mov_ri(c, X_RAX, 0);
+            x_store_mem(c, X_RAX, X_RSP, 32);
+            x_call_iat(c, XIMP_WRITE_FILE);
+            x_mov_ri(c, X_RCX, 2);
+            x_call_iat(c, XIMP_EXIT_PROCESS);
+            x_byte(c, 0xCC);
+        }
+    }
+
+    /* init: parse the grant flags. Linux reads argc and argv
+       from the state page, captured at entry. Windows splits
+       the command line into token spans; grant values hold no
+       spaces, so plain space and tab splitting is exact, and
+       quotes around a token are stripped. At most 128 tokens
+       are scanned. Unknown tokens are program arguments and
+       stay visible to ARG_GET, unlike the interpreter where
+       runner flags sit before the double dash. */
+    x_set_label(c, net[NET_INIT]);
+    x_io_prologue(c, 3200);
+    /* locals: 0 count, 1 i, 2 token ptr, 3 token len,
+       4 kind, 5 host ptr, 6 host len, 7 port, 8 ip, 9 is_ip,
+       10 colon index, 11 value, 12 scan i */
+    x_loc_zero(c, 0);
+    if (g_x64_linux) {
+        xn_state_load(c, X_RAX, 40);     /* argc */
+        xn_cmp_imm(c, X_RAX, 128);
+        size_t init_count_ok = x_new_label(c);
+        x_jcc(c, XCC_BE, init_count_ok);
+        x_mov_ri(c, X_RAX, 128);
+        x_set_label(c, init_count_ok);
+        x_loc_store(c, X_RAX, 0);
+        x_loc_zero(c, 1);
+        size_t build_loop = x_new_label(c);
+        size_t build_done = x_new_label(c);
+        x_set_label(c, build_loop);
+        x_loc_load(c, X_RAX, 1);
+        x_loc_load(c, X_RDX, 0);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, build_done);
+        xn_state_load(c, X_RCX, 48);     /* argv */
+        x_mov_rr(c, X_R8, X_RAX);
+        x_shl_imm(c, X_R8, 3);
+        x_alu_rr(c, 0x01, X_RCX, X_R8);
+        x_load_mem(c, X_RCX, X_RCX, 0);  /* argv[i] */
+        x_loc_store(c, X_RCX, 2);
+        x_loc_zero(c, 3);
+        size_t len_loop = x_new_label(c);
+        size_t len_done = x_new_label(c);
+        x_set_label(c, len_loop);
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_R8, 3);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, len_done);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, len_loop);
+        x_set_label(c, len_done);
+        x_loc_load(c, X_R8, 1);
+        xn_lea_pair(c, X_RAX, X_R8, 512);
+        x_loc_load(c, X_RCX, 2);
+        x_store_mem(c, X_RCX, X_RAX, 0);
+        x_loc_load(c, X_RCX, 3);
+        x_store_mem(c, X_RCX, X_RAX, 8);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_jmp(c, build_loop);
+        x_set_label(c, build_done);
+    } else {
+        x_call_iat(c, XIMP_GET_COMMAND_LINE_A);
+        x_loc_store(c, X_RAX, 2);        /* cursor */
+        size_t tok_loop = x_new_label(c);
+        size_t tok_done = x_new_label(c);
+        size_t tok_skip = x_new_label(c);
+        size_t tok_start = x_new_label(c);
+        size_t tok_scan = x_new_label(c);
+        size_t tok_end = x_new_label(c);
+        x_set_label(c, tok_loop);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 128);
+        x_jcc(c, XCC_AE, tok_done);
+        x_set_label(c, tok_skip);
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, ' ');
+        size_t tok_skip_one = x_new_label(c);
+        x_jcc(c, XCC_E, tok_skip_one);
+        xn_cmp_imm(c, X_RAX, '\t');
+        x_jcc(c, XCC_NE, tok_start);
+        x_set_label(c, tok_skip_one);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 2);
+        x_jmp(c, tok_skip);
+        x_set_label(c, tok_start);
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, tok_done);
+        xn_cmp_imm(c, X_RAX, '"');
+        size_t tok_plain = x_new_label(c);
+        x_jcc(c, XCC_NE, tok_plain);
+        /* quoted token: strip both quotes */
+        x_loc_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 2);
+        x_loc_store(c, X_RAX, 5);        /* start */
+        x_set_label(c, tok_scan);
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, tok_end);
+        xn_cmp_imm(c, X_RAX, '"');
+        x_jcc(c, XCC_E, tok_end);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 2);
+        x_jmp(c, tok_scan);
+        x_set_label(c, tok_plain);
+        x_loc_load(c, X_RAX, 2);
+        x_loc_store(c, X_RAX, 5);
+        size_t tok_plain_scan = x_new_label(c);
+        x_set_label(c, tok_plain_scan);
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, tok_end);
+        xn_cmp_imm(c, X_RAX, ' ');
+        x_jcc(c, XCC_E, tok_end);
+        xn_cmp_imm(c, X_RAX, '\t');
+        x_jcc(c, XCC_E, tok_end);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 2);
+        x_jmp(c, tok_plain_scan);
+        x_set_label(c, tok_end);
+        x_loc_load(c, X_R8, 0);
+        xn_lea_pair(c, X_RAX, X_R8, 512);
+        x_loc_load(c, X_RCX, 5);
+        x_store_mem(c, X_RCX, X_RAX, 0);
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_RDX, 5);
+        x_alu_rr(c, 0x29, X_RCX, X_RDX);
+        x_store_mem(c, X_RCX, X_RAX, 8);
+        x_loc_load(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 0);
+        /* step past a closing quote when present */
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, '"');
+        size_t tok_next = x_new_label(c);
+        x_jcc(c, XCC_NE, tok_next);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 2);
+        x_set_label(c, tok_next);
+        x_jmp(c, tok_loop);
+        x_set_label(c, tok_done);
+    }
+    /* scan tokens from index 1 */
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 1);
+    {
+        size_t scan_loop = x_new_label(c);
+        size_t scan_done = x_new_label(c);
+        size_t is_effects = x_new_label(c);
+        size_t is_net = x_new_label(c);
+        size_t is_listen = x_new_label(c);
+        size_t grant_parse = x_new_label(c);
+        x_set_label(c, scan_loop);
+        x_loc_load(c, X_RAX, 1);
+        x_loc_load(c, X_RDX, 0);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, scan_done);
+        x_loc_load(c, X_R8, 1);
+        xn_lea_pair(c, X_RAX, X_R8, 512);
+        x_load_mem(c, X_RCX, X_RAX, 0);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        x_loc_store(c, X_RCX, 2);
+        x_loc_store(c, X_RDX, 3);
+        xn_tok_eq(c, "--allow-effects", is_effects);
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_RDX, 3);
+        xn_tok_eq(c, "--allow-net", is_net);
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_RDX, 3);
+        xn_tok_eq(c, "--allow-listen", is_listen);
+        /* program argument, ignore */
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_jmp(c, scan_loop);
+        x_set_label(c, is_effects);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_loc_load(c, X_RDX, 0);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, lbl_bad_grant);
+        x_loc_load(c, X_R8, 1);
+        xn_lea_pair(c, X_RAX, X_R8, 512);
+        x_load_mem(c, X_RCX, X_RAX, 0);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        x_call(c, lbl_parse_dec);
+        xn_cmp_imm(c, X_RAX, 511);
+        x_jcc(c, XCC_A, lbl_bad_grant);
+        x_mov_rr(c, X_RDX, X_RAX);
+        x_alu_ri(c, 4, X_RDX, 64);
+        xn_state_store(c, X_RDX, NG_EFFECTS_OK);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_jmp(c, scan_loop);
+        x_set_label(c, is_net);
+        x_loc_zero(c, 4);
+        x_jmp(c, grant_parse);
+        x_set_label(c, is_listen);
+        x_mov_ri(c, X_RAX, 1);
+        x_loc_store(c, X_RAX, 4);
+        x_set_label(c, grant_parse);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_loc_load(c, X_RDX, 0);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, lbl_bad_grant);
+        x_loc_load(c, X_R8, 1);
+        xn_lea_pair(c, X_RAX, X_R8, 512);
+        x_load_mem(c, X_RCX, X_RAX, 0);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        x_loc_store(c, X_RCX, 2);
+        x_loc_store(c, X_RDX, 3);
+        /* tcp:HOST:PORT exactly */
+        xn_cmp_imm(c, X_RDX, 9);
+        x_jcc(c, XCC_B, lbl_bad_grant);
+        {
+            const char *prefix = "tcp:";
+            for (int i = 0; i < 4; i++) {
+                x_loc_load(c, X_RCX, 2);
+                x_load_byte_disp(c, X_RAX, X_RCX, i);
+                xn_cmp_imm(c, X_RAX, prefix[i]);
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+            }
+        }
+        /* last colon */
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_loc_store(c, X_RAX, 10);
+        x_loc_zero(c, 12);
+        size_t colon_loop = x_new_label(c);
+        size_t colon_done = x_new_label(c);
+        x_set_label(c, colon_loop);
+        x_loc_load(c, X_R8, 12);
+        x_loc_load(c, X_R9, 3);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, colon_done);
+        x_loc_load(c, X_RCX, 2);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ':');
+        size_t colon_next = x_new_label(c);
+        x_jcc(c, XCC_NE, colon_next);
+        x_loc_load(c, X_RAX, 12);
+        x_loc_store(c, X_RAX, 10);
+        x_set_label(c, colon_next);
+        x_loc_load(c, X_RAX, 12);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 12);
+        x_jmp(c, colon_loop);
+        x_set_label(c, colon_done);
+        x_loc_load(c, X_RAX, 10);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_BE, lbl_bad_grant);
+        /* host span and port span */
+        x_loc_load(c, X_RAX, 2);
+        x_lea_mem(c, X_RAX, X_RAX, 4);
+        x_loc_store(c, X_RAX, 5);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_ri(c, 5, X_RAX, 4);
+        x_loc_store(c, X_RAX, 6);
+        x_loc_load(c, X_RCX, 2);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x01, X_RCX, X_RAX);
+        x_lea_mem(c, X_RCX, X_RCX, 1);
+        x_loc_load(c, X_RDX, 3);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        x_alu_ri(c, 5, X_RDX, 1);
+        x_call(c, lbl_parse_dec);
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_L, lbl_bad_grant);
+        x_loc_store(c, X_RAX, 7);
+        x_loc_load(c, X_RCX, 5);
+        x_loc_load(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 1);            /* lower in place */
+        x_call(c, lbl_host_check);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, lbl_bad_grant);
+        x_loc_store(c, X_RDX, 8);
+        x_loc_store(c, X_R8, 9);
+        xn_state_load(c, X_RAX, NG_GRANT_COUNT);
+        xn_cmp_imm(c, X_RAX, MAX_NET_GRANTS);
+        x_jcc(c, XCC_AE, lbl_bad_grant);
+        x_loc_store(c, X_RAX, 11);
+        x_mov_rr(c, X_R8, X_RAX);
+        x_shl_imm(c, X_R8, 5);           /* entry 32 bytes */
+        x_lea_mem(c, X_RCX, X_R14, NG_GRANTS);
+        x_alu_rr(c, 0x01, X_RCX, X_R8);
+        x_loc_load(c, X_RAX, 4);         /* kind */
+        x_loc_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        size_t grant_ip = x_new_label(c);
+        x_jcc(c, XCC_NE, grant_ip);
+        x_alu_ri(c, 1, X_RAX, 2);        /* hostname flag */
+        x_set_label(c, grant_ip);
+        x_store_mem(c, X_RAX, X_RCX, 0);
+        x_loc_load(c, X_RAX, 7);
+        x_store_mem(c, X_RAX, X_RCX, 8);
+        x_loc_load(c, X_RAX, 8);
+        x_loc_load(c, X_RDX, 6);
+        x_shl_imm(c, X_RDX, 32);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_store_mem(c, X_RAX, X_RCX, 16);
+        x_loc_load(c, X_RAX, 5);
+        x_store_mem(c, X_RAX, X_RCX, 24);
+        x_loc_load(c, X_RAX, 11);
+        x_alu_ri(c, 0, X_RAX, 1);
+        xn_state_store(c, X_RAX, NG_GRANT_COUNT);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 1);
+        x_jmp(c, scan_loop);
+        x_set_label(c, scan_done);
+    }
+    if (!g_x64_linux) {
+        /* WSAStartup once. Failure clears every grant, so the
+           program runs with no network instead of crashing. */
+        x_mov_ri(c, X_RCX, 0x0202);
+        x_lea_mem(c, X_RDX, X_RSP, 2560);
+        x_call_iat(c, XIMP_WSA_STARTUP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t wsa_ok = x_new_label(c);
+        x_jcc(c, XCC_E, wsa_ok);
+        x_mov_ri(c, X_RAX, 0);
+        xn_state_store(c, X_RAX, NG_GRANT_COUNT);
+        xn_state_store(c, X_RAX, NG_EFFECTS_OK);
+        x_set_label(c, wsa_ok);
+    }
+    x_io_epilogue(c);
+
+    /* release(rcx kind): one live slot back, under the lock. */
+    x_set_label(c, lbl_release);
+    x_io_prologue(c, 128);
+    x_loc_store(c, X_RCX, 0);
+    x_call(c, net[NET_LOCK]);
+    x_loc_load(c, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t rel_listener = x_new_label(c);
+    size_t rel_done = x_new_label(c);
+    x_jcc(c, XCC_NE, rel_listener);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_CONNS);
+    x_jmp(c, rel_done);
+    x_set_label(c, rel_listener);
+    xn_state_load(c, X_RAX, NG_LIVE_LISTENERS);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_LISTENERS);
+    x_set_label(c, rel_done);
+    x_call(c, net[NET_UNLOCK]);
+    x_io_epilogue(c);
+
+    /* timeouts(rcx socket) -> rax ok. Five seconds each way. */
+    x_set_label(c, lbl_timeouts);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    if (g_x64_linux) {
+        x_mov_ri(c, X_RAX, 5);
+        x_store_mem(c, X_RAX, X_RSP, 128);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 136);
+        x_loc_load(c, X_RDI, 0);
+        x_mov_ri(c, X_RSI, 1);           /* SOL_SOCKET */
+        x_mov_ri(c, X_RDX, 20);          /* SO_RCVTIMEO */
+        x_lea_mem(c, X_R10, X_RSP, 128);
+        x_mov_ri(c, X_R8, 16);
+        x_syscall(c, 54);                /* setsockopt */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t to_fail = x_new_label(c);
+        x_jcc(c, XCC_NE, to_fail);
+        x_loc_load(c, X_RDI, 0);
+        x_mov_ri(c, X_RSI, 1);
+        x_mov_ri(c, X_RDX, 21);          /* SO_SNDTIMEO */
+        x_lea_mem(c, X_R10, X_RSP, 128);
+        x_mov_ri(c, X_R8, 16);
+        x_syscall(c, 54);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, to_fail);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+        x_set_label(c, to_fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_io_epilogue(c);
+    } else {
+        x_store_dword_imm(c, X_RSP, 128, NET_TIMEOUT_MS);
+        x_loc_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0xFFFF);      /* SOL_SOCKET */
+        x_mov_ri(c, X_R8, 0x1006);       /* SO_RCVTIMEO */
+        x_lea_mem(c, X_R9, X_RSP, 128);
+        x_mov_ri(c, X_RAX, 4);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_call_iat(c, XIMP_SET_SOCK_OPT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t to_fail = x_new_label(c);
+        x_jcc(c, XCC_NE, to_fail);
+        x_loc_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0xFFFF);
+        x_mov_ri(c, X_R8, 0x1005);       /* SO_SNDTIMEO */
+        x_lea_mem(c, X_R9, X_RSP, 128);
+        x_mov_ri(c, X_RAX, 4);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_call_iat(c, XIMP_SET_SOCK_OPT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, to_fail);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+        x_set_label(c, to_fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_io_epilogue(c);
+    }
+
+    /* wait(rcx socket, rdx writable) -> rax ready. Bounded by
+       the same five seconds. */
+    x_set_label(c, lbl_wait);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    if (g_x64_linux) {
+        /* pollfd at rsp+128: fd, events, revents */
+        x_loc_load(c, X_RAX, 0);
+        x_store_dword_reg(c, X_RAX, X_RSP, 128);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t wait_read = x_new_label(c);
+        size_t wait_go = x_new_label(c);
+        x_jcc(c, XCC_E, wait_read);
+        x_store_word_imm(c, X_RSP, 132, 4);   /* POLLOUT */
+        x_jmp(c, wait_go);
+        x_set_label(c, wait_read);
+        x_store_word_imm(c, X_RSP, 132, 1);   /* POLLIN */
+        x_set_label(c, wait_go);
+        x_store_word_imm(c, X_RSP, 134, 0);
+        size_t wait_retry = x_new_label(c);
+        x_set_label(c, wait_retry);
+        x_lea_mem(c, X_RDI, X_RSP, 128);
+        x_mov_ri(c, X_RSI, 1);
+        x_mov_ri(c, X_RDX, NET_TIMEOUT_MS);
+        x_syscall(c, 7);                 /* poll */
+        xn_cmp_imm(c, X_RAX, -4);        /* EINTR */
+        x_jcc(c, XCC_E, wait_retry);
+        xn_cmp_imm(c, X_RAX, 0);
+        size_t wait_no = x_new_label(c);
+        x_jcc(c, XCC_LE, wait_no);
+        x_load_byte_disp(c, X_RAX, X_RSP, 134);
+        x_loc_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        size_t wait_check_read = x_new_label(c);
+        x_jcc(c, XCC_E, wait_check_read);
+        x_alu_ri(c, 4, X_RAX, 4);
+        size_t wait_answer = x_new_label(c);
+        x_jmp(c, wait_answer);
+        x_set_label(c, wait_check_read);
+        x_alu_ri(c, 4, X_RAX, 1);
+        x_set_label(c, wait_answer);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, wait_no);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+        x_set_label(c, wait_no);
+        x_mov_ri(c, X_RAX, 0);
+        x_io_epilogue(c);
+    } else {
+        /* fd_set at rsp+128, timeval at rsp+192 */
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 128);
+        x_loc_load(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 136);
+        x_mov_ri(c, X_RAX, 5);
+        x_store_mem(c, X_RAX, X_RSP, 192);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 200);
+        x_mov_ri(c, X_RCX, 0);
+        x_loc_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t wait_read = x_new_label(c);
+        size_t wait_go = x_new_label(c);
+        x_jcc(c, XCC_E, wait_read);
+        x_mov_ri(c, X_RDX, 0);
+        x_lea_mem(c, X_R8, X_RSP, 128);
+        x_jmp(c, wait_go);
+        x_set_label(c, wait_read);
+        x_lea_mem(c, X_RDX, X_RSP, 128);
+        x_mov_ri(c, X_R8, 0);
+        x_set_label(c, wait_go);
+        x_mov_ri(c, X_R9, 0);
+        x_lea_mem(c, X_RAX, X_RSP, 192);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_call_iat(c, XIMP_SELECT);
+        xn_cmp_imm(c, X_RAX, 0);
+        size_t wait_no = x_new_label(c);
+        x_jcc(c, XCC_LE, wait_no);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+        x_set_label(c, wait_no);
+        x_mov_ri(c, X_RAX, 0);
+        x_io_epilogue(c);
+    }
+
+    /* close_sock(rcx socket) -> rax ok */
+    x_set_label(c, lbl_close_sock);
+    if (g_x64_linux) {
+        x_mov_rr(c, X_RDI, X_RCX);
+        x_syscall(c, 3);                 /* close */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cs_no = x_new_label(c);
+        x_jcc(c, XCC_NE, cs_no);
+        x_mov_ri(c, X_RAX, 1);
+        x_ret(c);
+        x_set_label(c, cs_no);
+        x_mov_ri(c, X_RAX, 0);
+        x_ret(c);
+    } else {
+        x_io_prologue(c, 128);
+        x_call_iat(c, XIMP_CLOSE_SOCKET);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cs_no = x_new_label(c);
+        x_jcc(c, XCC_NE, cs_no);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+        x_set_label(c, cs_no);
+        x_mov_ri(c, X_RAX, 0);
+        x_io_epilogue(c);
+    }
+
+    /* match(rcx kind, rdx host string, r8 port) -> rax granted,
+       rdx packed address, r8 is IP literal. Checked before any
+       socket exists. Exact host match after lowercasing, no
+       wildcards. A port 0 connect grant matches only a live
+       ephemeral listener from this same run. */
+    x_set_label(c, net[NET_MATCH]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    x_loc_zero(c, 3);                    /* ip */
+    x_loc_zero(c, 4);                    /* is_ip */
+    size_t match_no = x_new_label(c);
+    size_t match_yes = x_new_label(c);
+    xn_state_load(c, X_RAX, NG_EFFECTS_OK);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, match_no);
+    x_loc_load(c, X_RAX, 2);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, match_no);
+    xn_cmp_imm(c, X_RAX, 65535);
+    x_jcc(c, XCC_G, match_no);
+    x_loc_load(c, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t match_port_ok = x_new_label(c);
+    x_jcc(c, XCC_NE, match_port_ok);
+    x_loc_load(c, X_RAX, 2);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, match_no);           /* connect port 0 */
+    x_set_label(c, match_port_ok);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 0);      /* byte length */
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_mov_ri(c, X_R8, 0);
+    x_call(c, lbl_host_check);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, match_no);
+    x_call(c, net[NET_LOCK]);
+    x_loc_zero(c, 5);                    /* grant index */
+    size_t match_loop = x_new_label(c);
+    size_t match_next = x_new_label(c);
+    size_t match_unlock_no = x_new_label(c);
+    x_set_label(c, match_loop);
+    x_loc_load(c, X_RAX, 5);
+    xn_state_load(c, X_RDX, NG_GRANT_COUNT);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, match_unlock_no);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shl_imm(c, X_R8, 5);
+    x_lea_mem(c, X_RCX, X_R14, NG_GRANTS);
+    x_alu_rr(c, 0x01, X_RCX, X_R8);
+    x_loc_store(c, X_RCX, 6);            /* grant entry */
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_ri(c, 4, X_RAX, 1);
+    x_loc_load(c, X_RDX, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, match_next);
+    /* host length and bytes, lowercased on the program side */
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_shr_imm(c, X_RAX, 32);
+    x_loc_load(c, X_RDX, 1);
+    x_load_mem(c, X_RDX, X_RDX, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, match_next);
+    x_loc_zero(c, 7);                    /* byte index */
+    size_t match_bytes = x_new_label(c);
+    size_t match_bytes_done = x_new_label(c);
+    x_set_label(c, match_bytes);
+    x_loc_load(c, X_R8, 7);
+    x_loc_load(c, X_RDX, 1);
+    x_load_mem(c, X_R9, X_RDX, 0);
+    x_alu_rr(c, 0x39, X_R8, X_R9);
+    x_jcc(c, XCC_AE, match_bytes_done);
+    x_loc_load(c, X_RCX, 1);
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    xn_cmp_imm(c, X_RAX, 'A');
+    size_t match_not_upper = x_new_label(c);
+    x_jcc(c, XCC_B, match_not_upper);
+    xn_cmp_imm(c, X_RAX, 'Z');
+    x_jcc(c, XCC_A, match_not_upper);
+    x_alu_ri(c, 0, X_RAX, 32);
+    x_set_label(c, match_not_upper);
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RCX, X_RCX, 24);
+    x_loc_load(c, X_R8, 7);
+    x_load_byte(c, X_RDX, X_RCX, X_R8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, match_next);
+    x_loc_load(c, X_RAX, 7);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 7);
+    x_jmp(c, match_bytes);
+    x_set_label(c, match_bytes_done);
+    /* port: exact, or the ephemeral self-connect rule */
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 8);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t match_found = x_new_label(c);
+    x_jcc(c, XCC_E, match_found);
+    x_loc_load(c, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, match_next);        /* listen: exact only */
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 8);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, match_next);        /* grant port not 0 */
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_ri(c, 4, X_RAX, 2);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, match_next);        /* hostname grant */
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_mov_ri(c, X_RDX, 0xFFFFFFFFULL);
+    x_alu_rr(c, 0x21, X_RAX, X_RDX);     /* grant address */
+    x_loc_load(c, X_RDX, 2);
+    x_shl_imm(c, X_RDX, 32);
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);     /* packed entry */
+    x_loc_store(c, X_RAX, 8);
+    x_loc_zero(c, 7);
+    size_t eph_loop = x_new_label(c);
+    x_set_label(c, eph_loop);
+    x_loc_load(c, X_RAX, 7);
+    xn_state_load(c, X_RDX, NG_EPH_COUNT);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, match_next);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shl_imm(c, X_R8, 3);
+    x_lea_mem(c, X_RCX, X_R14, NG_EPHEMERAL);
+    x_alu_rr(c, 0x01, X_RCX, X_R8);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_loc_load(c, X_RDX, 8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_E, match_found);
+    x_loc_load(c, X_RAX, 7);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 7);
+    x_jmp(c, eph_loop);
+    x_set_label(c, match_found);
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_mov_ri(c, X_RDX, 0xFFFFFFFFULL);
+    x_alu_rr(c, 0x21, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 3);
+    x_loc_load(c, X_RCX, 6);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_alu_ri(c, 4, X_RAX, 2);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t match_hostname = x_new_label(c);
+    x_jcc(c, XCC_NE, match_hostname);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 4);
+    x_set_label(c, match_hostname);
+    x_call(c, net[NET_UNLOCK]);
+    x_jmp(c, match_yes);
+    x_set_label(c, match_next);
+    x_loc_load(c, X_RAX, 5);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 5);
+    x_jmp(c, match_loop);
+    x_set_label(c, match_unlock_no);
+    x_call(c, net[NET_UNLOCK]);
+    x_set_label(c, match_no);
+    x_mov_ri(c, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_io_epilogue(c);
+    x_set_label(c, match_yes);
+    x_loc_load(c, X_RDX, 3);
+    x_loc_load(c, X_R8, 4);
+    x_mov_ri(c, X_RAX, 1);
+    x_io_epilogue(c);
+
+    /* open(rcx kind, rdx host string, r8 port) -> rax object,
+       rdx ok. Grant first, socket second, always. */
+    x_set_label(c, net[NET_OPEN]);
+    x_io_prologue(c, 320);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 2);
+    size_t open_dummy = x_new_label(c);
+    size_t open_fail = x_new_label(c);
+    size_t open_fail_sock = x_new_label(c);
+    x_call(c, net[NET_MATCH]);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_dummy);
+    x_loc_store(c, X_RDX, 3);            /* ip */
+    x_loc_store(c, X_R8, 4);             /* is_ip */
+    x_alu_rr(c, 0x85, X_R8, X_R8);
+    x_jcc(c, XCC_E, open_dummy);         /* no native resolver */
+    /* reserve under the lock */
+    x_call(c, net[NET_LOCK]);
+    x_loc_load(c, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t reserve_listener = x_new_label(c);
+    size_t reserve_full = x_new_label(c);
+    size_t reserve_done = x_new_label(c);
+    x_jcc(c, XCC_NE, reserve_listener);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
+    x_jcc(c, XCC_AE, reserve_full);
+    xn_state_load(c, X_RAX, NG_TOTAL_CONNS);
+    xn_cmp_imm(c, X_RAX, MAX_NET_TOTAL);
+    x_jcc(c, XCC_AE, reserve_full);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_CONNS);
+    xn_state_load(c, X_RAX, NG_TOTAL_CONNS);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_TOTAL_CONNS);
+    x_jmp(c, reserve_done);
+    x_set_label(c, reserve_listener);
+    xn_state_load(c, X_RAX, NG_LIVE_LISTENERS);
+    xn_cmp_imm(c, X_RAX, MAX_NET_LISTENERS);
+    x_jcc(c, XCC_AE, reserve_full);
+    xn_state_load(c, X_RAX, NG_LIVE_LISTENERS);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_LISTENERS);
+    x_jmp(c, reserve_done);
+    x_set_label(c, reserve_full);
+    x_call(c, net[NET_UNLOCK]);
+    x_jmp(c, open_dummy);
+    x_set_label(c, reserve_done);
+    x_call(c, net[NET_UNLOCK]);
+    /* socket */
+    if (g_x64_linux) {
+        x_mov_ri(c, X_RDI, 2);           /* AF_INET */
+        x_mov_ri(c, X_RSI, 1);           /* SOCK_STREAM */
+        x_mov_ri(c, X_RDX, 0);
+        x_syscall(c, 41);                /* socket */
+    } else {
+        x_mov_ri(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, 1);
+        x_mov_ri(c, X_R8, 0);
+        x_call_iat(c, XIMP_SOCKET);
+    }
+    x_loc_store(c, X_RAX, 5);            /* socket */
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, open_fail);
+    /* sockaddr at rsp+192: family, port and address in network
+       byte order, zero padding */
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 192);
+    x_store_mem(c, X_RAX, X_RSP, 200);
+    x_store_word_imm(c, X_RSP, 192, 2);
+    x_loc_load(c, X_RAX, 2);             /* port */
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_alu_ri(c, 4, X_RDX, 0xFF);
+    x_shl_imm(c, X_RDX, 8);
+    x_shr_imm(c, X_RAX, 8);
+    x_alu_ri(c, 4, X_RAX, 0xFF);
+    x_alu_rr(c, 0x09, X_RDX, X_RAX);
+    x_store_word_disp(c, X_RDX, X_RSP, 194);
+    x_loc_load(c, X_RAX, 3);             /* ip a.b.c.d packed */
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 24);
+    x_alu_ri(c, 4, X_RDX, 0xFF);
+    x_store_byte_imm(c, X_RSP, 196, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 16);
+    x_alu_ri(c, 4, X_RDX, 0xFF);
+    x_store_byte_imm(c, X_RSP, 197, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_shr_imm(c, X_RDX, 8);
+    x_alu_ri(c, 4, X_RDX, 0xFF);
+    x_store_byte_imm(c, X_RSP, 198, X_RDX);
+    x_mov_rr(c, X_RDX, X_RAX);
+    x_alu_ri(c, 4, X_RDX, 0xFF);
+    x_store_byte_imm(c, X_RSP, 199, X_RDX);
+    x_loc_load(c, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t open_connect = x_new_label(c);
+    x_jcc(c, XCC_E, open_connect);
+    /* listen path */
+    if (g_x64_linux) {
+        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 1);
+        x_mov_ri(c, X_RDX, 2);           /* SO_REUSEADDR */
+        x_lea_mem(c, X_R10, X_RSP, 208);
+        x_mov_ri(c, X_R8, 4);
+        x_syscall(c, 54);
+        x_loc_load(c, X_RDI, 5);
+        x_lea_mem(c, X_RSI, X_RSP, 192);
+        x_mov_ri(c, X_RDX, 16);
+        x_syscall(c, 49);                /* bind */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 16);
+        x_syscall(c, 50);                /* listen */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    } else {
+        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 0xFFFF);
+        x_mov_ri(c, X_R8, 4);            /* SO_REUSEADDR */
+        x_lea_mem(c, X_R9, X_RSP, 208);
+        x_mov_ri(c, X_RAX, 4);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_call_iat(c, XIMP_SET_SOCK_OPT);
+        x_loc_load(c, X_RCX, 5);
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        x_mov_ri(c, X_R8, 16);
+        x_call_iat(c, XIMP_BIND);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 16);
+        x_call_iat(c, XIMP_LISTEN);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    }
+    x_loc_load(c, X_RCX, 5);
+    x_call(c, lbl_timeouts);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail_sock);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_store(c, X_RAX, 6);            /* bound port */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t open_make = x_new_label(c);
+    x_jcc(c, XCC_NE, open_make);
+    /* ephemeral: learn the chosen port, register it */
+    if (g_x64_linux) {
+        x_store_dword_imm(c, X_RSP, 208, 16);
+        x_loc_load(c, X_RDI, 5);
+        x_lea_mem(c, X_RSI, X_RSP, 192);
+        x_lea_mem(c, X_RDX, X_RSP, 208);
+        x_syscall(c, 51);                /* getsockname */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    } else {
+        x_store_dword_imm(c, X_RSP, 208, 16);
+        x_loc_load(c, X_RCX, 5);
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_call_iat(c, XIMP_GET_SOCK_NAME);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    }
+    x_load_byte_disp(c, X_RAX, X_RSP, 194);
+    x_shl_imm(c, X_RAX, 8);
+    x_load_byte_disp(c, X_RDX, X_RSP, 195);
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 6);
+    x_call(c, net[NET_LOCK]);
+    xn_state_load(c, X_RAX, NG_EPH_COUNT);
+    xn_cmp_imm(c, X_RAX, MAX_NET_LISTENERS);
+    size_t eph_full = x_new_label(c);
+    x_jcc(c, XCC_AE, eph_full);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shl_imm(c, X_R8, 3);
+    x_lea_mem(c, X_RCX, X_R14, NG_EPHEMERAL);
+    x_alu_rr(c, 0x01, X_RCX, X_R8);
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RDX, 6);
+    x_shl_imm(c, X_RDX, 32);
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_store_mem(c, X_RAX, X_RCX, 0);
+    xn_state_load(c, X_RAX, NG_EPH_COUNT);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_EPH_COUNT);
+    x_set_label(c, eph_full);
+    x_call(c, net[NET_UNLOCK]);
+    x_jmp(c, open_make);
+    /* connect path: nonblocking connect, bounded wait */
+    x_set_label(c, open_connect);
+    if (g_x64_linux) {
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 3);           /* F_GETFL */
+        x_mov_ri(c, X_RDX, 0);
+        x_syscall(c, 72);                /* fcntl */
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_L, open_fail_sock);
+        x_loc_store(c, X_RAX, 7);        /* flags */
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 4);           /* F_SETFL */
+        x_loc_load(c, X_RDX, 7);
+        x_alu_ri(c, 1, X_RDX, 2048);     /* O_NONBLOCK */
+        x_syscall(c, 72);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RDI, 5);
+        x_lea_mem(c, X_RSI, X_RSP, 192);
+        x_mov_ri(c, X_RDX, 16);
+        x_syscall(c, 42);                /* connect */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t conn_done = x_new_label(c);
+        x_jcc(c, XCC_E, conn_done);
+        xn_cmp_imm(c, X_RAX, -115);      /* EINPROGRESS */
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 1);
+        x_call(c, lbl_wait);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, open_fail_sock);
+        x_store_dword_imm(c, X_RSP, 208, 4);
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 1);
+        x_mov_ri(c, X_RDX, 4);           /* SO_ERROR */
+        x_lea_mem(c, X_R10, X_RSP, 208);
+        x_lea_mem(c, X_R8, X_RSP, 212);
+        x_store_dword_imm(c, X_RSP, 212, 4);
+        x_syscall(c, 55);                /* getsockopt */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_load_dword_disp(c, X_RAX, X_RSP, 208);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_set_label(c, conn_done);
+        x_loc_load(c, X_RDI, 5);
+        x_mov_ri(c, X_RSI, 4);
+        x_loc_load(c, X_RDX, 7);
+        x_syscall(c, 72);                /* blocking again */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    } else {
+        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 0x8004667EULL);   /* FIONBIO */
+        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_call_iat(c, XIMP_IOCTL_SOCKET);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RCX, 5);
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        x_mov_ri(c, X_R8, 16);
+        x_call_iat(c, XIMP_CONNECT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t conn_done = x_new_label(c);
+        x_jcc(c, XCC_E, conn_done);
+        x_call_iat(c, XIMP_WSA_GET_LAST_ERROR);
+        xn_cmp_imm(c, X_RAX, 10035);     /* WSAEWOULDBLOCK */
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 1);
+        x_call(c, lbl_wait);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, open_fail_sock);
+        x_store_dword_imm(c, X_RSP, 212, 4);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 0xFFFF);
+        x_mov_ri(c, X_R8, 0x1007);       /* SO_ERROR */
+        x_lea_mem(c, X_R9, X_RSP, 208);
+        x_lea_mem(c, X_RAX, X_RSP, 212);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_call_iat(c, XIMP_GET_SOCK_OPT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_load_dword_disp(c, X_RAX, X_RSP, 208);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+        x_set_label(c, conn_done);
+        x_store_dword_imm(c, X_RSP, 208, 0);
+        x_loc_load(c, X_RCX, 5);
+        x_mov_ri(c, X_RDX, 0x8004667EULL);
+        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_call_iat(c, XIMP_IOCTL_SOCKET);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    }
+    x_loc_load(c, X_RCX, 5);
+    x_call(c, lbl_timeouts);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail_sock);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_store(c, X_RAX, 6);
+    /* make the object */
+    x_set_label(c, open_make);
+    x_mov_ri(c, X_RCX, 64);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 8);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 64);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_loc_load(c, X_RAX, 8);
+    x_loc_load(c, X_RDX, 5);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_loc_load(c, X_RDX, 6);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_loc_load(c, X_RDX, 0);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t make_conn = x_new_label(c);
+    size_t make_done = x_new_label(c);
+    x_jcc(c, XCC_E, make_conn);
+    x_mov_ri(c, X_RDX, T_LISTENER);
+    x_jmp(c, make_done);
+    x_set_label(c, make_conn);
+    x_mov_ri(c, X_RDX, T_CONNECTION);
+    x_set_label(c, make_done);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_loc_load(c, X_RDX, 3);
+    x_store_mem(c, X_RDX, X_RAX, 40);
+    x_mov_ri(c, X_RDX, 1);
+    x_io_epilogue(c);
+    /* failure with a socket: close it, release, dummy */
+    {
+        size_t fail_sock = x_new_label(c);
+        x_jmp(c, fail_sock);
+        x_set_label(c, open_fail_sock);
+        x_loc_load(c, X_RCX, 5);
+        x_call(c, lbl_close_sock);
+        x_set_label(c, fail_sock);
+    }
+    x_set_label(c, open_fail);
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, lbl_release);
+    x_set_label(c, open_dummy);
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, net[NET_DUMMY]);
+    x_mov_ri(c, X_RDX, 0);
+    x_io_epilogue(c);
+
+    /* accept(rcx listener) -> rax connection, rdx ok */
+    x_set_label(c, net[NET_ACCEPT]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    size_t accept_dummy = x_new_label(c);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, accept_dummy);
+    x_call(c, net[NET_LOCK]);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
+    size_t accept_full = x_new_label(c);
+    x_jcc(c, XCC_AE, accept_full);
+    xn_state_load(c, X_RAX, NG_TOTAL_CONNS);
+    xn_cmp_imm(c, X_RAX, MAX_NET_TOTAL);
+    x_jcc(c, XCC_AE, accept_full);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_CONNS);
+    xn_state_load(c, X_RAX, NG_TOTAL_CONNS);
+    x_alu_ri(c, 0, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_TOTAL_CONNS);
+    x_call(c, net[NET_UNLOCK]);
+    size_t accept_go = x_new_label(c);
+    x_jmp(c, accept_go);
+    x_set_label(c, accept_full);
+    x_call(c, net[NET_UNLOCK]);
+    x_jmp(c, accept_dummy);
+    x_set_label(c, accept_go);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RCX, X_RCX, 0);
+    x_mov_ri(c, X_RDX, 0);
+    x_call(c, lbl_wait);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t accept_fail = x_new_label(c);
+    x_jcc(c, XCC_E, accept_fail);
+    if (g_x64_linux) {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDI, X_RCX, 0);
+        x_mov_ri(c, X_RSI, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_syscall(c, 43);                /* accept */
+    } else {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_call_iat(c, XIMP_ACCEPT);
+    }
+    x_loc_store(c, X_RAX, 1);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, accept_fail);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_call(c, lbl_timeouts);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t accept_fail_sock = x_new_label(c);
+    x_jcc(c, XCC_E, accept_fail_sock);
+    x_mov_ri(c, X_RCX, 64);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_loc_store(c, X_RAX, 2);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 64);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_mov_ri(c, X_RDX, T_CONNECTION);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_mov_ri(c, X_RDX, 1);
+    x_io_epilogue(c);
+    x_set_label(c, accept_fail_sock);
+    x_loc_load(c, X_RCX, 1);
+    x_call(c, lbl_close_sock);
+    x_set_label(c, accept_fail);
+    x_mov_ri(c, X_RCX, 0);
+    x_call(c, lbl_release);
+    x_set_label(c, accept_dummy);
+    x_mov_ri(c, X_RCX, 0);
+    x_call(c, net[NET_DUMMY]);
+    x_mov_ri(c, X_RDX, 0);
+    x_io_epilogue(c);
+
+    /* read(rcx connection, rdx max) -> rax string, rdx ok.
+       Raw bytes. End of stream, timeout, and error are empty
+       string and ok false. */
+    x_set_label(c, net[NET_READ]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    size_t read_empty = x_new_label(c);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, read_empty);
+    x_loc_load(c, X_RAX, 1);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_L, read_empty);
+    xn_cmp_imm(c, X_RAX, MAX_NET_READ_CHUNK);
+    x_jcc(c, XCC_G, read_empty);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 16);     /* bytes in */
+    x_mov_ri(c, X_RDX, MAX_NET_BYTES);
+    x_alu_rr(c, 0x29, X_RDX, X_RAX);     /* remaining */
+    xn_cmp_imm(c, X_RDX, 0);
+    x_jcc(c, XCC_LE, read_empty);
+    x_loc_load(c, X_RAX, 1);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t read_max_ok = x_new_label(c);
+    x_jcc(c, XCC_BE, read_max_ok);
+    x_loc_store(c, X_RDX, 1);
+    x_set_label(c, read_max_ok);
+    x_loc_load(c, X_RCX, 1);
+    x_call(c, heap[HEAP_ALLOC_RAW]);
+    x_loc_store(c, X_RAX, 2);            /* buffer */
+    if (g_x64_linux) {
+        size_t read_retry = x_new_label(c);
+        x_set_label(c, read_retry);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDI, X_RCX, 0);
+        x_loc_load(c, X_RSI, 2);
+        x_loc_load(c, X_RDX, 1);
+        x_mov_ri(c, X_R10, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        x_syscall(c, 45);                /* recvfrom */
+        xn_cmp_imm(c, X_RAX, -4);        /* EINTR */
+        x_jcc(c, XCC_E, read_retry);
+        x_loc_store(c, X_RAX, 3);        /* got */
+    } else {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_loc_load(c, X_RDX, 2);
+        x_loc_load(c, X_R8, 1);
+        x_mov_ri(c, X_R9, 0);
+        x_call_iat(c, XIMP_RECV);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        /* movsxd rax, eax */
+        x_loc_store(c, X_RAX, 3);
+    }
+    x_loc_load(c, X_RAX, 3);
+    xn_cmp_imm(c, X_RAX, 0);
+    size_t read_fail = x_new_label(c);
+    x_jcc(c, XCC_LE, read_fail);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 16);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_store_mem(c, X_RAX, X_RCX, 16);
+    /* codepoint count: non-continuation bytes */
+    x_loc_zero(c, 4);
+    x_loc_zero(c, 5);
+    size_t cp_loop = x_new_label(c);
+    size_t cp_done = x_new_label(c);
+    x_set_label(c, cp_loop);
+    x_loc_load(c, X_R8, 5);
+    x_loc_load(c, X_R9, 3);
+    x_alu_rr(c, 0x39, X_R8, X_R9);
+    x_jcc(c, XCC_AE, cp_done);
+    x_loc_load(c, X_RCX, 2);
+    x_load_byte(c, X_RAX, X_RCX, X_R8);
+    x_alu_ri(c, 4, X_RAX, 0xC0);
+    xn_cmp_imm(c, X_RAX, 0x80);
+    size_t cp_next = x_new_label(c);
+    x_jcc(c, XCC_E, cp_next);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 4);
+    x_set_label(c, cp_next);
+    x_loc_load(c, X_RAX, 5);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 5);
+    x_jmp(c, cp_loop);
+    x_set_label(c, cp_done);
+    x_loc_load(c, X_RCX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_loc_load(c, X_R8, 4);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_loc_store(c, X_RAX, 6);
+    x_loc_load(c, X_RCX, 2);
+    x_call(c, heap[HEAP_FREE]);
+    x_loc_load(c, X_RAX, 6);
+    x_mov_ri(c, X_RDX, 1);
+    x_io_epilogue(c);
+    x_set_label(c, read_fail);
+    x_loc_load(c, X_RCX, 2);
+    x_call(c, heap[HEAP_FREE]);
+    x_set_label(c, read_empty);
+    x_lea_mem(c, X_RCX, X_RSP, 128);
+    x_mov_ri(c, X_RDX, 0);
+    x_mov_ri(c, X_R8, 0);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_mov_ri(c, X_RDX, 0);
+    x_io_epilogue(c);
+
+    /* write(rcx connection, rdx string) -> rax written, rdx ok.
+       The string is not freed here; the instruction drops it.
+       A write past the byte cap writes nothing. Partial sends
+       loop until done, timeout, or error. */
+    x_set_label(c, net[NET_WRITE]);
+    x_io_prologue(c, 256);
+    x_loc_store(c, X_RCX, 0);
+    x_loc_store(c, X_RDX, 1);
+    x_loc_zero(c, 2);                    /* sent */
+    size_t write_zero = x_new_label(c);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_L, write_zero);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 32);     /* bytes out */
+    x_mov_ri(c, X_RDX, MAX_NET_BYTES);
+    x_alu_rr(c, 0x29, X_RDX, X_RAX);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RAX, X_RCX, 0);      /* string length */
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_A, write_zero);
+    size_t write_loop = x_new_label(c);
+    size_t write_done = x_new_label(c);
+    size_t write_fail = x_new_label(c);
+    x_set_label(c, write_loop);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, write_done);
+    if (g_x64_linux) {
+        size_t write_retry = x_new_label(c);
+        x_set_label(c, write_retry);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDI, X_RCX, 0);
+        x_loc_load(c, X_RCX, 1);
+        x_lea_mem(c, X_RSI, X_RCX, 32);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x01, X_RSI, X_RAX);
+        x_loc_load(c, X_RCX, 1);
+        x_load_mem(c, X_RDX, X_RCX, 0);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        x_mov_ri(c, X_R10, 0x4000);      /* MSG_NOSIGNAL */
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        x_syscall(c, 44);                /* sendto */
+        xn_cmp_imm(c, X_RAX, -4);
+        x_jcc(c, XCC_E, write_retry);
+        x_loc_store(c, X_RAX, 3);
+    } else {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_loc_load(c, X_RDX, 1);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_loc_load(c, X_RCX, 1);
+        x_load_mem(c, X_R8, X_RCX, 0);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x29, X_R8, X_RAX);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_mov_ri(c, X_R9, 0);
+        x_call_iat(c, XIMP_SEND);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        x_loc_store(c, X_RAX, 3);
+    }
+    x_loc_load(c, X_RAX, 3);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_LE, write_fail);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, write_loop);
+    x_set_label(c, write_done);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 32);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_store_mem(c, X_RAX, X_RCX, 32);
+    x_loc_load(c, X_RAX, 2);
+    x_mov_ri(c, X_RDX, 1);
+    x_io_epilogue(c);
+    x_set_label(c, write_fail);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 32);
+    x_loc_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_store_mem(c, X_RAX, X_RCX, 32);
+    x_loc_load(c, X_RAX, 2);
+    x_mov_ri(c, X_RDX, 0);
+    x_io_epilogue(c);
+    x_set_label(c, write_zero);
+    x_mov_ri(c, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 0);
+    x_io_epilogue(c);
+
+    /* close(rcx object) -> rax ok. Exactly once: the checker
+       guarantees one close or drop, never both. */
+    x_set_label(c, net[NET_CLOSE]);
+    x_io_prologue(c, 192);
+    x_loc_store(c, X_RCX, 0);
+    x_mov_ri(c, X_RAX, 1);
+    x_loc_store(c, X_RAX, 1);            /* ok */
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    xn_cmp_imm(c, X_RAX, 0);
+    size_t close_free = x_new_label(c);
+    x_jcc(c, XCC_L, close_free);
+    x_call(c, net[NET_LOCK]);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 24);
+    xn_cmp_imm(c, X_RAX, T_LISTENER);
+    size_t close_conn = x_new_label(c);
+    x_jcc(c, XCC_NE, close_conn);
+    /* remove the ephemeral registry entry, if any */
+    x_loc_zero(c, 2);
+    size_t close_eph_loop = x_new_label(c);
+    size_t close_eph_done = x_new_label(c);
+    x_set_label(c, close_eph_loop);
+    x_loc_load(c, X_RAX, 2);
+    xn_state_load(c, X_RDX, NG_EPH_COUNT);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, close_eph_done);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shl_imm(c, X_R8, 3);
+    x_lea_mem(c, X_RCX, X_R14, NG_EPHEMERAL);
+    x_alu_rr(c, 0x01, X_RCX, X_R8);
+    x_loc_store(c, X_RCX, 3);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 40);     /* bound address */
+    x_load_mem(c, X_R8, X_RCX, 8);       /* bound port */
+    x_shl_imm(c, X_R8, 32);
+    x_alu_rr(c, 0x09, X_RDX, X_R8);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    size_t close_eph_next = x_new_label(c);
+    x_jcc(c, XCC_NE, close_eph_next);
+    xn_state_load(c, X_RAX, NG_EPH_COUNT);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_EPH_COUNT);
+    x_mov_rr(c, X_R8, X_RAX);
+    x_shl_imm(c, X_R8, 3);
+    x_lea_mem(c, X_RCX, X_R14, NG_EPHEMERAL);
+    x_alu_rr(c, 0x01, X_RCX, X_R8);
+    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_loc_load(c, X_RCX, 3);
+    x_store_mem(c, X_RAX, X_RCX, 0);
+    x_jmp(c, close_eph_done);
+    x_set_label(c, close_eph_next);
+    x_loc_load(c, X_RAX, 2);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_loc_store(c, X_RAX, 2);
+    x_jmp(c, close_eph_loop);
+    x_set_label(c, close_eph_done);
+    xn_state_load(c, X_RAX, NG_LIVE_LISTENERS);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_LISTENERS);
+    size_t close_unlock = x_new_label(c);
+    x_jmp(c, close_unlock);
+    x_set_label(c, close_conn);
+    xn_state_load(c, X_RAX, NG_LIVE_CONNS);
+    x_alu_ri(c, 5, X_RAX, 1);
+    xn_state_store(c, X_RAX, NG_LIVE_CONNS);
+    x_set_label(c, close_unlock);
+    x_call(c, net[NET_UNLOCK]);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RCX, X_RCX, 0);
+    x_call(c, lbl_close_sock);
+    x_loc_store(c, X_RAX, 1);
+    x_set_label(c, close_free);
+    x_loc_load(c, X_RCX, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_loc_load(c, X_RAX, 1);
+    x_io_epilogue(c);
+
+    /* drop(rcx object): close exactly once, ignore the answer */
+    x_set_label(c, net[NET_DROP]);
+    x_jmp(c, net[NET_CLOSE]);
+}
+
 static int emit_bin_x64(Program *prog, const char *out_path,
                         bool linux) {
     g_x64_linux = linux;
@@ -46781,11 +49787,12 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     bool uses_window = prog_uses_window(prog);
     bool uses_audio = prog_uses_audio(prog);
     bool uses_concurrency = prog_uses_concurrency(prog);
+    bool uses_network = prog_uses_network(prog);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
     bool uses_heap = prog_uses_heap(prog) || uses_io ||
-                     uses_concurrency;
+                     uses_concurrency || uses_network;
     /* Import surface grows only with the features used. The base
        five kernel32 names are always present, as before. */
     bool imp_enabled[XIMP_COUNT] = { false };
@@ -46828,7 +49835,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     if (uses_concurrency) {
         imp_enabled[XIMP_CLOSE_HANDLE] = true;
         imp_enabled[XIMP_SLEEP] = true;
-        for (int i = XIMP_CONC_FIRST; i < XIMP_COUNT; i++) {
+        for (int i = XIMP_CONC_FIRST; i < XIMP_WS2_FIRST;
+             i++) {
+            imp_enabled[i] = true;
+        }
+    }
+    if (uses_network) {
+        for (int i = XIMP_WS2_FIRST; i < XIMP_COUNT; i++) {
             imp_enabled[i] = true;
         }
     }
@@ -46840,17 +49853,19 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        user32 and gdi32 for window programs, then bcrypt. Each
        group ends with a null terminator. A plain program keeps
        the exact old layout: kernel names, null, bcrypt, null. */
-    static const int imp_groups[6][2] = {
+    static const int imp_groups[8][2] = {
         {XIMP_KERNEL_FIRST, XIMP_USER32_FIRST},
         {XIMP_USER32_FIRST, XIMP_GDI32_FIRST},
         {XIMP_GDI32_FIRST, XIMP_BCRYPT_GEN_RANDOM},
         {XIMP_WINMM_FIRST, XIMP_CONC_FIRST},
         {XIMP_BCRYPT_GEN_RANDOM, XIMP_WINMM_FIRST},
-        {XIMP_CONC_FIRST, XIMP_COUNT}
+        {XIMP_CONC_FIRST, XIMP_WS2_FIRST},
+        {XIMP_WS2_FIRST, XIMP_NET_KERNEL_FIRST},
+        {XIMP_NET_KERNEL_FIRST, XIMP_COUNT}
     };
-    int imp_group_first[6] = {-1, -1, -1, -1, -1, -1};
+    int imp_group_first[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     int imp_entries_total = 0;
-    for (int g = 0; g < 6; g++) {
+    for (int g = 0; g < 8; g++) {
         int first = -1;
         for (int i = imp_groups[g][0]; i < imp_groups[g][1];
              i++) {
@@ -46887,6 +49902,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = x_new_label(&c);
     size_t conc[CONC_COUNT];
     for (int i = 0; i < CONC_COUNT; i++) conc[i] = x_new_label(&c);
+    size_t net[NET_COUNT];
+    for (int i = 0; i < NET_COUNT; i++) net[i] = x_new_label(&c);
     size_t lbl_stats = x_new_label(&c);
     size_t lbl_cli = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -46920,7 +49937,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         if (prog->funcs[i].id == prog->entry_id) entry_index = i;
     }
     x_mov_ri(&c, X_R15, 0);   /* call depth counter */
-    if (linux && uses_heap && prog_uses_cli(prog)) {
+    if (linux && uses_heap &&
+        (prog_uses_cli(prog) || uses_network)) {
         /* Capture argc, argv, envp for CLI ops. */
         x_byte(&c, 0x48); x_byte(&c, 0x8B); x_byte(&c, 0x04);
         x_byte(&c, 0x24);                /* mov rax, [rsp] */
@@ -46955,6 +49973,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_store_mem(&c, X_RAX, X_R14, 808);
     } else if (uses_heap) {
         x_call(&c, heap[HEAP_INIT]);
+    }
+    if (uses_network) {
+        /* Parse grant flags before the entry function. A bad
+           grant exits 2 here, before any program code runs. */
+        x_call(&c, net[NET_INIT]);
     }
     x_call(&c, lbl_fn[entry_index]);
     if (linux && uses_concurrency) {
@@ -47144,11 +50167,15 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
                     aud, uses_audio, prog_uses_string_power(prog) || prog_uses_cli(prog),
-                    prog_uses_sets(prog), conc, uses_concurrency);
+                    prog_uses_sets(prog), conc, uses_concurrency,
+                    net, uses_network);
     }
     if (uses_concurrency) {
         x_emit_concurrency(&c, heap, conc, lbl_trap_stub,
                            shape_meta_label);
+    }
+    if (uses_network) {
+        x_emit_network(&c, heap, net);
     }
     if (prog_uses_stats(prog)) {
         x_emit_stats(&c, lbl_stats, heap);
@@ -48527,6 +51554,69 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                 case OP_THREAD_YIELD:
                     x_call(&c, conc[CONC_YIELD]);
                     break;
+                case OP_NET_CONNECT: case OP_NET_LISTEN:
+                    x_mov_ri(&c, X_RCX,
+                             in->op == OP_NET_LISTEN ? 1 : 0);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_at(&c, X_R8, 1);
+                    x_call(&c, net[NET_OPEN]);
+                    x_push(&c, X_RAX);
+                    x_push(&c, X_RDX);
+                    x_load_at(&c, X_RCX, 2);
+                    x_call(&c, heap[HEAP_DROP]);
+                    x_pop(&c, X_RDX);
+                    x_pop(&c, X_RAX);
+                    x_store_at(&c, X_RAX, 2);
+                    x_store_at(&c, X_RDX, 1);
+                    break;
+                case OP_NET_ACCEPT:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, net[NET_ACCEPT]);
+                    x_push_val(&c, X_RAX);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_NET_READ:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, net[NET_READ]);
+                    x_store_at(&c, X_RAX, 1);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_NET_WRITE:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, net[NET_WRITE]);
+                    x_push(&c, X_RAX);
+                    x_push(&c, X_RDX);
+                    x_load_at(&c, X_RCX, 1);
+                    x_call(&c, heap[HEAP_DROP]);
+                    x_pop(&c, X_RDX);
+                    x_pop(&c, X_RAX);
+                    x_store_at(&c, X_RAX, 1);
+                    x_push_val(&c, X_RDX);
+                    break;
+                case OP_NET_CLOSE_CONN:
+                case OP_NET_CLOSE_LISTENER:
+                    x_top_val(&c, X_RCX);
+                    x_call(&c, net[NET_CLOSE]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_NET_LISTENER_PORT:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RDX, X_RAX, 0);
+                    x_alu_ri(&c, 7, X_RDX, 0);
+                    {
+                        size_t port_dummy = x_new_label(&c);
+                        size_t port_done = x_new_label(&c);
+                        x_jcc(&c, XCC_L, port_dummy);
+                        x_load_mem(&c, X_RAX, X_RAX, 8);
+                        x_jmp(&c, port_done);
+                        x_set_label(&c, port_dummy);
+                        x_mov_ri(&c, X_RAX, 0);
+                        x_set_label(&c, port_done);
+                    }
+                    x_push_val(&c, X_RAX);
+                    break;
                 default:
                     break;
             }
@@ -48780,7 +51870,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        random instruction. */
     const uint32_t imp_desc_off = 0;
     int imp_desc_count = 1;                /* null descriptor */
-    for (int g = 0; g < 6; g++) {
+    for (int g = 0; g < 8; g++) {
         if (imp_group_first[g] >= 0) imp_desc_count++;
     }
     const uint32_t imp_desc_size = (uint32_t)imp_desc_count * 20;
@@ -48814,11 +51904,16 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         "InitializeCriticalSection", "EnterCriticalSection",
         "LeaveCriticalSection", "DeleteCriticalSection",
         "SleepConditionVariableCS", "WakeConditionVariable",
-        "WakeAllConditionVariable"
+        "WakeAllConditionVariable",
+        "WSAStartup", "socket", "connect", "bind", "listen",
+        "accept", "closesocket", "recv", "send", "setsockopt",
+        "getsockopt", "getsockname", "ioctlsocket", "select",
+        "WSAGetLastError",
+        "GetCommandLineA"
     };
-    static const char *const imp_dll_names[6] = {
+    static const char *const imp_dll_names[8] = {
         "kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll",
-        "bcrypt.dll", "kernel32.dll"
+        "bcrypt.dll", "kernel32.dll", "ws2_32.dll", "kernel32.dll"
     };
     uint32_t imp_name_off[XIMP_COUNT] = { 0 };
     uint32_t cursor = imp_iat_off + imp_entries * 8;
@@ -48828,8 +51923,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
-    uint32_t imp_dll_off[6] = {0, 0, 0, 0, 0, 0};
-    for (int g = 0; g < 6; g++) {
+    uint32_t imp_dll_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int g = 0; g < 8; g++) {
         if (imp_group_first[g] < 0) continue;
         imp_dll_off[g] = cursor;
         cursor += (uint32_t)strlen(imp_dll_names[g]) + 1;
@@ -48989,7 +52084,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
            with real addresses. */
         size_t rd = rdata_file_off;
         int desc_index = 0;
-        for (int g = 0; g < 6; g++) {
+        for (int g = 0; g < 8; g++) {
             if (imp_group_first[g] < 0) continue;
             uint32_t first = (uint32_t)imp_group_first[g];
             size_t desc = rd + imp_desc_off +
@@ -49010,7 +52105,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
-        for (int g = 0; g < 6; g++) {
+        for (int g = 0; g < 8; g++) {
             if (imp_group_first[g] < 0) continue;
             memcpy(image + rd + imp_dll_off[g], imp_dll_names[g],
                    strlen(imp_dll_names[g]) + 1);
@@ -49046,6 +52141,1452 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     return rc;
 }
 
+
+/* Locked network runtime for ARM64, iteration 30. Plain TCP
+   only, through raw socket syscalls on Linux and macOS, so a
+   network program needs no dyld binding for this. Grants come
+   from the command line flags --allow-effects, --allow-net
+   tcp:HOST:PORT, and --allow-listen tcp:HOST:PORT, parsed
+   strictly at entry; a bad grant writes one line to standard
+   error and exits 2 before the entry function runs. No grant
+   means no network. Native connect and listen accept IP
+   literals only, because a static binary has no resolver; a
+   hostname grant parses and matches by name, then the open
+   refuses. Helpers take x0 to x2, return x0 with a second
+   result in x1, clobber x0 to x15, preserve x19 to x22. */
+#define BN_LD(r, i) bin_ldr_off(c, r, 31, (i) * 8)
+#define BN_ST(r, i) bin_str_off(c, r, 31, (i) * 8)
+#define BN_ZERO(i) do { bin_movz(c, 9, 0, 0); BN_ST(9, i); } while (0)
+#define BN_STATE_LD(r, off) bin_ldr_off(c, r, 22, off)
+#define BN_STATE_ST(r, off) bin_str_off(c, r, 22, off)
+static void bn_pro(BinCode *c, int frame) {
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, frame);
+}
+static void bn_epi(BinCode *c, int frame) {
+    bin_add_imm(c, 31, 31, frame);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+}
+static void bn_cmp_imm(BinCode *c, int reg, int64_t imm) {
+    if (imm >= 0 && imm <= 4095) {
+        bin_cmp_imm(c, reg, (int)imm);
+    } else {
+        bin_imm(c, 15, (uint64_t)imm);
+        bin_cmp_reg(c, reg, 15);
+    }
+}
+/* Compare token x0 ptr, x1 len with a literal. Branch to yes
+   on equality, fall through otherwise. Preserves x0 and x1. */
+static void bn_tok_eq(BinCode *c, const char *lit, size_t yes) {
+    size_t len = strlen(lit);
+    size_t no = bin_new_label(c);
+    bn_cmp_imm(c, 1, (int64_t)len);
+    bin_bcond(c, CC_NE, no);
+    for (size_t i = 0; i < len; i++) {
+        bin_ldrb_off(c, 9, 0, (int)i);
+        bn_cmp_imm(c, 9, (unsigned char)lit[i]);
+        bin_bcond(c, CC_NE, no);
+    }
+    bin_b(c, yes);
+    bin_set_label(c, no);
+}
+
+static void bin_emit_network(BinCode *c, bool macos,
+                             const size_t *heap, size_t *net) {
+    size_t lbl_parse_dec = bin_new_label(c);
+    size_t lbl_host_check = bin_new_label(c);
+    size_t lbl_bad_grant = bin_new_label(c);
+    size_t lbl_release = bin_new_label(c);
+    size_t lbl_timeouts = bin_new_label(c);
+    size_t lbl_wait = bin_new_label(c);
+    size_t lbl_close_sock = bin_new_label(c);
+
+    /* lock: spin on the state page word with acquire and
+       release atomics. Held only for counts and the ephemeral
+       registry, never across a socket call. */
+    bin_set_label(c, net[NET_LOCK]);
+    {
+        size_t spin = bin_new_label(c);
+        bin_add_imm(c, 10, 22, NG_LOCK);
+        bin_set_label(c, spin);
+        bin_word(c, 0xC85FFC00u | (10u << 5) | 9u);  /* ldaxr */
+        bin_cbnz(c, 9, spin);
+        bin_movz(c, 9, 1, 0);
+        bin_word(c, 0xC801FC00u | (11u << 16) | (10u << 5) | 9u);
+        /* stlxr w11, x9, [x10] */
+        bin_cbnz(c, 11, spin);
+        bin_ret(c);
+    }
+    bin_set_label(c, net[NET_UNLOCK]);
+    bin_word(c, 0xD5033BBFu);            /* dmb ish */
+    bin_add_imm(c, 10, 22, NG_LOCK);
+    bin_str_off(c, 31, 10, 0);
+    bin_ret(c);
+
+    /* dummy(x0 kind 0 connection, 1 listener) -> object */
+    bin_set_label(c, net[NET_DUMMY]);
+    bn_pro(c, 128);
+    BN_ST(0, 0);
+    bin_movz(c, 0, 64, 0);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    BN_ST(0, 1);
+    bin_movz(c, 1, 64, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    BN_LD(0, 1);
+    bin_word(c, 0x92800000u | 9u);       /* mov x9, -1 */
+    bin_str_off(c, 9, 0, 0);
+    {
+        size_t conn = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        BN_LD(9, 0);
+        bin_cbz(c, 9, conn);
+        bin_movz(c, 9, T_LISTENER, 0);
+        bin_b(c, done);
+        bin_set_label(c, conn);
+        bin_movz(c, 9, T_CONNECTION, 0);
+        bin_set_label(c, done);
+        bin_str_off(c, 9, 0, 24);
+    }
+    bn_epi(c, 128);
+
+    /* parse_dec(x0 ptr, x1 len) -> value or -1 */
+    bin_set_label(c, lbl_parse_dec);
+    bn_pro(c, 192);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ZERO(2); BN_ZERO(3);
+    {
+        size_t bad = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, bad);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_EQ, loop);
+        BN_LD(9, 0);
+        bin_ldrb_off(c, 9, 9, 0);
+        bn_cmp_imm(c, 9, '0');
+        bin_bcond(c, CC_EQ, bad);
+        bin_set_label(c, loop);
+        BN_LD(10, 2); BN_LD(11, 1);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, done);
+        BN_LD(9, 0);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, '0');
+        bin_bcond(c, CC_LO, bad);
+        bn_cmp_imm(c, 9, '9');
+        bin_bcond(c, CC_HI, bad);
+        bin_sub_imm(c, 9, 9, '0');
+        BN_LD(10, 3);
+        bin_movz(c, 11, 10, 0);
+        bin_mul_reg(c, 10, 10, 11);
+        bin_add_reg(c, 10, 10, 9);
+        bn_cmp_imm(c, 10, 65535);
+        bin_bcond(c, CC_HI, bad);
+        BN_ST(10, 3);
+        BN_LD(9, 2);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 2);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+        BN_LD(0, 3);
+        bn_epi(c, 192);
+        bin_set_label(c, bad);
+        bin_word(c, 0x92800000u | 0u);
+        bn_epi(c, 192);
+    }
+
+    /* host_check(x0 ptr, x1 len, x2 lower in place) ->
+       x0 ok, x1 packed address, x2 is IP literal */
+    bin_set_label(c, lbl_host_check);
+    bn_pro(c, 256);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3); BN_ZERO(4); BN_ZERO(6);
+    bin_movz(c, 9, 1, 0); BN_ST(9, 5);
+    {
+        size_t bad = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t after = bin_new_label(c);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, bad);
+        bn_cmp_imm(c, 9, 253);
+        bin_bcond(c, CC_HI, bad);
+        bin_set_label(c, loop);
+        BN_LD(10, 3); BN_LD(11, 1);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, after);
+        BN_LD(9, 0);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, 'A');
+        size_t not_upper = bin_new_label(c);
+        bin_bcond(c, CC_LO, not_upper);
+        bn_cmp_imm(c, 9, 'Z');
+        bin_bcond(c, CC_HI, not_upper);
+        bin_add_imm(c, 9, 9, 32);
+        BN_LD(10, 2);
+        bin_cbz(c, 10, not_upper);
+        BN_LD(10, 0); BN_LD(11, 3);
+        bin_strb_reg(c, 9, 10, 11);
+        bin_set_label(c, not_upper);
+        BN_ST(9, 7);
+        bn_cmp_imm(c, 9, '0');
+        size_t dd_ok = bin_new_label(c);
+        size_t dd_check = bin_new_label(c);
+        bin_bcond(c, CC_LO, dd_check);
+        bn_cmp_imm(c, 9, '9');
+        bin_bcond(c, CC_LS, dd_ok);
+        bin_set_label(c, dd_check);
+        bn_cmp_imm(c, 9, '.');
+        bin_bcond(c, CC_EQ, dd_ok);
+        BN_ZERO(5);
+        bin_set_label(c, dd_ok);
+        BN_LD(9, 7);
+        bn_cmp_imm(c, 9, '.');
+        size_t dot = bin_new_label(c);
+        bin_bcond(c, CC_EQ, dot);
+        bn_cmp_imm(c, 9, '-');
+        size_t hyphen = bin_new_label(c);
+        bin_bcond(c, CC_EQ, hyphen);
+        bn_cmp_imm(c, 9, 'a');
+        size_t digit = bin_new_label(c);
+        bin_bcond(c, CC_LO, digit);
+        bn_cmp_imm(c, 9, 'z');
+        bin_bcond(c, CC_HI, bad);
+        size_t alnum = bin_new_label(c);
+        bin_b(c, alnum);
+        bin_set_label(c, digit);
+        bn_cmp_imm(c, 9, '0');
+        bin_bcond(c, CC_LO, bad);
+        bn_cmp_imm(c, 9, '9');
+        bin_bcond(c, CC_HI, bad);
+        bin_set_label(c, alnum);
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        size_t next = bin_new_label(c);
+        bin_b(c, next);
+        bin_set_label(c, hyphen);
+        BN_LD(9, 4);
+        bin_cbz(c, 9, bad);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        bin_b(c, next);
+        bin_set_label(c, dot);
+        BN_LD(9, 4);
+        bin_cbz(c, 9, bad);
+        bn_cmp_imm(c, 9, 63);
+        bin_bcond(c, CC_HI, bad);
+        BN_LD(9, 0); BN_LD(10, 3);
+        bin_sub_imm(c, 10, 10, 1);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, '-');
+        bin_bcond(c, CC_EQ, bad);
+        BN_ZERO(4);
+        bin_set_label(c, next);
+        BN_LD(9, 3);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 3);
+        bin_b(c, loop);
+        bin_set_label(c, after);
+        BN_LD(9, 4);
+        bin_cbz(c, 9, bad);
+        bn_cmp_imm(c, 9, 63);
+        bin_bcond(c, CC_HI, bad);
+        BN_LD(9, 0); BN_LD(10, 1);
+        bin_sub_imm(c, 10, 10, 1);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, '-');
+        bin_bcond(c, CC_EQ, bad);
+        BN_LD(9, 5);
+        size_t hostname = bin_new_label(c);
+        bin_cbz(c, 9, hostname);
+        BN_ZERO(3); BN_ZERO(8);
+        {
+            size_t part = bin_new_label(c);
+            size_t ip_loop = bin_new_label(c);
+            size_t ip_done = bin_new_label(c);
+            bin_set_label(c, part);
+            BN_ZERO(9); BN_ZERO(10); BN_ZERO(11);
+            bin_set_label(c, ip_loop);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, ip_done);
+            BN_LD(9, 0);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, '.');
+            bin_bcond(c, CC_EQ, ip_done);
+            bn_cmp_imm(c, 9, '0');
+            bin_bcond(c, CC_LO, bad);
+            bn_cmp_imm(c, 9, '9');
+            bin_bcond(c, CC_HI, bad);
+            BN_LD(10, 10);
+            size_t not_first = bin_new_label(c);
+            bin_cbnz(c, 10, not_first);
+            BN_ST(9, 11);
+            bin_set_label(c, not_first);
+            bin_sub_imm(c, 9, 9, '0');
+            BN_LD(10, 9);
+            bin_movz(c, 11, 10, 0);
+            bin_mul_reg(c, 10, 10, 11);
+            bin_add_reg(c, 10, 10, 9);
+            bn_cmp_imm(c, 10, 255);
+            bin_bcond(c, CC_HI, bad);
+            BN_ST(10, 9);
+            BN_LD(9, 10);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 10);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            bin_b(c, ip_loop);
+            bin_set_label(c, ip_done);
+            BN_LD(9, 10);
+            bin_cbz(c, 9, bad);
+            bn_cmp_imm(c, 9, 1);
+            size_t len_ok = bin_new_label(c);
+            bin_bcond(c, CC_EQ, len_ok);
+            BN_LD(9, 11);
+            bn_cmp_imm(c, 9, '0');
+            bin_bcond(c, CC_EQ, bad);
+            bin_set_label(c, len_ok);
+            BN_LD(9, 6);
+            bin_lsl_imm(c, 9, 9, 8);
+            BN_LD(10, 9);
+            bin_orr_reg(c, 9, 9, 10);
+            BN_ST(9, 6);
+            BN_LD(9, 8);
+            bn_cmp_imm(c, 9, 3);
+            size_t last = bin_new_label(c);
+            bin_bcond(c, CC_EQ, last);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, bad);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            BN_LD(9, 8);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 8);
+            bin_b(c, part);
+            bin_set_label(c, last);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_NE, bad);
+            BN_LD(1, 6);
+            bin_movz(c, 2, 1, 0);
+            bin_movz(c, 0, 1, 0);
+            bn_epi(c, 256);
+        }
+        bin_set_label(c, hostname);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 0, 1, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, bad);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bn_epi(c, 256);
+    }
+
+    /* bad grant: one line to standard error, exit 2 */
+    bin_set_label(c, lbl_bad_grant);
+    {
+        const char *msg = "machina: bad network grant\n";
+        size_t msg_len = strlen(msg);
+        bn_pro(c, 128);
+        for (size_t i = 0; i < msg_len; i++) {
+            bin_movz(c, 9, (unsigned char)msg[i], 0);
+            bin_strb_off(c, 9, 31, 64 + (int)i);
+        }
+        bin_movz(c, 0, 2, 0);
+        bin_add_imm(c, 1, 31, 64);
+        bin_movz(c, 2, msg_len, 0);
+        bin_syscall(c, macos, 64, 4);    /* write */
+        bin_movz(c, 0, 2, 0);
+        bin_syscall(c, macos, 93, 1);    /* exit */
+    }
+
+    /* init: parse the grant flags from argc and argv in the
+       state page, captured at entry on both ARM targets. At
+       most 128 tokens are scanned. Unknown tokens are program
+       arguments and stay visible to ARG_GET. */
+    bin_set_label(c, net[NET_INIT]);
+    bn_pro(c, 3200);
+    /* locals: 0 count, 1 i, 2 token ptr, 3 token len, 4 kind,
+       5 host ptr, 6 host len, 7 port, 8 ip, 9 is_ip,
+       10 colon index, 11 value, 12 scan i; pairs at sp+512 */
+    BN_ZERO(0);
+    BN_STATE_LD(9, 40);                  /* argc */
+    bn_cmp_imm(c, 9, 128);
+    {
+        size_t count_ok = bin_new_label(c);
+        bin_bcond(c, CC_LS, count_ok);
+        bin_movz(c, 9, 128, 0);
+        bin_set_label(c, count_ok);
+    }
+    BN_ST(9, 0);
+    BN_ZERO(1);
+    {
+        size_t build_loop = bin_new_label(c);
+        size_t build_done = bin_new_label(c);
+        bin_set_label(c, build_loop);
+        BN_LD(9, 1); BN_LD(10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, build_done);
+        BN_STATE_LD(9, 48);              /* argv */
+        BN_LD(10, 1);
+        bin_ldr_stack(c, 9, 9, 10);      /* argv[i] */
+        BN_ST(9, 2);
+        BN_ZERO(3);
+        size_t len_loop = bin_new_label(c);
+        size_t len_done = bin_new_label(c);
+        bin_set_label(c, len_loop);
+        BN_LD(9, 2); BN_LD(10, 3);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bin_cbz(c, 9, len_done);
+        BN_LD(9, 3);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 3);
+        bin_b(c, len_loop);
+        bin_set_label(c, len_done);
+        BN_LD(10, 1);
+        bin_lsl_imm(c, 10, 10, 4);
+        bin_add_imm(c, 9, 31, 512);
+        bin_add_reg(c, 9, 9, 10);
+        BN_LD(10, 2);
+        bin_str_off(c, 10, 9, 0);
+        BN_LD(10, 3);
+        bin_str_off(c, 10, 9, 8);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        bin_b(c, build_loop);
+        bin_set_label(c, build_done);
+    }
+    bin_movz(c, 9, 1, 0);
+    BN_ST(9, 1);
+    {
+        size_t scan_loop = bin_new_label(c);
+        size_t scan_done = bin_new_label(c);
+        size_t is_effects = bin_new_label(c);
+        size_t is_net = bin_new_label(c);
+        size_t is_listen = bin_new_label(c);
+        size_t grant_parse = bin_new_label(c);
+        bin_set_label(c, scan_loop);
+        BN_LD(9, 1); BN_LD(10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, scan_done);
+        BN_LD(10, 1);
+        bin_lsl_imm(c, 10, 10, 4);
+        bin_add_imm(c, 9, 31, 512);
+        bin_add_reg(c, 9, 9, 10);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_ldr_off(c, 1, 9, 8);
+        BN_ST(0, 2); BN_ST(1, 3);
+        bn_tok_eq(c, "--allow-effects", is_effects);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bn_tok_eq(c, "--allow-net", is_net);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bn_tok_eq(c, "--allow-listen", is_listen);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        bin_b(c, scan_loop);
+        bin_set_label(c, is_effects);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        BN_LD(10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, lbl_bad_grant);
+        BN_LD(10, 1);
+        bin_lsl_imm(c, 10, 10, 4);
+        bin_add_imm(c, 9, 31, 512);
+        bin_add_reg(c, 9, 9, 10);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_ldr_off(c, 1, 9, 8);
+        bin_bl(c, lbl_parse_dec);
+        bn_cmp_imm(c, 0, 511);
+        bin_bcond(c, CC_HI, lbl_bad_grant);
+        bin_movz(c, 9, 64, 0);
+        bin_and_reg(c, 9, 0, 9);
+        BN_STATE_ST(9, NG_EFFECTS_OK);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        bin_b(c, scan_loop);
+        bin_set_label(c, is_net);
+        BN_ZERO(4);
+        bin_b(c, grant_parse);
+        bin_set_label(c, is_listen);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 4);
+        bin_set_label(c, grant_parse);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        BN_LD(10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, lbl_bad_grant);
+        BN_LD(10, 1);
+        bin_lsl_imm(c, 10, 10, 4);
+        bin_add_imm(c, 9, 31, 512);
+        bin_add_reg(c, 9, 9, 10);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_ldr_off(c, 1, 9, 8);
+        BN_ST(0, 2); BN_ST(1, 3);
+        bn_cmp_imm(c, 1, 9);
+        bin_bcond(c, CC_LO, lbl_bad_grant);
+        {
+            const char *prefix = "tcp:";
+            for (int i = 0; i < 4; i++) {
+                BN_LD(9, 2);
+                bin_ldrb_off(c, 9, 9, i);
+                bn_cmp_imm(c, 9, prefix[i]);
+                bin_bcond(c, CC_NE, lbl_bad_grant);
+            }
+        }
+        bin_word(c, 0x92800000u | 9u);
+        BN_ST(9, 10);
+        BN_ZERO(12);
+        size_t colon_loop = bin_new_label(c);
+        size_t colon_done = bin_new_label(c);
+        bin_set_label(c, colon_loop);
+        BN_LD(10, 12); BN_LD(11, 3);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, colon_done);
+        BN_LD(9, 2);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, ':');
+        size_t colon_next = bin_new_label(c);
+        bin_bcond(c, CC_NE, colon_next);
+        BN_LD(9, 12);
+        BN_ST(9, 10);
+        bin_set_label(c, colon_next);
+        BN_LD(9, 12);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 12);
+        bin_b(c, colon_loop);
+        bin_set_label(c, colon_done);
+        BN_LD(9, 10);
+        bn_cmp_imm(c, 9, 4);
+        bin_bcond(c, CC_LS, lbl_bad_grant);
+        BN_LD(9, 2);
+        bin_add_imm(c, 9, 9, 4);
+        BN_ST(9, 5);
+        BN_LD(9, 10);
+        bin_sub_imm(c, 9, 9, 4);
+        BN_ST(9, 6);
+        BN_LD(0, 2); BN_LD(9, 10);
+        bin_add_reg(c, 0, 0, 9);
+        bin_add_imm(c, 0, 0, 1);
+        BN_LD(1, 3); BN_LD(9, 10);
+        bin_sub_reg(c, 1, 1, 9);
+        bin_sub_imm(c, 1, 1, 1);
+        bin_bl(c, lbl_parse_dec);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, lbl_bad_grant);
+        BN_ST(0, 7);
+        BN_LD(0, 5); BN_LD(1, 6);
+        bin_movz(c, 2, 1, 0);
+        bin_bl(c, lbl_host_check);
+        bin_cbz(c, 0, lbl_bad_grant);
+        BN_ST(1, 8); BN_ST(2, 9);
+        BN_STATE_LD(9, NG_GRANT_COUNT);
+        bn_cmp_imm(c, 9, MAX_NET_GRANTS);
+        bin_bcond(c, CC_HS, lbl_bad_grant);
+        BN_ST(9, 11);
+        bin_lsl_imm(c, 10, 9, 5);
+        bin_add_imm(c, 9, 22, NG_GRANTS);
+        bin_add_reg(c, 9, 9, 10);
+        BN_LD(10, 4);
+        BN_LD(11, 9);
+        size_t grant_ip = bin_new_label(c);
+        bin_cbnz(c, 11, grant_ip);
+        bin_movz(c, 11, 2, 0);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_set_label(c, grant_ip);
+        bin_str_off(c, 10, 9, 0);
+        BN_LD(10, 7);
+        bin_str_off(c, 10, 9, 8);
+        BN_LD(10, 8);
+        BN_LD(11, 6);
+        bin_lsl_imm(c, 11, 11, 32);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 16);
+        BN_LD(10, 5);
+        bin_str_off(c, 10, 9, 24);
+        BN_LD(9, 11);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_GRANT_COUNT);
+        BN_LD(9, 1);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        bin_b(c, scan_loop);
+        bin_set_label(c, scan_done);
+    }
+    bn_epi(c, 3200);
+
+    /* release(x0 kind): one live slot back, under the lock */
+    bin_set_label(c, lbl_release);
+    bn_pro(c, 128);
+    BN_ST(0, 0);
+    bin_bl(c, net[NET_LOCK]);
+    BN_LD(9, 0);
+    {
+        size_t listener = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_cbnz(c, 9, listener);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_CONNS);
+        bin_b(c, done);
+        bin_set_label(c, listener);
+        BN_STATE_LD(9, NG_LIVE_LISTENERS);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_LISTENERS);
+        bin_set_label(c, done);
+    }
+    bin_bl(c, net[NET_UNLOCK]);
+    bn_epi(c, 128);
+
+    /* timeouts(x0 socket) -> ok. Five seconds each way. On
+       macOS also SO_NOSIGPIPE, so a write to a closed
+       connection is an error value, never a signal. */
+    bin_set_label(c, lbl_timeouts);
+    bn_pro(c, 192);
+    BN_ST(0, 0);
+    bin_movz(c, 9, 5, 0);
+    bin_str_off(c, 9, 31, 128);
+    bin_str_off(c, 31, 31, 136);
+    {
+        size_t fail = bin_new_label(c);
+        const int opts[2] = { macos ? 0x1006 : 20,
+                              macos ? 0x1005 : 21 };
+        for (int i = 0; i < 2; i++) {
+            BN_LD(0, 0);
+            bin_movz(c, 1, 1, 0);        /* SOL_SOCKET */
+            bin_movz(c, 2, (uint64_t)opts[i], 0);
+            bin_add_imm(c, 3, 31, 128);
+            bin_movz(c, 4, 16, 0);
+            bin_syscall(c, macos, 208, 105);
+            bin_syscall_fail(c, macos, fail);
+        }
+        if (macos) {
+            bin_movz(c, 9, 1, 0);
+            bin_str_off(c, 9, 31, 128);
+            BN_LD(0, 0);
+            bin_movz(c, 1, 1, 0);
+            bin_movz(c, 2, 0x1022, 0);   /* SO_NOSIGPIPE */
+            bin_add_imm(c, 3, 31, 128);
+            bin_movz(c, 4, 4, 0);
+            bin_syscall(c, macos, 208, 105);
+            bin_syscall_fail(c, macos, fail);
+        }
+        bin_movz(c, 0, 1, 0);
+        bn_epi(c, 192);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bn_epi(c, 192);
+    }
+
+    /* wait(x0 socket, x1 writable) -> ready, bounded */
+    bin_set_label(c, lbl_wait);
+    bn_pro(c, 256);
+    BN_ST(0, 0); BN_ST(1, 1);
+    {
+        size_t no = bin_new_label(c);
+        size_t retry = bin_new_label(c);
+        BN_LD(9, 0);
+        bin_str_off(c, 9, 31, 128);      /* pollfd fd */
+        BN_LD(9, 1);
+        size_t read_ev = bin_new_label(c);
+        size_t go = bin_new_label(c);
+        bin_cbz(c, 9, read_ev);
+        bin_movz(c, 9, 4, 0);            /* POLLOUT */
+        bin_b(c, go);
+        bin_set_label(c, read_ev);
+        bin_movz(c, 9, 1, 0);            /* POLLIN */
+        bin_set_label(c, go);
+        bin_strh_off(c, 9, 31, 132);
+        bin_strh_off(c, 31, 31, 134);
+        bin_movz(c, 9, 5, 0);
+        bin_str_off(c, 9, 31, 144);      /* timespec seconds */
+        bin_str_off(c, 31, 31, 152);
+        bin_set_label(c, retry);
+        bin_add_imm(c, 0, 31, 128);
+        bin_movz(c, 1, 1, 0);
+        if (macos) {
+            bin_movz(c, 2, NET_TIMEOUT_MS, 0);
+            bin_syscall(c, macos, 73, 230);   /* poll */
+        } else {
+            bin_add_imm(c, 2, 31, 144);
+            bin_movz(c, 3, 0, 0);
+            bin_movz(c, 4, 0, 0);
+            bin_syscall(c, macos, 73, 230);   /* ppoll */
+        }
+        bin_syscall_eintr(c, macos, retry);
+        bin_syscall_fail(c, macos, no);
+        bin_cbz(c, 0, no);
+        bin_ldrh_off(c, 9, 31, 134);     /* revents */
+        BN_LD(10, 1);
+        size_t check_read = bin_new_label(c);
+        size_t answer = bin_new_label(c);
+        bin_cbz(c, 10, check_read);
+        bin_and_mask(c, 9, 9, 3);        /* POLLOUT bit value 4 */
+        bin_b(c, answer);
+        bin_set_label(c, check_read);
+        bin_and_mask(c, 9, 9, 1);        /* POLLIN */
+        bin_set_label(c, answer);
+        bin_cbz(c, 9, no);
+        bin_movz(c, 0, 1, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, no);
+        bin_movz(c, 0, 0, 0);
+        bn_epi(c, 256);
+    }
+
+    /* close_sock(x0 socket) -> ok */
+    bin_set_label(c, lbl_close_sock);
+    bin_syscall(c, macos, 57, 6);        /* close */
+    {
+        size_t no = bin_new_label(c);
+        bin_syscall_fail(c, macos, no);
+        bin_movz(c, 0, 1, 0);
+        bin_ret(c);
+        bin_set_label(c, no);
+        bin_movz(c, 0, 0, 0);
+        bin_ret(c);
+    }
+
+    /* match(x0 kind, x1 host string, x2 port) -> x0 granted,
+       x1 packed address, x2 is IP literal. Checked before any
+       socket exists. Exact host match, no wildcards. */
+    bin_set_label(c, net[NET_MATCH]);
+    bn_pro(c, 256);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3); BN_ZERO(4);
+    {
+        size_t no = bin_new_label(c);
+        size_t yes = bin_new_label(c);
+        size_t unlock_no = bin_new_label(c);
+        BN_STATE_LD(9, NG_EFFECTS_OK);
+        bin_cbz(c, 9, no);
+        BN_LD(9, 2);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LT, no);
+        bn_cmp_imm(c, 9, 65535);
+        bin_bcond(c, CC_GT, no);
+        BN_LD(9, 0);
+        size_t port_ok = bin_new_label(c);
+        bin_cbnz(c, 9, port_ok);
+        BN_LD(9, 2);
+        bin_cbz(c, 9, no);
+        bin_set_label(c, port_ok);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 1, 9, 0);
+        bin_add_imm(c, 0, 9, 32);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, lbl_host_check);
+        bin_cbz(c, 0, no);
+        bin_bl(c, net[NET_LOCK]);
+        BN_ZERO(5);
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        size_t found = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 5);
+        BN_STATE_LD(10, NG_GRANT_COUNT);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, unlock_no);
+        bin_lsl_imm(c, 10, 9, 5);
+        bin_add_imm(c, 9, 22, NG_GRANTS);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 6);
+        bin_ldr_off(c, 9, 9, 0);
+        bin_and_mask(c, 9, 9, 1);
+        BN_LD(10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_NE, next);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 16);
+        bin_lsr_imm(c, 9, 9, 32);
+        BN_LD(10, 1);
+        bin_ldr_off(c, 10, 10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_NE, next);
+        BN_ZERO(7);
+        size_t bytes = bin_new_label(c);
+        size_t bytes_done = bin_new_label(c);
+        bin_set_label(c, bytes);
+        BN_LD(10, 7);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 11, 9, 0);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, bytes_done);
+        bin_add_imm(c, 9, 9, 32);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bn_cmp_imm(c, 9, 'A');
+        size_t not_upper = bin_new_label(c);
+        bin_bcond(c, CC_LO, not_upper);
+        bn_cmp_imm(c, 9, 'Z');
+        bin_bcond(c, CC_HI, not_upper);
+        bin_add_imm(c, 9, 9, 32);
+        bin_set_label(c, not_upper);
+        BN_LD(10, 6);
+        bin_ldr_off(c, 10, 10, 24);
+        BN_LD(11, 7);
+        bin_ldrb_reg(c, 10, 10, 11);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_NE, next);
+        BN_LD(9, 7);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 7);
+        bin_b(c, bytes);
+        bin_set_label(c, bytes_done);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 8);
+        BN_LD(10, 2);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_EQ, found);
+        BN_LD(9, 0);
+        bin_cbnz(c, 9, next);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 8);
+        bin_cbnz(c, 9, next);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 0);
+        bin_lsr_imm(c, 9, 9, 1);
+        bin_and_mask(c, 9, 9, 1);
+        bin_cbnz(c, 9, next);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 16);
+        bin_and_mask(c, 9, 9, 32);
+        BN_LD(10, 2);
+        bin_lsl_imm(c, 10, 10, 32);
+        bin_orr_reg(c, 9, 9, 10);
+        BN_ST(9, 8);
+        BN_ZERO(7);
+        size_t eph_loop = bin_new_label(c);
+        bin_set_label(c, eph_loop);
+        BN_LD(9, 7);
+        BN_STATE_LD(10, NG_EPH_COUNT);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, next);
+        bin_lsl_imm(c, 10, 9, 3);
+        bin_add_imm(c, 9, 22, NG_EPHEMERAL);
+        bin_add_reg(c, 9, 9, 10);
+        bin_ldr_off(c, 9, 9, 0);
+        BN_LD(10, 8);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_EQ, found);
+        BN_LD(9, 7);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 7);
+        bin_b(c, eph_loop);
+        bin_set_label(c, found);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 16);
+        bin_and_mask(c, 9, 9, 32);
+        BN_ST(9, 3);
+        BN_LD(9, 6);
+        bin_ldr_off(c, 9, 9, 0);
+        bin_lsr_imm(c, 9, 9, 1);
+        bin_and_mask(c, 9, 9, 1);
+        size_t hostname = bin_new_label(c);
+        bin_cbnz(c, 9, hostname);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 4);
+        bin_set_label(c, hostname);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_b(c, yes);
+        bin_set_label(c, next);
+        BN_LD(9, 5);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 5);
+        bin_b(c, loop);
+        bin_set_label(c, unlock_no);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_set_label(c, no);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, yes);
+        BN_LD(1, 3);
+        BN_LD(2, 4);
+        bin_movz(c, 0, 1, 0);
+        bn_epi(c, 256);
+    }
+
+    /* open(x0 kind, x1 host string, x2 port) -> object, ok.
+       Grant first, socket second, always. */
+    bin_set_label(c, net[NET_OPEN]);
+    bn_pro(c, 320);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    {
+        size_t dummy = bin_new_label(c);
+        size_t fail = bin_new_label(c);
+        size_t fail_sock = bin_new_label(c);
+        size_t make = bin_new_label(c);
+        bin_bl(c, net[NET_MATCH]);
+        bin_cbz(c, 0, dummy);
+        BN_ST(1, 3); BN_ST(2, 4);
+        bin_cbz(c, 2, dummy);            /* no native resolver */
+        bin_bl(c, net[NET_LOCK]);
+        BN_LD(9, 0);
+        size_t reserve_listener = bin_new_label(c);
+        size_t reserve_full = bin_new_label(c);
+        size_t reserve_done = bin_new_label(c);
+        bin_cbnz(c, 9, reserve_listener);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
+        bin_bcond(c, CC_HS, reserve_full);
+        BN_STATE_LD(9, NG_TOTAL_CONNS);
+        bn_cmp_imm(c, 9, MAX_NET_TOTAL);
+        bin_bcond(c, CC_HS, reserve_full);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_CONNS);
+        BN_STATE_LD(9, NG_TOTAL_CONNS);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_TOTAL_CONNS);
+        bin_b(c, reserve_done);
+        bin_set_label(c, reserve_listener);
+        BN_STATE_LD(9, NG_LIVE_LISTENERS);
+        bn_cmp_imm(c, 9, MAX_NET_LISTENERS);
+        bin_bcond(c, CC_HS, reserve_full);
+        BN_STATE_LD(9, NG_LIVE_LISTENERS);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_LISTENERS);
+        bin_b(c, reserve_done);
+        bin_set_label(c, reserve_full);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_b(c, dummy);
+        bin_set_label(c, reserve_done);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_movz(c, 0, 2, 0);            /* AF_INET */
+        bin_movz(c, 1, 1, 0);            /* SOCK_STREAM */
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, macos, 198, 97);  /* socket */
+        BN_ST(0, 5);
+        bin_syscall_fail(c, macos, fail);
+        /* sockaddr at sp+192 */
+        bin_str_off(c, 31, 31, 192);
+        bin_str_off(c, 31, 31, 200);
+        if (macos) {
+            bin_movz(c, 9, 16, 0);
+            bin_strb_off(c, 9, 31, 192); /* sin_len */
+            bin_movz(c, 9, 2, 0);
+            bin_strb_off(c, 9, 31, 193); /* sin_family */
+        } else {
+            bin_movz(c, 9, 2, 0);
+            bin_strh_off(c, 9, 31, 192);
+        }
+        BN_LD(9, 2);                     /* port, network order */
+        bin_and_mask(c, 10, 9, 8);
+        bin_lsl_imm(c, 10, 10, 8);
+        bin_lsr_imm(c, 9, 9, 8);
+        bin_and_mask(c, 9, 9, 8);
+        bin_orr_reg(c, 9, 10, 9);
+        bin_strh_off(c, 9, 31, 194);
+        BN_LD(9, 3);                     /* address bytes */
+        bin_lsr_imm(c, 10, 9, 24);
+        bin_and_mask(c, 10, 10, 8);
+        bin_strb_off(c, 10, 31, 196);
+        bin_lsr_imm(c, 10, 9, 16);
+        bin_and_mask(c, 10, 10, 8);
+        bin_strb_off(c, 10, 31, 197);
+        bin_lsr_imm(c, 10, 9, 8);
+        bin_and_mask(c, 10, 10, 8);
+        bin_strb_off(c, 10, 31, 198);
+        bin_and_mask(c, 10, 9, 8);
+        bin_strb_off(c, 10, 31, 199);
+        BN_LD(9, 0);
+        size_t connect_path = bin_new_label(c);
+        bin_cbz(c, 9, connect_path);
+        /* listen path */
+        bin_movz(c, 9, 1, 0);
+        bin_str_off(c, 9, 31, 208);
+        BN_LD(0, 5);
+        bin_movz(c, 1, 1, 0);
+        bin_movz(c, 2, macos ? 4 : 2, 0);   /* SO_REUSEADDR */
+        bin_add_imm(c, 3, 31, 208);
+        bin_movz(c, 4, 4, 0);
+        bin_syscall(c, macos, 208, 105);
+        BN_LD(0, 5);
+        bin_add_imm(c, 1, 31, 192);
+        bin_movz(c, 2, 16, 0);
+        bin_syscall(c, macos, 200, 104); /* bind */
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_movz(c, 1, 16, 0);
+        bin_syscall(c, macos, 201, 106); /* listen */
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_bl(c, lbl_timeouts);
+        bin_cbz(c, 0, fail_sock);
+        BN_LD(9, 2);
+        BN_ST(9, 6);
+        bin_cbnz(c, 9, make);
+        bin_movz(c, 9, 16, 0);
+        bin_str_off(c, 9, 31, 208);
+        BN_LD(0, 5);
+        bin_add_imm(c, 1, 31, 192);
+        bin_add_imm(c, 2, 31, 208);
+        bin_syscall(c, macos, 204, 32);  /* getsockname */
+        bin_syscall_fail(c, macos, fail_sock);
+        bin_ldrb_off(c, 9, 31, 194);
+        bin_lsl_imm(c, 9, 9, 8);
+        bin_ldrb_off(c, 10, 31, 195);
+        bin_orr_reg(c, 9, 9, 10);
+        BN_ST(9, 6);
+        bin_bl(c, net[NET_LOCK]);
+        BN_STATE_LD(9, NG_EPH_COUNT);
+        bn_cmp_imm(c, 9, MAX_NET_LISTENERS);
+        size_t eph_full = bin_new_label(c);
+        bin_bcond(c, CC_HS, eph_full);
+        bin_lsl_imm(c, 10, 9, 3);
+        bin_add_imm(c, 9, 22, NG_EPHEMERAL);
+        bin_add_reg(c, 9, 9, 10);
+        BN_LD(10, 3);
+        BN_LD(11, 6);
+        bin_lsl_imm(c, 11, 11, 32);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 0);
+        BN_STATE_LD(9, NG_EPH_COUNT);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_EPH_COUNT);
+        bin_set_label(c, eph_full);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_b(c, make);
+        /* connect path: nonblocking, bounded wait */
+        bin_set_label(c, connect_path);
+        BN_LD(0, 5);
+        bin_movz(c, 1, 3, 0);            /* F_GETFL */
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, macos, 25, 92);   /* fcntl */
+        BN_ST(0, 7);
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_movz(c, 1, 4, 0);            /* F_SETFL */
+        BN_LD(2, 7);
+        bin_movz(c, 9, macos ? 4 : 2048, 0);
+        bin_orr_reg(c, 2, 2, 9);
+        bin_syscall(c, macos, 25, 92);
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_add_imm(c, 1, 31, 192);
+        bin_movz(c, 2, 16, 0);
+        bin_syscall(c, macos, 203, 98);  /* connect */
+        {
+            size_t done = bin_new_label(c);
+            size_t pending = bin_new_label(c);
+            if (macos) {
+                bin_bcond(c, CC_LO, done);
+                bn_cmp_imm(c, 0, 36);    /* EINPROGRESS */
+                bin_bcond(c, CC_EQ, pending);
+                bin_b(c, fail_sock);
+            } else {
+                bin_cmp_imm0(c, 0);
+                bin_bcond(c, CC_GE, done);
+                bin_add_imm(c, 9, 0, 115);
+                bin_cbz(c, 9, pending);
+                bin_b(c, fail_sock);
+            }
+            bin_set_label(c, pending);
+            BN_LD(0, 5);
+            bin_movz(c, 1, 1, 0);
+            bin_bl(c, lbl_wait);
+            bin_cbz(c, 0, fail_sock);
+            bin_str_off(c, 31, 31, 208);
+            bin_movz(c, 9, 4, 0);
+            bin_str_off(c, 9, 31, 216);
+            BN_LD(0, 5);
+            bin_movz(c, 1, 1, 0);
+            bin_movz(c, 2, macos ? 0x1007 : 4, 0);
+            bin_add_imm(c, 3, 31, 208);
+            bin_add_imm(c, 4, 31, 216);
+            bin_syscall(c, macos, 209, 118);
+            bin_syscall_fail(c, macos, fail_sock);
+            bin_ldr_w_off(c, 9, 31, 208);
+            bin_cbnz(c, 9, fail_sock);
+            bin_set_label(c, done);
+        }
+        BN_LD(0, 5);
+        bin_movz(c, 1, 4, 0);
+        BN_LD(2, 7);
+        bin_syscall(c, macos, 25, 92);
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_bl(c, lbl_timeouts);
+        bin_cbz(c, 0, fail_sock);
+        BN_LD(9, 2);
+        BN_ST(9, 6);
+        bin_set_label(c, make);
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC]);
+        BN_ST(0, 8);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 8);
+        BN_LD(9, 5);
+        bin_str_off(c, 9, 0, 0);
+        BN_LD(9, 6);
+        bin_str_off(c, 9, 0, 8);
+        BN_LD(9, 0);
+        size_t make_conn = bin_new_label(c);
+        size_t make_done = bin_new_label(c);
+        bin_cbz(c, 9, make_conn);
+        bin_movz(c, 9, T_LISTENER, 0);
+        bin_b(c, make_done);
+        bin_set_label(c, make_conn);
+        bin_movz(c, 9, T_CONNECTION, 0);
+        bin_set_label(c, make_done);
+        bin_str_off(c, 9, 0, 24);
+        BN_LD(9, 3);
+        bin_str_off(c, 9, 0, 40);
+        bin_movz(c, 1, 1, 0);
+        bn_epi(c, 320);
+        bin_set_label(c, fail_sock);
+        BN_LD(0, 5);
+        bin_bl(c, lbl_close_sock);
+        bin_set_label(c, fail);
+        BN_LD(0, 0);
+        bin_bl(c, lbl_release);
+        bin_set_label(c, dummy);
+        BN_LD(0, 0);
+        bin_bl(c, net[NET_DUMMY]);
+        bin_movz(c, 1, 0, 0);
+        bn_epi(c, 320);
+    }
+
+    /* accept(x0 listener) -> connection, ok */
+    bin_set_label(c, net[NET_ACCEPT]);
+    bn_pro(c, 256);
+    BN_ST(0, 0);
+    {
+        size_t dummy = bin_new_label(c);
+        size_t fail = bin_new_label(c);
+        size_t fail_sock = bin_new_label(c);
+        bin_ldr_off(c, 9, 0, 0);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LT, dummy);
+        bin_bl(c, net[NET_LOCK]);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
+        size_t full = bin_new_label(c);
+        bin_bcond(c, CC_HS, full);
+        BN_STATE_LD(9, NG_TOTAL_CONNS);
+        bn_cmp_imm(c, 9, MAX_NET_TOTAL);
+        bin_bcond(c, CC_HS, full);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_CONNS);
+        BN_STATE_LD(9, NG_TOTAL_CONNS);
+        bin_add_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_TOTAL_CONNS);
+        bin_bl(c, net[NET_UNLOCK]);
+        size_t go = bin_new_label(c);
+        bin_b(c, go);
+        bin_set_label(c, full);
+        bin_bl(c, net[NET_UNLOCK]);
+        bin_b(c, dummy);
+        bin_set_label(c, go);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_bl(c, lbl_wait);
+        bin_cbz(c, 0, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, macos, 202, 30);  /* accept */
+        BN_ST(0, 1);
+        bin_syscall_fail(c, macos, fail);
+        bin_bl(c, lbl_timeouts);
+        bin_cbz(c, 0, fail_sock);
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC]);
+        BN_ST(0, 2);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 2);
+        BN_LD(9, 1);
+        bin_str_off(c, 9, 0, 0);
+        bin_movz(c, 9, T_CONNECTION, 0);
+        bin_str_off(c, 9, 0, 24);
+        bin_movz(c, 1, 1, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, fail_sock);
+        BN_LD(0, 1);
+        bin_bl(c, lbl_close_sock);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_bl(c, lbl_release);
+        bin_set_label(c, dummy);
+        bin_movz(c, 0, 0, 0);
+        bin_bl(c, net[NET_DUMMY]);
+        bin_movz(c, 1, 0, 0);
+        bn_epi(c, 256);
+    }
+
+    /* read(x0 connection, x1 max) -> string, ok */
+    bin_set_label(c, net[NET_READ]);
+    bn_pro(c, 256);
+    BN_ST(0, 0); BN_ST(1, 1);
+    {
+        size_t empty = bin_new_label(c);
+        size_t fail = bin_new_label(c);
+        bin_ldr_off(c, 9, 0, 0);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LT, empty);
+        BN_LD(9, 1);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_LT, empty);
+        bn_cmp_imm(c, 9, MAX_NET_READ_CHUNK);
+        bin_bcond(c, CC_GT, empty);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 16);
+        bin_imm(c, 10, MAX_NET_BYTES);
+        bin_sub_reg(c, 10, 10, 9);
+        bin_cmp_imm0(c, 10);
+        bin_bcond(c, CC_LE, empty);
+        BN_LD(9, 1);
+        bin_cmp_reg(c, 9, 10);
+        size_t max_ok = bin_new_label(c);
+        bin_bcond(c, CC_LS, max_ok);
+        BN_ST(10, 1);
+        bin_set_label(c, max_ok);
+        BN_LD(0, 1);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 2);
+        size_t retry = bin_new_label(c);
+        bin_set_label(c, retry);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        BN_LD(1, 2);
+        BN_LD(2, 1);
+        bin_movz(c, 3, 0, 0);
+        bin_movz(c, 4, 0, 0);
+        bin_movz(c, 5, 0, 0);
+        bin_syscall(c, macos, 207, 29);  /* recvfrom */
+        bin_syscall_eintr(c, macos, retry);
+        BN_ST(0, 3);
+        bin_syscall_fail(c, macos, fail);
+        bin_cbz(c, 0, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 16);
+        BN_LD(11, 3);
+        bin_add_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 16);
+        BN_ZERO(4); BN_ZERO(5);
+        size_t cp_loop = bin_new_label(c);
+        size_t cp_done = bin_new_label(c);
+        bin_set_label(c, cp_loop);
+        BN_LD(10, 5); BN_LD(11, 3);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, cp_done);
+        BN_LD(9, 2);
+        bin_ldrb_reg(c, 9, 9, 10);
+        bin_lsr_imm(c, 9, 9, 6);        /* continuation is 10xxxxxx */
+        bn_cmp_imm(c, 9, 2);
+        size_t cp_next = bin_new_label(c);
+        bin_bcond(c, CC_EQ, cp_next);
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        bin_set_label(c, cp_next);
+        BN_LD(9, 5);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 5);
+        bin_b(c, cp_loop);
+        bin_set_label(c, cp_done);
+        BN_LD(0, 2); BN_LD(1, 3); BN_LD(2, 4);
+        bin_bl(c, heap[HEAP_STR_FROM]);
+        BN_ST(0, 6);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(0, 6);
+        bin_movz(c, 1, 1, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, fail);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, empty);
+        bin_add_imm(c, 0, 31, 128);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, heap[HEAP_STR_FROM]);
+        bin_movz(c, 1, 0, 0);
+        bn_epi(c, 256);
+    }
+
+    /* write(x0 connection, x1 string) -> written, ok. The
+       string is not freed here; the instruction drops it. */
+    bin_set_label(c, net[NET_WRITE]);
+    bn_pro(c, 256);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ZERO(2);
+    {
+        size_t zero = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t fail = bin_new_label(c);
+        bin_ldr_off(c, 9, 0, 0);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LT, zero);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 32);
+        bin_imm(c, 10, MAX_NET_BYTES);
+        bin_sub_reg(c, 10, 10, 9);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 9, 9, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HI, zero);
+        bin_set_label(c, loop);
+        BN_LD(9, 2);
+        BN_LD(10, 1);
+        bin_ldr_off(c, 10, 10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, done);
+        size_t retry = bin_new_label(c);
+        bin_set_label(c, retry);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        BN_LD(9, 1);
+        bin_add_imm(c, 1, 9, 32);
+        BN_LD(9, 2);
+        bin_add_reg(c, 1, 1, 9);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 2, 9, 0);
+        BN_LD(9, 2);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_movz(c, 3, macos ? 0 : 0x4000, 0);
+        bin_movz(c, 4, 0, 0);
+        bin_movz(c, 5, 0, 0);
+        bin_syscall(c, macos, 206, 133); /* sendto */
+        bin_syscall_eintr(c, macos, retry);
+        BN_ST(0, 3);
+        bin_syscall_fail(c, macos, fail);
+        bin_cbz(c, 0, fail);
+        BN_LD(9, 2); BN_LD(10, 3);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 2);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 32);
+        BN_LD(11, 2);
+        bin_add_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 32);
+        BN_LD(0, 2);
+        bin_movz(c, 1, 1, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 32);
+        BN_LD(11, 2);
+        bin_add_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 32);
+        BN_LD(0, 2);
+        bin_movz(c, 1, 0, 0);
+        bn_epi(c, 256);
+        bin_set_label(c, zero);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bn_epi(c, 256);
+    }
+
+    /* close(x0 object) -> ok, exactly once */
+    bin_set_label(c, net[NET_CLOSE]);
+    bn_pro(c, 192);
+    BN_ST(0, 0);
+    bin_movz(c, 9, 1, 0);
+    BN_ST(9, 1);
+    {
+        size_t free_it = bin_new_label(c);
+        bin_ldr_off(c, 9, 0, 0);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LT, free_it);
+        bin_bl(c, net[NET_LOCK]);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 24);
+        bn_cmp_imm(c, 9, T_LISTENER);
+        size_t conn = bin_new_label(c);
+        bin_bcond(c, CC_NE, conn);
+        BN_ZERO(2);
+        size_t eph_loop = bin_new_label(c);
+        size_t eph_done = bin_new_label(c);
+        bin_set_label(c, eph_loop);
+        BN_LD(9, 2);
+        BN_STATE_LD(10, NG_EPH_COUNT);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, eph_done);
+        bin_lsl_imm(c, 10, 9, 3);
+        bin_add_imm(c, 9, 22, NG_EPHEMERAL);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 3);
+        bin_ldr_off(c, 9, 9, 0);
+        BN_LD(10, 0);
+        bin_ldr_off(c, 10, 10, 40);
+        BN_LD(11, 0);
+        bin_ldr_off(c, 11, 11, 8);
+        bin_lsl_imm(c, 11, 11, 32);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_cmp_reg(c, 9, 10);
+        size_t eph_next = bin_new_label(c);
+        bin_bcond(c, CC_NE, eph_next);
+        BN_STATE_LD(9, NG_EPH_COUNT);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_EPH_COUNT);
+        bin_lsl_imm(c, 10, 9, 3);
+        bin_add_imm(c, 9, 22, NG_EPHEMERAL);
+        bin_add_reg(c, 9, 9, 10);
+        bin_ldr_off(c, 9, 9, 0);
+        BN_LD(10, 3);
+        bin_str_off(c, 9, 10, 0);
+        bin_b(c, eph_done);
+        bin_set_label(c, eph_next);
+        BN_LD(9, 2);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 2);
+        bin_b(c, eph_loop);
+        bin_set_label(c, eph_done);
+        BN_STATE_LD(9, NG_LIVE_LISTENERS);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_LISTENERS);
+        size_t unlock = bin_new_label(c);
+        bin_b(c, unlock);
+        bin_set_label(c, conn);
+        BN_STATE_LD(9, NG_LIVE_CONNS);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_STATE_ST(9, NG_LIVE_CONNS);
+        bin_set_label(c, unlock);
+        bin_bl(c, net[NET_UNLOCK]);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_bl(c, lbl_close_sock);
+        BN_ST(0, 1);
+        bin_set_label(c, free_it);
+        BN_LD(0, 0);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(0, 1);
+        bn_epi(c, 192);
+    }
+
+    /* drop(x0 object): close exactly once */
+    bin_set_label(c, net[NET_DROP]);
+    bin_b(c, net[NET_CLOSE]);
+}
+#undef BN_LD
+#undef BN_ST
+#undef BN_ZERO
+#undef BN_STATE_LD
+#undef BN_STATE_ST
+
 static int emit_bin(Program *prog, const char *out_path,
                     const char *target) {
     bool macos = strcmp(target, "macos-arm64") == 0;
@@ -49080,8 +53621,9 @@ static int emit_bin(Program *prog, const char *out_path,
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
     bool uses_concurrency = prog_uses_concurrency(prog);
+    bool uses_network = prog_uses_network(prog);
     bool uses_heap = prog_uses_heap(prog) || prog_uses_io(prog) ||
-                     uses_concurrency;
+                     uses_concurrency || uses_network;
     /* Window runtime on both ARM targets: AppKit binding in the
        macos-arm64 Mach-O, X11 wire protocol in the linux-arm64
        ELF. mac_window gates the Mach-O layout changes only. */
@@ -49114,6 +53656,8 @@ static int emit_bin(Program *prog, const char *out_path,
     for (int i = 0; i < AUD_COUNT; i++) aud[i] = bin_new_label(&c);
     size_t conc[CONC_COUNT];
     for (int i = 0; i < CONC_COUNT; i++) conc[i] = bin_new_label(&c);
+    size_t net[NET_COUNT];
+    for (int i = 0; i < NET_COUNT; i++) net[i] = bin_new_label(&c);
     size_t lbl_trap_stub[TRAP_COUNT];
     for (int i = 0; i < TRAP_COUNT; i++) lbl_trap_stub[i] = bin_new_label(&c);
     size_t lbl_stats = bin_new_label(&c);
@@ -49160,17 +53704,17 @@ static int emit_bin(Program *prog, const char *out_path,
         bin_lsl_imm(&c, 9, 9, 3);
         bin_add_reg(&c, 23, 31, 9);
     }
-    if (prog_uses_cli(prog) && !macos) {
+    if ((prog_uses_cli(prog) || uses_network) && !macos) {
         bin_word(&c, 0x910003F9u);   /* mov x25, sp */
     }
-    if (prog_uses_cli(prog) && macos) {
+    if ((prog_uses_cli(prog) || uses_network) && macos) {
         bin_mov_reg(&c, 25, 0);
         bin_mov_reg(&c, 26, 1);
         bin_mov_reg(&c, 27, 2);
     }
     bin_movz(&c, 24, 0, 0);   /* call depth counter */
     if (uses_heap) bin_bl(&c, heap[HEAP_INIT]);
-    if (prog_uses_cli(prog) && uses_heap) {
+    if ((prog_uses_cli(prog) || uses_network) && uses_heap) {
         if (macos) {
             bin_str_off(&c, 25, 22, 40);
             bin_str_off(&c, 26, 22, 48);
@@ -49185,6 +53729,11 @@ static int emit_bin(Program *prog, const char *out_path,
             bin_add_reg(&c, 9, 25, 9);
             bin_str_off(&c, 9, 22, 56);
         }
+    }
+    if (uses_network) {
+        /* Parse grant flags before the entry function. A bad
+           grant exits 2 here, before any program code runs. */
+        bin_bl(&c, net[NET_INIT]);
     }
     bin_bl(&c, lbl_fn[entry_index]);
     if (uses_concurrency && !macos) {
@@ -49301,7 +53850,7 @@ static int emit_bin(Program *prog, const char *out_path,
                       win, uses_window, aud, uses_audio,
                       prog_uses_string_power(prog) || prog_uses_cli(prog),
                       prog_uses_sets(prog), conc,
-                      uses_concurrency);
+                      uses_concurrency, net, uses_network);
     }
     /* Input, files, clock, and random helpers, only when used.
        Input and files imply the heap runtime above. The graphics
@@ -49330,6 +53879,9 @@ static int emit_bin(Program *prog, const char *out_path,
         bin_emit_concurrency(&c, macos, heap, conc,
                              lbl_trap_stub, shape_meta_label,
                              conc_str_base);
+    }
+    if (uses_network) {
+        bin_emit_network(&c, macos, heap, net);
     }
     if (prog_uses_cli(prog)) {
         Ce ce = { macos ? CE_ARM_MAC : CE_ARM_LINUX, &c, NULL,
@@ -50928,6 +55480,85 @@ static int emit_bin(Program *prog, const char *out_path,
                 case OP_THREAD_YIELD:
                     bin_bl(&c, conc[CONC_YIELD]);
                     break;
+                case OP_NET_CONNECT: case OP_NET_LISTEN:
+                    bin_movz(&c, 0,
+                             in->op == OP_NET_LISTEN ? 1 : 0, 0);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 2, 19, 9);
+                    bin_bl(&c, net[NET_OPEN]);
+                    bin_stp_pre(&c, 0, 1);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_DROP]);
+                    bin_ldp_post(&c, 0, 1);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 1, 19, 9);
+                    break;
+                case OP_NET_ACCEPT:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, net[NET_ACCEPT]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_NET_READ:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, net[NET_READ]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_NET_WRITE:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, net[NET_WRITE]);
+                    bin_stp_pre(&c, 0, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, heap[HEAP_DROP]);
+                    bin_ldp_post(&c, 0, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    bin_str_stack(&c, 1, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_NET_CLOSE_CONN:
+                case OP_NET_CLOSE_LISTENER:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_bl(&c, net[NET_CLOSE]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_NET_LISTENER_PORT: {
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_ldr_off(&c, 1, 0, 0);
+                    size_t port_dummy = bin_new_label(&c);
+                    size_t port_done = bin_new_label(&c);
+                    bin_cmp_imm0(&c, 1);
+                    bin_bcond(&c, CC_LT, port_dummy);
+                    bin_ldr_off(&c, 0, 0, 8);
+                    bin_b(&c, port_done);
+                    bin_set_label(&c, port_dummy);
+                    bin_movz(&c, 0, 0, 0);
+                    bin_set_label(&c, port_done);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                }
                 default:
                     break;
             }
@@ -53428,6 +58059,8 @@ static void usage(void) {
            "  machina check   <file.machina|file.machbin>\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
+           "                  [--allow-net tcp:HOST:PORT]...\n"
+           "                  [--allow-listen tcp:HOST:PORT]...\n"
            "                  <file> [-- args...]\n"
            "  machina explain [--raw] <file>  plain summary and\n"
            "                  readable pseudocode; --raw is the exact\n"
@@ -53453,7 +58086,11 @@ static void usage(void) {
            "A run grants console,\n"
            "clock and random by default; stronger effects need an\n"
            "explicit --allow-effects grant. File effects are confined\n"
-           "to --allow-dir, default the current directory.\n");
+           "to --allow-dir, default the current directory.\n"
+           "Network needs effect 64 granted and one exact grant\n"
+           "per destination: --allow-net tcp:HOST:PORT to connect,\n"
+           "--allow-listen tcp:HOST:PORT to listen. Plain TCP only.\n"
+           "No grant means no network.\n");
 }
 
 int main(int argc, char **argv) {
@@ -53500,6 +58137,14 @@ int main(int argc, char **argv) {
             allowed_effects = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--allow-dir") == 0 && i + 1 < argc) {
             g_allow_dir = argv[++i];
+        } else if ((strcmp(argv[i], "--allow-net") == 0 ||
+                    strcmp(argv[i], "--allow-listen") == 0) &&
+                   i + 1 < argc) {
+            bool listen = strcmp(argv[i], "--allow-listen") == 0;
+            if (net_add_grant(listen, argv[++i]) != 0) {
+                fprintf(stderr, "machina: %s\n", g_error);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
             g_target = argv[++i];
             g_target_set = true;
@@ -53557,6 +58202,15 @@ int main(int argc, char **argv) {
                    declared);
         } else {
             printf("  effects          PASS  within default grant\n");
+        }
+        if (declared & E_NETWORK) {
+            printf("  network          NOTE  plain TCP only to a "
+                   "host and port\n"
+                   "                   the runner grants with "
+                   "--allow-net or\n"
+                   "                   --allow-listen, and effect 64 "
+                   "granted;\n"
+                   "                   no grant means no network\n");
         }
         if (declared & E_CONCURRENCY) {
             printf("  concurrency      NOTE  threads and channels; "

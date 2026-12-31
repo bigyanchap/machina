@@ -81,6 +81,19 @@ freeing its memory; `705` prints a newline, `505` halts. The long number in the
 first line is a SHA-256 integrity seal: change any number in the
 program and the checker refuses to run it until an agent seals it again.
 
+## Locked network
+
+Network is plain TCP only, and locked. A program declares
+network effect 64, and the runner grants each exact destination:
+
+```sh
+./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina
+```
+
+No grant means no network. There is no general unrestricted
+socket, no wildcard grant, and no TLS yet. The example serves a
+tiny HTTP response to itself on loopback and prints it.
+
 ## Why numbers
 
 Human programming languages carry a century of human reading habits:
@@ -101,7 +114,7 @@ checker verifies:
 - the stack has the same shape wherever paths merge
 - no local is read before it is written on every path
 - every function declares the effects it uses (console, clock,
-  randomness, and later file, graphics, network, audio), and a caller
+  randomness, file, graphics, network, audio, concurrency), and a caller
   must declare everything its callees use
 - calls match the callee's parameter count and types
 - returns match the declared return type, with nothing left on the stack

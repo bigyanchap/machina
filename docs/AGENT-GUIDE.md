@@ -83,7 +83,8 @@ numbers that run are exactly the numbers that were checked.
 
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
 `6` builder, `7` file, `8` map, `9` float array,
-`10` framebuffer, `11` window, `12` audio, `13` set of ints, and
+`10` framebuffer, `11` window, `12` audio, `13` set of ints,
+`14` listener, `15` connection, and
 `100 + shape id` for a record shape. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
@@ -94,6 +95,51 @@ Effects: a function declares what it touches, as a sum of
 `32` graphics, `64` network, `128` audio, `256` concurrency. A function that prints
 declares at least `1`. A caller must declare every effect its callees
 use. The checker enforces both.
+
+## Locked network
+
+Plain TCP only, locked. Never a general unrestricted socket.
+Declare network effect `64`, and the runner must also grant
+each exact destination:
+
+```sh
+--allow-net tcp:HOST:PORT
+--allow-listen tcp:HOST:PORT
+```
+
+Both are required: effect 64 in `--allow-effects`, plus one
+destination grant per connect or listen. At most 16 grants.
+Strict parsing, no wildcards, exact host match after ASCII
+lowercasing, port 0 to 65535 with no leading zeros. A bad grant
+is a runner error, exit 2, before the program starts. No grant
+means no network: the open answers a dummy handle and ok
+false, checked before DNS or any socket.
+
+Opcodes: `950` NET_CONNECT `string int -> connection bool`,
+`951` NET_LISTEN `string int -> listener bool`, `952`
+NET_ACCEPT `listener -> listener connection bool`, `953`
+NET_READ `connection int -> connection string bool`, `954`
+NET_WRITE `connection string -> connection int bool`, `955`
+NET_CLOSE_CONN, `956` NET_CLOSE_LISTENER, `957`
+NET_LISTENER_PORT `listener -> listener int`. Listener is type
+14, connection is type 15. Both linear, close exactly once,
+drop closes, never clone, never send across threads.
+
+Port 0 listen is ephemeral, only under a port 0 grant; read the
+bound port with 957. A connect grant with port 0 reaches only
+a live listener this same run created under a port 0 listen
+grant on the same host. Limits: 64 live connections, 16 live
+listeners, 1024 total connections per run, read chunk 1 to
+65536, 16 MiB in and out per connection, 5 second timeouts on
+connect, accept, read, and write. End of stream and errors are
+ok false values. No TLS, no UDP, IPv4 only. Native binaries
+parse the same grant flags from their command line and do not
+resolve hostnames; use IP literals natively. HTTP is program
+level from strings and JSON; see `examples/server.machina`:
+
+```sh
+./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina
+```
 
 ## Worked example
 

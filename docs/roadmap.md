@@ -227,7 +227,7 @@ iteration 28. Concurrency landed in iteration 29.
   Mac, CreateThread and condition variables on Windows, only
   in concurrency programs. Example threads prints 385,
   interpreter and linux-x64 native identical over repeated
-  runs. 21 examples, 202 opcodes.
+  runs. 21 examples, 201 opcodes.
 - Human-readable explain (iteration 12): plain summary of what a
   program can and cannot do, seal and checker status, visible
   text, contracts, then readable pseudocode folded by rule from
@@ -257,14 +257,15 @@ iteration 28. Concurrency landed in iteration 29.
    native binaries since iterations 18, 19, and 21, and
    audio landed in iteration 22. Next in this area: ALSA on
    Linux, so a machine with only ALSA stops getting a dummy.
-   Network comes later, as part of the general-purpose server
-   domain, and never as a general unrestricted socket like Node or
-   Go. Network is a locked capability: the program declares
-   the network effect (64), the runner grants only an
-   approved host, port, and protocol, explain shows the
-   permission in plain words before running, and time,
-   response size, and connection count get limits. A program
-   without that grant cannot use the network at all.
+   Locked network landed in iteration 30: plain TCP only,
+   never a general unrestricted socket like Node or Go. The
+   program declares network effect 64, the runner grants only
+   an approved host, port, and protocol with `--allow-net` or
+   `--allow-listen`, explain shows the permission in plain
+   words before running, and time, response size, and
+   connection count have limits. A program without that grant
+   cannot use the network at all. TLS and UDP are later, under
+   the same grant rule.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
    (iteration 11), and Windows PE32+ (iteration 13) directly,

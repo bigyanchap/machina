@@ -125,7 +125,13 @@ and automation, data and text processing, servers under the
 locked network rule, JSON and dates, GUI, and
 systems programs. Modules and local packages landed in
 iteration 28; a registry is end work with hosting.
-Concurrency landed in iteration 29. The racing game lives in
+Concurrency landed in iteration 29. Locked network landed in
+iteration 30: plain TCP only, effect 64 plus one exact runner
+grant per destination, `--allow-net tcp:HOST:PORT` or
+`--allow-listen tcp:HOST:PORT`, no wildcards, no grant means
+no network. Never add a general unrestricted socket, and never
+widen a grant from inside a program. TLS and UDP are later,
+under the same rule. The racing game lives in
 its own separate GitHub repository, never in this repo.
 Bigyan creates that repository himself; agents build the game
 using Machina, the language, and upload it into that repository.

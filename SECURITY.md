@@ -187,8 +187,32 @@ source is a security bug, not a cosmetic bug.
   of trapping; float parse overflow is ok false, underflow is
   signed zero. Each owned string result counts exactly one
   allocation against the budget. No new effect is granted by
-  string, set, or math operations, and network stays reserved
-  with no instructions.
+  string, set, or math operations.
+- **Network is locked, plain TCP only.** Never a general
+  unrestricted socket. The program declares effect 64 and the
+  runner grants each exact destination, `--allow-net
+  tcp:HOST:PORT` or `--allow-listen tcp:HOST:PORT`, at most 16,
+  strict parsing, no wildcards, exact host match after ASCII
+  lowercasing. Both grants are required; no destination grant
+  means no network. The grant is checked before DNS and before
+  any socket, so an ungranted destination leaks no DNS lookup
+  and makes no connection attempt. A granted hostname is
+  resolved once and the connection goes to the resolved
+  address, with no second lookup. DNS rebinding stays a runner
+  trust decision: a granted name may resolve to a private
+  address, and granting a local network destination is the
+  runner choice. There is no TLS and no UDP; plain TCP bytes
+  are visible on the wire. Redirects are the program problem:
+  following one to a new host needs a grant for that host too,
+  and the program cannot widen its own grant. Limits: 64 live
+  connections, 16 live listeners, 1024 total connections per
+  run, 16 MiB in and out per connection, 5 second timeouts.
+  Listeners and connections are linear, closed exactly once,
+  and not sendable across threads. Native binaries parse the
+  same grant flags from their command line, grant flags stay
+  visible in the native argument list, native code does not
+  resolve hostnames, and Windows imports ws2_32 only in network
+  programs.
 - **Math has no hidden library.** Transcendentals are one
   polynomial definition in the interpreter, mirrored in
   emitted ARM64 and x86-64 code with the same constants and
@@ -444,10 +468,10 @@ Stated plainly, so nobody over-trusts it:
   signing is roadmap work and will use a standard signature scheme,
   not a home-made one.
 - **Ownership covers strings, arrays, builders, records, files,
-  maps, float arrays, and sets.** Record nesting is capped at depth 256 so drop and clone
-  recursion cannot overflow the stack. When maps or network handles
-  arrive, they must enter as owned or linear types under the same
-  checker, or the guarantee weakens.
+  maps, float arrays, sets, listeners, and connections.** Record
+  nesting is capped at depth 256 so drop and clone recursion
+  cannot overflow the stack. Network handles entered as linear
+  types under the same checker.
 - **The checker is young.** It verifies types, stack shape, definite
   assignment, effects, ownership, and call contracts. It does not
   yet verify refinement ranges or program logic. A checked program

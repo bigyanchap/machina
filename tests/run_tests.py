@@ -172,7 +172,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 21,
+          explain_ok == len(example_files) == 22,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -5549,6 +5549,306 @@ def main():
               b"pthread_create" in
               (tmp / "threads-macos-arm64").read_bytes(),
               "pthread symbols missing")
+
+
+        # Locked network (iteration 30): plain TCP only, and only
+        # to a host and port the runner granted exactly.
+        def ps(text):
+            raw = text.encode()
+            return [104, len(raw)] + list(raw)
+
+        def seal_net(name, text, args):
+            path = tmp / f"{name}.machina"
+            path.write_text(text)
+            sealed = run(["seal", str(path)])
+            if sealed.returncode != 0:
+                return sealed, None
+            return sealed, run(["run"] + args + [str(path)])
+
+        server_path = ROOT / "examples" / "server.machina"
+        grant_args = ["--allow-effects", "65",
+                      "--allow-listen", "tcp:127.0.0.1:0",
+                      "--allow-net", "tcp:127.0.0.1:0"]
+        server_want = ("HTTP/1.0 200 OK\n"
+                       "Content-Type: text/plain\n\n"
+                       "Hello from Machina server\n")
+        got = run(["run"] + grant_args + [str(server_path)])
+        check("server example granted",
+              got.returncode == 0 and got.stdout == server_want,
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["run", "--allow-effects", "65",
+                   str(server_path)])
+        check("server example no grant no network",
+              got.returncode == 0 and got.stdout == "\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["run"] + grant_args[2:] + [str(server_path)])
+        check("server example effect grant required",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        got = run(["verify", str(server_path)])
+        check("server verify notes network",
+              "network" in got.stdout
+              and "--allow-net" in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        got = run(["explain", str(server_path)])
+        check("server explain grant in words",
+              "plain TCP only" in got.stdout
+              and "runner granted" in got.stdout
+              and "listen plain TCP" in got.stdout
+              and "unknown value" not in got.stdout, got.stdout)
+        for bad in ("bogus", "udp:127.0.0.1:80",
+                    "tcp:127.0.0.1:08080", "tcp:*:80",
+                    "tcp:127.0.0.1", "tcp:999.1.1.1:80",
+                    "tcp:127.0.0.1:65536",
+                    "tcp:-bad.example:80"):
+            got = run(["run", "--allow-effects", "65",
+                       "--allow-net", bad, str(server_path)])
+            check(f"bad grant {bad} refused",
+                  got.returncode == 2
+                  and "bad network grant" in got.stderr,
+                  f"rc={got.returncode} {got.stderr!r}")
+        many = ["run", "--allow-effects", "65"]
+        for i in range(17):
+            many += ["--allow-net", f"tcp:127.0.0.1:{1000 + i}"]
+        got = run(many + [str(server_path)])
+        check("too many grants refused",
+              got.returncode == 2
+              and "bad network grant" in got.stderr, got.stderr)
+
+        def echo_program(host):
+            body = [
+                ps(host), push_int(0), [951], [402, 4], [402, 0],
+                [401, 0], [957], [402, 3], [402, 0],
+                ps(host), [401, 3], [950], [402, 4], [402, 1],
+                [401, 1], ps("ping"), [954], [402, 4], [105],
+                [402, 1],
+                [401, 0], [952], [402, 4], [402, 2], [402, 0],
+                [401, 2], push_int(64), [953], [402, 4], [402, 5],
+                [402, 2],
+                [401, 2], [401, 5], [954], [402, 4], [105],
+                [402, 2],
+                [401, 2], [955], [105],
+                [401, 1], push_int(64), [953], [402, 4], [402, 5],
+                [402, 1],
+                [401, 5], [704], [105], [705],
+                [401, 1], [955], [105],
+                [401, 0], [956], [105],
+                [505]]
+            return program(body, locals_=6, effects=65)
+
+        sealed_echo, got = seal_net("net-echo", echo_program("127.0.0.1"),
+                          grant_args)
+        check("granted loopback echo",
+              got is not None and got.stdout == "ping\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else sealed_echo.stderr!r}")
+        _, got = seal_net(
+            "net-echo-hostname", echo_program("localhost"),
+            ["--allow-effects", "65",
+             "--allow-listen", "tcp:localhost:0",
+             "--allow-net", "tcp:localhost:0"])
+        check("granted hostname echo interpreter",
+              got is not None and got.stdout == "ping\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else ''!r}")
+
+        connect_body = [ps("127.0.0.1"), push_int(9), [950],
+                        [703], [705], [955], [105], [505]]
+        connect_prog = program(connect_body, effects=65)
+        for name, args in (
+                ("net-no-grant", ["--allow-effects", "65"]),
+                ("net-wrong-host",
+                 ["--allow-effects", "65", "--allow-net",
+                  "tcp:127.0.0.2:9"]),
+                ("net-wrong-port",
+                 ["--allow-effects", "65", "--allow-net",
+                  "tcp:127.0.0.1:10"]),
+                ("net-listen-grant-is-not-connect",
+                 ["--allow-effects", "65", "--allow-listen",
+                  "tcp:127.0.0.1:9"])):
+            _, got = seal_net(name, connect_prog, args)
+            check(name + " refused as value",
+                  got is not None and got.stdout == "false\n",
+                  f"{got.stdout if got else None!r}")
+
+        # Accept timeout: bounded, answered as a value.
+        timeout_body = [
+            ps("127.0.0.1"), push_int(0), [951], [402, 2],
+            [402, 0], [401, 0], [952], [703], [705],
+            [955], [105], [956], [105], [505]]
+        _, got = seal_net(
+            "net-accept-timeout",
+            program(timeout_body, locals_=3, effects=65),
+            ["--allow-effects", "65", "--allow-listen",
+             "tcp:127.0.0.1:0"])
+        check("accept timeout is false",
+              got is not None and got.stdout == "false\n",
+              f"{got.stdout if got else None!r}")
+
+        # Read chunk cap and write byte cap refuse as values.
+        cap_body = [
+            ps("127.0.0.1"), push_int(0), [951], [402, 4],
+            [402, 0], [401, 0], [957], [402, 3], [402, 0],
+            ps("127.0.0.1"), [401, 3], [950], [402, 4], [402, 1],
+            ps("x"), push_int(16777217), [660], [402, 5], [105],
+            [401, 1], [401, 5], [954], [703], [705], [105],
+            [402, 1],
+            [401, 1], push_int(65537), [953], [703], [705],
+            [105], [402, 1],
+            [401, 0], [952], [402, 4], [402, 2], [402, 0],
+            [401, 2], [955], [105],
+            [401, 1], [955], [105],
+            [401, 0], [956], [105], [505]]
+        sealed_caps, got = seal_net("net-caps",
+                          program(cap_body, locals_=6,
+                                  effects=65),
+                          grant_args)
+        check("network byte caps refused",
+              got is not None
+              and got.stdout == "false\nfalse\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else sealed_caps.stderr!r}")
+
+        # Listener cap: the seventeenth listener is refused.
+        cap_listen = []
+        for i in range(17):
+            cap_listen += [ps("127.0.0.1"), push_int(0), [951]]
+            if i == 16:
+                cap_listen += [[703], [705]]
+            else:
+                cap_listen += [[105]]
+            cap_listen += [[402, i]]
+        for i in range(17):
+            cap_listen += [[404, i]]
+        cap_listen += [[505]]
+        _, got = seal_net(
+            "net-listener-cap",
+            program(cap_listen, locals_=17, effects=65),
+            ["--allow-effects", "65", "--allow-listen",
+             "tcp:127.0.0.1:0"])
+        check("listener cap refused as value",
+              got is not None and got.stdout == "false\n",
+              f"{got.stdout if got else None!r}")
+
+        # Checker: close exactly once, no clone, effect declared,
+        # connection and listener are not sendable.
+        expect_seal_reject(
+            tmp, "double close refused",
+            program([ps("127.0.0.1"), push_int(9), [950], [105],
+                     [955], [955], [105], [505]],
+                    effects=65), "E344")
+        expect_seal_reject(
+            tmp, "clone connection refused",
+            program([ps("127.0.0.1"), push_int(9), [950], [105],
+                     [108], [955], [105], [955], [105], [505]],
+                    effects=65), "E2")
+        expect_seal_reject(
+            tmp, "network needs declared effect",
+            program(connect_body, effects=1), "E120")
+        expect_seal_reject(
+            tmp, "connection not sendable spawn",
+            multi_program([
+                (1, (), 0, 0, 321,
+                 [ps("127.0.0.1"), push_int(9), [950], [105],
+                  [930, 2, 1], [105], [105], [505]]),
+                (2, (15,), 0, 0, 64, [[404, 0], [505]])]),
+            "E3")
+        expect_seal_reject(
+            tmp, "connection not channel element",
+            program([push_int(1), [932, 15], [105], [105], [505]],
+                    effects=321), "E3")
+        expect_seal_reject(
+            tmp, "listener not channel element",
+            program([push_int(1), [932, 14], [105], [105], [505]],
+                    effects=321), "E3")
+
+        # A record can hold a connection; split gives it back and
+        # close still happens exactly once.
+        record_body = [
+            ps("127.0.0.1"), push_int(9), [950], [105],
+            [620, 1], [402, 0], [401, 0], [623],
+            [955], [703], [705], [505]]
+        _, got = seal_net(
+            "net-record-connection",
+            program(record_body, locals_=1, effects=65,
+                    shapes=[(1, [15])]),
+            ["--allow-effects", "65"])
+        check("record holds connection",
+              got is not None and got.stdout == "true\n",
+              f"{got.stdout if got else None!r} "
+              f"{got.stderr if got else ''!r}")
+
+        # Module-linked network program: the connect lives in an
+        # imported module function.
+        net_case = mod_root / "net"
+        write_module(net_case, "client.machina", 2, 0,
+                     [(5, (), 1, 3, 64,
+                       [ps("127.0.0.1"), push_int(9), [950],
+                        [402, 0], [955], [105], [401, 0],
+                        [504]])],
+                     exports=[(1, 5)])
+        write_module(net_case, "main.machina", 1, 1,
+                     [(1, (), 0, 0, 65,
+                       [[503, 9001, 0], [703], [705], [505]])],
+                     imports=[(1, 9001, 2, 5)])
+        net_manifest = write_manifest(
+            net_case, modules=[(2, "client.machina")])
+        got = run(["run", "--allow-effects", "65",
+                   str(net_manifest)])
+        check("module-linked network refused without grant",
+              got.stdout == "false\n",
+              f"{got.stdout!r} {got.stderr!r}")
+
+        # Native parity: all four targets emit, linux-x64 runs
+        # granted and ungranted exactly like the interpreter, a
+        # bad grant exits 2 before the program starts, and
+        # ws2_32 appears only in network programs.
+        for target in ("linux-x64", "linux-arm64",
+                       "macos-arm64", "windows-x64"):
+            out = tmp / f"server-{target}"
+            got = run(["emit-bin", "--target", target,
+                       str(server_path), str(out)])
+            check(f"server emit-bin {target}",
+                  got.returncode == 0 and out.exists(),
+                  got.stderr)
+        native = tmp / "server-linux-x64"
+        got = subprocess.run([str(native)] + grant_args,
+                             capture_output=True, text=True,
+                             timeout=30)
+        check("server native granted",
+              got.returncode == 0 and got.stdout == server_want,
+              f"{got.stdout!r} {got.stderr!r}")
+        got = subprocess.run([str(native), "--allow-effects",
+                              "65"], capture_output=True,
+                             text=True, timeout=30)
+        check("server native no grant no network",
+              got.returncode == 0 and got.stdout == "\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = subprocess.run([str(native), "--allow-net",
+                              "bogus"], capture_output=True,
+                             text=True, timeout=30)
+        check("server native bad grant exits 2",
+              got.returncode == 2
+              and "bad network grant" in got.stderr,
+              f"rc={got.returncode} {got.stderr!r}")
+        check("server windows ws2 imports",
+              b"ws2_32.dll" in
+              (tmp / "server-windows-x64").read_bytes()
+              and b"WSAStartup" in
+              (tmp / "server-windows-x64").read_bytes(),
+              "ws2_32 imports missing")
+        check("threads windows has no ws2",
+              b"ws2_32.dll" not in
+              (tmp / "threads-windows-x64").read_bytes(),
+              "concurrency program gained ws2_32")
+        hello_win = tmp / "hello-windows-x64"
+        got = run(["emit-bin", "--target", "windows-x64",
+                   str(ROOT / "examples" / "hello.machina"),
+                   str(hello_win)])
+        check("hello windows has no ws2",
+              got.returncode == 0
+              and b"ws2_32.dll" not in hello_win.read_bytes(),
+              got.stderr)
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus
