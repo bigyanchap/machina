@@ -9,7 +9,9 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # The Linux interpreter window speaks X11 over a Unix socket and
 # needs no X library. On Windows, build with a Windows C compiler
 # and link user32, gdi32, and winmm instead, for example with mingw:
-#   make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
+#   mingw32-make CC=gcc DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
+# The MSYS2 mingw make package installs mingw32-make.exe,
+# not make.exe, so plain make is command not found there.
 # Windows TLS (iteration 41) loads secur32.dll and
 # crypt32.dll at run time, so no extra link flags.
 # The Windows interpreter build is not verified yet: no
@@ -17,6 +19,9 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # host, the Schannel branch is stub-compiled only, and
 # Windows TLS is unproved until a real Windows verdict.
 DL_LIBS ?= -ldl
+# Python command name: python3 on Linux and macOS, python
+# on Windows. Override with PYTHON=python there.
+PYTHON ?= python3
 
 # Plain build output for humans: Building, then Done. The
 # compiler command line is long and vague, so it stays hidden
@@ -38,13 +43,13 @@ machina: src/machina.c
 	$(call BUILD_PLAIN,$(CC) $(CFLAGS) -pthread -o machina src/machina.c -lm $(DL_LIBS),machina,Run ./machina run examples/hello.machina)
 
 test: machina
-	python3 tests/run_tests.py
+	$(PYTHON) tests/run_tests.py
 
 machina-asan: src/machina.c
 	$(call BUILD_PLAIN,$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -pthread -fsanitize=address -fsanitize=undefined -o machina-asan src/machina.c -lm $(DL_LIBS),machina-asan,Run make test-asan)
 
 test-asan: machina-asan
-	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py
+	MACHINA_BIN=$(CURDIR)/machina-asan $(PYTHON) tests/run_tests.py
 
 # Differential fuzz campaign: generated valid programs run in the
 # interpreter and as linux-x64 native binaries, plus token, byte,
@@ -53,14 +58,14 @@ test-asan: machina-asan
 #   make fuzz FUZZ_ARGS="--valid 100 --mutations 500"
 FUZZ_ARGS ?= --valid 2000 --mutations 10000
 fuzz: machina machina-asan
-	python3 tests/fuzz.py $(FUZZ_ARGS) --jobs 4 \
+	$(PYTHON) tests/fuzz.py $(FUZZ_ARGS) --jobs 4 \
 		--asan-bin $(CURDIR)/machina-asan
 
 # Honest benchmarks (iteration 31): same workloads in Machina
 # native, Machina interpreter, Python, and C, plus Rust when
 # rustc is installed. Not part of make test; it takes a minute.
 bench: machina
-	python3 tests/bench.py
+	$(PYTHON) tests/bench.py
 
 # Smaller tool binary (iteration 31): -Os and stripped. About
 # 11 percent smaller on Linux, interpreter loop about 6 percent
@@ -73,10 +78,11 @@ small: src/machina.c
 # requires, listens on port 18443, and answers on its own.
 # On Windows this target needs Python and OpenSSL on PATH;
 # without make, run: python tests\tls-test-server.py
+# With mingw32-make on Windows: mingw32-make PYTHON=python tls-test-server
 # No human typing at the server: a TLS read waits at most
 # 5 seconds, so a typed reply arrives after the timeout.
 tls-test-server: machina
-	@python3 -u tests/tls-test-server.py
+	@$(PYTHON) -u tests/tls-test-server.py
 
 clean:
 	rm -f machina machina-asan machina-small

@@ -274,7 +274,8 @@ built and stub-compiled on Linux, unproved until a real
 Windows verdict; native emit refuses TLS_CONNECT E300 named.
 CI proof is pending the first green run of
 `.github/workflows/windows-tls.yml`, which builds with
-MSYS2 MinGW on a Windows runner and runs
+MSYS2 UCRT64 on a Windows runner, builds with
+`mingw32-make CC=gcc`, and runs
 `tests/windows-tls-check.py`: ungranted blank, no-CA
 rejected, with-CA pong. The check script is portable and
 runs on Linux and macOS against `make tls-test-server`.
@@ -287,16 +288,20 @@ Windows hand test, exact steps. If a step is done, you can
 skip it. One idea per step:
 
 1. Install Python and OpenSSL on Windows. Put both on PATH.
-   The test server needs them: `make tls-test-server` runs
-   Python, and Python runs `openssl` to make the test
-   certificate. If `make` is not on the Windows machine, run
-   the server script with Python directly in step 3.
-2. Build the tool with a Windows C compiler, for example
-   mingw-w64: `make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"`.
+   The test server needs them: it runs Python, and Python
+   runs `openssl` to make the test certificate. In MSYS2,
+   open the UCRT64 shell and install the ucrt packages:
+   `mingw-w64-ucrt-x86_64-gcc`, `-make`, `-python`, and
+   `-openssl` with that same prefix. The mingw make package
+   installs `mingw32-make.exe`, not `make.exe`, so plain
+   `make` is command not found on Windows.
+2. Build the tool with mingw-w64:
+   `mingw32-make CC=gcc DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"`.
    No secur32 or crypt32 link flag is needed: Schannel and
    the certificate chain API load at run time.
 3. In terminal 1, in the machina folder, start the server:
-   `make tls-test-server`, or `python tests\tls-test-server.py`.
+   `mingw32-make PYTHON=python tls-test-server`, or
+   `python tests\tls-test-server.py`.
    It makes `tls-test-cert.pem` and `tls-test-key.pem` and
    listens on localhost port 18443.
 4. In terminal 2, in the same folder, run with no grant:

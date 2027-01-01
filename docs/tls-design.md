@@ -14,7 +14,9 @@ chain API (crypt32.dll), loaded at run time, built and
 stub-compiled on Linux only and unproved until a real
 Windows verdict. A GitHub Actions workflow,
 `.github/workflows/windows-tls.yml`, now carries the
-Windows check to a Windows runner with MSYS2 MinGW;
+Windows check to a Windows runner with MSYS2 UCRT64
+and `mingw32-make CC=gcc` (the mingw make package
+installs `mingw32-make.exe`, not `make.exe`);
 Windows proof is pending its first green run. Native TLS and the TLS server phase are
 later steps. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.

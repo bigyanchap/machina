@@ -6102,6 +6102,7 @@ def main():
             got = subprocess.run(
                 ["cc", "-std=c11", "-fsyntax-only", "-Wall",
                  "-Wextra", "-Werror=incompatible-pointer-types",
+                 "-Werror=implicit-function-declaration",
                  "-DMACHINA_TLS_MAC_STUB"] + extra +
                 [str(ROOT / "src" / "machina.c")],
                 capture_output=True, text=True, timeout=120)
@@ -6159,6 +6160,7 @@ def main():
         got = subprocess.run(
             ["cc", "-std=c11", "-fsyntax-only", "-Wall",
              "-Wextra", "-Werror=incompatible-pointer-types",
+             "-Werror=implicit-function-declaration",
              "-DMACHINA_TLS_WIN_STUB",
              str(ROOT / "src" / "machina.c")],
             capture_output=True, text=True, timeout=120)

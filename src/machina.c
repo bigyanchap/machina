@@ -27,6 +27,16 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__)
+/* glibc declares realpath only under _XOPEN_SOURCE or
+   _DEFAULT_SOURCE, not _POSIX_C_SOURCE alone. Without this
+   the call is an implicit declaration, a warning on older
+   gcc and an error on gcc 14 and later. Linux only: macOS
+   declares realpath by default, and _XOPEN_SOURCE there
+   would hide other declarations. */
+#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE 1
+#endif
 
 #include <ctype.h>
 #include <inttypes.h>
