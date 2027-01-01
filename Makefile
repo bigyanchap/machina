@@ -14,10 +14,11 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # not make.exe, so plain make is command not found there.
 # Windows TLS (iteration 41) loads secur32.dll and
 # crypt32.dll at run time, so no extra link flags.
-# The Windows interpreter build is not verified yet: no
-# mingw cross compiler was present on the Linux build
-# host, the Schannel branch is stub-compiled only, and
-# Windows TLS is unproved until a real Windows verdict.
+# The Windows interpreter build is not verified yet. The
+# first Windows CI compile found real portability errors,
+# now fixed; the Schannel branch is stub-compiled on
+# Linux, and Windows TLS is unproved until the CI rerun
+# goes green on a real Windows runner.
 DL_LIBS ?= -ldl
 # Python command name: python3 on Linux and macOS, python
 # on Windows. Override with PYTHON=python there.

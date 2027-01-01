@@ -403,6 +403,24 @@ def main():
                    str(sandbox), str(path)])
         check("absolute path refused", got.stdout == "false\n",
               got.stdout + got.stderr)
+        # A dangling symlink inside the sandbox pointing out
+        # of it: writing through it would create the target
+        # outside, so it refuses and creates nothing.
+        try:
+            (sandbox / "dangle").symlink_to(tmp / "dangle-target")
+            have_dangle = True
+        except OSError:
+            have_dangle = False
+        if have_dangle:
+            path.write_text(file_program(
+                [ord(ch) for ch in "dangle"]))
+            run(["seal", str(path)])
+            got = run(["run", "--allow-effects", "17",
+                       "--allow-dir", str(sandbox), str(path)])
+            check("dangling symlink escape refused",
+                  got.stdout == "false\n"
+                  and not (tmp / "dangle-target").exists(),
+                  got.stdout + got.stderr)
         expect_seal_reject(tmp, "pop linear file", program([
             [104, 1, 120], push_int(1), [710], [105], [105], [505]],
             effects=17), "E228")
@@ -6103,6 +6121,7 @@ def main():
                 ["cc", "-std=c11", "-fsyntax-only", "-Wall",
                  "-Wextra", "-Werror=incompatible-pointer-types",
                  "-Werror=implicit-function-declaration",
+                 "-Werror=format",
                  "-DMACHINA_TLS_MAC_STUB"] + extra +
                 [str(ROOT / "src" / "machina.c")],
                 capture_output=True, text=True, timeout=120)
@@ -6161,11 +6180,36 @@ def main():
             ["cc", "-std=c11", "-fsyntax-only", "-Wall",
              "-Wextra", "-Werror=incompatible-pointer-types",
              "-Werror=implicit-function-declaration",
+             "-Werror=format",
              "-DMACHINA_TLS_WIN_STUB",
              str(ROOT / "src" / "machina.c")],
             capture_output=True, text=True, timeout=120)
         check("tls windows stub compiles",
               got.returncode == 0, got.stderr[-500:])
+        # Windows portability guards, from the first real
+        # Windows CI compile: near is a Windows macro,
+        # _mkdir needs direct.h, realpath and lstat and
+        # open_memstream do not exist there, LoadCursorW
+        # takes a wide resource name, and %zu needs the
+        # MinGW ANSI stdio family. The stub compile above
+        # cannot see the _WIN32 branches, so name the
+        # spellings here; CI on a Windows runner is the
+        # proof, still pending its first green run.
+        check("windows portability guards named",
+              "__USE_MINGW_ANSI_STDIO" in mac_source
+              and "#include <direct.h>" in mac_source
+              and "_mkdir(" in mac_source
+              and "_fullpath(" in mac_source
+              and "GetFinalPathNameByHandleA" in mac_source
+              and "MAKEINTRESOURCEW(32512)" in mac_source
+              and "path_exists_nofollow" in mac_source
+              and "canonical_path" in mac_source
+              and "gnu_printf" in mac_source
+              and "uint64_t near =" not in mac_source
+              and "open_memstream(&" not in mac_source
+              and "LoadCursorW(NULL, IDC_ARROW)"
+                  not in mac_source,
+              "windows portability guard missing")
         got = run(["verify", str(tls_path)])
         check("tls verify mac proved windows unproved",
               "proved on a real Mac" in got.stdout

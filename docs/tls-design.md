@@ -370,9 +370,16 @@ closed. Close applies the Schannel shutdown token best
 effort inside one second, then deletes the context and
 frees the credential; the linear connection closes once.
 The branch stub-compiles on Linux under
-MACHINA_TLS_WIN_STUB and never runs there. No mingw cross
-compiler was present on the build host, so the whole tool
-was not cross-compiled; Windows TLS is unproved until the
+MACHINA_TLS_WIN_STUB and never runs there. The first real
+Windows CI compile of the whole tool found portability
+errors outside this branch, a Windows macro name, missing
+declarations for _mkdir, realpath, lstat, and
+open_memstream, a narrow cursor resource name, and
+Microsoft format rules rejecting %zu. Those are fixed:
+canonical_path spells realpath on Windows through
+_fullpath plus GetFinalPathNameByHandle, so junctions and
+symlinks resolve and a dangling symlink refuses. Windows
+TLS is unproved until the
 hand test in the manual passes on a real Windows machine:
 ungranted blank, granted without CA rejected, granted with
 `--tls-ca` pong, test pem files deleted after. Two honest

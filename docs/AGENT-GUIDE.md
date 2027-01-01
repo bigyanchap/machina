@@ -273,7 +273,9 @@ Windows through Schannel in secur32.dll plus crypt32.dll
 loaded at run time, manual credential validation with the
 SSL chain policy naming the granted host. Windows TLS is
 built and stub-compiled on Linux, unproved until a real
-Windows verdict; native emit refuses TLS_CONNECT E300 named.
+Windows verdict; the first Windows CI compile found real
+portability errors, now fixed, proof pending the rerun.
+Native emit refuses TLS_CONNECT E300 named.
 CI proof is pending the first green run of
 `.github/workflows/windows-tls.yml`, which builds with
 MSYS2 UCRT64 on a Windows runner, builds with

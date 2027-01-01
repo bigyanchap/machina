@@ -27,6 +27,15 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32)
+/* MinGW: use the ANSI stdio family, so %zu and friends mean
+   what they mean on Linux and macOS. Without this the
+   Microsoft format rules apply and %zu is unknown. Must be
+   defined before any header pulls in stdio. */
+#define __USE_MINGW_ANSI_STDIO 1
+/* 64 bit file sizes in stat, same as POSIX. */
+#define _FILE_OFFSET_BITS 64
+#endif
 #if defined(__linux__)
 /* glibc declares realpath only under _XOPEN_SOURCE or
    _DEFAULT_SOURCE, not _POSIX_C_SOURCE alone. Without this
@@ -39,6 +48,7 @@
 #endif
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #ifndef _WIN32
@@ -56,13 +66,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <dirent.h>
 #include <time.h>
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #endif
 #ifndef _WIN32
-#include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -76,10 +86,25 @@
 #endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <direct.h>   /* _mkdir, _fullpath companions */
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
+#endif
+
+/* printf format checking with the format rules the code is
+   written in. MinGW defaults to Microsoft rules, where %zu
+   is unknown; gnu_printf plus __USE_MINGW_ANSI_STDIO above
+   makes the check and the runtime agree with POSIX. */
+#if defined(__MINGW32__)
+#define MACHINA_PRINTF_FORMAT(a, b) \
+    __attribute__((format(gnu_printf, a, b)))
+#elif defined(__GNUC__) || defined(__clang__)
+#define MACHINA_PRINTF_FORMAT(a, b) \
+    __attribute__((format(printf, a, b)))
+#else
+#define MACHINA_PRINTF_FORMAT(a, b)
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -342,6 +367,92 @@ static void *xrealloc(void *ptr, size_t size) {
     void *p = realloc(ptr, size ? size : 1);
     if (!p) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
     return p;
+}
+
+/* Canonical path, one spelling for POSIX and Windows.
+   POSIX: realpath, so the path must exist and every symlink
+   is resolved. Windows: _fullpath for the lexical form,
+   then GetFinalPathNameByHandle when the path exists, so
+   junctions and symlinks resolve to their real target the
+   same way. A path that exists but cannot be opened, a
+   dangling symlink for example, is a refusal, never a
+   lexical pass: opening it for writing would create the
+   target wherever it points. A path that does not exist
+   yet answers its lexical form on Windows and refusal on
+   POSIX; callers check the existing parent separately.
+   Separators come back as forward slashes on both, so
+   prefix checks are written once. */
+#define MACHINA_PATH_BUF 4096
+static bool canonical_path(const char *path, char *out,
+                           size_t cap) {
+    if (!path || !path[0] || cap < 2) return false;
+#ifdef _WIN32
+    if (!_fullpath(out, path, cap)) return false;
+    for (char *c = out; *c; c++) {
+        if (*c == '\\') *c = '/';
+    }
+    HANDLE handle = CreateFileA(
+        out, 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        /* Not there yet is fine, the parent check covers it.
+           There but unopenable is not. */
+        return GetFileAttributesA(out) ==
+               INVALID_FILE_ATTRIBUTES;
+    }
+    char final_path[MACHINA_PATH_BUF];
+    DWORD got = GetFinalPathNameByHandleA(
+        handle, final_path, sizeof(final_path),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(handle);
+    if (got == 0 || got >= sizeof(final_path)) return false;
+    const char *text = final_path;
+    if (strncmp(text, "\\\\?\\UNC\\", 8) == 0) {
+        /* \\?\UNC\server\share becomes //server/share. */
+        if (snprintf(out, cap, "//%s", text + 8) >= (int)cap)
+            return false;
+    } else {
+        if (strncmp(text, "\\\\?\\", 4) == 0) text += 4;
+        if (snprintf(out, cap, "%s", text) >= (int)cap)
+            return false;
+    }
+    for (char *c = out; *c; c++) {
+        if (*c == '\\') *c = '/';
+    }
+    return true;
+#else
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return false;
+    if (snprintf(out, cap, "%s", resolved) >= (int)cap)
+        return false;
+    return true;
+#endif
+}
+
+/* Does anything sit at this path, symlink itself included?
+   A dangling symlink counts: it exists, and following it
+   would leave the folder it sits in. */
+static bool path_exists_nofollow(const char *path) {
+#ifdef _WIN32
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0;
+#endif
+}
+
+/* Replace a file with another, destination may exist.
+   POSIX rename does this; Windows rename refuses an
+   existing destination, so MoveFileEx spells it there. */
+static bool replace_file(const char *from, const char *to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to,
+                       MOVEFILE_REPLACE_EXISTING |
+                       MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(from, to) == 0;
+#endif
 }
 
 /* Exact float printing, iteration 20. PRINT_FLOAT output is the
@@ -1946,12 +2057,12 @@ static int parse_program(const Tokens *t, Program *prog) {
             if (next_token(&p, &in->op, "opcode") != 0) return -1;
             int oc = operand_count(in->op);
             if (oc == -2) {
-                uint64_t near = nearest_opcode(in->op);
+                uint64_t nearest = nearest_opcode(in->op);
                 return fail("E022: unknown opcode %" PRIu64
                             " in function %" PRIu64 " instruction %zu; "
                             "nearest valid number is %" PRIu64 " (%s)",
-                            in->op, fn->id, ii, near,
-                            opcode_name(near));
+                            in->op, fn->id, ii, nearest,
+                            opcode_name(nearest));
             }
             if (oc == -1) { /* PUSH_STRING */
                 uint64_t slen;
@@ -4904,7 +5015,7 @@ static void cache_save(CheckCache *c) {
                 }
             }
             fclose(f);
-            rename(tmp, path);
+            replace_file(tmp, path);
         } else {
             FILE *f = fopen(path, "ab");
             if (!f) continue;
@@ -5732,9 +5843,13 @@ static int64_t clock_ms(void) {
         host_unlock();
         return now;
     }
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 static void fake_clock_advance(int64_t ms) {
@@ -5829,8 +5944,20 @@ static MString *read_line_from(FILE *f) {
 static bool path_has_dotdot(const char *path) {
     const char *p = path;
     while (*p) {
-        if ((p == path || p[-1] == '/') && p[0] == '.' && p[1] == '.' &&
-            (p[2] == '/' || p[2] == '\0')) return true;
+        bool sep_before = p == path || p[-1] == '/'
+#ifdef _WIN32
+            || p[-1] == '\\'
+#endif
+            ;
+        /* p[2] is read only when p[0] and p[1] are dots,
+           so it never reads past the terminating NUL. */
+        bool sep_after = p[0] == '.' && p[1] == '.' &&
+            (p[2] == '/' || p[2] == '\0'
+#ifdef _WIN32
+             || p[2] == '\\'
+#endif
+            );
+        if (sep_before && sep_after) return true;
         p++;
     }
     return false;
@@ -5838,34 +5965,58 @@ static bool path_has_dotdot(const char *path) {
 
 static bool under_root(const char *root_real, const char *real) {
     size_t n = strlen(root_real);
-    return strncmp(real, root_real, n) == 0 &&
-           (real[n] == '/' || real[n] == '\0');
+    if (strncmp(real, root_real, n) != 0) return false;
+    /* Root itself, a child of it, or the root is the
+       filesystem root and already ends in a slash. */
+    return real[n] == '/' || real[n] == '\\' ||
+           real[n] == '\0' || (n > 0 && root_real[n - 1] == '/');
+}
+
+/* A confined program path: relative, no parent component,
+   no embedded NUL. On Windows a backslash is a separator
+   and a drive letter is an absolute path, so both refuse;
+   on POSIX they are ordinary filename characters. */
+static bool confined_path_shape(const MString *path) {
+    if (path->byte_len == 0 || path->bytes[0] == '/' ||
+        memchr(path->bytes, '\0', path->byte_len) ||
+        path_has_dotdot(path->bytes)) return false;
+#ifdef _WIN32
+    if (strchr(path->bytes, '\\') ||
+        strchr(path->bytes, ':')) return false;
+#endif
+    return true;
 }
 
 /* Open a file confined under g_allow_dir. Absolute paths, parent
    components, embedded NULs, and symlink escapes are refused.
    Returns NULL on any refusal or open failure. */
 static FILE *confined_open(const MString *path, int64_t mode) {
-    if (path->byte_len == 0 || path->bytes[0] == '/' ||
-        memchr(path->bytes, '\0', path->byte_len) ||
-        path_has_dotdot(path->bytes)) return NULL;
-    char root_real[PATH_MAX];
-    if (!realpath(g_allow_dir, root_real)) return NULL;
-    char joined[PATH_MAX];
+    if (!confined_path_shape(path)) return NULL;
+    char root_real[MACHINA_PATH_BUF];
+    if (!canonical_path(g_allow_dir, root_real,
+                        sizeof(root_real))) return NULL;
+    char joined[MACHINA_PATH_BUF];
     if (snprintf(joined, sizeof(joined), "%s/%s", root_real,
                  path->bytes) >= (int)sizeof(joined)) return NULL;
     /* The parent directory must resolve inside the root. */
-    char parent[PATH_MAX];
+    char parent[MACHINA_PATH_BUF];
     snprintf(parent, sizeof(parent), "%s", joined);
     char *slash = strrchr(parent, '/');
     if (slash) *slash = '\0';
-    char parent_real[PATH_MAX];
-    if (!realpath(parent, parent_real) ||
+    char parent_real[MACHINA_PATH_BUF];
+    if (!canonical_path(parent, parent_real,
+                        sizeof(parent_real)) ||
+        !path_exists_nofollow(parent) ||
         !under_root(root_real, parent_real)) return NULL;
-    /* An existing file must resolve inside the root too. */
-    char file_real[PATH_MAX];
-    if (realpath(joined, file_real) &&
-        !under_root(root_real, file_real)) return NULL;
+    /* An existing file must resolve inside the root too.
+       One that exists but does not resolve, a dangling
+       symlink, refuses: writing through it would create
+       its target wherever it points. */
+    char file_real[MACHINA_PATH_BUF];
+    if (path_exists_nofollow(joined) &&
+        (!canonical_path(joined, file_real,
+                         sizeof(file_real)) ||
+         !under_root(root_real, file_real))) return NULL;
     const char *m = mode == 0 ? "rb" : mode == 1 ? "wb" : "ab";
     return fopen(joined, m);
 }
@@ -5875,7 +6026,12 @@ static uint64_t map_hash_seed(void) {
     uint64_t s = atomic_load(&seed);
     if (!s) {
         s = (uint64_t)time(NULL) * 1000000007ULL ^
-            ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&seed;
+#ifdef _WIN32
+            ((uint64_t)GetCurrentProcessId() << 32) ^
+#else
+            ((uint64_t)getpid() << 32) ^
+#endif
+            (uint64_t)(uintptr_t)&seed;
         s ^= s >> 33; s *= 0xff51afd7ed558ccdULL;
         s ^= s >> 33;
         if (!s) s = 1;
@@ -6240,30 +6396,33 @@ static MString *empty_string(void) {
    names the root itself when allow_dot is set, for listing and
    metadata; creating or removing "." is refused by callers. */
 static char *confined_resolve(const MString *path, bool allow_dot) {
-    if (path->byte_len == 0 || path->bytes[0] == '/' ||
-        memchr(path->bytes, '\0', path->byte_len) ||
-        path_has_dotdot(path->bytes)) return NULL;
-    char root_real[PATH_MAX];
-    if (!realpath(g_allow_dir, root_real)) return NULL;
+    if (!confined_path_shape(path)) return NULL;
+    char root_real[MACHINA_PATH_BUF];
+    if (!canonical_path(g_allow_dir, root_real,
+                        sizeof(root_real))) return NULL;
     if (allow_dot && path->byte_len == 1 && path->bytes[0] == '.') {
         size_t n = strlen(root_real) + 1;
         char *copy = xmalloc(n);
         memcpy(copy, root_real, n);
         return copy;
     }
-    char joined[PATH_MAX];
+    char joined[MACHINA_PATH_BUF];
     if (snprintf(joined, sizeof(joined), "%s/%s", root_real,
                  path->bytes) >= (int)sizeof(joined)) return NULL;
-    char parent[PATH_MAX];
+    char parent[MACHINA_PATH_BUF];
     snprintf(parent, sizeof(parent), "%s", joined);
     char *slash = strrchr(parent, '/');
     if (slash) *slash = '\0';
-    char parent_real[PATH_MAX];
-    if (!realpath(parent, parent_real) ||
+    char parent_real[MACHINA_PATH_BUF];
+    if (!canonical_path(parent, parent_real,
+                        sizeof(parent_real)) ||
+        !path_exists_nofollow(parent) ||
         !under_root(root_real, parent_real)) return NULL;
-    char file_real[PATH_MAX];
-    if (realpath(joined, file_real) &&
-        !under_root(root_real, file_real)) return NULL;
+    char file_real[MACHINA_PATH_BUF];
+    if (path_exists_nofollow(joined) &&
+        (!canonical_path(joined, file_real,
+                         sizeof(file_real)) ||
+         !under_root(root_real, file_real))) return NULL;
     size_t n = strlen(joined) + 1;
     char *copy = xmalloc(n);
     memcpy(copy, joined, n);
@@ -11765,7 +11924,7 @@ static bool win32_open(MWindow *win, const MString *title) {
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = win32_proc;
         wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
         wc.lpszClassName = L"MachinaWindow";
         if (!RegisterClassExW(&wc)) return false;
@@ -14844,7 +15003,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                         if (ok) size = (int64_t)st.st_size;
                     } else if (in->op == OP_MKDIR) {
 #ifdef _WIN32
-                        ok = mkdir(path) == 0;
+                        ok = _mkdir(path) == 0;
 #else
                         ok = mkdir(path, 0777) == 0;
 #endif
@@ -14874,7 +15033,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 if (old_path && new_path) {
                     struct stat st;
                     ok = stat(old_path, &st) == 0 &&
-                         lstat(new_path, &st) != 0 &&
+                         !path_exists_nofollow(new_path) &&
                          rename(old_path, new_path) == 0;
                 }
                 free(old_path);
@@ -16625,7 +16784,7 @@ static char *x_strdup(const char *s) {
 }
 
 static char *x_vfmt(const char *fmt, va_list ap)
-    __attribute__((format(printf, 1, 0)));
+    MACHINA_PRINTF_FORMAT(1, 0);
 static char *x_vfmt(const char *fmt, va_list ap) {
     char stack_buf[1024];
     va_list ap2;
@@ -16636,18 +16795,16 @@ static char *x_vfmt(const char *fmt, va_list ap) {
         va_end(ap2);
         return x_strdup(stack_buf);
     }
-    char *buf = NULL;
-    size_t buf_len = 0;
-    FILE *mem = open_memstream(&buf, &buf_len);
-    if (!mem) { fprintf(stderr, "machina: out of memory\n"); exit(1); }
-    vfprintf(mem, fmt, ap2);
-    fclose(mem);
+    /* No open_memstream: Windows has none. The first
+       vsnprintf already counted the exact length. */
+    char *buf = xmalloc((size_t)need + 1);
+    vsnprintf(buf, (size_t)need + 1, fmt, ap2);
     va_end(ap2);
     return buf;
 }
 
 static char *x_fmt(const char *fmt, ...)
-    __attribute__((format(printf, 1, 2)));
+    MACHINA_PRINTF_FORMAT(1, 2);
 static char *x_fmt(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -16861,7 +17018,7 @@ typedef struct {
 } XCtx;
 
 static void x_line(XCtx *ctx, int indent, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
+    MACHINA_PRINTF_FORMAT(3, 4);
 static void x_line(XCtx *ctx, int indent, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -66289,8 +66446,9 @@ static char *join_path(const char *dir, const char *rel) {
 }
 
 static char *realpath_dup(const char *path) {
-    char buf[PATH_MAX];
-    if (!realpath(path, buf)) return NULL;
+    char buf[MACHINA_PATH_BUF];
+    if (!canonical_path(path, buf, sizeof(buf)) ||
+        !path_exists_nofollow(path)) return NULL;
     return dup_str(buf);
 }
 
@@ -68763,7 +68921,7 @@ static int cmd_keygen(const char *priv_path) {
     close(pfd);
     if (!wrote) return fail("cannot write %s", pub_path);
 #else
-    FILE *f = fopen(priv_path, "wx");
+    FILE *f = fopen(priv_path, "wxb");
     if (!f) {
         wipe(priv_text, sizeof(priv_text));
         return fail("cannot create %s; it may already exist, and "
@@ -68773,7 +68931,7 @@ static int cmd_keygen(const char *priv_path) {
     fputs(priv_text, f);
     fclose(f);
     wipe(priv_text, sizeof(priv_text));
-    FILE *pf = fopen(pub_path, "wx");
+    FILE *pf = fopen(pub_path, "wxb");
     if (!pf)
         return fail("private key written to %s, but %s already "
                     "exists; refusing to overwrite it",

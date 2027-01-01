@@ -2720,10 +2720,14 @@ ciphertext are buffered, a renegotiation re-verifies the
 peer, and a client certificate request fails closed. Chain
 building is cache-only for URL retrieval, so no AIA or
 revocation fetch breaks the grant rule. The Windows branch
-is built and stub-compiled on Linux only; no mingw cross
-compiler was present on the build host, the whole tool was
-not cross-compiled, and Windows TLS is unproved until a real
-Windows verdict. The SCHANNEL_CRED form may negotiate
+is built and stub-compiled on Linux only. The first real
+Windows CI compile found portability errors in the whole
+tool, a Windows macro name, missing declarations, a narrow
+cursor resource name, and Microsoft format rules; those
+are fixed, with canonical_path spelling realpath on
+Windows through _fullpath plus GetFinalPathNameByHandle,
+and Windows TLS is unproved until a real Windows verdict,
+pending the CI rerun. The SCHANNEL_CRED form may negotiate
 TLS 1.2 rather than TLS 1.3 on some Windows versions, the
 floor holds either way, and suite selection is the Schannel
 strong-crypto set rather than the explicit authenticated
