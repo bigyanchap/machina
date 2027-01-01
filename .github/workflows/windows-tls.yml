@@ -3,6 +3,13 @@ name: Windows TLS
 # Real Windows proof for the Schannel TLS client (iteration 41).
 # The check script is portable; it also runs on Linux and macOS
 # against make tls-test-server for a local logic check.
+#
+# Windows notes, learned from the first CI run: the MSYS2
+# mingw make package installs mingw32-make.exe, not make.exe,
+# so plain make is command not found. MINGW64 is deprecated,
+# so this uses UCRT64 with mingw-w64-ucrt-x86_64 packages.
+# The compiler is named explicitly, CC=gcc, and Python is
+# python, not python3.
 
 on:
   push:
@@ -27,20 +34,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up MSYS2 MinGW
+      - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-make
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-openssl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-openssl
+
+      - name: Show tool versions
+        run: |
+          set -x
+          command -v mingw32-make gcc python openssl
+          mingw32-make --version | head -1
+          gcc --version | head -1
+          python --version
+          openssl version
 
       - name: Build machina
         run: |
-          make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
+          mingw32-make CC=gcc \
+            DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
           ls -l machina.exe machina 2>/dev/null || true
 
       - name: Run hello
@@ -52,8 +69,11 @@ jobs:
 
       - name: Start TLS test server
         run: |
-          make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32" \
-            tls-test-server > tls-server.log 2>&1 &
+          # Direct python, not the make target: the target
+          # would need PYTHON=python on Windows, and killing
+          # the make process may leave the server child alive.
+          python -u tests/tls-test-server.py \
+            > tls-server.log 2>&1 &
           echo $! > tls-server.pid
           sleep 2
           cat tls-server.log
@@ -84,12 +104,41 @@ jobs:
 
   linux-guard:
     name: Linux test suite
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: a moving runner image once
+    # broke this job with a stricter compiler, and the log
+    # tail below now names the failing checks directly.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
+      - name: Show tool versions
+        run: |
+          set -x
+          cc --version | head -1
+          python3 --version
+          openssl version
+
       - name: Build and test
         run: |
-          make
-          make test
+          set -o pipefail
+          make 2>&1 | tee linux-build.log
+          make test 2>&1 | tee linux-test.log
+
+      - name: Show test log tail
+        if: failure()
+        run: |
+          echo "Last 80 lines of linux-test.log:"
+          tail -80 linux-test.log || true
+          echo "Failing checks:"
+          grep -E "^FAIL|passed," linux-test.log || true
+
+      - name: Upload Linux logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-guard-logs
+          path: |
+            linux-build.log
+            linux-test.log
+          if-no-files-found: ignore
