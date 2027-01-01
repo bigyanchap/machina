@@ -36,8 +36,17 @@ the runner PEM certificate and RSA or EC private key
 (PKCS#8, PKCS#1, or SEC1; encrypted keys refuse), no
 keychain touched, key bytes wiped after import, no
 client certificate requested, same floor, ciphers,
-ALPN, and deadline as the client. Mac server proof is
-pending a real Mac run of make tls-server-test. The
+ALPN, and deadline as the client. First real Mac run
+2027-01-01 failed silent: curl empty, server stderr
+empty. The accept path now names every setup stage with
+its OSStatus on stderr, retries the handshake at once
+when a callback moved bytes (a partial ClientHello read
+must not wait for more client bytes, that deadlocks),
+sets key size and can-sign on key import, logs cipher
+fallbacks, and treats a server ALPN refusal as logged
+and non-fatal. Mac server proof is pending the rerun of
+make tls-server-test, whose output now prints server
+stderr on failure. The
 Windows TLS server is not built yet and refuses, never
 plain. Native TLS is a later
 step. Plain TCP and

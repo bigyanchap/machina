@@ -1952,7 +1952,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 812 tests at iteration 43, including a
+Make test is the suite, 814 tests at iteration 43, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan

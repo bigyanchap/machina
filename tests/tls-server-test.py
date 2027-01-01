@@ -77,16 +77,24 @@ def main():
         print(err)
         return 1
     got = subprocess.run(
-        ["curl", "-s", "--max-time", "5",
+        ["curl", "-sS", "--max-time", "5",
          "--cacert", CERT, f"https://localhost:{PORT}/"],
         capture_output=True, text=True)
     out, err = server.communicate(timeout=10)
     print(f"curl said: {got.stdout.strip()}")
     print(f"Server saw: {out.strip().splitlines()[0] if out.strip() else '(nothing)'}")
+    if err.strip():
+        print("Server stderr:")
+        print(err.strip())
     if got.returncode != 0 or "pong from Machina" not in got.stdout:
         print("FAIL: curl did not get the pong.")
-        print(got.stderr.strip())
-        print(err.strip())
+        print(f"curl exit code: {got.returncode}")
+        print("curl stderr:")
+        print(got.stderr.strip() or "(empty)")
+        print("Server stderr:")
+        print(err.strip() or "(empty)")
+        print("Server stdout:")
+        print(out.strip() or "(empty)")
         return 1
     print("PASS: encrypted fetch got pong from Machina.")
 
@@ -107,8 +115,13 @@ def main():
     except OSError:
         reply = b""
     out, err = server.communicate(timeout=10)
+    if err.strip():
+        print("Server stderr:")
+        print(err.strip())
     if b"pong" in reply or b"HTTP" in reply:
         print("FAIL: plain TCP got a plaintext reply.")
+        print("Server stderr:")
+        print(err.strip() or "(empty)")
         return 1
     print("PASS: plain TCP refused, no plaintext reply.")
 

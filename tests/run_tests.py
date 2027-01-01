@@ -6492,6 +6492,33 @@ def main():
               "tls-server-test:" in makefile
               and "tests/tls-server-test.py" in makefile,
               "tls-server-test target missing")
+        # Mac server failure on the maintainer MacBook,
+        # 2027-01-01: curl empty, server stderr empty, so a
+        # silent setup stage or a would-block deadlock. The
+        # guards: bytes moved in a callback retry the
+        # handshake at once, every setup stage names itself
+        # with its OSStatus, key size and can-sign are set
+        # on import, ALPN refusal on the server is logged
+        # and non-fatal, cipher list has logged fallbacks.
+        check("tls mac server failure guards named",
+              "conn->moved > 0" in mac_source
+              and "mac_tls_stage_fail" in mac_source
+              and "SSLSetCertificate" in mac_source
+              and "kSecAttrKeySizeInBits" in mac_source
+              and "kSecAttrCanSign" in mac_source
+              and "CFNumberCreate" in mac_source
+              and "SSLGetNegotiatedCipher" in mac_source
+              and "continuing without" in mac_source
+              and "cipher fallback" in mac_source
+              and "handshake timed out" in mac_source
+              and "SecKeyCreate" in mac_source,
+              "mac server failure guard missing")
+        tls_server_test = (ROOT / "tests" /
+                           "tls-server-test.py").read_text()
+        check("tls server test prints server stderr",
+              "Server stderr:" in tls_server_test
+              and '"-sS"' in tls_server_test,
+              "tls-server-test hides server stderr")
 
         def tls_server_program(port):
             body = [

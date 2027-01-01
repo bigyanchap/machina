@@ -8311,6 +8311,9 @@ typedef void *(*MacSecIdentityCreateFn)(void *, void *, void *);
 typedef void *(*MacCfDictFn)(void *, const void **,
                              const void **, MacCFIndex,
                              const void *, const void *);
+typedef MacOSStatus (*MacTlsNegotiatedCipherFn)(void *,
+                                                MacCipherSuite *);
+typedef void *(*MacCfNumberFn)(void *, long, const void *);
 static struct {
     bool tried;
     bool ok;
@@ -8350,6 +8353,8 @@ static struct {
     MacSecKeyCreateFn sec_key_create;
     MacSecIdentityCreateFn identity_create;
     MacCfDictFn cf_dict_create;
+    MacTlsNegotiatedCipherFn negotiated_cipher;
+    MacCfNumberFn cf_number_create;
     const void *cf_type_array_callbacks;
     const void *cf_dict_key_callbacks;
     const void *cf_dict_value_callbacks;
@@ -8358,6 +8363,9 @@ static struct {
     const void *key_type_rsa;
     const void *key_type_ec;
     const void *key_class_private;
+    const void *attr_key_size;
+    const void *attr_can_sign;
+    const void *cf_boolean_true;
 } g_mac_tls;
 
 /* Per-connection state the I/O callbacks receive. Owned by the
@@ -8373,6 +8381,14 @@ typedef struct {
        almost always writable. */
     bool want_read;
     bool want_write;
+    /* Bytes the callbacks moved during the last
+       SecureTransport call. A partial ClientHello read
+       returns errSSLWouldBlock, and waiting for more client
+       bytes then deadlocks: the client waits for the server
+       flight, the server waits for the client. When bytes
+       moved, the caller retries at once so the framework
+       can process them and answer. */
+    size_t moved;
 } MacTlsConn;
 
 static bool mac_tls_load(void) {
@@ -8433,6 +8449,10 @@ static bool mac_tls_load(void) {
         dlsym(sec, "kSecAttrKeyTypeECSECPrimeRandom");
     g_mac_tls.key_class_private =
         dlsym(sec, "kSecAttrKeyClassPrivate");
+    g_mac_tls.attr_key_size =
+        dlsym(sec, "kSecAttrKeySizeInBits");
+    g_mac_tls.attr_can_sign = dlsym(sec, "kSecAttrCanSign");
+    MAC_TLS_SYM(negotiated_cipher, "SSLGetNegotiatedCipher");
 #undef MAC_TLS_SYM
     g_mac_tls.cf_release = (MacCfReleaseFn)dlsym(cf, "CFRelease");
     g_mac_tls.cf_string_create = (MacCfStringFn)
@@ -8449,6 +8469,9 @@ static bool mac_tls_load(void) {
         dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
     g_mac_tls.cf_dict_value_callbacks =
         dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+    g_mac_tls.cf_number_create = (MacCfNumberFn)
+        dlsym(cf, "CFNumberCreate");
+    g_mac_tls.cf_boolean_true = dlsym(cf, "kCFBooleanTrue");
     g_mac_tls.cf_error_description = (MacCfErrorDescFn)
         dlsym(cf, "CFErrorCopyDescription");
     g_mac_tls.cf_error_code = (MacCfErrorCodeFn)
@@ -8487,6 +8510,9 @@ static bool mac_tls_load(void) {
         g_mac_tls.attr_key_type && g_mac_tls.attr_key_class &&
         g_mac_tls.key_type_rsa && g_mac_tls.key_type_ec &&
         g_mac_tls.key_class_private &&
+        g_mac_tls.attr_key_size && g_mac_tls.attr_can_sign &&
+        g_mac_tls.cf_number_create &&
+        g_mac_tls.cf_boolean_true &&
         g_mac_tls.cf_type_array_callbacks;
     bool ok = g_mac_tls.ok;
     host_unlock();
@@ -8542,26 +8568,34 @@ static MacOSStatus mac_tls_read_cb(void *connection, void *data,
                                    size_t *data_length) {
     MacTlsConn *conn = (MacTlsConn *)connection;
     size_t want = *data_length;
+    size_t filled = 0;
     *data_length = 0;
-    ssize_t got;
-    do {
-        got = recv(conn->fd, data, want, 0);
-    } while (got < 0 && errno == EINTR);
-    if (got > 0) {
-        *data_length = (size_t)got;
-        if ((size_t)got < want) {
+    /* Fill as much of the request as the socket already
+       holds, so a whole ClientHello record is handed over
+       in one call instead of a partial piece. */
+    while (filled < want) {
+        ssize_t got;
+        do {
+            got = recv(conn->fd, (char *)data + filled,
+                       want - filled, 0);
+        } while (got < 0 && errno == EINTR);
+        if (got > 0) { filled += (size_t)got; continue; }
+        *data_length = filled;
+        conn->moved += filled;
+        if (filled > 0) {
             conn->want_read = true;
             return -9803;
         }
-        return 0;
+        if (got == 0) return -9805;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            conn->want_read = true;
+            return -9803;
+        }
+        return -9806;
     }
-    if (got == 0) return -9805;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        conn->want_read = true;
-        return -9803;
-    }
-    if (errno == ECONNRESET) return -9806;
-    return -9806;
+    *data_length = filled;
+    conn->moved += filled;
+    return 0;
 }
 static MacOSStatus mac_tls_write_cb(void *connection,
                                     const void *data,
@@ -8576,6 +8610,7 @@ static MacOSStatus mac_tls_write_cb(void *connection,
         if (n > 0) { sent += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         *data_length = sent;
+        conn->moved += sent;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             conn->want_write = true;
             return -9803;
@@ -8583,7 +8618,51 @@ static MacOSStatus mac_tls_write_cb(void *connection,
         return -9806;
     }
     *data_length = sent;
+    conn->moved += sent;
     return 0;
+}
+
+/* Plain name for the SecureTransport result codes a server
+   handshake can meet, so the runner log says what failed,
+   not only a number. */
+static const char *mac_tls_status_name(MacOSStatus status) {
+    switch (status) {
+    case 0: return "noErr";
+    case -50: return "errSSLParam";
+    case -9800: return "errSSLProtocol";
+    case -9801: return "errSSLNegotiation";
+    case -9802: return "errSSLFatalAlert";
+    case -9803: return "errSSLWouldBlock";
+    case -9805: return "errSSLClosedGraceful";
+    case -9806: return "errSSLClosedAbort";
+    case -9807: return "errSSLXCertChainInvalid";
+    case -9808: return "errSSLBadCert";
+    case -9809: return "errSSLCrypto";
+    case -9810: return "errSSLInternal";
+    case -9812: return "errSSLUnknownRootCert";
+    case -9813: return "errSSLNoRootCert";
+    case -9814: return "errSSLCertExpired";
+    case -9816: return "errSSLClosedNoNotify";
+    case -9817: return "errSSLBufferOverflow";
+    case -9818: return "errSSLBadCipherSuite";
+    case -9820: return "errSSLPeerBadRecordMac";
+    case -9824: return "errSSLPeerHandshakeFail";
+    case -9825: return "errSSLPeerBadCert";
+    case -9829: return "errSSLPeerCertUnknown";
+    case -9831: return "errSSLPeerUnknownCA";
+    case -9836: return "errSSLPeerProtocolVersion";
+    case -9841: return "errSSLServerAuthCompleted";
+    case -9843: return "errSSLHostNameMismatch";
+    case -9844: return "errSSLConnectionRefused";
+    case -9848: return "errSSLBadConfiguration";
+    default: return "unknown SecureTransport status";
+    }
+}
+static void mac_tls_stage_fail(const char *stage,
+                               MacOSStatus status) {
+    fprintf(stderr, "tls: mac server %s failed (%d %s), "
+                    "connection refused\n",
+            stage, (int)status, mac_tls_status_name(status));
 }
 
 static int mac_tls_b64_value(char c) {
@@ -8780,9 +8859,30 @@ static bool mac_ec_sec1_to_x963(const unsigned char *der,
 }
 /* Unwrap the runner private key PEM to raw key bytes plus
    RSA or EC type for SecKeyCreateWithData. */
+static int mac_rsa_key_bits(const unsigned char *der,
+                            size_t der_len) {
+    /* PKCS#1 RSAPrivateKey: SEQUENCE { version, modulus }.
+       Key size is the modulus bit length. */
+    const unsigned char *at = der, *end = der + der_len;
+    int tag; const unsigned char *body; size_t body_len;
+    if (!mac_der_tlv(&at, end, &tag, &body, &body_len) ||
+        tag != 0x30) return 0;
+    at = body; end = body + body_len;
+    const unsigned char *part; size_t part_len;
+    if (!mac_der_tlv(&at, end, &tag, &part, &part_len) ||
+        tag != 0x02) return 0;
+    if (!mac_der_tlv(&at, end, &tag, &part, &part_len) ||
+        tag != 0x02 || part_len == 0) return 0;
+    while (part_len > 1 && part[0] == 0) { part++; part_len--; }
+    int bits = (int)part_len * 8;
+    unsigned char top = part[0];
+    while (!(top & 0x80)) { bits--; top <<= 1; }
+    return bits;
+}
 static bool mac_tls_unwrap_key(const unsigned char *pem,
                                unsigned char **out,
-                               size_t *out_len, bool *is_ec) {
+                               size_t *out_len, bool *is_ec,
+                               int *key_bits) {
     static const struct { const char *label; int kind; }
     kinds[] = {
         { "RSA PRIVATE KEY", 0 }, { "EC PRIVATE KEY", 1 },
@@ -8808,7 +8908,8 @@ static bool mac_tls_unwrap_key(const unsigned char *pem,
         if (kinds[k].kind == 0) {
             *out = der; *out_len = (size_t)der_len;
             *is_ec = false;
-            return true;
+            *key_bits = mac_rsa_key_bits(der, (size_t)der_len);
+            return *key_bits > 0;
         }
         if (kinds[k].kind == 1) {
             bool good = mac_ec_sec1_to_x963(
@@ -8816,7 +8917,9 @@ static bool mac_tls_unwrap_key(const unsigned char *pem,
             memset(der, 0, (size_t)der_len);
             free(der);
             *is_ec = true;
-            return good;
+            *key_bits = good
+                ? (int)((*out_len - 1) / 3) * 8 : 0;
+            return good && *key_bits > 0;
         }
         /* PKCS#8: SEQUENCE { version, SEQUENCE { OID },
            OCTET STRING inner key }. */
@@ -8865,9 +8968,14 @@ static bool mac_tls_unwrap_key(const unsigned char *pem,
             *out = xmalloc(inner_len);
             memcpy(*out, inner, inner_len);
             *out_len = inner_len;
+            *key_bits = mac_rsa_key_bits(inner, inner_len);
+            good = *key_bits > 0;
         } else if (good) {
             good = mac_ec_sec1_to_x963(inner, inner_len, out,
                                        out_len);
+            *key_bits = good
+                ? (int)((*out_len - 1) / 3) * 8 : 0;
+            good = good && *key_bits > 0;
         }
         memset(der, 0, (size_t)der_len);
         free(der);
@@ -8889,7 +8997,11 @@ static void *mac_tls_server_certificates(void) {
     void *identity = NULL, *array = NULL;
     unsigned char *raw_key = NULL;
     size_t raw_key_len = 0;
-    if (!cert_bytes || !key_bytes) goto done;
+    if (!cert_bytes || !key_bytes) {
+        fprintf(stderr, "tls: mac server cannot read "
+                        "--tls-cert or --tls-key file\n");
+        goto done;
+    }
     {
         const char *begin_marker =
             "-----BEGIN CERTIFICATE-----";
@@ -8915,7 +9027,12 @@ static void *mac_tls_server_certificates(void) {
             void *cert =
                 g_mac_tls.cert_create_with_data(NULL, data);
             g_mac_tls.cf_release(data);
-            if (!cert) goto done;
+            if (!cert) {
+                fprintf(stderr, "tls: mac server certificate "
+                                "import failed, bad "
+                                "certificate data\n");
+                goto done;
+            }
             certs[cert_count++] = cert;
             cursor = end + strlen(end_marker);
         }
@@ -8932,27 +9049,66 @@ static void *mac_tls_server_certificates(void) {
     }
     {
         bool is_ec = false;
+        int key_bits = 0;
         if (!mac_tls_unwrap_key(key_bytes, &raw_key,
-                                &raw_key_len, &is_ec))
+                                &raw_key_len, &is_ec,
+                                &key_bits)) {
+            fprintf(stderr, "tls: mac server private key "
+                            "unwrap failed, want unencrypted "
+                            "RSA or EC PEM\n");
             goto done;
+        }
         void *data = g_mac_tls.cf_data_create(
             NULL, raw_key, (MacCFIndex)raw_key_len);
-        const void *keys[2] = { g_mac_tls.attr_key_type,
-                                g_mac_tls.attr_key_class };
-        const void *values[2] = {
+        /* kCFNumberIntType is 9. Key size and can-sign are
+           named explicitly: SecKeyCreateWithData examples
+           carry the size, and SSLSetCertificate assumes the
+           identity is capable of signing. */
+        void *size = g_mac_tls.cf_number_create(
+            NULL, 9, &key_bits);
+        const void *keys[4] = { g_mac_tls.attr_key_type,
+                                g_mac_tls.attr_key_class,
+                                g_mac_tls.attr_key_size,
+                                g_mac_tls.attr_can_sign };
+        const void *values[4] = {
             is_ec ? g_mac_tls.key_type_ec
                   : g_mac_tls.key_type_rsa,
-            g_mac_tls.key_class_private };
-        void *attrs = g_mac_tls.cf_dict_create(
-            NULL, keys, values, 2,
+            g_mac_tls.key_class_private, size,
+            g_mac_tls.cf_boolean_true };
+        void *attrs = size ? g_mac_tls.cf_dict_create(
+            NULL, keys, values, 4,
             g_mac_tls.cf_dict_key_callbacks,
-            g_mac_tls.cf_dict_value_callbacks);
+            g_mac_tls.cf_dict_value_callbacks) : NULL;
         void *error = NULL;
         void *key = (data && attrs)
             ? g_mac_tls.sec_key_create(data, attrs, &error)
             : NULL;
+        if (!key) {
+            char detail[512];
+            detail[0] = '\0';
+            long code = 0;
+            if (error) {
+                code = g_mac_tls.cf_error_code(error);
+                void *text =
+                    g_mac_tls.cf_error_description(error);
+                if (text) {
+                    if (!g_mac_tls.cf_string_get(
+                            text, detail,
+                            (MacCFIndex)sizeof(detail),
+                            0x08000100u))
+                        detail[0] = '\0';
+                    g_mac_tls.cf_release(text);
+                }
+            }
+            fprintf(stderr, "tls: mac server SecKeyCreate"
+                            "WithData failed for %s %d bit "
+                            "key (%ld%s%s)\n",
+                    is_ec ? "EC" : "RSA", key_bits, code,
+                    detail[0] ? ": " : "", detail);
+        }
         if (error) g_mac_tls.cf_release(error);
         if (attrs) g_mac_tls.cf_release(attrs);
+        if (size) g_mac_tls.cf_release(size);
         if (data) g_mac_tls.cf_release(data);
         if (!key) goto done;
         /* NULL identity means the key does not match the
@@ -8960,7 +9116,12 @@ static void *mac_tls_server_certificates(void) {
         identity = g_mac_tls.identity_create(NULL, certs[0],
                                              key);
         g_mac_tls.cf_release(key);
-        if (!identity) goto done;
+        if (!identity) {
+            fprintf(stderr, "tls: mac server SecIdentity"
+                            "Create failed, key does not "
+                            "match leaf certificate\n");
+            goto done;
+        }
     }
     {
         const void *items[64];
@@ -8995,21 +9156,37 @@ static bool mac_tls_server_files_valid(void) {
 /* Version floor and cipher intersect, shared by client and
    server: TLS 1.2 floor, TLS 1.3 maximum, ECDHE with
    AES-GCM or ChaCha20-Poly1305 plus TLS 1.3 suites only. */
-static bool mac_tls_configure(void *context) {
-    if (g_mac_tls.set_version_min(context, 8) != 0)
+static bool mac_tls_configure(void *context, bool server) {
+    MacOSStatus status =
+        g_mac_tls.set_version_min(context, 8);
+    if (status != 0) {
+        if (server) mac_tls_stage_fail(
+            "SSLSetProtocolVersionMin TLS1.2", status);
         return false;
-    if (g_mac_tls.set_version_max(context, 10) != 0 &&
-        g_mac_tls.set_version_max(context, 8) != 0)
-        return false;
+    }
+    status = g_mac_tls.set_version_max(context, 10);
+    if (status != 0) {
+        status = g_mac_tls.set_version_max(context, 8);
+        if (status != 0) {
+            if (server) mac_tls_stage_fail(
+                "SSLSetProtocolVersionMax", status);
+            return false;
+        }
+    }
     static const MacCipherSuite wanted[] = {
         0x1302, 0x1303, 0x1301,
         0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f
     };
-    MacCipherSuite supported[128];
-    size_t supported_count = 128;
-    if (g_mac_tls.supported_ciphers(context, supported,
-                                    &supported_count) != 0)
+    MacCipherSuite supported[256];
+    size_t supported_count = 256;
+    status = g_mac_tls.supported_ciphers(context, supported,
+                                         &supported_count);
+    if (status != 0) {
+        if (server) mac_tls_stage_fail(
+            "SSLGetSupportedCiphers", status);
         return false;
+    }
+    if (supported_count > 256) supported_count = 256;
     MacCipherSuite enabled[9];
     size_t enabled_count = 0;
     for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]);
@@ -9021,19 +9198,78 @@ static bool mac_tls_configure(void *context) {
             }
         }
     }
-    return enabled_count > 0 &&
-        g_mac_tls.set_enabled_ciphers(context, enabled,
-                                      enabled_count) == 0;
+    if (enabled_count == 0) {
+        if (server) fprintf(stderr,
+            "tls: mac server no wanted cipher suite is "
+            "supported\n");
+        return false;
+    }
+    status = g_mac_tls.set_enabled_ciphers(
+        context, enabled, enabled_count);
+    if (status == 0) return true;
+    if (!server) return false;
+    mac_tls_stage_fail("SSLSetEnabledCiphers full list",
+                       status);
+    /* Server cipher fallback, still authenticated
+       encryption with
+       forward secrecy only: drop the TLS 1.3 suites, then
+       keep only the RSA-authenticated TLS 1.2 suites, in
+       case this SecureTransport build rejects a mixed or
+       ECDSA list beside an RSA identity. Each refusal is
+       logged above or below, never silent. */
+    static const MacCipherSuite fallbacks[][6] = {
+        { 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f },
+        { 0xc030, 0xcca8, 0xc02f, 0, 0, 0 },
+    };
+    static const size_t fallback_counts[] = { 6, 3 };
+    for (size_t f = 0; f < 2; f++) {
+        MacCipherSuite list[6];
+        size_t count = 0;
+        for (size_t i = 0; i < fallback_counts[f]; i++) {
+            for (size_t j = 0; j < supported_count; j++) {
+                if (supported[j] == fallbacks[f][i]) {
+                    list[count++] = fallbacks[f][i];
+                    break;
+                }
+            }
+        }
+        if (count == 0) continue;
+        status = g_mac_tls.set_enabled_ciphers(context, list,
+                                               count);
+        if (status == 0) {
+            fprintf(stderr, "tls: mac server cipher "
+                            "fallback %zu accepted, %zu "
+                            "suites\n", f + 1, count);
+            return true;
+        }
+        mac_tls_stage_fail("SSLSetEnabledCiphers fallback",
+                           status);
+    }
+    return false;
 }
-static bool mac_tls_set_alpn(void *context, MacTlsConn *conn) {
+static bool mac_tls_set_alpn(void *context, MacTlsConn *conn,
+                             bool server) {
     conn->alpn_string = g_mac_tls.cf_string_create(
         NULL, "http/1.1", 0x08000100u);
     if (!conn->alpn_string) return false;
     const void *values[1] = { conn->alpn_string };
     conn->alpn_array = g_mac_tls.cf_array_create(
         NULL, values, 1, g_mac_tls.cf_type_array_callbacks);
-    return conn->alpn_array &&
-        g_mac_tls.set_alpn(context, conn->alpn_array) == 0;
+    if (!conn->alpn_array) return false;
+    MacOSStatus status =
+        g_mac_tls.set_alpn(context, conn->alpn_array);
+    if (status == 0) return true;
+    if (!server) return false;
+    /* ALPN is a preference, not a security check. Some
+       SecureTransport builds accept the list only on the
+       client side; on the server, log the refusal and let
+       the handshake proceed without ALPN selection rather
+       than refusing every connection. */
+    fprintf(stderr, "tls: mac server SSLSetALPNProtocols "
+                    "refused (%d %s), continuing without "
+                    "ALPN\n",
+            (int)status, mac_tls_status_name(status));
+    return true;
 }
 
 /* Evaluate the peer certificates with an SSL policy naming
@@ -9146,11 +9382,15 @@ static ssize_t mac_tls_read_conn(MNet *conn, char *buf,
     MacTlsConn *io = (MacTlsConn *)conn->tls_ctx;
     for (;;) {
         if (mac_tls_now_ms() >= deadline) return -1;
-        if (io) io->want_read = io->want_write = false;
+        if (io) {
+            io->want_read = io->want_write = false;
+            io->moved = 0;
+        }
         size_t processed = 0;
         MacOSStatus status = g_mac_tls.read(
             conn->tls_ssl, buf, (size_t)max_bytes, &processed);
         if (processed > 0) return (ssize_t)processed;
+        if (status == -9803 && io && io->moved > 0) continue;
         if (status == -9803 && mac_tls_wait(io, deadline))
             continue;
         return -1;
@@ -9165,12 +9405,16 @@ static ssize_t mac_tls_write_conn(MNet *conn, const char *data,
     while (sent < len) {
         if (mac_tls_now_ms() >= deadline)
             return sent > 0 ? (ssize_t)sent : -1;
-        if (io) io->want_read = io->want_write = false;
+        if (io) {
+            io->want_read = io->want_write = false;
+            io->moved = 0;
+        }
         size_t processed = 0;
         MacOSStatus status = g_mac_tls.write(
             conn->tls_ssl, data + sent, len - sent, &processed);
         sent += processed;
         if (sent >= len) break;
+        if (status == -9803 && io && io->moved > 0) continue;
         if (status == -9803 && mac_tls_wait(io, deadline))
             continue;
         if (processed > 0) continue;
@@ -10558,7 +10802,7 @@ win_done:
         goto done;
     /* TLS 1.2 floor, TLS 1.3 maximum, authenticated
        encryption with forward secrecy only. */
-    if (!mac_tls_configure(context)) goto done;
+    if (!mac_tls_configure(context, false)) goto done;
     if (!is_ip) {
         /* SNI carries the granted hostname. IP literals send
            no SNI; the trust policy still names the IP, so the
@@ -10567,7 +10811,7 @@ win_done:
                                       strlen(host)) != 0)
             goto done;
     }
-    if (!mac_tls_set_alpn(context, conn)) goto done;
+    if (!mac_tls_set_alpn(context, conn, false)) goto done;
     if (!net_set_nonblocking(sock, true)) goto done;
     {
         int64_t deadline = mac_tls_deadline();
@@ -10580,6 +10824,7 @@ win_done:
                 goto done;
             }
             conn->want_read = conn->want_write = false;
+            conn->moved = 0;
             MacOSStatus status = g_mac_tls.handshake(context);
             if (status == 0) break;
             if (status == -9841) {
@@ -10590,11 +10835,13 @@ win_done:
                 verified = true;
                 continue;
             }
+            if (status == -9803 && conn->moved > 0) continue;
             if (status == -9803 && mac_tls_wait(conn, deadline))
                 continue;
             fprintf(stderr, "tls: handshake with %s failed "
-                            "(%d), connection refused\n",
-                    host, (int)status);
+                            "(%d %s), connection refused\n",
+                    host, (int)status,
+                    mac_tls_status_name(status));
             goto done;
         }
         if (!verified && !mac_tls_verify_peer(context, host))
@@ -11046,6 +11293,8 @@ static Value net_accept_tls(MNet *listener, bool *ok_out) {
     }
 #if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
     if (!net_wait((NetSocket)listener->fd, false)) {
+        fprintf(stderr, "tls: mac server accept timed out "
+                        "waiting for a connection\n");
         net_release(false);
         Value y = { T_CONNECTION, { .net = net_dummy(4) } };
         return y;
@@ -11055,53 +11304,122 @@ static Value net_accept_tls(MNet *listener, bool *ok_out) {
     MacTlsConn *conn = NULL;
     bool good = s != NET_INVALID_SOCKET && g_mac_tls.ok &&
                 listener->tls_ctx;
+    if (!good) {
+        fprintf(stderr, "tls: mac server accept failed "
+                        "before setup, socket %s, library "
+                        "%s, identity %s\n",
+                s == NET_INVALID_SOCKET ? "invalid" : "ok",
+                g_mac_tls.ok ? "ok" : "unavailable",
+                listener->tls_ctx ? "ok" : "missing");
+    }
     if (good) {
-        /* kSSLServerSide is 0, kSSLStreamType is 0. */
+        /* kSSLServerSide is 0, kSSLStreamType is 0. Every
+           setup stage names itself on stderr when it
+           refuses, with the OSStatus, so a failed accept is
+           never silent again. */
         context = g_mac_tls.create_context(NULL, 0, 0);
         conn = xcalloc(1, sizeof(MacTlsConn));
         conn->fd = (int)s;
-        good = context &&
-            g_mac_tls.set_io_funcs(context, mac_tls_read_cb,
-                                   mac_tls_write_cb) == 0 &&
-            g_mac_tls.set_connection(context, conn) == 0 &&
-            g_mac_tls.set_certificate(context,
-                                      listener->tls_ctx) == 0 &&
-            /* kNeverAuthenticate is 0: no client
-               certificate is requested, version 1. */
-            g_mac_tls.set_client_auth(context, 0) == 0 &&
-            mac_tls_configure(context) &&
-            mac_tls_set_alpn(context, conn) &&
-            net_set_nonblocking(s, true);
+        MacOSStatus status = 0;
+        if (!context) {
+            fprintf(stderr, "tls: mac server SSLCreate"
+                            "Context returned NULL\n");
+            good = false;
+        }
+        if (good && (status = g_mac_tls.set_io_funcs(
+                context, mac_tls_read_cb,
+                mac_tls_write_cb)) != 0) {
+            mac_tls_stage_fail("SSLSetIOFuncs", status);
+            good = false;
+        }
+        if (good && (status = g_mac_tls.set_connection(
+                context, conn)) != 0) {
+            mac_tls_stage_fail("SSLSetConnection", status);
+            good = false;
+        }
+        if (good && (status = g_mac_tls.set_certificate(
+                context, listener->tls_ctx)) != 0) {
+            mac_tls_stage_fail("SSLSetCertificate", status);
+            good = false;
+        }
+        /* kNeverAuthenticate is 0: no client certificate
+           is requested, version 1. */
+        if (good && (status = g_mac_tls.set_client_auth(
+                context, 0)) != 0) {
+            mac_tls_stage_fail(
+                "SSLSetClientSideAuthenticate", status);
+            good = false;
+        }
+        if (good && !mac_tls_configure(context, true))
+            good = false;
+        if (good && !mac_tls_set_alpn(context, conn, true))
+            good = false;
+        if (good && !net_set_nonblocking(s, true)) {
+            fprintf(stderr, "tls: mac server cannot set "
+                            "socket nonblocking\n");
+            good = false;
+        }
     }
     if (good) {
         int64_t deadline = mac_tls_deadline();
         for (;;) {
             if (mac_tls_now_ms() >= deadline) {
+                /* handshake timed out: deadline named. */
+                fprintf(stderr, "tls: mac server handshake "
+                                "timed out after %d ms, "
+                                "connection refused\n",
+                        NET_TIMEOUT_MS);
                 good = false;
                 break;
             }
             conn->want_read = conn->want_write = false;
+            conn->moved = 0;
             MacOSStatus status = g_mac_tls.handshake(context);
             if (status == 0) break;
+            /* Bytes moved during that call: retry at once
+               so SecureTransport processes the ClientHello
+               and sends its flight. Waiting for more client
+               bytes here deadlocks, because the client is
+               waiting for the server. */
+            if (status == -9803 && conn->moved > 0) continue;
             if (status == -9803 &&
                 mac_tls_wait(conn, deadline))
                 continue;
             /* Plain TCP, a bad ClientHello, or a client
                that walks away lands here: no plaintext is
                read or sent, the socket closes. */
-            fprintf(stderr, "tls: server handshake failed "
-                            "(%d), connection refused\n",
-                    (int)status);
+            mac_tls_stage_fail("SSLHandshake", status);
             good = false;
             break;
         }
     }
     if (good) {
         int negotiated = 0;
-        if (g_mac_tls.negotiated_version(context,
-                                         &negotiated) != 0 ||
-            negotiated < 8 || negotiated == 9)
+        MacOSStatus status = g_mac_tls.negotiated_version(
+            context, &negotiated);
+        if (status != 0 || negotiated < 8 ||
+            negotiated == 9) {
+            fprintf(stderr, "tls: mac server negotiated "
+                            "version check failed (%d %s, "
+                            "version %d), connection "
+                            "refused\n",
+                    (int)status, mac_tls_status_name(status),
+                    negotiated);
             good = false;
+        } else {
+            MacCipherSuite cipher = 0;
+            MacOSStatus cipher_status =
+                g_mac_tls.negotiated_cipher
+                    ? g_mac_tls.negotiated_cipher(context,
+                                                  &cipher)
+                    : -50;
+            fprintf(stderr, "tls: mac server handshake ok, "
+                            "protocol %s, cipher 0x%04x%s\n",
+                    negotiated == 10 ? "TLS1.3" : "TLS1.2",
+                    (unsigned)cipher,
+                    cipher_status == 0 ? "" :
+                        " (cipher query failed)");
+        }
     }
     if (!good) {
         if (context) g_mac_tls.cf_release(context);
