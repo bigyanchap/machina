@@ -267,7 +267,12 @@ write, and close reuse 953, 954, 955. Linux interpreter TLS
 through OpenSSL dlopen, macOS through SecureTransport dlopen
 (unproved until a real Mac verdict); Windows interpreter ok
 false for now; native emit refuses TLS_CONNECT E300 named.
-See `examples/tls.machina`. Native binaries
+See `examples/tls.machina`. Hand test: `make
+tls-test-server` in one terminal, then the client command it
+prints in a second terminal; the server answers on its own
+because a TLS read waits at most 5 seconds and a typed reply
+is too slow. Delete the test certificate and key after.
+Native binaries
 parse the same grant flags from their command line and do not
 resolve hostnames; use IP literals natively. HTTP is program
 level from strings and JSON; see `examples/server.machina`:

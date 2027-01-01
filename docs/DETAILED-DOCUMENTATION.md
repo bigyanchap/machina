@@ -106,7 +106,13 @@ Build the tool. One command, no dependencies beyond a C compiler:
 
 ```text
 make
+Building machina...
+Done. Run ./machina run examples/hello.machina
 ```
+
+The compiler command line stays hidden on success. Warnings
+still print. On failure the exact command and the compiler
+error both print.
 
 Run the first demo:
 
@@ -1939,7 +1945,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 784 tests at iteration 40, including a
+Make test is the suite, 787 tests at iteration 40, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2712,7 +2718,17 @@ adds no revocation side channel that would break the grant
 rule. Windows interpreter TLS is not built yet and answers ok
 false, never plain fallback. Native emit refuses
 TLS_CONNECT by name with E300 for now; verify says so. TLS
-server is a later phase with its own design.
+server is a later phase with its own design. To test the
+client by hand, run `make tls-test-server` in one terminal.
+It makes a fresh localhost test certificate with the CA marks
+macOS requires, listens on port 18443, prints the exact client
+command for a second terminal, and answers `pong from
+Machina` on its own. It must answer on its own: a TLS read
+waits at most 5 seconds, so a person typing a reply at a
+manual server such as `openssl s_server` is too slow and the
+read ends with a blank line at the deadline. Delete
+`tls-test-cert.pem` and `tls-test-key.pem` after the test;
+never commit them.
 
 The runtime checks the grant before DNS and before any socket.
 An ungranted destination answers ok false, with no connection

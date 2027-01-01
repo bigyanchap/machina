@@ -155,6 +155,8 @@ line tools.
 
 ```sh
 make
+# Building machina...
+# Done. Run ./machina run examples/hello.machina
 ./machina run examples/hello.machina
 ./machina run examples/fib.machina
 ./machina check examples/loop.machina

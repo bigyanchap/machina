@@ -6073,6 +6073,28 @@ def main():
               and "mac_tls_verify_peer" in mac_source
               and "fresh trust object" in mac_source,
               "mac tls symbol missing from source")
+        check("tls mac deadline enforced every loop",
+              "mac_tls_now_ms() >= deadline" in mac_source
+              and "want_read" in mac_source
+              and "want_write" in mac_source
+              and "make tls-test-server" in mac_source,
+              "mac tls deadline guard missing from source")
+        makefile = (ROOT / "Makefile").read_text()
+        check("plain make output and tls test server target",
+              "Building $(2)..." in makefile
+              and "Build failed. Compiler command was:"
+              in makefile
+              and "tls-test-server:" in makefile
+              and "tests/tls-test-server.py" in makefile,
+              "plain build or tls-test-server missing")
+        tls_server = (ROOT / "tests" /
+                      "tls-test-server.py").read_text()
+        check("tls test server answers on its own",
+              "CA:TRUE" in tls_server
+              and "pong from Machina" in tls_server
+              and "Do not commit them" in tls_server
+              and "5 seconds" in tls_server,
+              "tls test server missing auto reply or cleanup")
         for label, extra in (("32", []),
                              ("16", ["-DMACHINA_TLS_MAC_CIPHER16"])):
             got = subprocess.run(

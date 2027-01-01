@@ -8016,6 +8016,13 @@ static struct {
    connection through tls_ctx; tls_ssl holds the SSLContext. */
 typedef struct {
     int fd;
+    /* Set by the I/O callbacks when the socket would block in
+       that direction. errSSLWouldBlock alone does not say
+       which direction SecureTransport needs next, and polling
+       both directions would spin: a connected socket is
+       almost always writable. */
+    bool want_read;
+    bool want_write;
 } MacTlsConn;
 
 static bool mac_tls_load(void) {
@@ -8110,28 +8117,45 @@ static bool mac_tls_load(void) {
     return ok;
 }
 
-static int64_t mac_tls_deadline(void) {
+static int64_t mac_tls_now_ms(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 +
-           NET_TIMEOUT_MS;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
-static bool mac_tls_wait(int fd, bool writable,
-                         int64_t deadline_ms) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t left = deadline_ms -
-        ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
-    if (left <= 0) return false;
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = writable ? POLLOUT : POLLIN;
-    pfd.revents = 0;
-    int rc;
-    do {
-        rc = poll(&pfd, 1, left > 5000 ? 5000 : (int)left);
-    } while (rc < 0 && errno == EINTR);
-    return rc > 0;
+static int64_t mac_tls_deadline(void) {
+    return mac_tls_now_ms() + NET_TIMEOUT_MS;
+}
+/* Wait until the socket can move in a direction a callback
+   actually blocked on, or the deadline passes. A read can
+   need a write (key update, alert) and a write can need a
+   read, so the callbacks record the direction instead of the
+   caller guessing. The remaining time is recomputed after
+   every poll, so a signal interrupting poll can never stretch
+   the deadline, and a poll event that is neither the wanted
+   direction nor a hangup does not count as ready. Callers
+   also check the deadline themselves before every
+   SecureTransport call, so no loop here can run past it even
+   if poll keeps reporting ready. */
+static bool mac_tls_wait(MacTlsConn *io, int64_t deadline_ms) {
+    if (!io) return false;
+    short events = 0;
+    if (io->want_read) events |= POLLIN;
+    if (io->want_write) events |= POLLOUT;
+    if (!events) events = POLLIN;
+    for (;;) {
+        int64_t left = deadline_ms - mac_tls_now_ms();
+        if (left <= 0) return false;
+        struct pollfd pfd;
+        pfd.fd = io->fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, left > 5000 ? 5000 : (int)left);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return false;
+        if (pfd.revents & POLLNVAL) return false;
+        if (pfd.revents & (events | POLLHUP | POLLERR))
+            return true;
+    }
 }
 
 /* SecureTransport I/O callbacks over the nonblocking socket.
@@ -8149,10 +8173,17 @@ static MacOSStatus mac_tls_read_cb(void *connection, void *data,
     } while (got < 0 && errno == EINTR);
     if (got > 0) {
         *data_length = (size_t)got;
-        return (size_t)got < want ? -9803 : 0;
+        if ((size_t)got < want) {
+            conn->want_read = true;
+            return -9803;
+        }
+        return 0;
     }
     if (got == 0) return -9805;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return -9803;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        conn->want_read = true;
+        return -9803;
+    }
     if (errno == ECONNRESET) return -9806;
     return -9806;
 }
@@ -8169,8 +8200,10 @@ static MacOSStatus mac_tls_write_cb(void *connection,
         if (n > 0) { sent += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         *data_length = sent;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            conn->want_write = true;
             return -9803;
+        }
         return -9806;
     }
     *data_length = sent;
@@ -8374,17 +8407,26 @@ done:
     return good;
 }
 
+/* One TLS read inside one 5 second deadline, the same rule
+   as Linux. The deadline is checked before every SSLRead, so
+   a peer that sends nothing, or a socket that keeps reporting
+   ready with no data, ends the read at 5 seconds with -1,
+   which the program sees as ok false. It never waits for a
+   human typing at the other end beyond that deadline; test
+   servers must answer on their own, see make tls-test-server. */
 static ssize_t mac_tls_read_conn(MNet *conn, char *buf,
                                  int64_t max_bytes) {
     if (!g_mac_tls.ok || !conn->tls_ssl) return -1;
     int64_t deadline = mac_tls_deadline();
+    MacTlsConn *io = (MacTlsConn *)conn->tls_ctx;
     for (;;) {
+        if (mac_tls_now_ms() >= deadline) return -1;
+        if (io) io->want_read = io->want_write = false;
         size_t processed = 0;
         MacOSStatus status = g_mac_tls.read(
             conn->tls_ssl, buf, (size_t)max_bytes, &processed);
         if (processed > 0) return (ssize_t)processed;
-        if (status == -9803 &&
-            mac_tls_wait((int)conn->fd, false, deadline))
+        if (status == -9803 && mac_tls_wait(io, deadline))
             continue;
         return -1;
     }
@@ -8393,16 +8435,20 @@ static ssize_t mac_tls_write_conn(MNet *conn, const char *data,
                                   size_t len) {
     if (!g_mac_tls.ok || !conn->tls_ssl) return -1;
     int64_t deadline = mac_tls_deadline();
+    MacTlsConn *io = (MacTlsConn *)conn->tls_ctx;
     size_t sent = 0;
     while (sent < len) {
+        if (mac_tls_now_ms() >= deadline)
+            return sent > 0 ? (ssize_t)sent : -1;
+        if (io) io->want_read = io->want_write = false;
         size_t processed = 0;
         MacOSStatus status = g_mac_tls.write(
             conn->tls_ssl, data + sent, len - sent, &processed);
         sent += processed;
         if (sent >= len) break;
-        if (status == -9803 &&
-            mac_tls_wait((int)conn->fd, true, deadline))
+        if (status == -9803 && mac_tls_wait(io, deadline))
             continue;
+        if (processed > 0) continue;
         return sent > 0 ? (ssize_t)sent : -1;
     }
     return (ssize_t)sent;
@@ -8422,10 +8468,13 @@ static void tls_destroy_conn(MNet *net) {
             int64_t deadline = mac_tls_deadline() -
                                (NET_TIMEOUT_MS - 1000);
             MacOSStatus status;
+            MacTlsConn *io = (MacTlsConn *)net->tls_ctx;
             do {
+                if (io) io->want_read = io->want_write = false;
                 status = g_mac_tls.close(net->tls_ssl);
             } while (status == -9803 && net->fd >= 0 &&
-                     mac_tls_wait((int)net->fd, true, deadline));
+                     mac_tls_now_ms() < deadline &&
+                     mac_tls_wait(io, deadline));
             g_mac_tls.cf_release(net->tls_ssl);
         }
         net->tls_ssl = NULL;
@@ -8718,6 +8767,13 @@ static bool tls_handshake(NetSocket sock, const char *host,
         int64_t deadline = mac_tls_deadline();
         bool verified = false;
         for (;;) {
+            if (mac_tls_now_ms() >= deadline) {
+                fprintf(stderr, "tls: handshake with %s timed "
+                                "out, connection refused\n",
+                        host);
+                goto done;
+            }
+            conn->want_read = conn->want_write = false;
             MacOSStatus status = g_mac_tls.handshake(context);
             if (status == 0) break;
             if (status == -9841) {
@@ -8728,11 +8784,7 @@ static bool tls_handshake(NetSocket sock, const char *host,
                 verified = true;
                 continue;
             }
-            if (status == -9803 &&
-                mac_tls_wait((int)sock, false, deadline))
-                continue;
-            if (status == -9803 &&
-                mac_tls_wait((int)sock, true, deadline))
+            if (status == -9803 && mac_tls_wait(conn, deadline))
                 continue;
             fprintf(stderr, "tls: handshake with %s failed "
                             "(%d), connection refused\n",

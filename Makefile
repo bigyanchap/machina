@@ -13,14 +13,30 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # The Windows interpreter build is not verified yet.
 DL_LIBS ?= -ldl
 
+# Plain build output for humans: Building, then Done. The
+# compiler command line is long and vague, so it stays hidden
+# on success; warnings still print, and on failure the exact
+# command and the compiler error both print.
+# $(1) is the compiler command, $(2) the name being built,
+# $(3) what to run next. No commas inside the arguments.
+define BUILD_PLAIN
+	@echo "Building $(2)..."
+	@output="$$($(1) 2>&1)"; status=$$?; \
+	if [ -n "$$output" ]; then printf '%s\n' "$$output"; fi; \
+	if [ $$status -ne 0 ]; then \
+		echo "Build failed. Compiler command was:"; \
+		echo "  $(1)"; exit $$status; fi; \
+	echo "Done. $(3)"
+endef
+
 machina: src/machina.c
-	$(CC) $(CFLAGS) -pthread -o machina src/machina.c -lm $(DL_LIBS)
+	$(call BUILD_PLAIN,$(CC) $(CFLAGS) -pthread -o machina src/machina.c -lm $(DL_LIBS),machina,Run ./machina run examples/hello.machina)
 
 test: machina
 	python3 tests/run_tests.py
 
 machina-asan: src/machina.c
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -pthread -fsanitize=address,undefined -o machina-asan src/machina.c -lm $(DL_LIBS)
+	$(call BUILD_PLAIN,$(CC) -O1 -g -std=c11 -Wall -Wextra -ffp-contract=off -pthread -fsanitize=address -fsanitize=undefined -o machina-asan src/machina.c -lm $(DL_LIBS),machina-asan,Run make test-asan)
 
 test-asan: machina-asan
 	MACHINA_BIN=$(CURDIR)/machina-asan python3 tests/run_tests.py
@@ -45,9 +61,17 @@ bench: machina
 # 11 percent smaller on Linux, interpreter loop about 6 percent
 # slower in the bench workload, so the default stays -O2.
 small: src/machina.c
-	$(CC) -Os -std=c11 -Wall -Wextra -ffp-contract=off -pthread -s -o machina-small src/machina.c -lm $(DL_LIBS)
+	$(call BUILD_PLAIN,$(CC) -Os -std=c11 -Wall -Wextra -ffp-contract=off -pthread -s -o machina-small src/machina.c -lm $(DL_LIBS),machina-small,Run ./machina-small run examples/hello.machina)
+
+# Local TLS test server for examples/tls.machina. It makes a
+# fresh localhost test certificate with the CA marks macOS
+# requires, listens on port 18443, and answers on its own.
+# No human typing at the server: a TLS read waits at most
+# 5 seconds, so a typed reply arrives after the timeout.
+tls-test-server: machina
+	@python3 -u tests/tls-test-server.py
 
 clean:
 	rm -f machina machina-asan machina-small
 
-.PHONY: test test-asan fuzz bench small clean
+.PHONY: test test-asan fuzz bench small clean tls-test-server
