@@ -7961,6 +7961,13 @@ typedef MacOSStatus (*MacSecTrustSetFn)(void *, void *);
 typedef MacOSStatus (*MacSecTrustOnlyFn)(void *, MacBoolean);
 typedef MacBoolean (*MacSecTrustEvalFn)(void *, void **);
 typedef void *(*MacSecCertFn)(void *, void *);
+typedef MacOSStatus (*MacTlsCopyCertsFn)(void *, void **);
+typedef MacOSStatus (*MacSecTrustCreateFn)(void *, void *,
+                                           void **);
+typedef void *(*MacCfErrorDescFn)(void *);
+typedef long (*MacCfErrorCodeFn)(void *);
+typedef MacBoolean (*MacCfStringGetFn)(void *, char *,
+                                       MacCFIndex, uint32_t);
 typedef void (*MacCfReleaseFn)(void *);
 typedef void *(*MacCfStringFn)(void *, const char *,
                                uint32_t);
@@ -7993,6 +8000,11 @@ static struct {
     MacSecTrustOnlyFn trust_set_anchors_only;
     MacSecTrustEvalFn trust_evaluate;
     MacSecCertFn cert_create_with_data;
+    MacTlsCopyCertsFn copy_peer_certificates;
+    MacSecTrustCreateFn trust_create_with_certificates;
+    MacCfErrorDescFn cf_error_description;
+    MacCfErrorCodeFn cf_error_code;
+    MacCfStringGetFn cf_string_get;
     MacCfReleaseFn cf_release;
     MacCfStringFn cf_string_create;
     MacCfDataFn cf_data_create;
@@ -8048,6 +8060,10 @@ static bool mac_tls_load(void) {
     MAC_TLS_SYM(trust_evaluate, "SecTrustEvaluateWithError");
     MAC_TLS_SYM(cert_create_with_data,
                 "SecCertificateCreateWithData");
+    MAC_TLS_SYM(copy_peer_certificates,
+                "SSLCopyPeerCertificates");
+    MAC_TLS_SYM(trust_create_with_certificates,
+                "SecTrustCreateWithCertificates");
 #undef MAC_TLS_SYM
     g_mac_tls.cf_release = (MacCfReleaseFn)dlsym(cf, "CFRelease");
     g_mac_tls.cf_string_create = (MacCfStringFn)
@@ -8058,6 +8074,12 @@ static bool mac_tls_load(void) {
         dlsym(cf, "CFArrayCreate");
     g_mac_tls.cf_type_array_callbacks =
         dlsym(cf, "kCFTypeArrayCallBacks");
+    g_mac_tls.cf_error_description = (MacCfErrorDescFn)
+        dlsym(cf, "CFErrorCopyDescription");
+    g_mac_tls.cf_error_code = (MacCfErrorCodeFn)
+        dlsym(cf, "CFErrorGetCode");
+    g_mac_tls.cf_string_get = (MacCfStringGetFn)
+        dlsym(cf, "CFStringGetCString");
     g_mac_tls.ok = g_mac_tls.create_context &&
         g_mac_tls.set_io_funcs && g_mac_tls.set_connection &&
         g_mac_tls.set_peer_domain &&
@@ -8074,7 +8096,12 @@ static bool mac_tls_load(void) {
         g_mac_tls.trust_set_anchors &&
         g_mac_tls.trust_set_anchors_only &&
         g_mac_tls.trust_evaluate &&
-        g_mac_tls.cert_create_with_data && g_mac_tls.cf_release &&
+        g_mac_tls.cert_create_with_data &&
+        g_mac_tls.copy_peer_certificates &&
+        g_mac_tls.trust_create_with_certificates &&
+        g_mac_tls.cf_error_description &&
+        g_mac_tls.cf_error_code && g_mac_tls.cf_string_get &&
+        g_mac_tls.cf_release &&
         g_mac_tls.cf_string_create && g_mac_tls.cf_data_create &&
         g_mac_tls.cf_array_create &&
         g_mac_tls.cf_type_array_callbacks;
@@ -8178,6 +8205,7 @@ static long mac_tls_b64_decode(const char *text, size_t len,
             if (written >= out_cap) return -1;
             out[written++] =
                 (unsigned char)((acc >> acc_bits) & 0xff);
+            acc &= acc_bits ? ((1 << acc_bits) - 1) : 0;
         }
     }
     return (long)written;
@@ -8250,20 +8278,28 @@ fail:
     return NULL;
 }
 
-/* Evaluate the peer trust with an SSL policy naming the
-   granted host. System anchors always; the runner CA anchor
-   is added, never replaces hostname, expiry, or chain checks.
-   Returns true only on a true SecTrustEvaluateWithError. */
+/* Evaluate the peer certificates with an SSL policy naming
+   the granted host. System anchors always; the runner CA
+   anchor is added, never replaces hostname, expiry, or chain
+   checks. A fresh trust object is built from the peer
+   certificates: the trust object SecureTransport hands back
+   can carry an evaluation made before our anchor was added,
+   and a cached refusal must not outvote the runner CA.
+   Returns true only on a true SecTrustEvaluateWithError.
+   Failure detail from Apple goes to stderr for the runner;
+   it names the reason, never key material. */
 static bool mac_tls_verify_peer(void *context, const char *host) {
-    void *trust = NULL;
-    if (g_mac_tls.copy_peer_trust(context, &trust) != 0 ||
-        !trust) {
-        fprintf(stderr, "tls: server sent no certificate for "
-                        "%s, connection refused\n", host);
-        return false;
-    }
     bool good = false;
+    void *certificates = NULL, *trust = NULL;
     void *host_string = NULL, *policy = NULL, *anchors = NULL;
+    MacOSStatus status = g_mac_tls.copy_peer_certificates(
+        context, &certificates);
+    if (status != 0 || !certificates) {
+        fprintf(stderr, "tls: server sent no certificate for "
+                        "%s (%d), connection refused\n",
+                host, (int)status);
+        goto done;
+    }
     /* kCFStringEncodingUTF8 is 0x08000100. Policy server true
        means a policy for SSL server certificates, hostname
        required to match the leaf. */
@@ -8272,8 +8308,14 @@ static bool mac_tls_verify_peer(void *context, const char *host) {
     if (!host_string) goto done;
     policy = g_mac_tls.policy_create_ssl(1, host_string);
     if (!policy) goto done;
-    if (g_mac_tls.trust_set_policies(trust, policy) != 0)
+    status = g_mac_tls.trust_create_with_certificates(
+        certificates, policy, &trust);
+    if (status != 0 || !trust) {
+        fprintf(stderr, "tls: cannot build trust object for "
+                        "%s (%d), connection refused\n",
+                host, (int)status);
         goto done;
+    }
     if (g_tls_ca) {
         anchors = mac_tls_load_ca();
         if (!anchors) {
@@ -8281,25 +8323,54 @@ static bool mac_tls_verify_peer(void *context, const char *host) {
                             "%s, connection refused\n", g_tls_ca);
             goto done;
         }
-        if (g_mac_tls.trust_set_anchors(trust, anchors) != 0)
+        status = g_mac_tls.trust_set_anchors(trust, anchors);
+        if (status != 0) {
+            fprintf(stderr, "tls: cannot set --tls-ca anchor "
+                            "for %s (%d), connection refused\n",
+                    host, (int)status);
             goto done;
+        }
         /* Also trust system anchors; the runner CA is extra. */
-        if (g_mac_tls.trust_set_anchors_only(trust, 0) != 0)
+        status = g_mac_tls.trust_set_anchors_only(trust, 0);
+        if (status != 0) {
+            fprintf(stderr, "tls: cannot widen anchors for "
+                            "%s (%d), connection refused\n",
+                    host, (int)status);
             goto done;
+        }
     }
     {
         void *error = NULL;
         good = g_mac_tls.trust_evaluate(trust, &error) != 0;
+        if (!good) {
+            char detail[512];
+            detail[0] = '\0';
+            long code = 0;
+            if (error) {
+                code = g_mac_tls.cf_error_code(error);
+                void *text =
+                    g_mac_tls.cf_error_description(error);
+                if (text) {
+                    if (!g_mac_tls.cf_string_get(
+                            text, detail, (MacCFIndex)sizeof(detail),
+                            0x08000100u))
+                        detail[0] = '\0';
+                    g_mac_tls.cf_release(text);
+                }
+            }
+            fprintf(stderr, "tls: certificate verification "
+                            "failed for %s (%ld%s%s), "
+                            "connection refused\n",
+                    host, code, detail[0] ? ": " : "", detail);
+        }
         if (error) g_mac_tls.cf_release(error);
     }
-    if (!good)
-        fprintf(stderr, "tls: certificate verification failed "
-                        "for %s, connection refused\n", host);
 done:
     if (anchors) g_mac_tls.cf_release(anchors);
+    if (trust) g_mac_tls.cf_release(trust);
     if (policy) g_mac_tls.cf_release(policy);
     if (host_string) g_mac_tls.cf_release(host_string);
-    g_mac_tls.cf_release(trust);
+    if (certificates) g_mac_tls.cf_release(certificates);
     return good;
 }
 

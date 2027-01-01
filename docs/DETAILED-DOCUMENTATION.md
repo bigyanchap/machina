@@ -2681,9 +2681,11 @@ OpenSSL `libssl.so.3` through dlopen and macOS uses
 SecureTransport and CoreFoundation from their fixed framework
 paths through dlopen, no link dependency, and a missing library
 or symbol fails closed. On macOS the handshake breaks on server
-authentication and SecTrust is evaluated with an SSL policy
-naming the granted host, system anchors, plus the runner CA
-anchor when given; only a true evaluation continues.
+authentication and a fresh SecTrust object built from the peer
+certificates is evaluated with an SSL policy naming the granted
+host, system anchors, plus the runner CA anchor when given;
+only a true evaluation continues, and a failure names Apple
+error detail on stderr for the runner.
 SecureTransport is deprecated by Apple in favor of Network
 framework but still ships and layers TLS on the granted socket;
 if Apple removes it, TLS_CONNECT answers ok false, never plain.

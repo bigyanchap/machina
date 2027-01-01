@@ -6056,6 +6056,10 @@ def main():
             "SSLSetPeerDomainName", "SSLSetSessionOption",
             "SSLSetProtocolVersionMin", "SSLSetALPNProtocols",
             "SSLHandshake", "SSLCopyPeerTrust",
+            "SSLCopyPeerCertificates",
+            "SecTrustCreateWithCertificates",
+            "CFErrorCopyDescription", "CFErrorGetCode",
+            "CFStringGetCString",
             "SecPolicyCreateSSL", "SecTrustSetPolicies",
             "SecTrustSetAnchorCertificates",
             "SecTrustSetAnchorCertificatesOnly",
@@ -6066,7 +6070,8 @@ def main():
         check("tls mac symbols named",
               all(name in mac_source for name in mac_symbols)
               and "SecureTransport" in mac_source
-              and "mac_tls_verify_peer" in mac_source,
+              and "mac_tls_verify_peer" in mac_source
+              and "fresh trust object" in mac_source,
               "mac tls symbol missing from source")
         for label, extra in (("32", []),
                              ("16", ["-DMACHINA_TLS_MAC_CIPHER16"])):

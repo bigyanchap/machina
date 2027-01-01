@@ -2,3 +2,4 @@ machina
 machina-asan
 ITERATIONS.md
 *.key
+*.pem
