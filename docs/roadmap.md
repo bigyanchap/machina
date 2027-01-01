@@ -304,12 +304,14 @@ iteration 28. Concurrency landed in iteration 29.
    validation, SSL chain policy naming the granted host.
    Proved on a GitHub Actions Windows runner on
    2027-01-01, commit f020b6ec, both jobs green. Iteration 42
-   adds the TLS server, Linux interpreter first: NET_LISTEN
+   adds the TLS server, Linux first, macOS in iteration
+   43: NET_LISTEN
    under a tls listen grant, TLS_ACCEPT 964, runner
    --tls-cert and --tls-key, plain TCP refused, proved by
-   make tls-server-test with curl. Mac and Windows server
-   and native TLS are later steps, refusing honestly until
-   built. Program signing landed in iteration 37:
+   make tls-server-test with curl, one command on Linux
+   or Mac. Mac server proof pending a real Mac run.
+   Windows server and native TLS are later steps,
+   refusing honestly until built. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

@@ -18,7 +18,8 @@ workflow, `.github/workflows/windows-tls.yml`, carries
 the Windows check to a Windows runner with MSYS2 UCRT64
 and `mingw32-make CC=gcc` (the mingw make package
 installs `mingw32-make.exe`, not `make.exe`) on every push. Iteration 42
-builds the TLS server phase, Linux interpreter first:
+builds the TLS server phase, Linux interpreter first,
+and iteration 43 adds the macOS server:
 NET_LISTEN under an exact tls listen grant makes a TLS
 listener, opcode 964 is TLS_ACCEPT (the optional
 TLS_NEGOTIATED idea is cut), runner --tls-cert and
@@ -28,8 +29,17 @@ http/1.1, no renegotiation, no session tickets, SNI
 ignored with one certificate, no client certificate
 requested in version 1, plain TCP refused with no
 plaintext leak, proved by make tls-server-test with
-curl. The macOS and Windows TLS server are not built
-yet and refuse, never plain. Native TLS is a later
+curl. On macOS SecureTransport is the server stack:
+SSLCreateContext server side, SSLSetCertificate with a
+SecIdentity built in memory by SecIdentityCreate from
+the runner PEM certificate and RSA or EC private key
+(PKCS#8, PKCS#1, or SEC1; encrypted keys refuse), no
+keychain touched, key bytes wiped after import, no
+client certificate requested, same floor, ciphers,
+ALPN, and deadline as the client. Mac server proof is
+pending a real Mac run of make tls-server-test. The
+Windows TLS server is not built yet and refuses, never
+plain. Native TLS is a later
 step. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 

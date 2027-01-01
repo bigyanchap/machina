@@ -288,7 +288,7 @@ enum {
     /* TLS client, iteration 39, Route A operating system TLS.
        Interpreter only for now; native emit refuses it by name. */
     OP_TLS_CONNECT = 963,
-    /* TLS server, iteration 42, Linux interpreter first.
+    /* TLS server, iteration 42 Linux, 43 macOS.
        NET_LISTEN under a tls listen grant makes a TLS
        listener; TLS_ACCEPT handshakes one connection. */
     OP_TLS_ACCEPT = 964
@@ -8205,16 +8205,24 @@ done:
 #endif /* __linux__ */
 
 /* Validate the runner TLS server files at startup. Linux
-   builds a throwaway context so a bad certificate, bad key,
-   or mismatched pair exits 2 before anything runs. Other
-   platforms have no TLS server yet and only file presence
-   is checked by the caller. */
+   builds a throwaway context and macOS a throwaway
+   SecIdentity, so a bad certificate, bad key, or mismatched
+   pair exits 2 before anything runs. Windows has no TLS
+   server yet and only file presence is checked. */
+#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+static bool mac_tls_server_files_valid(void);
+#endif
 static bool tls_server_files_valid(void) {
 #if defined(__linux__)
     void *ctx = tls_server_ctx_new();
     if (!ctx) return false;
     g_tls.ctx_free(ctx);
     return true;
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+    /* Iteration 43: build the SecIdentity in memory so a
+       bad certificate, bad key, or mismatched pair exits 2
+       before anything runs, the same as Linux. */
+    return mac_tls_server_files_valid();
 #else
     return true;
 #endif
@@ -8296,6 +8304,13 @@ typedef void *(*MacCfDataFn)(void *, const unsigned char *,
                              MacCFIndex);
 typedef void *(*MacCfArrayFn)(void *, const void **,
                               MacCFIndex, const void *);
+typedef MacOSStatus (*MacTlsSetCertFn)(void *, void *);
+typedef MacOSStatus (*MacTlsSetClientAuthFn)(void *, int);
+typedef void *(*MacSecKeyCreateFn)(void *, void *, void **);
+typedef void *(*MacSecIdentityCreateFn)(void *, void *, void *);
+typedef void *(*MacCfDictFn)(void *, const void **,
+                             const void **, MacCFIndex,
+                             const void *, const void *);
 static struct {
     bool tried;
     bool ok;
@@ -8330,13 +8345,27 @@ static struct {
     MacCfStringFn cf_string_create;
     MacCfDataFn cf_data_create;
     MacCfArrayFn cf_array_create;
+    MacTlsSetCertFn set_certificate;
+    MacTlsSetClientAuthFn set_client_auth;
+    MacSecKeyCreateFn sec_key_create;
+    MacSecIdentityCreateFn identity_create;
+    MacCfDictFn cf_dict_create;
     const void *cf_type_array_callbacks;
+    const void *cf_dict_key_callbacks;
+    const void *cf_dict_value_callbacks;
+    const void *attr_key_type;
+    const void *attr_key_class;
+    const void *key_type_rsa;
+    const void *key_type_ec;
+    const void *key_class_private;
 } g_mac_tls;
 
 /* Per-connection state the I/O callbacks receive. Owned by the
    connection through tls_ctx; tls_ssl holds the SSLContext. */
 typedef struct {
     int fd;
+    void *alpn_string;
+    void *alpn_array;
     /* Set by the I/O callbacks when the socket would block in
        that direction. errSSLWouldBlock alone does not say
        which direction SecureTransport needs next, and polling
@@ -8392,6 +8421,18 @@ static bool mac_tls_load(void) {
                 "SSLCopyPeerCertificates");
     MAC_TLS_SYM(trust_create_with_certificates,
                 "SecTrustCreateWithCertificates");
+    MAC_TLS_SYM(set_certificate, "SSLSetCertificate");
+    MAC_TLS_SYM(set_client_auth,
+                "SSLSetClientSideAuthenticate");
+    MAC_TLS_SYM(sec_key_create, "SecKeyCreateWithData");
+    MAC_TLS_SYM(identity_create, "SecIdentityCreate");
+    g_mac_tls.attr_key_type = dlsym(sec, "kSecAttrKeyType");
+    g_mac_tls.attr_key_class = dlsym(sec, "kSecAttrKeyClass");
+    g_mac_tls.key_type_rsa = dlsym(sec, "kSecAttrKeyTypeRSA");
+    g_mac_tls.key_type_ec =
+        dlsym(sec, "kSecAttrKeyTypeECSECPrimeRandom");
+    g_mac_tls.key_class_private =
+        dlsym(sec, "kSecAttrKeyClassPrivate");
 #undef MAC_TLS_SYM
     g_mac_tls.cf_release = (MacCfReleaseFn)dlsym(cf, "CFRelease");
     g_mac_tls.cf_string_create = (MacCfStringFn)
@@ -8402,6 +8443,12 @@ static bool mac_tls_load(void) {
         dlsym(cf, "CFArrayCreate");
     g_mac_tls.cf_type_array_callbacks =
         dlsym(cf, "kCFTypeArrayCallBacks");
+    g_mac_tls.cf_dict_create =
+        (MacCfDictFn)dlsym(cf, "CFDictionaryCreate");
+    g_mac_tls.cf_dict_key_callbacks =
+        dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
+    g_mac_tls.cf_dict_value_callbacks =
+        dlsym(cf, "kCFTypeDictionaryValueCallBacks");
     g_mac_tls.cf_error_description = (MacCfErrorDescFn)
         dlsym(cf, "CFErrorCopyDescription");
     g_mac_tls.cf_error_code = (MacCfErrorCodeFn)
@@ -8432,6 +8479,14 @@ static bool mac_tls_load(void) {
         g_mac_tls.cf_release &&
         g_mac_tls.cf_string_create && g_mac_tls.cf_data_create &&
         g_mac_tls.cf_array_create &&
+        g_mac_tls.set_certificate && g_mac_tls.set_client_auth &&
+        g_mac_tls.sec_key_create && g_mac_tls.identity_create &&
+        g_mac_tls.cf_dict_create &&
+        g_mac_tls.cf_dict_key_callbacks &&
+        g_mac_tls.cf_dict_value_callbacks &&
+        g_mac_tls.attr_key_type && g_mac_tls.attr_key_class &&
+        g_mac_tls.key_type_rsa && g_mac_tls.key_type_ec &&
+        g_mac_tls.key_class_private &&
         g_mac_tls.cf_type_array_callbacks;
     bool ok = g_mac_tls.ok;
     host_unlock();
@@ -8630,6 +8685,355 @@ fail:
         g_mac_tls.cf_release(certs[i]);
     free(bytes);
     return NULL;
+}
+
+
+/* TLS server identity, iteration 43: build a SecIdentity in
+   memory from the runner-only PEM certificate and private
+   key files. SecIdentityCreate takes the certificate and
+   key directly, so no keychain is touched and the key never
+   reaches disk or the program. RSA and EC keys are accepted
+   as PKCS#8, PKCS#1, or SEC1 PEM; encrypted keys refuse.
+   The key bytes are wiped after import. Returns a CFArray
+   [identity, chain certificates...] for SSLSetCertificate,
+   or NULL on any failure; callers fail closed, never plain. */
+static unsigned char *mac_tls_read_file(const char *path,
+                                        size_t *len_out) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    size_t cap = 1048576;
+    unsigned char *bytes = xmalloc(cap + 1);
+    size_t len = fread(bytes, 1, cap + 1, file);
+    fclose(file);
+    if (len == 0 || len > cap) { free(bytes); return NULL; }
+    bytes[len] = '\0';
+    *len_out = len;
+    return bytes;
+}
+/* One DER TLV at *at: tag, content pointer and length, and
+   advance past it. Only short and long form lengths. */
+static bool mac_der_tlv(const unsigned char **at,
+                        const unsigned char *end, int *tag,
+                        const unsigned char **content,
+                        size_t *content_len) {
+    if (end - *at < 2) return false;
+    *tag = (*at)[0];
+    size_t len = (*at)[1];
+    const unsigned char *p = *at + 2;
+    if (len & 0x80) {
+        size_t n = len & 0x7f;
+        if (n == 0 || n > 3 || (size_t)(end - p) < n)
+            return false;
+        len = 0;
+        for (size_t i = 0; i < n; i++)
+            len = (len << 8) | p[i];
+        p += n;
+    }
+    if ((size_t)(end - p) < len) return false;
+    *content = p;
+    *content_len = len;
+    *at = p + len;
+    return true;
+}
+/* SEC1 ECPrivateKey to the ANSI X9.63 form SecKeyCreateWithData
+   wants: 0x04, X, Y, private scalar. The public point comes
+   from the [1] field; without it the key refuses. */
+static bool mac_ec_sec1_to_x963(const unsigned char *der,
+                                size_t der_len,
+                                unsigned char **out,
+                                size_t *out_len) {
+    const unsigned char *at = der, *end = der + der_len;
+    int tag; const unsigned char *body; size_t body_len;
+    if (!mac_der_tlv(&at, end, &tag, &body, &body_len) ||
+        tag != 0x30) return false;
+    at = body; end = body + body_len;
+    const unsigned char *priv = NULL, *pub = NULL;
+    size_t priv_len = 0, pub_len = 0;
+    while (at < end) {
+        const unsigned char *content; size_t len;
+        if (!mac_der_tlv(&at, end, &tag, &content, &len))
+            return false;
+        if (tag == 0x04 && !priv) {
+            priv = content; priv_len = len;
+        } else if (tag == 0xa1) {
+            const unsigned char *inner = content;
+            const unsigned char *inner_end = content + len;
+            const unsigned char *bits; size_t bits_len;
+            if (!mac_der_tlv(&inner, inner_end, &tag, &bits,
+                             &bits_len) || tag != 0x03 ||
+                bits_len < 2 || bits[0] != 0)
+                return false;
+            pub = bits + 1; pub_len = bits_len - 1;
+        }
+    }
+    if (!priv || !pub || pub_len < 3 || pub[0] != 0x04 ||
+        ((pub_len - 1) % 2) != 0)
+        return false;
+    size_t coord = (pub_len - 1) / 2;
+    if (priv_len == 0 || priv_len > coord) return false;
+    *out = xmalloc(pub_len + coord);
+    memcpy(*out, pub, pub_len);
+    memset(*out + pub_len, 0, coord - priv_len);
+    memcpy(*out + pub_len + coord - priv_len, priv, priv_len);
+    *out_len = pub_len + coord;
+    return true;
+}
+/* Unwrap the runner private key PEM to raw key bytes plus
+   RSA or EC type for SecKeyCreateWithData. */
+static bool mac_tls_unwrap_key(const unsigned char *pem,
+                               unsigned char **out,
+                               size_t *out_len, bool *is_ec) {
+    static const struct { const char *label; int kind; }
+    kinds[] = {
+        { "RSA PRIVATE KEY", 0 }, { "EC PRIVATE KEY", 1 },
+        { "PRIVATE KEY", 2 },
+    };
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]);
+         k++) {
+        char begin_marker[64], end_marker[64];
+        snprintf(begin_marker, sizeof(begin_marker),
+                 "-----BEGIN %s-----", kinds[k].label);
+        snprintf(end_marker, sizeof(end_marker),
+                 "-----END %s-----", kinds[k].label);
+        const char *begin = strstr((const char *)pem,
+                                   begin_marker);
+        if (!begin) continue;
+        const char *body = begin + strlen(begin_marker);
+        const char *end = strstr(body, end_marker);
+        if (!end) return false;
+        unsigned char *der = xmalloc(1048576);
+        long der_len = mac_tls_b64_decode(
+            body, (size_t)(end - body), der, 1048576);
+        if (der_len <= 0) { free(der); return false; }
+        if (kinds[k].kind == 0) {
+            *out = der; *out_len = (size_t)der_len;
+            *is_ec = false;
+            return true;
+        }
+        if (kinds[k].kind == 1) {
+            bool good = mac_ec_sec1_to_x963(
+                der, (size_t)der_len, out, out_len);
+            memset(der, 0, (size_t)der_len);
+            free(der);
+            *is_ec = true;
+            return good;
+        }
+        /* PKCS#8: SEQUENCE { version, SEQUENCE { OID },
+           OCTET STRING inner key }. */
+        const unsigned char *at = der;
+        const unsigned char *der_end = der + der_len;
+        int tag; const unsigned char *seq; size_t seq_len;
+        bool good = mac_der_tlv(&at, der_end, &tag, &seq,
+                                &seq_len) && tag == 0x30;
+        const unsigned char *inner = NULL;
+        size_t inner_len = 0;
+        bool ec = false;
+        if (good) {
+            at = seq; der_end = seq + seq_len;
+            const unsigned char *part; size_t part_len;
+            good = mac_der_tlv(&at, der_end, &tag, &part,
+                               &part_len) && tag == 0x02;
+            if (good) {
+                good = mac_der_tlv(&at, der_end, &tag, &part,
+                                   &part_len) && tag == 0x30;
+            }
+            if (good) {
+                const unsigned char *alg = part;
+                const unsigned char *alg_end = part + part_len;
+                const unsigned char *oid; size_t oid_len;
+                good = mac_der_tlv(&alg, alg_end, &tag, &oid,
+                                   &oid_len) && tag == 0x06;
+                static const unsigned char rsa_oid[] = {
+                    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
+                    0x01, 0x01, 0x01 };
+                static const unsigned char ec_oid[] = {
+                    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+                if (good && oid_len == sizeof(rsa_oid) &&
+                    memcmp(oid, rsa_oid, oid_len) == 0)
+                    ec = false;
+                else if (good && oid_len == sizeof(ec_oid) &&
+                         memcmp(oid, ec_oid, oid_len) == 0)
+                    ec = true;
+                else good = false;
+            }
+            if (good) {
+                good = mac_der_tlv(&at, der_end, &tag, &inner,
+                                   &inner_len) && tag == 0x04;
+            }
+        }
+        if (good && !ec) {
+            *out = xmalloc(inner_len);
+            memcpy(*out, inner, inner_len);
+            *out_len = inner_len;
+        } else if (good) {
+            good = mac_ec_sec1_to_x963(inner, inner_len, out,
+                                       out_len);
+        }
+        memset(der, 0, (size_t)der_len);
+        free(der);
+        *is_ec = ec;
+        return good;
+    }
+    return false;
+}
+static void *mac_tls_server_certificates(void) {
+    if (!g_tls_cert || !g_tls_key || !mac_tls_load())
+        return NULL;
+    size_t cert_len = 0, key_len = 0;
+    unsigned char *cert_bytes =
+        mac_tls_read_file(g_tls_cert, &cert_len);
+    unsigned char *key_bytes =
+        mac_tls_read_file(g_tls_key, &key_len);
+    void *certs[64];
+    size_t cert_count = 0;
+    void *identity = NULL, *array = NULL;
+    unsigned char *raw_key = NULL;
+    size_t raw_key_len = 0;
+    if (!cert_bytes || !key_bytes) goto done;
+    {
+        const char *begin_marker =
+            "-----BEGIN CERTIFICATE-----";
+        const char *end_marker = "-----END CERTIFICATE-----";
+        char *cursor = (char *)cert_bytes;
+        bool saw_pem = false;
+        for (;;) {
+            char *begin = strstr(cursor, begin_marker);
+            if (!begin) break;
+            saw_pem = true;
+            char *body = begin + strlen(begin_marker);
+            char *end = strstr(body, end_marker);
+            if (!end || cert_count >= 64) goto done;
+            unsigned char *der = xmalloc(1048576);
+            long der_len = mac_tls_b64_decode(
+                body, (size_t)(end - body), der, 1048576);
+            void *data = der_len > 0
+                ? g_mac_tls.cf_data_create(
+                      NULL, der, (MacCFIndex)der_len)
+                : NULL;
+            free(der);
+            if (!data) goto done;
+            void *cert =
+                g_mac_tls.cert_create_with_data(NULL, data);
+            g_mac_tls.cf_release(data);
+            if (!cert) goto done;
+            certs[cert_count++] = cert;
+            cursor = end + strlen(end_marker);
+        }
+        if (!saw_pem) {
+            void *data = g_mac_tls.cf_data_create(
+                NULL, cert_bytes, (MacCFIndex)cert_len);
+            if (!data) goto done;
+            void *cert =
+                g_mac_tls.cert_create_with_data(NULL, data);
+            g_mac_tls.cf_release(data);
+            if (!cert) goto done;
+            certs[cert_count++] = cert;
+        }
+    }
+    {
+        bool is_ec = false;
+        if (!mac_tls_unwrap_key(key_bytes, &raw_key,
+                                &raw_key_len, &is_ec))
+            goto done;
+        void *data = g_mac_tls.cf_data_create(
+            NULL, raw_key, (MacCFIndex)raw_key_len);
+        const void *keys[2] = { g_mac_tls.attr_key_type,
+                                g_mac_tls.attr_key_class };
+        const void *values[2] = {
+            is_ec ? g_mac_tls.key_type_ec
+                  : g_mac_tls.key_type_rsa,
+            g_mac_tls.key_class_private };
+        void *attrs = g_mac_tls.cf_dict_create(
+            NULL, keys, values, 2,
+            g_mac_tls.cf_dict_key_callbacks,
+            g_mac_tls.cf_dict_value_callbacks);
+        void *error = NULL;
+        void *key = (data && attrs)
+            ? g_mac_tls.sec_key_create(data, attrs, &error)
+            : NULL;
+        if (error) g_mac_tls.cf_release(error);
+        if (attrs) g_mac_tls.cf_release(attrs);
+        if (data) g_mac_tls.cf_release(data);
+        if (!key) goto done;
+        /* NULL identity means the key does not match the
+           leaf certificate: mismatched pair refuses. */
+        identity = g_mac_tls.identity_create(NULL, certs[0],
+                                             key);
+        g_mac_tls.cf_release(key);
+        if (!identity) goto done;
+    }
+    {
+        const void *items[64];
+        items[0] = identity;
+        for (size_t i = 1; i < cert_count; i++)
+            items[i] = certs[i];
+        array = g_mac_tls.cf_array_create(
+            NULL, items, (MacCFIndex)cert_count,
+            g_mac_tls.cf_type_array_callbacks);
+    }
+done:
+    if (raw_key) {
+        memset(raw_key, 0, raw_key_len);
+        free(raw_key);
+    }
+    if (identity) g_mac_tls.cf_release(identity);
+    for (size_t i = 0; i < cert_count; i++)
+        g_mac_tls.cf_release(certs[i]);
+    if (cert_bytes) free(cert_bytes);
+    if (key_bytes) {
+        memset(key_bytes, 0, key_len);
+        free(key_bytes);
+    }
+    return array;
+}
+static bool mac_tls_server_files_valid(void) {
+    void *array = mac_tls_server_certificates();
+    if (!array) return false;
+    g_mac_tls.cf_release(array);
+    return true;
+}
+/* Version floor and cipher intersect, shared by client and
+   server: TLS 1.2 floor, TLS 1.3 maximum, ECDHE with
+   AES-GCM or ChaCha20-Poly1305 plus TLS 1.3 suites only. */
+static bool mac_tls_configure(void *context) {
+    if (g_mac_tls.set_version_min(context, 8) != 0)
+        return false;
+    if (g_mac_tls.set_version_max(context, 10) != 0 &&
+        g_mac_tls.set_version_max(context, 8) != 0)
+        return false;
+    static const MacCipherSuite wanted[] = {
+        0x1302, 0x1303, 0x1301,
+        0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f
+    };
+    MacCipherSuite supported[128];
+    size_t supported_count = 128;
+    if (g_mac_tls.supported_ciphers(context, supported,
+                                    &supported_count) != 0)
+        return false;
+    MacCipherSuite enabled[9];
+    size_t enabled_count = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]);
+         i++) {
+        for (size_t j = 0; j < supported_count; j++) {
+            if (supported[j] == wanted[i]) {
+                enabled[enabled_count++] = wanted[i];
+                break;
+            }
+        }
+    }
+    return enabled_count > 0 &&
+        g_mac_tls.set_enabled_ciphers(context, enabled,
+                                      enabled_count) == 0;
+}
+static bool mac_tls_set_alpn(void *context, MacTlsConn *conn) {
+    conn->alpn_string = g_mac_tls.cf_string_create(
+        NULL, "http/1.1", 0x08000100u);
+    if (!conn->alpn_string) return false;
+    const void *values[1] = { conn->alpn_string };
+    conn->alpn_array = g_mac_tls.cf_array_create(
+        NULL, values, 1, g_mac_tls.cf_type_array_callbacks);
+    return conn->alpn_array &&
+        g_mac_tls.set_alpn(context, conn->alpn_array) == 0;
 }
 
 /* Evaluate the peer certificates with an SSL policy naming
@@ -9833,6 +10237,13 @@ static void tls_destroy_conn(MNet *net) {
         net->tls_ssl = NULL;
     }
     if (net->tls_ctx) {
+        MacTlsConn *io = (MacTlsConn *)net->tls_ctx;
+        if (g_mac_tls.ok) {
+            if (io->alpn_array)
+                g_mac_tls.cf_release(io->alpn_array);
+            if (io->alpn_string)
+                g_mac_tls.cf_release(io->alpn_string);
+        }
         free(net->tls_ctx);
         net->tls_ctx = NULL;
     }
@@ -9856,12 +10267,14 @@ static void tls_destroy_conn(MNet *net) {
 static bool net_destroy(MNet *net) {
     bool ok = true;
     if (net->kind == 4) tls_destroy_conn(net);
-#if defined(__linux__)
     if (net->kind == 5 && net->tls_ctx) {
+#if defined(__linux__)
         if (g_tls.ok) g_tls.ctx_free(net->tls_ctx);
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+        if (g_mac_tls.ok) g_mac_tls.cf_release(net->tls_ctx);
+#endif
         net->tls_ctx = NULL;
     }
-#endif
     if (net->fd >= 0) {
         if (net_is_listener_kind(net->kind) && net->port != 0) {
             host_lock();
@@ -10133,7 +10546,6 @@ win_done:
     MacTlsConn *conn = xcalloc(1, sizeof(MacTlsConn));
     conn->fd = (int)sock;
     bool good = false;
-    void *alpn_string = NULL, *alpn_array = NULL;
     if (g_mac_tls.set_io_funcs(context, mac_tls_read_cb,
                                mac_tls_write_cb) != 0)
         goto done;
@@ -10144,43 +10556,9 @@ win_done:
        kSSLSessionOptionBreakOnServerAuth is 0. */
     if (g_mac_tls.set_session_option(context, 0, 1) != 0)
         goto done;
-    /* TLS 1.2 floor (kTLSProtocol12 is 8), TLS 1.3 maximum
-       (kTLSProtocol13 is 10). Older systems that refuse the
-       maximum get TLS 1.2, still at the floor. */
-    if (g_mac_tls.set_version_min(context, 8) != 0) goto done;
-    if (g_mac_tls.set_version_max(context, 10) != 0 &&
-        g_mac_tls.set_version_max(context, 8) != 0)
-        goto done;
-    {
-        /* Authenticated encryption with forward secrecy only:
-           ECDHE with AES-GCM or ChaCha20-Poly1305, plus the
-           TLS 1.3 suites. Intersect with what this system
-           supports, require at least one, enable only those. */
-        static const MacCipherSuite wanted[] = {
-            0x1302, 0x1303, 0x1301,
-            0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f
-        };
-        MacCipherSuite supported[128];
-        size_t supported_count = 128;
-        if (g_mac_tls.supported_ciphers(context, supported,
-                                        &supported_count) != 0)
-            goto done;
-        MacCipherSuite enabled[9];
-        size_t enabled_count = 0;
-        for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]);
-             i++) {
-            for (size_t j = 0; j < supported_count; j++) {
-                if (supported[j] == wanted[i]) {
-                    enabled[enabled_count++] = wanted[i];
-                    break;
-                }
-            }
-        }
-        if (enabled_count == 0 ||
-            g_mac_tls.set_enabled_ciphers(context, enabled,
-                                          enabled_count) != 0)
-            goto done;
-    }
+    /* TLS 1.2 floor, TLS 1.3 maximum, authenticated
+       encryption with forward secrecy only. */
+    if (!mac_tls_configure(context)) goto done;
     if (!is_ip) {
         /* SNI carries the granted hostname. IP literals send
            no SNI; the trust policy still names the IP, so the
@@ -10189,17 +10567,7 @@ win_done:
                                       strlen(host)) != 0)
             goto done;
     }
-    alpn_string = g_mac_tls.cf_string_create(NULL, "http/1.1",
-                                             0x08000100u);
-    if (!alpn_string) goto done;
-    {
-        const void *values[1] = { alpn_string };
-        alpn_array = g_mac_tls.cf_array_create(
-            NULL, values, 1, g_mac_tls.cf_type_array_callbacks);
-    }
-    if (!alpn_array ||
-        g_mac_tls.set_alpn(context, alpn_array) != 0)
-        goto done;
+    if (!mac_tls_set_alpn(context, conn)) goto done;
     if (!net_set_nonblocking(sock, true)) goto done;
     {
         int64_t deadline = mac_tls_deadline();
@@ -10244,10 +10612,12 @@ win_done:
     *ctx_out = conn;
     good = true;
 done:
-    if (alpn_array) g_mac_tls.cf_release(alpn_array);
-    if (alpn_string) g_mac_tls.cf_release(alpn_string);
     if (!good) {
         g_mac_tls.cf_release(context);
+        if (conn->alpn_array)
+            g_mac_tls.cf_release(conn->alpn_array);
+        if (conn->alpn_string)
+            g_mac_tls.cf_release(conn->alpn_string);
         free(conn);
     }
     return good;
@@ -10385,6 +10755,17 @@ done:
 #endif
 }
 
+static void tls_server_ctx_free(void *ctx) {
+    if (!ctx) return;
+#if defined(__linux__)
+    if (g_tls.ok) g_tls.ctx_free(ctx);
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+    if (g_mac_tls.ok) g_mac_tls.cf_release(ctx);
+#else
+    (void)ctx;
+#endif
+}
+
 /* Open TCP connect or listen, UDP connect or bind. The host
    string is consumed by the caller either way. Refusal answers
    a dummy handle and ok false, before DNS and before socket. */
@@ -10457,6 +10838,16 @@ static Value net_open(int proto, bool is_listen,
             Value y = { type, { .net = net_dummy(kind) } };
             return y;
         }
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+        /* Iteration 43: SecIdentity array from the runner
+           PEM files, built before the socket exists. */
+        server_ctx = mac_tls_server_certificates();
+        if (!server_ctx) {
+            fprintf(stderr, "tls: cannot load --tls-cert or "
+                            "--tls-key, refusing to listen\n");
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
 #else
         fprintf(stderr, "tls: TLS server is not built on "
                         "this platform yet, refusing to "
@@ -10467,9 +10858,7 @@ static Value net_open(int proto, bool is_listen,
     }
     if (!net_granted(proto, is_listen, host, port) ||
         !net_platform_init() || !net_reserve(is_listen)) {
-#if defined(__linux__)
-        if (server_ctx) g_tls.ctx_free(server_ctx);
-#endif
+        tls_server_ctx_free(server_ctx);
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
@@ -10557,9 +10946,7 @@ static Value net_open(int proto, bool is_listen,
     }
     if (s == NET_INVALID_SOCKET) {
         net_release(is_listen);
-#if defined(__linux__)
-        if (server_ctx) g_tls.ctx_free(server_ctx);
-#endif
+        tls_server_ctx_free(server_ctx);
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
@@ -10645,8 +11032,9 @@ static Value net_accept(MNet *listener, bool *ok_out) {
    5 second deadline before the program sees a connection.
    Plain TCP to a TLS port fails the handshake and answers a
    dummy with ok false; no plaintext is read or sent. A
-   plain listener, a dummy, or a non-Linux platform also
-   answers ok false, never a plain accept. The accepted
+   plain listener, a dummy, or Windows also answers ok
+   false, never a plain accept. Linux through OpenSSL,
+   macOS through SecureTransport, iteration 43. The accepted
    connection reuses NET_READ, NET_WRITE, and
    NET_CLOSE_CONN with the same byte limits. */
 static Value net_accept_tls(MNet *listener, bool *ok_out) {
@@ -10656,7 +11044,90 @@ static Value net_accept_tls(MNet *listener, bool *ok_out) {
         Value y = { T_CONNECTION, { .net = net_dummy(4) } };
         return y;
     }
-#if !defined(__linux__)
+#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+    if (!net_wait((NetSocket)listener->fd, false)) {
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    NetSocket s = accept((NetSocket)listener->fd, NULL, NULL);
+    void *context = NULL;
+    MacTlsConn *conn = NULL;
+    bool good = s != NET_INVALID_SOCKET && g_mac_tls.ok &&
+                listener->tls_ctx;
+    if (good) {
+        /* kSSLServerSide is 0, kSSLStreamType is 0. */
+        context = g_mac_tls.create_context(NULL, 0, 0);
+        conn = xcalloc(1, sizeof(MacTlsConn));
+        conn->fd = (int)s;
+        good = context &&
+            g_mac_tls.set_io_funcs(context, mac_tls_read_cb,
+                                   mac_tls_write_cb) == 0 &&
+            g_mac_tls.set_connection(context, conn) == 0 &&
+            g_mac_tls.set_certificate(context,
+                                      listener->tls_ctx) == 0 &&
+            /* kNeverAuthenticate is 0: no client
+               certificate is requested, version 1. */
+            g_mac_tls.set_client_auth(context, 0) == 0 &&
+            mac_tls_configure(context) &&
+            mac_tls_set_alpn(context, conn) &&
+            net_set_nonblocking(s, true);
+    }
+    if (good) {
+        int64_t deadline = mac_tls_deadline();
+        for (;;) {
+            if (mac_tls_now_ms() >= deadline) {
+                good = false;
+                break;
+            }
+            conn->want_read = conn->want_write = false;
+            MacOSStatus status = g_mac_tls.handshake(context);
+            if (status == 0) break;
+            if (status == -9803 &&
+                mac_tls_wait(conn, deadline))
+                continue;
+            /* Plain TCP, a bad ClientHello, or a client
+               that walks away lands here: no plaintext is
+               read or sent, the socket closes. */
+            fprintf(stderr, "tls: server handshake failed "
+                            "(%d), connection refused\n",
+                    (int)status);
+            good = false;
+            break;
+        }
+    }
+    if (good) {
+        int negotiated = 0;
+        if (g_mac_tls.negotiated_version(context,
+                                         &negotiated) != 0 ||
+            negotiated < 8 || negotiated == 9)
+            good = false;
+    }
+    if (!good) {
+        if (context) g_mac_tls.cf_release(context);
+        if (conn) {
+            if (conn->alpn_array)
+                g_mac_tls.cf_release(conn->alpn_array);
+            if (conn->alpn_string)
+                g_mac_tls.cf_release(conn->alpn_string);
+            free(conn);
+        }
+        if (s != NET_INVALID_SOCKET) net_close_socket(s);
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = 4;
+    net->fd = (int64_t)s;
+    net->tls_ssl = context;
+    net->tls_ctx = conn;
+    snprintf(net->host, sizeof(net->host), "%s",
+             listener->host);
+    *ok_out = true;
+    Value y = { T_CONNECTION, { .net = net } };
+    return y;
+#elif !defined(__linux__)
     net_release(false);
     fprintf(stderr, "tls: TLS server is not built on this "
                     "platform yet, connection refused\n");
@@ -69758,10 +70229,10 @@ static void usage(void) {
            "per destination: --allow-net tcp|udp|tls:HOST:PORT\n"
            "to connect, IPv6 bracketed tcp:[::1]:PORT,\n"
            "--allow-listen tcp|udp|tls:HOST:PORT to listen,\n"
-           "bind, or serve TLS. TLS server (Linux interpreter)\n"
-           "needs runner --tls-cert FILE and --tls-key FILE;\n"
-           "the key never enters the program. Mac and Windows\n"
-           "TLS server not built yet, refuses, never plain.\n"
+           "bind, or serve TLS. TLS server (Linux and macOS\n"
+           "interpreter) needs runner --tls-cert FILE and\n"
+           "--tls-key FILE; the key never enters the program.\n"
+           "Windows TLS server not built yet, never plain.\n"
            "TLS is encrypted, certificate chain, expiry, and\n"
            "hostname checked, no insecure bypass. --tls-ca FILE\n"
            "names one extra runner-trusted CA for a private\n"
@@ -70068,9 +70539,9 @@ int main(int argc, char **argv) {
                        "                   --tls-cert and "
                        "--tls-key, key never in\n"
                        "                   the program; Linux "
-                       "interpreter only,\n"
-                       "                   Mac and Windows "
-                       "server not built yet,\n"
+                       "and macOS interpreter,\n"
+                       "                   Windows server not "
+                       "built yet,\n"
                        "                   native emit refuses "
                        "TLS_ACCEPT (964)\n"
                        "                   by name for now\n");

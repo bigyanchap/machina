@@ -240,7 +240,7 @@ source is a security bug, not a cosmetic bug.
   host, and it is unproved until a real Windows verdict;
   a missing library or symbol answers ok false, never plain
   fallback. Native emit refuses TLS_CONNECT by name.
-  TLS server, iteration 42, Linux interpreter first:
+  TLS server, iteration 42 Linux, iteration 43 macOS:
   NET_LISTEN under an exact tls listen grant makes a TLS
   listener, TLS_ACCEPT (964) completes the handshake
   before the program sees a connection, and the runner
@@ -257,9 +257,12 @@ source is a security bug, not a cosmetic bug.
   ignored with one certificate, and no client
   certificate is requested in version 1, so any client
   that can reach the granted port can connect; the grant
-  and the bind address are the access control. The macOS
-  and Windows TLS server are not built yet and refuse,
-  never plain. Native emit refuses TLS_ACCEPT by name.
+  and the bind address are the access control. On macOS
+  the identity is built in memory from the PEM files by
+  SecIdentityCreate, no keychain, and key bytes are wiped
+  after import; encrypted private keys refuse. The
+  Windows TLS server is not built yet and refuses, never
+  plain. Native emit refuses TLS_ACCEPT by name.
   Revocation is whatever the operating system stack does;
   Machina adds no side channel that breaks the grant rule.
   On Windows chain building is cache-only for URL

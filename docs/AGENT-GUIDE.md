@@ -278,7 +278,7 @@ commit f020b6ec; the first Windows CI compile found real
 portability errors, now fixed, and the rerun went green,
 Linux guard job green in the same run.
 Native emit refuses TLS_CONNECT E300 named.
-TLS server, iteration 42, Linux interpreter first:
+TLS server, iteration 42 Linux, iteration 43 macOS:
 NET_LISTEN (951) under an exact `--allow-listen
 tls:HOST:PORT` grant makes a TLS listener, and TLS_ACCEPT
 (964) `listener -> listener connection bool` accepts one
@@ -302,9 +302,15 @@ requested. Plain TCP to a TLS port fails the handshake,
 answers a dummy connection and ok false, and no plaintext
 is read or sent. Read, write, and close reuse 953, 954,
 and 955 with the same limits. Linux uses OpenSSL loaded at
-run time, fail closed. The macOS and Windows TLS server
-are not built yet: a tls listen grant there refuses and
-never listens plain. Native emit refuses TLS_ACCEPT by
+run time, fail closed. macOS uses SecureTransport loaded
+at run time: SecIdentityCreate builds the identity in
+memory from the PEM certificate and RSA or EC private
+key, no keychain, key bytes wiped after import, same
+version floor, ciphers, ALPN, and 5 second handshake.
+Mac server is stub-compiled and unproved until a real
+Mac run of `make tls-server-test`. The Windows TLS
+server is not built yet: a tls listen grant there
+refuses and never listens plain. Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
 localhost port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,

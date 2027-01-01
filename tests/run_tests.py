@@ -6428,7 +6428,7 @@ def main():
               and "plain TCP is refused" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
         got = run(["verify", str(tls_server_path)])
-        check("tls server verify notes linux and native refusal",
+        check("tls server verify notes platforms and native refusal",
               "tls server" in got.stdout
               and "--tls-cert" in got.stdout
               and "TLS_ACCEPT (964)" in got.stdout
@@ -6477,9 +6477,16 @@ def main():
                   "SSL_CTX_check_private_key",
                   "SSL_CTX_set_alpn_select_cb",
                   "SSL_select_next_proto",
-                  "tls_server_ctx_new", "net_accept_tls"))
+                  "tls_server_ctx_new", "net_accept_tls",
+                  "SSLSetCertificate",
+                  "SSLSetClientSideAuthenticate",
+                  "SecKeyCreateWithData", "SecIdentityCreate",
+                  "kSecAttrKeyTypeECSECPrimeRandom",
+                  "mac_tls_server_certificates",
+                  "mac_tls_unwrap_key"))
               and "no client certificate is" in mac_source
-              and "SNI ignored" in mac_source,
+              and "SNI ignored" in mac_source
+              and "no keychain" in mac_source,
               "tls server symbol missing from source")
         check("tls server test target",
               "tls-server-test:" in makefile
