@@ -5160,10 +5160,27 @@ typedef struct {
 
 typedef struct MRecord MRecord;
 
+/* One entry in the fake in-memory file system, iteration 36.
+   Entries are heap objects so an open handle keeps its file
+   across rename and remove, like a real descriptor. Deleted
+   entries stay allocated until the next fake reset. */
+typedef struct {
+    char *path;         /* normalized relative path */
+    bool is_dir;
+    bool deleted;
+    char *data;
+    size_t len;
+    size_t cap;
+} FakeEntry;
+
 /* A linear file handle. One owner, consumed exactly once by
-   FILE_CLOSE; the checker forbids copying or discarding it. */
+   FILE_CLOSE; the checker forbids copying or discarding it.
+   Exactly one of f and fake is live, or neither for a dummy. */
 typedef struct {
     FILE *f;            /* NULL when open failed or already closed */
+    FakeEntry *fake;    /* fake file system entry, or NULL */
+    int64_t mode;       /* 0 read, 1 write, 2 append */
+    size_t pos;         /* fake read and write position */
 } MFile;
 
 /* A software framebuffer: packed red, green, blue bytes, row
@@ -5411,6 +5428,9 @@ static Value value_clone(Value x) {
     if (x.type == T_FILE) {
         MFile *mf = xmalloc(sizeof(MFile));
         mf->f = NULL;
+        mf->fake = NULL;
+        mf->mode = 0;
+        mf->pos = 0;
         Value y = { T_FILE, { .file = mf } };
         return y;
     }
@@ -5636,6 +5656,24 @@ typedef struct {
 
 static uint64_t g_random_state = 88172645463325252ULL;
 
+/* Effect swapping state, iteration 36. The fake services are
+   defined with the file operations below; these flags and the
+   clock and random values live here because clock_ms and the
+   random stream read them. */
+static bool g_fake_fs_on = false;
+static bool g_fake_clock_on = false;
+static bool g_fake_random_on = false;
+static bool g_fake_stdin_on = false;
+static bool g_fake_env_on = false;
+static bool g_fake_console_on = false;
+static int64_t g_fake_clock_start = 0;
+static int64_t g_fake_clock_now = 0;
+static uint64_t g_fake_random_seed = 0;
+static void fake_reset(void);
+static void fake_console_write(const char *bytes, size_t len);
+static void fake_console_report(void);
+static bool fake_any(void);
+
 static uint64_t next_random(void) {
     /* One shared deterministic stream, guarded so concurrent
        draws cannot tear the state. Which thread gets which
@@ -5649,9 +5687,28 @@ static uint64_t next_random(void) {
 }
 
 static int64_t clock_ms(void) {
+    if (g_fake_clock_on) {
+        /* Fixed start, then one millisecond per read, so two
+           reads in a test always differ by exactly one. */
+        host_lock();
+        int64_t now = g_fake_clock_now;
+        if (g_fake_clock_now < INT64_MAX) g_fake_clock_now++;
+        host_unlock();
+        return now;
+    }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void fake_clock_advance(int64_t ms) {
+    if (!g_fake_clock_on || ms <= 0) return;
+    host_lock();
+    if (g_fake_clock_now > INT64_MAX - ms)
+        g_fake_clock_now = INT64_MAX;
+    else
+        g_fake_clock_now += ms;
+    host_unlock();
 }
 
 #define VPUSH(x) do { frame->stack[frame->depth++] = (x); } while (0)
@@ -6231,6 +6288,618 @@ static MString *dir_list_string(const MString *path, bool *ok) {
     *ok = true;
     return str;
 }
+
+
+/* ------------------------------------------------------------------ */
+/* Effect swapping for tests, iteration 36.                            */
+/*                                                                     */
+/* The runner can swap real services for fake deterministic ones: an  */
+/* in-memory file system, a fixed clock, a seeded random stream,      */
+/* scripted stdin, a fixed environment, and a captured console.       */
+/* Declared effects do not change and grants never widen: a program   */
+/* that declares file effect 16 still needs the runner grant, and     */
+/* fake mode only decides where that granted effect lands. With       */
+/* --fake-fs on, no file operation touches the real disk, including   */
+/* directory listing, metadata, rename, and framebuffer save.         */
+/* Network is not faked and stays grant-locked exactly as before.     */
+/* Fake services are an interpreter test feature; native binaries     */
+/* are unchanged and ignore these flags.                              */
+/*                                                                     */
+/* State resets before every run and before every property case, so   */
+/* the same command gives the same output every time. Seed files      */
+/* come back, the clock returns to its start, stdin rewinds, the      */
+/* random stream restarts, and the captured console empties.          */
+/* ------------------------------------------------------------------ */
+
+#define FAKE_MAX_ENTRIES 10000
+#define FAKE_MAX_FILE_BYTES (16u * 1024u * 1024u)
+#define FAKE_MAX_TOTAL_BYTES (64u * 1024u * 1024u)
+#define FAKE_MAX_SEEDS 1024
+#define FAKE_MAX_ENV 1024
+#define FAKE_MAX_CONSOLE (16u * 1024u * 1024u)
+
+typedef struct {
+    char *path;         /* normalized, no leading slash */
+    char *text;         /* decoded seed bytes, NUL terminated */
+    size_t len;
+} FakeSeed;
+
+typedef struct {
+    char *name;
+    char *value;
+} FakeEnvEntry;
+
+static FakeSeed g_fake_seeds[FAKE_MAX_SEEDS];
+static size_t g_fake_seed_count = 0;
+static FakeEnvEntry g_fake_env[FAKE_MAX_ENV];
+static size_t g_fake_env_count = 0;
+static FakeEntry **g_fake_entries = NULL;
+static size_t g_fake_entry_count = 0;
+static size_t g_fake_entry_cap = 0;
+static size_t g_fake_total_bytes = 0;
+static char *g_fake_stdin_text = NULL;
+static size_t g_fake_stdin_len = 0;
+static size_t g_fake_stdin_pos = 0;
+static char *g_fake_console_buf = NULL;
+static size_t g_fake_console_len = 0;
+static size_t g_fake_console_cap = 0;
+
+static bool fake_any(void) {
+    return g_fake_fs_on || g_fake_clock_on || g_fake_random_on ||
+           g_fake_stdin_on || g_fake_env_on || g_fake_console_on;
+}
+
+/* Decode the small escape set runner flags accept: \n, \t, \r,
+   and \\. Any other escaped character stands for itself. The
+   result is malloc'd and NUL terminated; len excludes the NUL. */
+static char *fake_decode_escapes(const char *text, size_t *len_out) {
+    size_t n = strlen(text);
+    char *out = xmalloc(n + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (text[i] == '\\' && i + 1 < n) {
+            i++;
+            out[pos++] = text[i] == 'n' ? '\n'
+                         : text[i] == 't' ? '\t'
+                         : text[i] == 'r' ? '\r'
+                                          : text[i];
+        } else {
+            out[pos++] = text[i];
+        }
+    }
+    out[pos] = '\0';
+    if (len_out) *len_out = pos;
+    return out;
+}
+
+/* Normalize a fake path with the same rules confinement applies
+   to real paths: no absolute path, no parent component, no
+   embedded NUL. Dot components and repeated slashes collapse.
+   The single path "." names the fake root when allow_dot is set.
+   Returns a malloc'd normalized path, or NULL on refusal. */
+static char *fake_normalize(const char *bytes, size_t len,
+                            bool allow_dot) {
+    if (len == 0 || bytes[0] == '/' ||
+        memchr(bytes, '\0', len)) return NULL;
+    if (allow_dot && len == 1 && bytes[0] == '.') {
+        char *copy = xmalloc(2);
+        copy[0] = '.';
+        copy[1] = '\0';
+        return copy;
+    }
+    char *out = xmalloc(len + 1);
+    size_t pos = 0;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && bytes[i] == '/') i++;
+        size_t start = i;
+        while (i < len && bytes[i] != '/') i++;
+        size_t part = i - start;
+        if (part == 0) continue;
+        if (part == 2 && bytes[start] == '.' &&
+            bytes[start + 1] == '.') {
+            free(out);
+            return NULL;
+        }
+        if (part == 1 && bytes[start] == '.') continue;
+        if (pos) out[pos++] = '/';
+        memcpy(out + pos, bytes + start, part);
+        pos += part;
+    }
+    if (pos == 0) {
+        free(out);
+        if (!allow_dot) return NULL;
+        char *copy = xmalloc(2);
+        copy[0] = '.';
+        copy[1] = '\0';
+        return copy;
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+static FakeEntry *fake_find(const char *path) {
+    for (size_t i = 0; i < g_fake_entry_count; i++) {
+        FakeEntry *e = g_fake_entries[i];
+        if (!e->deleted && strcmp(e->path, path) == 0) return e;
+    }
+    return NULL;
+}
+
+static FakeEntry *fake_new_entry(const char *path, bool is_dir) {
+    if (g_fake_entry_count >= FAKE_MAX_ENTRIES) return NULL;
+    if (g_fake_entry_count == g_fake_entry_cap) {
+        g_fake_entry_cap = g_fake_entry_cap ? g_fake_entry_cap * 2 : 64;
+        g_fake_entries = xrealloc(
+            g_fake_entries, g_fake_entry_cap * sizeof(FakeEntry *));
+    }
+    FakeEntry *e = xcalloc(1, sizeof(FakeEntry));
+    size_t n = strlen(path) + 1;
+    e->path = xmalloc(n);
+    memcpy(e->path, path, n);
+    e->is_dir = is_dir;
+    g_fake_entries[g_fake_entry_count++] = e;
+    return e;
+}
+
+/* The parent of a normalized path must be the root or a live
+   fake directory, exactly as a real parent must resolve inside
+   the allow-dir. */
+static bool fake_parent_ok(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return true;
+    size_t n = (size_t)(slash - path);
+    char *parent = xmalloc(n + 1);
+    memcpy(parent, path, n);
+    parent[n] = '\0';
+    FakeEntry *e = fake_find(parent);
+    free(parent);
+    return e && e->is_dir;
+}
+
+static bool fake_ensure_parents(const char *path) {
+    char *copy = xmalloc(strlen(path) + 1);
+    strcpy(copy, path);
+    for (char *p = copy; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        FakeEntry *e = fake_find(copy);
+        if (!e) {
+            if (!fake_new_entry(copy, true)) {
+                free(copy);
+                return false;
+            }
+        } else if (!e->is_dir) {
+            free(copy);
+            return false;
+        }
+        *p = '/';
+    }
+    free(copy);
+    return true;
+}
+
+static bool fake_entry_set_data(FakeEntry *e, const char *data,
+                                size_t len) {
+    if (len > FAKE_MAX_FILE_BYTES) return false;
+    if (g_fake_total_bytes - e->len + len > FAKE_MAX_TOTAL_BYTES)
+        return false;
+    if (len + 1 > e->cap) {
+        size_t cap = e->cap ? e->cap : 64;
+        while (cap < len + 1) cap *= 2;
+        e->data = xrealloc(e->data, cap);
+        e->cap = cap;
+    }
+    if (len) memcpy(e->data, data, len);
+    e->data[len] = '\0';
+    g_fake_total_bytes = g_fake_total_bytes - e->len + len;
+    e->len = len;
+    return true;
+}
+
+static void fake_reset(void) {
+    host_lock();
+    for (size_t i = 0; i < g_fake_entry_count; i++) {
+        free(g_fake_entries[i]->path);
+        free(g_fake_entries[i]->data);
+        free(g_fake_entries[i]);
+    }
+    g_fake_entry_count = 0;
+    g_fake_total_bytes = 0;
+    if (g_fake_fs_on) {
+        for (size_t i = 0; i < g_fake_seed_count; i++) {
+            char *path = fake_normalize(g_fake_seeds[i].path,
+                                        strlen(g_fake_seeds[i].path),
+                                        false);
+            if (!path) continue;
+            if (!fake_ensure_parents(path)) {
+                free(path);
+                continue;
+            }
+            FakeEntry *e = fake_find(path);
+            if (!e) e = fake_new_entry(path, false);
+            if (e && !e->is_dir)
+                fake_entry_set_data(e, g_fake_seeds[i].text,
+                                    g_fake_seeds[i].len);
+            free(path);
+        }
+    }
+    g_fake_clock_now = g_fake_clock_start;
+    if (g_fake_random_on) {
+        g_random_state = g_fake_random_seed
+                             ? g_fake_random_seed
+                             : 88172645463325252ULL;
+    }
+    g_fake_stdin_pos = 0;
+    g_fake_console_len = 0;
+    if (g_fake_console_buf) g_fake_console_buf[0] = '\0';
+    host_unlock();
+}
+
+/* Runner flag intake. Each returns 0 on success and sets g_error
+   on refusal, so main can exit 2 before the program starts. */
+static int fake_add_seed(const char *spec) {
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec) {
+        fail("bad --fake-file, want PATH=TEXT");
+        return 1;
+    }
+    if (g_fake_seed_count >= FAKE_MAX_SEEDS) {
+        fail("too many --fake-file seeds");
+        return 1;
+    }
+    size_t path_len = (size_t)(eq - spec);
+    char *raw_path = xmalloc(path_len + 1);
+    memcpy(raw_path, spec, path_len);
+    raw_path[path_len] = '\0';
+    char *path = fake_normalize(raw_path, path_len, false);
+    free(raw_path);
+    if (!path) {
+        fail("bad --fake-file path, want a relative path "
+                  "inside the fake root");
+        return 1;
+    }
+    size_t len = 0;
+    char *text = fake_decode_escapes(eq + 1, &len);
+    if (len > FAKE_MAX_FILE_BYTES) {
+        free(path);
+        free(text);
+        fail("--fake-file text too large");
+        return 1;
+    }
+    g_fake_seeds[g_fake_seed_count].path = path;
+    g_fake_seeds[g_fake_seed_count].text = text;
+    g_fake_seeds[g_fake_seed_count].len = len;
+    g_fake_seed_count++;
+    g_fake_fs_on = true;
+    return 0;
+}
+
+static int fake_add_env(const char *spec) {
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec) {
+        fail("bad --fake-env, want NAME=VALUE");
+        return 1;
+    }
+    if (g_fake_env_count >= FAKE_MAX_ENV) {
+        fail("too many --fake-env entries");
+        return 1;
+    }
+    size_t name_len = (size_t)(eq - spec);
+    char *name = xmalloc(name_len + 1);
+    memcpy(name, spec, name_len);
+    name[name_len] = '\0';
+    size_t value_len = 0;
+    char *value = fake_decode_escapes(eq + 1, &value_len);
+    (void)value_len;
+    g_fake_env[g_fake_env_count].name = name;
+    g_fake_env[g_fake_env_count].value = value;
+    g_fake_env_count++;
+    g_fake_env_on = true;
+    return 0;
+}
+
+static void fake_set_stdin(const char *text) {
+    free(g_fake_stdin_text);
+    g_fake_stdin_text = fake_decode_escapes(text, &g_fake_stdin_len);
+    g_fake_stdin_pos = 0;
+    g_fake_stdin_on = true;
+}
+
+/* One line from scripted stdin, same contract as read_line_from:
+   newline stripped, invalid UTF-8 sanitized, NULL at end. */
+static MString *fake_read_stdin_line(void) {
+    host_lock();
+    if (g_fake_stdin_pos >= g_fake_stdin_len) {
+        host_unlock();
+        return NULL;
+    }
+    size_t start = g_fake_stdin_pos;
+    size_t end = start;
+    while (end < g_fake_stdin_len &&
+           g_fake_stdin_text[end] != '\n') end++;
+    size_t len = end - start;
+    g_fake_stdin_pos = end < g_fake_stdin_len ? end + 1 : end;
+    if (len > 0 && g_fake_stdin_text[start + len - 1] == '\r') len--;
+    if (len > 1024u * 1024u) len = 1024u * 1024u;
+    MString *str = sanitize_bytes(g_fake_stdin_text + start, len);
+    host_unlock();
+    return str;
+}
+
+static const char *fake_env_get(const MString *name) {
+    if (name->byte_len == 0 ||
+        memchr(name->bytes, '\0', name->byte_len) ||
+        memchr(name->bytes, '=', name->byte_len)) return NULL;
+    for (size_t i = g_fake_env_count; i-- > 0;) {
+        if (strcmp(g_fake_env[i].name, name->bytes) == 0)
+            return g_fake_env[i].value;
+    }
+    return NULL;
+}
+
+static void fake_console_write(const char *bytes, size_t len) {
+    host_lock();
+    if (g_fake_console_len + len > FAKE_MAX_CONSOLE)
+        len = FAKE_MAX_CONSOLE - g_fake_console_len;
+    if (g_fake_console_len + len + 1 > g_fake_console_cap) {
+        size_t cap = g_fake_console_cap ? g_fake_console_cap : 256;
+        while (cap < g_fake_console_len + len + 1) cap *= 2;
+        g_fake_console_buf = xrealloc(g_fake_console_buf, cap);
+        g_fake_console_cap = cap;
+    }
+    memcpy(g_fake_console_buf + g_fake_console_len, bytes, len);
+    g_fake_console_len += len;
+    g_fake_console_buf[g_fake_console_len] = '\0';
+    host_unlock();
+}
+
+/* After a run, the captured console goes to stderr between
+   markers, so stdout stays empty and a test can assert the
+   exact captured bytes separately. */
+static void fake_console_report(void) {
+    if (!g_fake_console_on) return;
+    fprintf(stderr, "fake console begin\n");
+    if (g_fake_console_len)
+        fwrite(g_fake_console_buf, 1, g_fake_console_len, stderr);
+    if (g_fake_console_len == 0 ||
+        g_fake_console_buf[g_fake_console_len - 1] != '\n')
+        fputc('\n', stderr);
+    fprintf(stderr, "fake console end\n");
+}
+
+/* Open a fake file. Modes match FILE_OPEN: 0 read, 1 write
+   truncate or create, 2 append or create. The parent must be a
+   fake directory. Returns false on any refusal. */
+static bool fake_open(const MString *path, int64_t mode, MFile *mf) {
+    mf->f = NULL;
+    mf->fake = NULL;
+    mf->mode = mode;
+    mf->pos = 0;
+    char *norm = fake_normalize(path->bytes, path->byte_len, false);
+    if (!norm) return false;
+    host_lock();
+    FakeEntry *e = fake_find(norm);
+    bool ok = false;
+    if (mode == 0) {
+        ok = e && !e->is_dir;
+    } else if (fake_parent_ok(norm)) {
+        if (!e) e = fake_new_entry(norm, false);
+        if (e && !e->is_dir) {
+            ok = mode == 2 || fake_entry_set_data(e, "", 0);
+            mf->pos = mode == 2 ? e->len : 0;
+        }
+    }
+    if (ok) mf->fake = e;
+    host_unlock();
+    free(norm);
+    return ok;
+}
+
+static MString *fake_file_read_line(MFile *mf) {
+    if (!mf->fake || mf->mode != 0) return NULL;
+    host_lock();
+    FakeEntry *e = mf->fake;
+    if (e->deleted || mf->pos >= e->len) {
+        host_unlock();
+        return NULL;
+    }
+    size_t start = mf->pos;
+    size_t end = start;
+    while (end < e->len && e->data[end] != '\n') end++;
+    size_t len = end - start;
+    mf->pos = end < e->len ? end + 1 : end;
+    if (len > 0 && e->data[start + len - 1] == '\r') len--;
+    if (len > 1024u * 1024u) len = 1024u * 1024u;
+    MString *str = sanitize_bytes(e->data + start, len);
+    host_unlock();
+    return str;
+}
+
+static bool fake_file_write(MFile *mf, const char *bytes,
+                            size_t len) {
+    if (!mf->fake || mf->mode == 0) return false;
+    host_lock();
+    FakeEntry *e = mf->fake;
+    bool ok = false;
+    if (!e->deleted && !e->is_dir) {
+        size_t at = mf->mode == 2 ? e->len : mf->pos;
+        size_t need = at + len;
+        if (need <= FAKE_MAX_FILE_BYTES &&
+            g_fake_total_bytes - e->len +
+                    (need > e->len ? need : e->len) <=
+                FAKE_MAX_TOTAL_BYTES) {
+            size_t new_len = need > e->len ? need : e->len;
+            if (new_len + 1 > e->cap) {
+                size_t cap = e->cap ? e->cap : 64;
+                while (cap < new_len + 1) cap *= 2;
+                e->data = xrealloc(e->data, cap);
+                e->cap = cap;
+            }
+            if (at > e->len)
+                memset(e->data + e->len, 0, at - e->len);
+            if (len) memcpy(e->data + at, bytes, len);
+            e->data[new_len] = '\0';
+            g_fake_total_bytes =
+                g_fake_total_bytes - e->len + new_len;
+            e->len = new_len;
+            mf->pos = need;
+            ok = true;
+        }
+    }
+    host_unlock();
+    return ok;
+}
+
+/* Whole-file fake write for framebuffer save, so a fake run
+   never writes a real PPM either. */
+static bool fake_write_whole(const MString *path, const char *a,
+                             size_t a_len, const char *b,
+                             size_t b_len) {
+    MFile mf;
+    if (!fake_open(path, 1, &mf)) return false;
+    bool ok = fake_file_write(&mf, a, a_len) &&
+              fake_file_write(&mf, b, b_len);
+    return ok;
+}
+
+static MString *fake_dir_list(const MString *path, bool *ok) {
+    *ok = false;
+    char *norm = fake_normalize(path->bytes, path->byte_len, true);
+    if (!norm) return empty_string();
+    host_lock();
+    bool is_root = strcmp(norm, ".") == 0;
+    FakeEntry *dir = is_root ? NULL : fake_find(norm);
+    if (!is_root && (!dir || !dir->is_dir)) {
+        host_unlock();
+        free(norm);
+        return empty_string();
+    }
+    size_t prefix = is_root ? 0 : strlen(norm) + 1;
+    size_t cap = 64, count = 0, total = 0;
+    char **names = xmalloc(cap * sizeof(char *));
+    for (size_t i = 0; i < g_fake_entry_count; i++) {
+        FakeEntry *e = g_fake_entries[i];
+        if (e->deleted) continue;
+        const char *rest = NULL;
+        if (is_root) {
+            rest = e->path;
+        } else if (strncmp(e->path, norm, prefix - 1) == 0 &&
+                   e->path[prefix - 1] == '/') {
+            rest = e->path + prefix;
+        }
+        if (!rest || strchr(rest, '/')) continue;
+        if (count >= 100000) break;
+        size_t n = strlen(rest);
+        total += n + 1;
+        if (count == cap) {
+            cap *= 2;
+            names = xrealloc(names, cap * sizeof(char *));
+        }
+        names[count] = xmalloc(n + 1);
+        memcpy(names[count], rest, n + 1);
+        count++;
+    }
+    host_unlock();
+    free(norm);
+    qsort(names, count, sizeof(char *), cmp_strp);
+    size_t joined_len = count ? total - 1 : 0;
+    char *joined = xmalloc(joined_len + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = strlen(names[i]);
+        if (i) joined[pos++] = '\n';
+        memcpy(joined + pos, names[i], n);
+        pos += n;
+        free(names[i]);
+    }
+    free(names);
+    MString *str = sanitize_bytes(joined, joined_len);
+    free(joined);
+    *ok = true;
+    return str;
+}
+
+/* Metadata and namespace operations. op is the opcode; the
+   answers mirror the real confined operations. */
+static bool fake_meta(const MString *path, uint64_t op,
+                      int64_t *size_out) {
+    *size_out = 0;
+    bool allow_dot = op == OP_FILE_EXISTS || op == OP_FILE_IS_DIR ||
+                     op == OP_FILE_SIZE;
+    char *norm = fake_normalize(path->bytes, path->byte_len,
+                                allow_dot);
+    if (!norm) return false;
+    host_lock();
+    bool is_root = strcmp(norm, ".") == 0;
+    FakeEntry *e = is_root ? NULL : fake_find(norm);
+    bool ok = false;
+    if (op == OP_FILE_EXISTS) {
+        ok = is_root || e != NULL;
+    } else if (op == OP_FILE_IS_DIR) {
+        ok = is_root || (e && e->is_dir);
+    } else if (op == OP_FILE_SIZE) {
+        ok = e && !e->is_dir;
+        if (ok) *size_out = (int64_t)e->len;
+    } else if (op == OP_MKDIR) {
+        if (!is_root && !e && fake_parent_ok(norm))
+            ok = fake_new_entry(norm, true) != NULL;
+    } else if (op == OP_REMOVE_FILE) {
+        if (e && !e->is_dir) {
+            g_fake_total_bytes -= e->len;
+            free(e->data);
+            e->data = NULL;
+            e->len = 0;
+            e->cap = 0;
+            e->deleted = true;
+            ok = true;
+        }
+    }
+    host_unlock();
+    free(norm);
+    return ok;
+}
+
+static bool fake_rename(const MString *old_path,
+                        const MString *new_path) {
+    char *old_norm = fake_normalize(old_path->bytes,
+                                    old_path->byte_len, false);
+    char *new_norm = fake_normalize(new_path->bytes,
+                                    new_path->byte_len, false);
+    if (!old_norm || !new_norm) {
+        free(old_norm);
+        free(new_norm);
+        return false;
+    }
+    host_lock();
+    FakeEntry *src = fake_find(old_norm);
+    bool ok = src && !fake_find(new_norm) &&
+              fake_parent_ok(new_norm);
+    size_t old_len = strlen(old_norm);
+    if (ok && src->is_dir &&
+        strncmp(new_norm, old_norm, old_len) == 0 &&
+        new_norm[old_len] == '/') ok = false;
+    if (ok) {
+        for (size_t i = 0; i < g_fake_entry_count; i++) {
+            FakeEntry *e = g_fake_entries[i];
+            if (e->deleted) continue;
+            if (strcmp(e->path, old_norm) != 0 &&
+                !(strncmp(e->path, old_norm, old_len) == 0 &&
+                  e->path[old_len] == '/')) continue;
+            const char *rest = e->path + old_len;
+            size_t n = strlen(new_norm) + strlen(rest) + 1;
+            char *moved = xmalloc(n);
+            snprintf(moved, n, "%s%s", new_norm, rest);
+            free(e->path);
+            e->path = moved;
+        }
+    }
+    host_unlock();
+    free(old_norm);
+    free(new_norm);
+    return ok;
+}
+
 
 /* JSON text access. The JSON value stays text; get operations
    parse strictly and answer ok false on any invalid input.
@@ -11651,7 +12320,9 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 break;
             }
             case OP_READ_LINE: {
-                MString *str = read_line_from(stdin);
+                MString *str = g_fake_stdin_on
+                    ? fake_read_stdin_line()
+                    : read_line_from(stdin);
                 bool ok = str != NULL;
                 if (!str) {
                     str = xmalloc(sizeof(MString) + 1);
@@ -11664,7 +12335,9 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 break;
             }
             case OP_READ_INT: {
-                MString *str = read_line_from(stdin);
+                MString *str = g_fake_stdin_on
+                    ? fake_read_stdin_line()
+                    : read_line_from(stdin);
                 int64_t value = 0;
                 bool ok = false;
                 if (str) {
@@ -11681,21 +12354,31 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             }
             case OP_FILE_OPEN: {
                 b = VPOP(); a = VPOP();
-                FILE *f = NULL;
+                MFile *mf = xmalloc(sizeof(MFile));
+                mf->f = NULL;
+                mf->fake = NULL;
+                mf->mode = b.v.i;
+                mf->pos = 0;
+                bool ok = false;
                 if (b.v.i >= 0 && b.v.i <= 2) {
-                    f = confined_open(a.v.s, b.v.i);
+                    if (g_fake_fs_on) {
+                        ok = fake_open(a.v.s, b.v.i, mf);
+                    } else {
+                        mf->f = confined_open(a.v.s, b.v.i);
+                        ok = mf->f != NULL;
+                    }
                 }
                 value_drop(a);
-                MFile *mf = xmalloc(sizeof(MFile));
-                mf->f = f;
                 count_alloc(sizeof(MFile));
                 Value y = { T_FILE, { .file = mf } };
-                VPUSH(y); VPUSH(value_bool(f != NULL));
+                VPUSH(y); VPUSH(value_bool(ok));
                 break;
             }
             case OP_FILE_READ_LINE: {
                 a = frame->stack[frame->depth - 1];
-                MString *str = a.v.file->f
+                MString *str = a.v.file->fake
+                    ? fake_file_read_line(a.v.file)
+                    : a.v.file->f
                                    ? read_line_from(a.v.file->f) : NULL;
                 bool ok = str != NULL;
                 if (!str) {
@@ -11712,7 +12395,10 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 b = frame->stack[frame->depth - 1];
                 a = frame->stack[frame->depth - 2];
                 bool ok = false;
-                if (a.v.file->f) {
+                if (a.v.file->fake) {
+                    ok = fake_file_write(a.v.file, b.v.s->bytes,
+                                         b.v.s->byte_len);
+                } else if (a.v.file->f) {
                     ok = fwrite(b.v.s->bytes, 1, b.v.s->byte_len,
                                 a.v.file->f) == b.v.s->byte_len;
                 }
@@ -11748,7 +12434,11 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             case OP_ENV_GET: {
                 a = frame->stack[frame->depth - 1];
                 const char *val = NULL;
-                if (a.v.s->byte_len > 0 &&
+                if (g_fake_env_on) {
+                    /* Only the fake environment is visible; the
+                       real one cannot leak into a test. */
+                    val = fake_env_get(a.v.s);
+                } else if (a.v.s->byte_len > 0 &&
                     !memchr(a.v.s->bytes, '\0', a.v.s->byte_len) &&
                     !memchr(a.v.s->bytes, '=', a.v.s->byte_len)) {
                     val = getenv(a.v.s->bytes);
@@ -11766,16 +12456,31 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             }
             case OP_PRINT_ERR_STRING:
                 a = frame->stack[frame->depth - 1];
-                fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stderr);
+                if (g_fake_console_on)
+                    fake_console_write(a.v.s->bytes,
+                                       a.v.s->byte_len);
+                else
+                    fwrite(a.v.s->bytes, 1, a.v.s->byte_len,
+                           stderr);
                 break;
-            case OP_PRINT_ERR_INT:
+            case OP_PRINT_ERR_INT: {
                 a = VPOP();
-                fprintf(stderr, "%" PRId64, a.v.i);
+                if (g_fake_console_on) {
+                    char num[32];
+                    int len = snprintf(num, sizeof(num),
+                                       "%" PRId64, a.v.i);
+                    fake_console_write(num, (size_t)len);
+                } else {
+                    fprintf(stderr, "%" PRId64, a.v.i);
+                }
                 break;
+            }
             case OP_DIR_LIST: {
                 a = frame->stack[frame->depth - 1];
                 bool ok = false;
-                MString *str = dir_list_string(a.v.s, &ok);
+                MString *str = g_fake_fs_on
+                    ? fake_dir_list(a.v.s, &ok)
+                    : dir_list_string(a.v.s, &ok);
                 if (!count_alloc(sizeof(MString) + str->byte_len + 1)) {
                     free(str);
                     fail("R011: allocation budget exceeded");
@@ -11792,6 +12497,18 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 bool allow_dot = in->op == OP_FILE_EXISTS ||
                                  in->op == OP_FILE_IS_DIR ||
                                  in->op == OP_FILE_SIZE;
+                if (g_fake_fs_on) {
+                    int64_t fake_size = 0;
+                    bool fake_ok = fake_meta(a.v.s, in->op,
+                                             &fake_size);
+                    if (in->op == OP_FILE_SIZE) {
+                        VPUSH(value_int(fake_size));
+                        VPUSH(value_bool(fake_ok));
+                    } else {
+                        VPUSH(value_bool(fake_ok));
+                    }
+                    break;
+                }
                 char *path = confined_resolve(a.v.s, allow_dot);
                 bool ok = false;
                 int64_t size = 0;
@@ -11827,6 +12544,10 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             case OP_RENAME_FILE: {
                 b = frame->stack[frame->depth - 1];
                 a = frame->stack[frame->depth - 2];
+                if (g_fake_fs_on) {
+                    VPUSH(value_bool(fake_rename(a.v.s, b.v.s)));
+                    break;
+                }
                 char *old_path = confined_resolve(a.v.s, false);
                 char *new_path = confined_resolve(b.v.s, false);
                 bool ok = false;
@@ -11988,7 +12709,14 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 break;
             }
             case OP_UNIX_TIME_S:
-                VPUSH(value_int((int64_t)time(NULL)));
+                if (g_fake_clock_on) {
+                    int64_t ms = clock_ms();
+                    int64_t sec = ms / 1000;
+                    if (ms < 0 && ms % 1000 != 0) sec--;
+                    VPUSH(value_int(sec));
+                } else {
+                    VPUSH(value_int((int64_t)time(NULL)));
+                }
                 break;
             case OP_GFX_NEW: {
                 b = VPOP(); a = VPOP();
@@ -12078,20 +12806,26 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 a = frame->stack[frame->depth - 2];
                 bool ok = false;
                 if (a.v.fb->width > 0 && a.v.fb->height > 0) {
-                    FILE *f = confined_open(b.v.s, 1);
-                    if (f) {
-                        char header[64];
-                        int hn = snprintf(header, sizeof(header),
-                            "P6\n%" PRId64 " %" PRId64 "\n255\n",
-                            a.v.fb->width, a.v.fb->height);
-                        size_t bytes = (size_t)a.v.fb->width *
-                                       (size_t)a.v.fb->height * 3;
-                        ok = hn > 0 &&
-                            fwrite(header, 1, (size_t)hn, f) ==
-                                (size_t)hn &&
-                            fwrite(a.v.fb->pixels, 1, bytes, f) ==
-                                bytes;
-                        if (fclose(f) != 0) ok = false;
+                    char header[64];
+                    int hn = snprintf(header, sizeof(header),
+                        "P6\n%" PRId64 " %" PRId64 "\n255\n",
+                        a.v.fb->width, a.v.fb->height);
+                    size_t bytes = (size_t)a.v.fb->width *
+                                   (size_t)a.v.fb->height * 3;
+                    if (g_fake_fs_on) {
+                        ok = hn > 0 && fake_write_whole(
+                            b.v.s, header, (size_t)hn,
+                            (const char *)a.v.fb->pixels, bytes);
+                    } else {
+                        FILE *f = confined_open(b.v.s, 1);
+                        if (f) {
+                            ok = hn > 0 &&
+                                fwrite(header, 1, (size_t)hn, f) ==
+                                    (size_t)hn &&
+                                fwrite(a.v.fb->pixels, 1, bytes, f) ==
+                                    bytes;
+                            if (fclose(f) != 0) ok = false;
+                        }
                     }
                 }
                 VPUSH(value_bool(ok));
@@ -12171,7 +12905,9 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 a = VPOP();
                 int64_t ms = a.v.i < 0 ? 0
                            : a.v.i > 60000 ? 60000 : a.v.i;
-                if (ms > 0) {
+                if (g_fake_clock_on) {
+                    fake_clock_advance(ms);
+                } else if (ms > 0) {
 #ifdef _WIN32
                     Sleep((DWORD)ms);
 #else
@@ -12258,22 +12994,49 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 }
                 break;
             }
-            case OP_PRINT_INT:
-                a = VPOP(); printf("%" PRId64, a.v.i); break;
+            case OP_PRINT_INT: {
+                a = VPOP();
+                if (g_fake_console_on) {
+                    char num[32];
+                    int len = snprintf(num, sizeof(num),
+                                       "%" PRId64, a.v.i);
+                    fake_console_write(num, (size_t)len);
+                } else {
+                    printf("%" PRId64, a.v.i);
+                }
+                break;
+            }
             case OP_PRINT_FLOAT: {
                 a = VPOP();
                 char num[64];
                 int len = format_float_g15(a.v.f, num);
-                fwrite(num, 1, (size_t)len, stdout);
+                if (g_fake_console_on)
+                    fake_console_write(num, (size_t)len);
+                else
+                    fwrite(num, 1, (size_t)len, stdout);
                 break;
             }
-            case OP_PRINT_BOOL:
-                a = VPOP(); printf("%s", a.v.b ? "true" : "false"); break;
+            case OP_PRINT_BOOL: {
+                a = VPOP();
+                const char *word = a.v.b ? "true" : "false";
+                if (g_fake_console_on)
+                    fake_console_write(word, strlen(word));
+                else
+                    printf("%s", word);
+                break;
+            }
             case OP_PRINT_STRING: /* borrows: string stays on stack */
                 a = frame->stack[frame->depth - 1];
-                fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stdout);
+                if (g_fake_console_on)
+                    fake_console_write(a.v.s->bytes,
+                                       a.v.s->byte_len);
+                else
+                    fwrite(a.v.s->bytes, 1, a.v.s->byte_len, stdout);
                 break;
-            case OP_PRINT_NEWLINE: putchar('\n'); break;
+            case OP_PRINT_NEWLINE:
+                if (g_fake_console_on) fake_console_write("\n", 1);
+                else putchar('\n');
+                break;
             case OP_CLOCK_MS: VPUSH(value_int(clock_ms())); break;
             case OP_RANDOM_INT:
                 a = VPOP();
@@ -12753,7 +13516,13 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 break;
             case OP_THREAD_SLEEP_MS:
                 a = VPOP();
-                thread_sleep_ms(a.v.i);
+                if (g_fake_clock_on) {
+                    int64_t ms = a.v.i < 0 ? 0
+                               : a.v.i > 60000 ? 60000 : a.v.i;
+                    fake_clock_advance(ms);
+                } else {
+                    thread_sleep_ms(a.v.i);
+                }
                 break;
             case OP_THREAD_YIELD:
                 thread_yield();
@@ -12881,6 +13650,7 @@ static int run_program(Program *prog, uint64_t max_steps,
     atomic_store(&g_steps, 0);
     g_run_max_steps = max_steps;
     g_depth_offset = 0;
+    fake_reset();
     Function *entry = find_function(prog, prog->entry_id);
     Value result = value_void();
     int rc = vm_call(prog, entry, NULL, &result);
@@ -13147,6 +13917,9 @@ static bool prop_eval(Program *prog, Function *fn, PropInput *inputs,
     atomic_store(&g_alloc_bytes, 0);
     g_run_max_steps = max_steps;
     g_depth_offset = 0;
+    /* Every property case starts from the same fake world:
+       seed files back, clock at its start, stdin rewound. */
+    fake_reset();
     Value args[MAX_PARAMS];
     for (int i = 0; i < fn->param_count; i++)
         args[i] = prop_input_value(&inputs[i]);
@@ -64958,10 +65731,13 @@ static void usage(void) {
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
            "                  [--allow-net tcp|udp:HOST:PORT]...\n"
            "                  [--allow-listen tcp|udp:HOST:PORT]...\n"
-           "                  <file> [-- args...]\n"
+           "                  [--fake-fs] [--fake-file PATH=TEXT]...\n"
+           "                  [--fake-clock MS] [--fake-random SEED]\n"
+           "                  [--fake-stdin TEXT] [--fake-env NAME=VALUE]...\n"
+           "                  [--fake-console] <file> [-- args...]\n"
            "  machina prop    [--seed N] [--count N]\n"
            "                  [--function ID]\n"
-           "                  [--allow-effects MASK] <file>\n"
+           "                  [--allow-effects MASK] [fake flags] <file>\n"
            "                  property tests: bool functions\n"
            "                  with ids 8000 to 8999, seeded\n"
            "                  random inputs, failures shrink\n"
@@ -64996,7 +65772,22 @@ static void usage(void) {
            "connect, IPv6 bracketed tcp:[::1]:PORT,\n"
            "--allow-listen tcp|udp:HOST:PORT to listen or bind.\n"
            "Plain TCP and UDP, no TLS yet.\n"
-           "No grant means no network.\n");
+           "No grant means no network.\n"
+           "Fake services swap real ones for deterministic test\n"
+           "ones in run and prop: in-memory files, fixed clock,\n"
+           "seeded random, scripted stdin, fixed environment,\n"
+           "captured console. They never grant an effect the\n"
+           "program did not declare or the runner did not allow.\n"
+           "Native binaries ignore fake flags.\n");
+}
+
+static bool parse_i64_flag(const char *text, int64_t *out) {
+    if (!text || !*text) return false;
+    char *end = NULL;
+    long long v = strtoll(text, &end, 10);
+    if (!end || *end != '\0') return false;
+    *out = (int64_t)v;
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -65045,6 +65836,10 @@ int main(int argc, char **argv) {
             g_cache_dir_override = argv[++i];
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             g_prop_seed = strtoull(argv[++i], NULL, 10);
+            /* One seed drives property inputs and the fake
+               random stream, so a seeded run repeats exactly. */
+            g_fake_random_on = true;
+            g_fake_random_seed = g_prop_seed;
         } else if (strcmp(argv[i], "--count") == 0 && i + 1 < argc) {
             g_prop_count = strtoull(argv[++i], NULL, 10);
             if (g_prop_count == 0 || g_prop_count > 1000000) {
@@ -65055,6 +65850,39 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--function") == 0
                    && i + 1 < argc) {
             g_prop_function = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--fake-fs") == 0) {
+            g_fake_fs_on = true;
+        } else if (strcmp(argv[i], "--fake-file") == 0
+                   && i + 1 < argc) {
+            if (fake_add_seed(argv[++i]) != 0) {
+                fprintf(stderr, "machina: %s\n", g_error);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--fake-clock") == 0
+                   && i + 1 < argc) {
+            if (!parse_i64_flag(argv[++i], &g_fake_clock_start)) {
+                fprintf(stderr, "machina: --fake-clock wants "
+                                "milliseconds as a number\n");
+                return 2;
+            }
+            g_fake_clock_now = g_fake_clock_start;
+            g_fake_clock_on = true;
+        } else if ((strcmp(argv[i], "--fake-random") == 0 ||
+                    strcmp(argv[i], "--fake-seed") == 0)
+                   && i + 1 < argc) {
+            g_fake_random_seed = strtoull(argv[++i], NULL, 10);
+            g_fake_random_on = true;
+        } else if (strcmp(argv[i], "--fake-stdin") == 0
+                   && i + 1 < argc) {
+            fake_set_stdin(argv[++i]);
+        } else if (strcmp(argv[i], "--fake-env") == 0
+                   && i + 1 < argc) {
+            if (fake_add_env(argv[++i]) != 0) {
+                fprintf(stderr, "machina: %s\n", g_error);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--fake-console") == 0) {
+            g_fake_console_on = true;
         } else if (strcmp(argv[i], "--raw") == 0) {
             explain_raw = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
@@ -65143,6 +65971,12 @@ int main(int argc, char **argv) {
                    "(--allow-effects\n"
                    "                   with 256 set)\n");
         }
+        if (fake_any()) {
+            printf("  fake services  NOTE  interpreter test "
+                   "feature only;\n"
+                   "                   native binaries ignore "
+                   "fake flags\n");
+        }
         /* Native parity is about emit-bin, which covers the heap
            types and window opcodes on all four targets. Name
            every distinct instruction that still runs in the
@@ -65192,6 +66026,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "emit-bin") == 0) {
         if (path_count < 2) { usage(); return 2; }
+        if (fake_any())
+            fprintf(stderr, "machina: note: fake services are "
+                            "an interpreter test feature; the "
+                            "native binary ignores fake flags\n");
         Tokens tokens;
         Program prog;
         if (load_program(paths[0], &tokens, &prog) != 0) {
@@ -65372,6 +66210,7 @@ int main(int argc, char **argv) {
             } else {
                 rc = exit_code;
             }
+            fake_console_report();
             if (want_stats) {
                 fprintf(stderr, "stats: %" PRIu64 " steps, %" PRIu64
                         " allocations, %" PRIu64 " bytes allocated\n",

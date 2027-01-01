@@ -174,7 +174,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 25,
+          explain_ok == len(example_files) == 26,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -6483,6 +6483,229 @@ def main():
         check("property refuses string array by name",
               got.returncode != 0
               and "string array" in got.stderr, got.stderr)
+
+        # Effect swapping for tests (iteration 36): fake services
+        # are deterministic, reset per run and per property case,
+        # and never grant an effect by themselves.
+        fake_args = ["run", "--allow-effects", "31",
+                     "--fake-file", "seed.txt=hello seed\\nsecond\\n",
+                     "--fake-clock", "1000",
+                     "--fake-random", "42",
+                     "--fake-stdin", "typed line\\n",
+                     "--fake-env", "MACHINA_FAKE=fake-env-value",
+                     str(ROOT / "examples" / "fake-services.machina")]
+        fake_want = ("hello seed\nwritten in memory\n"
+                     "out.txt\nseed.txt\n1000\n1001\n674\n"
+                     "typed line\nfake-env-value\n")
+        fake_first = run(fake_args)
+        fake_second = run(fake_args)
+        check("fake services demo deterministic twice",
+              fake_first.returncode == 0
+              and fake_first.stdout == fake_want
+              and fake_second.stdout == fake_want,
+              f"{fake_first.stdout!r} {fake_first.stderr!r}")
+        check("fake fs leaves real disk untouched",
+              not (ROOT / "out.txt").exists()
+              and not (ROOT / "seed.txt").exists(),
+              "fake run created a real file")
+        got = run(["run", "--fake-fs",
+                   str(ROOT / "examples" / "fake-services.machina")])
+        check("fake fs does not grant file effect",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+        got = run(["run", "--allow-effects", "31", "--fake-file",
+                   "noequals",
+                   str(ROOT / "examples" / "hello.machina")])
+        check("bad fake-file flag exits 2",
+              got.returncode == 2 and "fake-file" in got.stderr,
+              got.stderr)
+        got = run(["run", "--fake-clock", "soon",
+                   str(ROOT / "examples" / "hello.machina")])
+        check("bad fake-clock flag exits 2",
+              got.returncode == 2 and "fake-clock" in got.stderr,
+              got.stderr)
+
+        def seal_fake(name, text, args):
+            path = tmp / f"{name}.machina"
+            path.write_text(text)
+            sealed = run(["seal", str(path)])
+            if sealed.returncode != 0:
+                return sealed, None
+            return sealed, run(["run"] + args + [str(path)])
+
+        # Escape attempts stay refused inside the fake root.
+        escape_body = [
+            ps("../evil.txt"), push_int(1), [710], [703], [705],
+            [713], [105],
+            ps("/evil.txt"), push_int(1), [710], [703], [705],
+            [713], [105], [505]]
+        _, got = seal_fake(
+            "fake-escape",
+            program(escape_body, effects=17),
+            ["--allow-effects", "17", "--fake-fs"])
+        check("fake fs refuses parent and absolute paths",
+              got is not None and got.stdout == "false\nfalse\n"
+              and not (ROOT.parent / "evil.txt").exists(),
+              got.stdout if got else "no run")
+
+        # Namespace operations: mkdir, exists, is-dir, size,
+        # rename, remove, all in memory.
+        def meta_print(path, op):
+            return [ps(path), [op], [703], [705], [105]]
+        meta_body = []
+        meta_body += meta_print("sub", 723)
+        meta_body += meta_print("sub", 721)
+        meta_body += [ps("sub/a.txt"), push_int(1), [710], [105],
+                      [402, 0], [401, 0], ps("abc"), [712],
+                      [105], [105], [402, 0], [401, 0], [713],
+                      [105]]
+        meta_body += [ps("sub/a.txt"), [722], [105], [701],
+                      [705], [105]]
+        meta_body += [ps("sub/a.txt"), ps("sub/b.txt"), [725],
+                      [703], [705], [105], [105]]
+        meta_body += meta_print("sub/a.txt", 720)
+        meta_body += meta_print("sub/b.txt", 720)
+        meta_body += meta_print("sub/b.txt", 724)
+        meta_body += meta_print("sub/b.txt", 720)
+        meta_body += [[505]]
+        _, got = seal_fake(
+            "fake-meta", program(meta_body, locals_=1, effects=17),
+            ["--allow-effects", "17", "--fake-fs"])
+        check("fake fs mkdir size rename remove",
+              got is not None and got.stdout ==
+              "true\ntrue\n3\ntrue\nfalse\ntrue\ntrue\nfalse\n",
+              got.stdout if got else "no run")
+
+        # Seed parent folders, append mode, second line.
+        append_body = [
+            ps("deep/seed.txt"), push_int(2), [710], [105],
+            [402, 0], [401, 0], ps("more\n"), [712], [105],
+            [105], [402, 0], [401, 0], [713], [105],
+            ps("deep/seed.txt"), push_int(0), [710], [105],
+            [402, 0], [401, 0], [711], [105], [704], [105],
+            [705], [402, 0], [401, 0], [711], [105], [704],
+            [105], [705], [402, 0], [401, 0], [713], [105],
+            [505]]
+        _, got = seal_fake(
+            "fake-append",
+            program(append_body, locals_=1, effects=17),
+            ["--allow-effects", "17", "--fake-file",
+             "deep/seed.txt=one\\n"])
+        check("fake seed parents and append",
+              got is not None and got.stdout == "one\nmore\n",
+              got.stdout if got else "no run")
+
+        # Fake clock: sleep advances it, no real waiting.
+        clock_body = [[706], [701], [705], push_int(500), [916],
+                      [706], [701], [705], [740], [701], [705],
+                      [505]]
+        _, got = seal_fake(
+            "fake-clock", program(clock_body, effects=37),
+            ["--allow-effects", "37", "--fake-clock", "1000"])
+        check("fake clock sleep advances deterministically",
+              got is not None and got.stdout == "1000\n1501\n1\n",
+              got.stdout if got else "no run")
+
+        # Seeded random repeats; a different seed differs.
+        rand_body = [push_int(1000000), [707], [701], [705],
+                     push_int(1000000), [707], [701], [705], [505]]
+        _, rand_a = seal_fake(
+            "fake-random", program(rand_body, effects=9),
+            ["--fake-random", "7"])
+        _, rand_b = seal_fake(
+            "fake-random-b", program(rand_body, effects=9),
+            ["--fake-random", "7"])
+        _, rand_c = seal_fake(
+            "fake-random-c", program(rand_body, effects=9),
+            ["--fake-random", "8"])
+        check("fake random seeded repeat and differ",
+              rand_a is not None and rand_b is not None
+              and rand_c is not None
+              and rand_a.stdout == rand_b.stdout
+              and rand_a.stdout != rand_c.stdout,
+              f"{rand_a.stdout if rand_a else ''!r}")
+
+        # Scripted stdin ends cleanly; fake env hides the real one.
+        stdin_body = [[708], [703], [705], [105], [708], [703],
+                      [705], [105], [505]]
+        _, got = seal_fake(
+            "fake-stdin", program(stdin_body, effects=3),
+            ["--allow-effects", "3", "--fake-stdin", "only\\n"])
+        check("fake stdin line then end of input",
+              got is not None and got.stdout == "true\nfalse\n",
+              got.stdout if got else "no run")
+        env_body = [ps("REAL_ONLY"), [716], [703], [705], [105],
+                    [105], ps("FAKE_ONLY"), [716], [105], [704],
+                    [105], [705], [105], [505]]
+        env_path = tmp / "fake-env.machina"
+        env_path.write_text(program(env_body, effects=3))
+        run(["seal", str(env_path)])
+        real_env = dict(os.environ)
+        real_env["REAL_ONLY"] = "real-value"
+        got = run(["run", "--allow-effects", "3",
+                   "--fake-env", "FAKE_ONLY=fake-value",
+                   str(env_path)], env=real_env)
+        check("fake env hides real environment",
+              got.returncode == 0
+              and got.stdout == "false\nfake-value\n",
+              f"{got.stdout!r} {got.stderr!r}")
+
+        # Captured console: stdout stays empty, exact bytes on
+        # stderr between markers.
+        got = run(["run", "--fake-console",
+                   str(ROOT / "examples" / "hello.machina")])
+        check("fake console captures stdout",
+              got.returncode == 0 and got.stdout == ""
+              and got.stderr == "fake console begin\n"
+                                "Hello from Machina\n"
+                                "fake console end\n",
+              f"{got.stdout!r} {got.stderr!r}")
+
+        # Property cases each start from the same fake world:
+        # out.txt must be absent at the start of every case,
+        # then the case writes and reads it back.
+        prop_fake_body = [
+            ps("out.txt"), [720], [107], [105], [309],
+            ps("out.txt"), push_int(1), [710], [105], [402, 0],
+            [401, 0], ps("x"), [712], [105], [105], [402, 0],
+            [401, 0], [713], [105],
+            ps("seed.txt"), [720], [107], [105], [307], [504]]
+        prop_fake_path = tmp / "prop-fake.machina"
+        prop_fake_path.write_text(multi_program([
+            prop_entry,
+            (8001, (), 1, 3, 17, prop_fake_body)]))
+        run(["seal", str(prop_fake_path)])
+        got = run(["prop", "--count", "20",
+                   "--allow-effects", "17",
+                   "--fake-file", "seed.txt=seed\\n",
+                   str(prop_fake_path)])
+        check("prop fake fs resets every case",
+              got.returncode == 0 and "PASS" in got.stdout
+              and not (ROOT / "out.txt").exists(),
+              got.stdout + got.stderr)
+        got = run(["prop", "--count", "2", "--fake-fs",
+                   str(prop_fake_path)])
+        check("prop fake fs does not grant file effect",
+              got.returncode != 0 and "E200" in got.stderr,
+              got.stderr)
+
+        # Verify names the limit; emit-bin warns and stays native.
+        got = run(["verify", "--fake-fs",
+                   str(ROOT / "examples" / "hello.machina")])
+        check("verify fake services note",
+              got.returncode == 0
+              and "fake services  NOTE" in got.stdout
+              and "native binaries ignore" in got.stdout,
+              got.stdout)
+        fake_native = tmp / "fake-hello-native"
+        got = run(["emit-bin", "--fake-fs", "--target",
+                   "linux-x64",
+                   str(ROOT / "examples" / "hello.machina"),
+                   str(fake_native)])
+        check("emit-bin fake flags ignored with note",
+              got.returncode == 0 and fake_native.exists()
+              and "ignores fake flags" in got.stderr,
+              got.stderr)
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

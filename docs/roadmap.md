@@ -256,7 +256,12 @@ iteration 28. Concurrency landed in iteration 29.
    under the locked network rule in item 3. A package registry
    and version ranges wait for the hosting end work.
 2. **Stronger checking, continued.** Guard-based refinement
-   on paths. Property tests written in Machina itself landed
+   on paths. Effect swapping for tests landed in iteration
+   36: fake in-memory file system, fixed clock, seeded
+   random, scripted stdin, fixed environment, and captured
+   console in run and prop, resetting per run and per
+   property case, never widening a grant, native binaries
+   unchanged. Property tests written in Machina itself landed
    in iteration 33: bool functions with ids 8000 to 8999,
    seeded inputs, failures shrink to the smallest case with
    the same failure class, and the fuzzer shrinks a failing

@@ -512,6 +512,18 @@ Stated plainly, so nobody over-trusts it:
   Granting file access gives the program read and write inside the
   allow-dir with your privileges. The grant is the decision; make
   it deliberately, and point --allow-dir at a narrow directory.
+- **Fake services never widen a grant.** The `--fake-fs`,
+  `--fake-clock`, `--fake-random`, `--fake-stdin`, `--fake-env`,
+  and `--fake-console` runner flags swap granted effects for
+  deterministic in-memory ones in the interpreter. A program
+  must still declare each effect and the runner must still
+  grant it; without the grant the run is refused exactly as
+  before. With `--fake-fs` on, file operations, directory
+  listing, metadata, rename, and framebuffer save land in
+  memory and never touch the real disk, under the same
+  relative-path rules as confinement. The fake environment
+  hides the real one. Network is not faked and stays
+  grant-locked. Native binaries ignore fake flags.
 - **No audit.** Machina has not been independently audited. The test
   suite includes a differential fuzz subset, and `make fuzz` runs
   the big campaign: generated valid programs in the interpreter

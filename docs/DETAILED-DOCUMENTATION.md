@@ -1859,7 +1859,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 685 tests at iteration 33, including a
+Make test is the suite, 742 tests at iteration 36, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1960,10 +1960,85 @@ interpreter traps; a differential interpreter-versus-native
 mismatch is shrunk by pointing the same mode at the saved
 program only when one side alone reproduces a failure class.
 
+### 18.2 Effect swapping: fake services for tests
+
+The runner can swap real services for fake deterministic ones
+in `run` and `prop`. Declared effects do not change and grants
+never widen: a program declaring file effect 16 still needs
+the runner grant, and fake mode only decides where that
+granted effect lands.
+
+```text
+./machina run --allow-effects 31 \
+  --fake-file 'seed.txt=hello seed\nsecond line\n' \
+  --fake-clock 1000 --fake-random 42 \
+  --fake-stdin 'typed line\n' \
+  --fake-env MACHINA_FAKE=fake-env-value \
+  examples/fake-services.machina
+```
+
+Output, identical every run, and no real file is created:
+
+```text
+hello seed
+written in memory
+out.txt
+seed.txt
+1000
+1001
+674
+typed line
+fake-env-value
+```
+
+The flags:
+
+- `--fake-fs`: an in-memory file system. Open, read, write,
+  append, list, exists, is-dir, size, mkdir, remove, rename,
+  and framebuffer save all land in memory. The real disk is
+  never touched. Path rules match confinement: relative paths
+  only, no parent component, no absolute path, parent folder
+  must exist. Limits: 10000 entries, 16 MiB per file, 64 MiB
+  total.
+- `--fake-file PATH=TEXT`: seed one fake file, implying
+  `--fake-fs`. Repeatable. Parent folders are created. In
+  TEXT, `\n`, `\t`, `\r`, and `\\` are escapes.
+- `--fake-clock MS`: the clock starts at MS milliseconds.
+  Each clock read returns the current value, then advances
+  one millisecond. Sleep advances the fake clock by the sleep
+  length and does not really wait. Unix time reads the same
+  fake clock.
+- `--fake-random SEED`, also `--fake-seed`: the random stream
+  restarts from SEED. `--seed N` sets both the property input
+  stream and this stream.
+- `--fake-stdin TEXT`: scripted input lines, escapes decoded
+  as above. After the last line, reads answer end of input.
+- `--fake-env NAME=VALUE`: the fixed environment, repeatable.
+  Only these names are visible; the real environment cannot
+  leak into a test.
+- `--fake-console`: console and standard error printing is
+  captured instead of printed. After a run the exact captured
+  bytes go to standard error between `fake console begin` and
+  `fake console end` markers, so stdout stays empty. In
+  property runs the capture is discarded per case.
+
+State resets before every run and before every property case:
+seed files return, files the program wrote are gone, the
+clock returns to its start, stdin rewinds, the random stream
+restarts, and the captured console empties. That makes a
+property case independent of the cases before it.
+
+Network is not faked. It stays grant-locked exactly as
+before, and no fake flag grants it. Window and audio are not
+faked either. Fake services are an interpreter test feature:
+native binaries are unchanged and ignore these flags.
+`verify` prints a NOTE when fake flags are present, and
+`emit-bin` warns on standard error.
+
 
 ## 19. All examples
 
-Twenty-three sealed single-file examples, plus one modules example
+Twenty-six sealed single-file examples, plus one modules example
 made of three sealed module files and a local package. Run
 commands assume the tool is built with make. Outputs below are
 exact, verified by running.
@@ -1995,6 +2070,7 @@ exact, verified by running.
 | server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
 | udp.machina | Locked UDP loopback echo in one program, bind and connect under exact grants | `./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina` | `ping from Machina`, `pong from Machina`; without grants two blank lines |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
+| fake-services.machina | Fake file system, clock, random, stdin, and env in one deterministic run | `./machina run --allow-effects 31 --fake-file 'seed.txt=hello seed\nsecond line\n' --fake-clock 1000 --fake-random 42 --fake-stdin 'typed line\n' --fake-env MACHINA_FAKE=fake-env-value examples/fake-services.machina` | `hello seed`, `written in memory`, `out.txt`, `seed.txt`, `1000`, `1001`, `674`, `typed line`, `fake-env-value`; no real file created |
 | data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
 

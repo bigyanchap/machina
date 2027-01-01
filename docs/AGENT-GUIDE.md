@@ -63,6 +63,41 @@ run: a property declaring file or network effects needs the
 same `--allow-effects` grant, never a wider one. See
 examples/property.machina.
 
+## Fake services for tests
+
+Swap real services for deterministic ones in run and prop.
+Grants never widen: declared effects still need the same
+`--allow-effects` grant, fake mode only decides where the
+granted effect lands.
+
+```text
+./machina run --allow-effects 31 \
+  --fake-file 'seed.txt=hello seed\nsecond line\n' \
+  --fake-clock 1000 --fake-random 42 \
+  --fake-stdin 'typed line\n' \
+  --fake-env MACHINA_FAKE=fake-env-value \
+  examples/fake-services.machina
+```
+
+`--fake-fs` is an in-memory file system: open, read, write,
+append, list, metadata, mkdir, remove, rename, and
+framebuffer save never touch the real disk, with the same
+relative-path rules as confinement. `--fake-file PATH=TEXT`
+seeds a file and implies `--fake-fs`; `\n`, `\t`, `\r`,
+and `\\` are escapes in TEXT. `--fake-clock MS` starts the
+clock at MS, each read advances one millisecond, sleep
+advances it without waiting. `--fake-random SEED` restarts
+the random stream; `--seed` sets it too. `--fake-stdin TEXT`
+scripts input lines. `--fake-env NAME=VALUE` is the whole
+visible environment; the real one cannot leak in.
+`--fake-console` captures printing and reports the exact
+bytes on standard error after a run, between markers.
+
+State resets before every run and every property case, so
+cases cannot pollute each other. Network is not faked and
+stays grant-locked. Native binaries ignore fake flags;
+verify prints a NOTE when they are present.
+
 A failing fuzz program shrinks too:
 `python3 tests/fuzz.py --shrink failing.machina` writes
 `failing.machina.shrunk.machina`, fewer tokens, same error
