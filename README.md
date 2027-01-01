@@ -83,7 +83,7 @@ program and the checker refuses to run it until an agent seals it again.
 
 ## Locked network
 
-Network is plain TCP and UDP, and locked. A program declares
+Network is TCP, UDP, and encrypted TLS, and locked. A program declares
 network effect 64, and the runner grants each exact destination:
 
 ```sh
@@ -91,7 +91,11 @@ network effect 64, and the runner grants each exact destination:
 ```
 
 No grant means no network. There is no general unrestricted
-socket, no wildcard grant, and no TLS yet. The example serves a
+socket and no wildcard grant. TLS connects only under a
+`tls:` grant, with certificate chain, expiry, and hostname
+verification mandatory and no insecure bypass; the Linux
+interpreter uses OpenSSL loaded at run time, and
+`examples/tls.machina` is the client demo. The example serves a
 tiny HTTP response to itself on loopback and prints it.
 
 ## Signed programs

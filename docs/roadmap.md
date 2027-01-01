@@ -277,7 +277,8 @@ iteration 28. Concurrency landed in iteration 29.
    native binaries since iterations 18, 19, and 21, and
    audio landed in iteration 22, and ALSA in the interpreter
    in iteration 35. Locked network landed in iteration 30,
-   UDP and IPv6 in iteration 35: plain TCP and UDP,
+   UDP and IPv6 in iteration 35, TLS client in iteration 39:
+   TCP, UDP, and encrypted TLS,
    never a general unrestricted socket like Node or Go. The
    program declares network effect 64, the runner grants only
    an approved host, port, and protocol with `--allow-net` or
@@ -288,8 +289,12 @@ iteration 28. Concurrency landed in iteration 29.
    iteration 38, docs/tls-design.md: grant word tls:,
    mandatory certificate verification, no insecure bypass
    ever, client first, operating system TLS loaded at run
-   time recommended. Implementation waits for the
-   maintainer decision on that design. Program signing landed in iteration 37:
+   time. The maintainer approved Route A, and iteration 39
+   built the Linux interpreter client through OpenSSL dlopen:
+   grant word tls:, mandatory chain, expiry, and hostname
+   verification, runner-only --tls-ca, no insecure bypass.
+   macOS and Windows interpreter TLS and native TLS are
+   later steps, refusing honestly until built. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

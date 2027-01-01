@@ -3,10 +3,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 34. It is
+This manual covers everything built through iteration 39. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-234 opcodes.
+235 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -41,7 +41,7 @@ the truth, and the document that is wrong gets fixed.
 - [21. Roadmap](#21-roadmap)
 - [23. Modules and local packages](#23-modules-and-local-packages)
 - [24. Concurrency: threads and channels](#24-concurrency-threads-and-channels)
-- [25. Locked network: plain TCP servers and clients](#25-locked-network-plain-tcp-servers-and-clients)
+- [25. Locked network: TCP, UDP, and TLS](#25-locked-network-tcp-udp-and-tls)
 - [26. Glossary](#26-glossary)
 
 ## 1. What Machina is
@@ -554,7 +554,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 234 opcodes. Stack effect is written as `before -> after`,
+All 235 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -893,7 +893,7 @@ chapter 12.
 | 939 | THREAD_SLEEP_MS | `int ->` | Sleep the current thread, clamped to 0 to 60000 milliseconds. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 | 940 | THREAD_YIELD | | Offer the processor to other threads. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 
-#### Locked network: plain TCP and UDP
+#### Locked network: TCP, UDP, and TLS
 
 | Opcode | Name | Operands / stack | Meaning | Effect | Native |
 |---|---|---|---|---|---|
@@ -910,6 +910,7 @@ chapter 12.
 | 960 | UDP_SEND | `connection string -> connection int bool` | Send one datagram, at most 16384 bytes; larger writes nothing and answers 0 and ok false. Borrows the socket, consumes the string. A bound socket replies to the last sender and connects to it; with no sender yet it answers ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
+| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL loaded at run time; macOS and Windows interpreter answer ok false for now. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1146,6 +1147,7 @@ bytes.
 | E368 | --require-signature given a manifest; link first, sign the linked program. |
 | E369 | Program is not signed, and this run requires a signature. |
 | E370 | Signature, program, or key mismatch; refused before anything runs. |
+| E371 | TLS_CONNECT needs host string, port int. |
 
 ### 10.2 Runtime errors
 
@@ -1937,7 +1939,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 761 tests at iteration 37, including a
+Make test is the suite, 781 tests at iteration 39, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2116,7 +2118,7 @@ native binaries are unchanged and ignore these flags.
 
 ## 19. All examples
 
-Twenty-six sealed single-file examples, plus one modules example
+Twenty-seven sealed single-file examples, plus one modules example
 made of three sealed module files and a local package. Run
 commands assume the tool is built with make. Outputs below are
 exact, verified by running.
@@ -2148,6 +2150,7 @@ exact, verified by running.
 | server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
 | udp.machina | Locked UDP loopback echo in one program, bind and connect under exact grants | `./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina` | `ping from Machina`, `pong from Machina`; without grants two blank lines |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
+| tls.machina | Encrypted TLS client to localhost port 18443, certificate must name localhost | `./machina run --allow-effects 65 --allow-net tls:localhost:18443 examples/tls.machina`, plus `--tls-ca FILE` for a private or self-signed test server | The echoed `ping from Machina` from a TLS echo server; without the grant, or with an unverified certificate, one blank line and no program bytes sent |
 | fake-services.machina | Fake file system, clock, random, stdin, and env in one deterministic run | `./machina run --allow-effects 31 --fake-file 'seed.txt=hello seed\nsecond line\n' --fake-clock 1000 --fake-random 42 --fake-stdin 'typed line\n' --fake-env MACHINA_FAKE=fake-env-value examples/fake-services.machina` | `hello seed`, `written in memory`, `out.txt`, `seed.txt`, `1000`, `1001`, `674`, `typed line`, `fake-env-value`; no real file created |
 | data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
@@ -2614,7 +2617,7 @@ channel end. Handles and ends cannot be record fields.
 
 
 
-## 25. Locked network: plain TCP and UDP, servers and clients
+## 25. Locked network: TCP, UDP, and TLS
 
 Iteration 30 adds network, locked. Never a general unrestricted
 socket. The program declares network effect 64. The runner grants
@@ -2631,12 +2634,14 @@ Grant syntax, exact:
 --allow-listen udp:HOST:PORT
 --allow-net tcp:[::1]:PORT
 --allow-listen udp:[::1]:PORT
+--allow-net tls:HOST:PORT
+--allow-net tls:[::1]:PORT
 ```
 
 Both grants are required together: effect 64 in
 `--allow-effects`, and one exact destination grant per connect
 or listen destination. Multiple grants are allowed, at most 16.
-Parsing is strict: the protocol word is `tcp` or `udp`, the host
+Parsing is strict: the protocol word is `tcp`, `udp`, or `tls`, the host
 is a hostname, a strict IPv4 literal, or a bracketed IPv6
 literal, the port is decimal with no
 leading zeros, 0 to 65535. No wildcards. Host matching is exact
@@ -2644,9 +2649,9 @@ after ASCII lowercasing. An invalid grant is a runner error
 before the program starts, exit 2. A listen grant never allows
 connecting, and a connect grant never allows listening.
 
-Plain TCP and UDP. No TLS claim yet; the TLS design is
-docs/tls-design.md, iteration 38, implementation pending
-maintainer decision. IPv4 and IPv6
+TCP and UDP are plain; their bytes are visible on the wire.
+TLS is encrypted, iteration 39, following the audited design
+in docs/tls-design.md. IPv4 and IPv6
 both work: grants bracket IPv6 literals, `tcp:[::1]:PORT`, and
 in a program the host string may be `::1` or `[::1]`, both
 canonicalized to one host. Native binaries accept the IPv6
@@ -2666,6 +2671,36 @@ that peer. One datagram is at most 16384 bytes; a larger send
 writes nothing. At most 100000 datagrams per socket. A TCP
 grant never allows UDP and a UDP grant never allows TCP. An
 ungranted UDP destination sends no datagram.
+
+TLS client, iteration 39, Route A from docs/tls-design.md:
+TLS_CONNECT (963) connects encrypted TLS only under a
+`--allow-net tls:HOST:PORT` grant. A `tcp:` grant never allows
+TLS and a `tls:` grant never allows plain TCP. The operating
+system TLS stack does the work, loaded at run time: Linux uses
+OpenSSL `libssl.so.3` through dlopen, no link dependency, and a
+missing library or symbol fails closed. Certificate chain to a
+trusted root, expiry, and hostname against the granted name
+are verified before one program byte is sent. SNI carries the
+granted hostname, IP literals send no SNI and need an IP
+subject alternative name, ALPN offers `http/1.1` only, TLS 1.3
+is preferred with a TLS 1.2 floor, and only authenticated
+encryption suites with forward secrecy are offered. There is
+no insecure bypass in any flag, environment variable, or
+opcode. The runner may name one extra CA file with
+`--tls-ca FILE` for a private or self-signed test server; the
+program cannot set, read, or widen it, and every other check
+still runs. A verification failure answers a dummy connection
+and ok false, sends no program bytes, and names the reason on
+stderr for the runner; the program sees only ok false. Read,
+write, and close reuse NET_READ, NET_WRITE, and
+NET_CLOSE_CONN, with the same byte caps counted on plaintext
+and the handshake inside one 5 second deadline. Revocation
+checking is whatever the operating system stack does; Machina
+adds no revocation side channel that would break the grant
+rule. macOS and Windows interpreter TLS are not built yet and
+answer ok false, never plain fallback. Native emit refuses
+TLS_CONNECT by name with E300 for now; verify says so. TLS
+server is a later phase with its own design.
 
 The runtime checks the grant before DNS and before any socket.
 An ungranted destination answers ok false, with no connection

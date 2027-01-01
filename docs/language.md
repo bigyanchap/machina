@@ -102,7 +102,8 @@ by default; input, file, graphics, network, audio, and
 concurrency need an explicit `--allow-effects` grant, and file
 access is confined to the `--allow-dir` subtree, default the
 current directory. Network also needs one exact destination
-grant per connect or listen, `--allow-net tcp:HOST:PORT` or
+grant per connect or listen, `--allow-net tcp:HOST:PORT`,
+`udp:HOST:PORT`, or `tls:HOST:PORT`, or
 `--allow-listen tcp:HOST:PORT`. Both grants are required. No
 destination grant means no network.
 
@@ -815,11 +816,11 @@ version, so sealed programs stay valid.
 
 ## Locked network
 
-Plain TCP and UDP, locked. Never a general unrestricted socket.
-Opcodes 950 to 962: NET_CONNECT, NET_LISTEN, NET_ACCEPT,
-NET_READ, NET_WRITE, NET_CLOSE_CONN, NET_CLOSE_LISTENER,
-NET_LISTENER_PORT, UDP_BIND, UDP_CONNECT, UDP_SEND, UDP_RECV,
-UDP_PORT. UDP sockets reuse the connection type and close
+TCP, UDP, and encrypted TLS, locked. Never a general
+unrestricted socket. Opcodes 950 to 963: NET_CONNECT,
+NET_LISTEN, NET_ACCEPT, NET_READ, NET_WRITE, NET_CLOSE_CONN,
+NET_CLOSE_LISTENER, NET_LISTENER_PORT, UDP_BIND, UDP_CONNECT,
+UDP_SEND, UDP_RECV, UDP_PORT, TLS_CONNECT. UDP sockets reuse the connection type and close
 with NET_CLOSE_CONN. A bound UDP socket replies to the last
 sender; one datagram is at most 16384 bytes. Connect and listen take a host string and a
 port int and answer a handle and ok. Accept, read, write, and
@@ -828,7 +829,7 @@ Close consumes the handle exactly once. A refused or failed
 open answers a dummy handle and ok false; close the dummy once.
 
 The runner grants destinations exactly, `--allow-net
-tcp:HOST:PORT` or `udp:HOST:PORT` for connect and
+tcp:HOST:PORT`, `udp:HOST:PORT`, or `tls:HOST:PORT` for connect and
 `--allow-listen tcp:HOST:PORT` or `udp:HOST:PORT` for listen
 or UDP bind, IPv6 bracketed as `tcp:[::1]:PORT`, at most 16 grants, strict parsing, no wildcards,
 exact host match. The grant is checked before DNS or any
@@ -837,7 +838,16 @@ a port 0 connect grant reaches only a live listener this same
 run created under a port 0 listen grant on the same host.
 Limits: 64 live connections, 16 live listeners, 1024 total
 connections per run, read chunk 1 to 65536 bytes, 16 MiB in
-and out per connection, 5 second timeouts. No TLS yet. Native binaries parse the same grant flags and do
+and out per connection, 5 second timeouts. TLS_CONNECT (963) is encrypted TLS under a
+`tls:` grant only: certificate chain, expiry, and hostname
+verification are mandatory, no insecure bypass, SNI and ALPN
+`http/1.1`, TLS 1.3 preferred with a TLS 1.2 floor. The runner
+may add one extra CA with `--tls-ca FILE`; the program cannot
+set or widen it. Linux interpreter TLS runs through OpenSSL
+loaded at run time; macOS and Windows interpreter answer ok
+false for now, and native emit refuses TLS_CONNECT by name
+with E300. Read, write, and close reuse 953, 954, and 955.
+Native binaries parse the same grant flags and do
 not resolve hostnames; use IP literals natively. A server
 serves one connection at a time in an accept loop, or passes
 strings through channels to workers; the connection itself

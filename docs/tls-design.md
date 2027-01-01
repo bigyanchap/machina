@@ -1,10 +1,12 @@
 # Machina TLS design
 
-Status: design only, iteration 38. No TLS code, no new opcodes,
-and no language change yet. This document is the audited plan
-Bigyan approves or strikes before any implementation starts.
-Until it lands, the honest claim stays: plain TCP and UDP,
-bytes visible on the wire.
+Status: design approved by Bigyan, Route A. Iteration 39
+built the Linux interpreter TLS client from this design:
+opcode 963 TLS_CONNECT, grant word tls:, mandatory chain,
+expiry, and hostname verification, runner-only --tls-ca, no
+insecure bypass. macOS and Windows interpreter TLS, native
+TLS, and the TLS server phase are later steps. Plain TCP and
+UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully
 

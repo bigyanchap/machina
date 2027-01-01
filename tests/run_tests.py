@@ -174,7 +174,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 26,
+          explain_ok == len(example_files) == 27,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -5608,7 +5608,7 @@ def main():
               and "verify: PASS" in got.stdout, got.stdout)
         got = run(["explain", str(server_path)])
         check("server explain grant in words",
-              "plain TCP and UDP" in got.stdout
+              "TCP, UDP, and encrypted TLS" in got.stdout
               and "runner granted" in got.stdout
               and "listen plain TCP" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
@@ -6015,6 +6015,225 @@ def main():
               b"recvfrom" in
               (tmp / "udp-windows-x64").read_bytes(),
               "recvfrom import missing")
+
+
+        # TLS client (iteration 39): Route A operating system
+        # TLS, Linux interpreter through OpenSSL dlopen.
+        # Verification mandatory, no insecure bypass, grant
+        # protocol word tls exact. A local self-signed server
+        # proves reject without CA, accept with --tls-ca, and
+        # reject wrong hostname even with CA.
+        tls_path = ROOT / "examples" / "tls.machina"
+        got = run(["run", "--allow-effects", "65", str(tls_path)])
+        check("tls example no grant sends nothing",
+              got.returncode == 0 and got.stdout == "\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["run", "--allow-effects", "65",
+                   "--allow-net", "tcp:localhost:18443",
+                   str(tls_path)])
+        check("tcp grant does not allow tls",
+              got.returncode == 0 and got.stdout == "\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["explain", str(tls_path)])
+        check("tls explain in words",
+              "encrypted TLS connection to" in got.stdout
+              and "certificate must name" in got.stdout
+              and "--allow-net tls:HOST:PORT" in got.stdout
+              and "unknown value" not in got.stdout, got.stdout)
+        got = run(["verify", str(tls_path)])
+        check("tls verify notes route and native refusal",
+              "tls" in got.stdout
+              and "no insecure" in got.stdout
+              and "TLS_CONNECT (963)" in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        for target in ("linux-x64", "linux-arm64",
+                       "macos-arm64", "windows-x64"):
+            out = tmp / f"tls-{target}"
+            got = run(["emit-bin", "--target", target,
+                       str(tls_path), str(out)])
+            check(f"tls emit-bin {target} refuses E300 named",
+                  got.returncode != 0 and "E300" in got.stderr
+                  and "TLS_CONNECT" in got.stderr, got.stderr)
+        got = run(["emit-asm", str(tls_path),
+                   str(tmp / "tls.s")])
+        check("tls emit-asm refuses E300 named",
+              got.returncode != 0 and "E300" in got.stderr
+              and "TLS_CONNECT" in got.stderr, got.stderr)
+        expect_seal_reject(
+            tmp, "tls connect needs string host",
+            program([push_int(1), push_int(443), [963], [105],
+                     [955], [105], [505]], effects=65), "E371")
+        expect_seal_reject(
+            tmp, "tls needs declared effect",
+            program([ps("localhost"), push_int(443), [963],
+                     [105], [955], [105], [505]], effects=1),
+            "E120")
+        got = run(["run", "--allow-effects", "65",
+                   "--allow-net", "tls:*:443", str(tls_path)])
+        check("bad tls grant refused",
+              got.returncode == 2
+              and "bad network grant" in got.stderr, got.stderr)
+        got = run(["run", "--allow-effects", "65",
+                   "--tls-ca", str(tmp / "no-such-ca.pem"),
+                   str(tls_path)])
+        check("missing tls-ca file exits 2",
+              got.returncode == 2 and "--tls-ca" in got.stderr,
+              got.stderr)
+
+        import socket as _tls_socket
+        import ssl as _ssl
+        import threading as _threading
+
+        def make_cert(name, dns_name):
+            cert = tmp / f"{name}-cert.pem"
+            key = tmp / f"{name}-key.pem"
+            made = subprocess.run(
+                ["openssl", "req", "-x509", "-newkey",
+                 "rsa:2048", "-keyout", str(key), "-out",
+                 str(cert), "-days", "2", "-nodes", "-subj",
+                 f"/CN={dns_name}", "-addext",
+                 f"subjectAltName=DNS:{dns_name}"],
+                capture_output=True, text=True, timeout=60)
+            return cert, key, made
+
+        class TlsEchoServer:
+            def __init__(self, cert, key):
+                self.ctx = _ssl.SSLContext(
+                    _ssl.PROTOCOL_TLS_SERVER)
+                self.ctx.load_cert_chain(str(cert), str(key))
+                self.ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+                self.ctx.set_alpn_protocols(["http/1.1"])
+                self.sock = _tls_socket.socket()
+                self.sock.setsockopt(_tls_socket.SOL_SOCKET,
+                                     _tls_socket.SO_REUSEADDR, 1)
+                self.sock.bind(("127.0.0.1", 0))
+                self.port = self.sock.getsockname()[1]
+                self.sock.listen(5)
+                self.sock.settimeout(0.5)
+                self.received = []
+                self.handshakes = []
+                self.failures = 0
+                self.stop = False
+                self.thread = _threading.Thread(
+                    target=self.serve, daemon=True)
+            def serve(self):
+                while not self.stop:
+                    try:
+                        conn, _ = self.sock.accept()
+                    except OSError:
+                        continue
+                    conn.settimeout(5)
+                    try:
+                        tls = self.ctx.wrap_socket(
+                            conn, server_side=True)
+                        self.handshakes.append(
+                            (tls.version(),
+                             tls.selected_alpn_protocol()))
+                        data = tls.recv(4096)
+                        if data:
+                            self.received.append(data)
+                            tls.sendall(data)
+                        tls.close()
+                    except Exception:
+                        self.failures += 1
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+            def __enter__(self):
+                self.thread.start()
+                return self
+            def __exit__(self, *exc):
+                self.stop = True
+                self.thread.join(timeout=3)
+                self.sock.close()
+
+        def tls_echo_program(port):
+            body = [
+                ps("localhost"), push_int(port), [963],
+                [402, 1], [402, 0],
+                [401, 0], ps("ping from Machina\n"), [954],
+                [402, 1], [105], [402, 0],
+                [401, 0], push_int(4096), [953],
+                [402, 1], [402, 2], [402, 0],
+                [401, 2], [704], [105], [705],
+                [401, 0], [955], [105], [505]]
+            return program(body, locals_=3, effects=65)
+
+        cert, key, made = make_cert("tls-localhost", "localhost")
+        check("tls test certificate made",
+              made.returncode == 0 and cert.exists(),
+              made.stderr)
+        if made.returncode == 0:
+            with TlsEchoServer(cert, key) as server:
+                prog = tls_echo_program(server.port)
+                _, got = seal_net(
+                    "tls-no-grant", prog,
+                    ["--allow-effects", "65"])
+                check("tls ungranted no bytes",
+                      got is not None and got.stdout == "\n"
+                      and server.received == []
+                      and server.handshakes == [],
+                      f"{got.stdout if got else None!r}")
+                _, got = seal_net(
+                    "tls-tcp-grant", prog,
+                    ["--allow-effects", "65", "--allow-net",
+                     f"tcp:localhost:{server.port}"])
+                check("tls tcp grant sends no bytes",
+                      got is not None and got.stdout == "\n"
+                      and server.received == []
+                      and server.handshakes == [],
+                      f"{got.stdout if got else None!r}")
+                _, got = seal_net(
+                    "tls-self-signed", prog,
+                    ["--allow-effects", "65", "--allow-net",
+                     f"tls:localhost:{server.port}"])
+                check("tls self-signed rejected no program bytes",
+                      got is not None and got.stdout == "\n"
+                      and "tls:" in got.stderr
+                      and "trusted root" in got.stderr
+                      and server.received == [],
+                      f"{got.stdout if got else None!r} "
+                      f"{got.stderr if got else ''!r}")
+                _, got = seal_net(
+                    "tls-ca-accept", prog,
+                    ["--allow-effects", "65", "--allow-net",
+                     f"tls:localhost:{server.port}",
+                     "--tls-ca", str(cert)])
+                check("tls ca accept echo encrypted",
+                      got is not None
+                      and got.stdout == "ping from Machina\n\n"
+                      and server.received ==
+                          [b"ping from Machina\n"]
+                      and len(server.handshakes) == 1
+                      and server.handshakes[0][1] == "http/1.1"
+                      and server.handshakes[0][0] in
+                          ("TLSv1.3", "TLSv1.2"),
+                      f"{got.stdout if got else None!r} "
+                      f"{got.stderr if got else ''!r} "
+                      f"{server.handshakes!r}")
+            wrong_cert, wrong_key, wrong_made = make_cert(
+                "tls-wrong", "other.example")
+            check("tls wrong-name certificate made",
+                  wrong_made.returncode == 0, wrong_made.stderr)
+            if wrong_made.returncode == 0:
+                with TlsEchoServer(wrong_cert,
+                                   wrong_key) as server:
+                    _, got = seal_net(
+                        "tls-wrong-hostname",
+                        tls_echo_program(server.port),
+                        ["--allow-effects", "65",
+                         "--allow-net",
+                         f"tls:localhost:{server.port}",
+                         "--tls-ca", str(wrong_cert)])
+                    check("tls wrong hostname rejected with ca",
+                          got is not None
+                          and got.stdout == "\n"
+                          and "certificate does not name"
+                              in got.stderr
+                          and server.received == [],
+                          f"{got.stdout if got else None!r} "
+                          f"{got.stderr if got else ''!r}")
 
         # Feature-split native runtime (iteration 31): programs
         # carry only the helpers they use. Scalar fib has no heap

@@ -188,10 +188,11 @@ source is a security bug, not a cosmetic bug.
   signed zero. Each owned string result counts exactly one
   allocation against the budget. No new effect is granted by
   string, set, or math operations.
-- **Network is locked, plain TCP and UDP.** Never a general
+- **Network is locked, TCP, UDP, and TLS.** Never a general
   unrestricted socket. The program declares effect 64 and the
   runner grants each exact destination, `--allow-net
-  tcp:HOST:PORT`, `udp:HOST:PORT`, or bracketed IPv6
+  tcp:HOST:PORT`, `udp:HOST:PORT`, `tls:HOST:PORT`, or
+  bracketed IPv6
   `tcp:[::1]:PORT`, at most 16,
   strict parsing, no wildcards, exact host match after ASCII
   lowercasing. Both grants are required; no destination grant
@@ -202,9 +203,26 @@ source is a security bug, not a cosmetic bug.
   address, with no second lookup. DNS rebinding stays a runner
   trust decision: a granted name may resolve to a private
   address, and granting a local network destination is the
-  runner choice. There is no TLS yet; plain TCP and UDP bytes
-  are visible on the wire. A TCP grant never allows UDP and
-  a UDP grant never allows TCP. An ungranted UDP destination
+  runner choice. Plain TCP and UDP bytes are visible on the
+  wire. TLS, iteration 39, is encrypted: TLS_CONNECT (963)
+  only under a `tls:` grant, certificate chain, expiry, and
+  hostname verification mandatory and complete before one
+  program byte is sent, SNI and ALPN `http/1.1`, TLS 1.3
+  preferred with a TLS 1.2 floor, authenticated encryption
+  with forward secrecy only, and no insecure bypass in any
+  flag, environment variable, or opcode. The runner may name
+  one extra CA file with `--tls-ca FILE` for a private
+  server; the program cannot set, read, or widen it, and
+  every other check still runs. Linux interpreter TLS uses
+  OpenSSL loaded at run time and fails closed when the
+  library or a symbol is missing. macOS and Windows
+  interpreter TLS are not built yet and answer ok false,
+  never plain fallback; native emit refuses TLS_CONNECT by
+  name. Revocation is whatever the operating system stack
+  does; Machina adds no side channel that breaks the grant
+  rule. A TCP grant never allows UDP or TLS, a UDP grant
+  never allows TCP or TLS, and a TLS grant never allows
+  plain TCP. An ungranted UDP destination
   sends no datagram. Redirects are the program problem:
   following one to a new host needs a grant for that host too,
   and the program cannot widen its own grant. Limits: 64 live
