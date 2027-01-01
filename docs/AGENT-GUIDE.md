@@ -272,12 +272,12 @@ self-signed rejected, `--tls-ca` accepted, pong received),
 Windows through Schannel in secur32.dll plus crypt32.dll
 loaded at run time, manual credential validation with the
 SSL chain policy naming the granted host. Windows TLS is
-built and stub-compiled on Linux, unproved until a real
-Windows verdict; the first Windows CI compile found real
-portability errors, now fixed, proof pending the rerun.
+proved on a GitHub Actions Windows runner on 2027-01-01,
+commit f020b6ec; the first Windows CI compile found real
+portability errors, now fixed, and the rerun went green,
+Linux guard job green in the same run.
 Native emit refuses TLS_CONNECT E300 named.
-CI proof is pending the first green run of
-`.github/workflows/windows-tls.yml`, which builds with
+CI proof is `.github/workflows/windows-tls.yml`, which builds with
 MSYS2 UCRT64 on a Windows runner, builds with
 `mingw32-make CC=gcc`, and runs
 `tests/windows-tls-check.py`: ungranted blank, no-CA
@@ -818,8 +818,9 @@ that returns an int exit code.
   `./machina emit-bin --target windows-x64 examples/window.machina window.exe`
   and run `window.exe` on Windows. Expected: `true` and the
   animated window, arrows or A and D steer, ESC or the close
-  button exits. Windows interpreter build and native run are
-  not verified yet; copy any exact error message.
+  button exits. Windows interpreter build is proved in CI
+  (2027-01-01); Windows window and native run are not
+  verified yet; copy any exact error message.
   Native window on the Mac, no interpreter. Exact steps. If a
   step is done, you can skip it. One idea per step:
   1. Open Terminal.
@@ -889,7 +890,8 @@ that returns an int exit code.
   binary with
   `./machina emit-bin --target windows-x64 examples/audio.machina audio.exe`
   and run `audio.exe` on Windows. Expected: `true` and the
-  rev. Windows interpreter build and native run are not
+  rev. Windows interpreter build is proved in CI
+  (2027-01-01); Windows audio and native run are not
   verified yet; copy any exact error message.
   Native audio on the Mac, no interpreter. Exact steps. If
   a step is done, you can skip it. One idea per step:

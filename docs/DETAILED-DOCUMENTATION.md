@@ -918,7 +918,7 @@ chapter 12.
 | 960 | UDP_SEND | `connection string -> connection int bool` | Send one datagram, at most 16384 bytes; larger writes nothing and answers 0 and ok false. Borrows the socket, consumes the string. A bound socket replies to the last sender and connects to it; with no sender yet it answers ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
-| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows built and stub-compiled on Linux, unproved until a real Windows verdict. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1584,8 +1584,9 @@ Proof state: the interpreter Linux window is run-verified under
 Xvfb: open, present pixels read back, synthetic key polled, close
 by window delete. The native linux-x64 window prints true under
 Xvfb in the suite. Mac window verdicts, interpreter and native,
-wait on the maintainer MacBook. Windows interpreter build and
-native run are not verified yet.
+wait on the maintainer MacBook. Windows interpreter build is
+proved in CI (2027-01-01); Windows window and native run
+are not verified yet.
 
 ### 14.3 Audio
 
@@ -1876,8 +1877,9 @@ scope, and secret wiping is best effort. The private key file is
 the crown jewel: anyone who copies it is the author. Keygen
 refuses to run without operating system randomness, /dev/urandom
 on Linux and macOS, BCryptGenRandom loaded at run time on
-Windows. There is no weak fallback for a private key, and the
-Windows interpreter build is still unverified. Native binaries
+Windows. There is no weak fallback for a private key. The
+Windows interpreter build is proved in CI (2027-01-01);
+Windows keygen itself has not run yet. Native binaries
 are not signed by this: emit-bin can be gated on a signed
 program, but the emitted binary carries no Machina signature.
 The Mac ad-hoc code signature is separate and proves no author.
@@ -1947,7 +1949,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 791 tests at iteration 41, including a
+Make test is the suite, 793 tests at iteration 41, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2720,14 +2722,15 @@ ciphertext are buffered, a renegotiation re-verifies the
 peer, and a client certificate request fails closed. Chain
 building is cache-only for URL retrieval, so no AIA or
 revocation fetch breaks the grant rule. The Windows branch
-is built and stub-compiled on Linux only. The first real
-Windows CI compile found portability errors in the whole
-tool, a Windows macro name, missing declarations, a narrow
-cursor resource name, and Microsoft format rules; those
-are fixed, with canonical_path spelling realpath on
-Windows through _fullpath plus GetFinalPathNameByHandle,
-and Windows TLS is unproved until a real Windows verdict,
-pending the CI rerun. The SCHANNEL_CRED form may negotiate
+is proved on a GitHub Actions Windows runner on
+2027-01-01, commit f020b6ec: ungranted blank, no-CA
+rejected, with-CA pong, Linux guard job green in the
+same run. The first real Windows CI compile found
+portability errors in the whole tool, a Windows macro
+name, missing declarations, a narrow cursor resource
+name, and Microsoft format rules; those are fixed, with
+canonical_path spelling realpath on Windows through
+_fullpath plus GetFinalPathNameByHandle. The SCHANNEL_CRED form may negotiate
 TLS 1.2 rather than TLS 1.3 on some Windows versions, the
 floor holds either way, and suite selection is the Schannel
 strong-crypto set rather than the explicit authenticated

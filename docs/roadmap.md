@@ -103,8 +103,9 @@ iteration 28. Concurrency landed in iteration 29.
   cookie returns a dummy, because no cookie is ever read.
   The interpreter Linux window is run-verified under Xvfb:
   open, present pixels, keyboard poll, and close by
-  WM_DELETE_WINDOW. Native ARM64 and Windows runs, and the
-  Windows interpreter build, are not verified yet. Verify
+  WM_DELETE_WINDOW. Native ARM64 and Windows runs are not
+  verified yet; the Windows interpreter build is proved
+  in CI (2027-01-01, both jobs green). Verify
   reports native parity PASS for the window program.
 - Audio (iteration 22): linear audio device type 12, opcodes
   920 to 924, effect 128 explicit grant only. Queued PCM
@@ -301,9 +302,8 @@ iteration 28. Concurrency landed in iteration 29.
    (secur32.dll) and the certificate chain API
    (crypt32.dll), loaded at run time, manual credential
    validation, SSL chain policy naming the granted host.
-   It is built and stub-compiled on Linux only, no mingw
-   cross compiler was present on the build host, and it is
-   unproved until a real Windows verdict. Native TLS is a
+   Proved on a GitHub Actions Windows runner on
+   2027-01-01, commit f020b6ec, both jobs green. Native TLS is a
    later step, refusing honestly until built. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact

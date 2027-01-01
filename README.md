@@ -100,15 +100,15 @@ interpreter uses OpenSSL, the macOS interpreter uses
 SecureTransport (proved on a real Mac on 2027-01-01:
 ungranted blank, self-signed rejected, `--tls-ca` accepted,
 pong received), and the Windows interpreter uses Schannel,
-all loaded at run time. Windows TLS is built and
-stub-compiled on Linux, unproved until a real Windows
-verdict. The first Windows CI compile found real
-portability errors, a Windows macro name, missing
-declarations, and format rules; those are fixed, and
-proof waits on the rerun. A GitHub Actions workflow,
+all loaded at run time. Windows TLS is proved on a
+GitHub Actions Windows runner on 2027-01-01, commit
+f020b6ec: ungranted blank, no-CA rejected, with-CA pong,
+and the Linux guard job green in the same run. The first
+Windows CI compile found real portability errors, a
+Windows macro name, missing declarations, and format
+rules; those are fixed. A GitHub Actions workflow,
 `.github/workflows/windows-tls.yml`, runs the Windows TLS
-check on a Windows runner; Windows proof is pending its
-first green run. `examples/tls.machina` is the client demo. The example serves a
+check on a Windows runner on every push. `examples/tls.machina` is the client demo. The example serves a
 tiny HTTP response to itself on loopback and prints it.
 
 ## Signed programs

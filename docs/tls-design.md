@@ -10,14 +10,14 @@ at run time, proved on the maintainer MacBook on 2027-01-01:
 ungranted blank, self-signed rejected, `--tls-ca` accepted,
 pong received. Iteration 41 adds the Windows interpreter
 client through Schannel (secur32.dll) and the certificate
-chain API (crypt32.dll), loaded at run time, built and
-stub-compiled on Linux only and unproved until a real
-Windows verdict. A GitHub Actions workflow,
-`.github/workflows/windows-tls.yml`, now carries the
-Windows check to a Windows runner with MSYS2 UCRT64
+chain API (crypt32.dll), loaded at run time, proved on a
+GitHub Actions Windows runner on 2027-01-01, commit
+f020b6ec: ungranted blank, no-CA rejected, with-CA pong,
+Linux guard job green in the same run. A GitHub Actions
+workflow, `.github/workflows/windows-tls.yml`, carries
+the Windows check to a Windows runner with MSYS2 UCRT64
 and `mingw32-make CC=gcc` (the mingw make package
-installs `mingw32-make.exe`, not `make.exe`);
-Windows proof is pending its first green run. Native TLS and the TLS server phase are
+installs `mingw32-make.exe`, not `make.exe`) on every push. Native TLS and the TLS server phase are
 later steps. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
@@ -379,10 +379,11 @@ Microsoft format rules rejecting %zu. Those are fixed:
 canonical_path spells realpath on Windows through
 _fullpath plus GetFinalPathNameByHandle, so junctions and
 symlinks resolve and a dangling symlink refuses. Windows
-TLS is unproved until the
-hand test in the manual passes on a real Windows machine:
-ungranted blank, granted without CA rejected, granted with
-`--tls-ca` pong, test pem files deleted after. Two honest
+TLS is proved on a GitHub Actions Windows runner on
+2027-01-01, commit f020b6ec: ungranted blank, granted
+without CA rejected, granted with `--tls-ca` pong. The
+manual hand test repeats the same checks on a real
+Windows machine, test pem files deleted after. Two honest
 limits: the SCHANNEL_CRED credential form may negotiate
 TLS 1.2 rather than TLS 1.3 on some Windows versions, the
 floor holds either way; and suite selection is the Schannel
@@ -441,10 +442,9 @@ them early.
    on the maintainer MacBook on 2027-01-01.
 4. Windows interpreter client, iteration 41 built through
    Schannel with manual credential validation and the SSL
-   chain policy naming the granted host. Stub-compiled on
-   Linux only, no mingw cross compiler was present on the
-   build host. Proved when a Windows machine is available,
-   stated unverified until then.
+   chain policy naming the granted host. Proved on a
+   GitHub Actions Windows runner on 2027-01-01, commit
+   f020b6ec, both jobs green.
 5. Native TLS platform by platform, verify NOTE honesty.
 6. Server phase design, separate document, separate order.
 
