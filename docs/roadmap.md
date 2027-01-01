@@ -284,8 +284,12 @@ iteration 28. Concurrency landed in iteration 29.
    `--allow-listen`, explain shows the permission in plain
    words before running, and time, response size, and
    connection count have limits. A program without that grant
-   cannot use the network at all. TLS is later, under the
-   same grant rule. Program signing landed in iteration 37:
+   cannot use the network at all. TLS design landed in
+   iteration 38, docs/tls-design.md: grant word tls:,
+   mandatory certificate verification, no insecure bypass
+   ever, client first, operating system TLS loaded at run
+   time recommended. Implementation waits for the
+   maintainer decision on that design. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

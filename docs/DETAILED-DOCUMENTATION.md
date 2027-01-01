@@ -2644,7 +2644,9 @@ after ASCII lowercasing. An invalid grant is a runner error
 before the program starts, exit 2. A listen grant never allows
 connecting, and a connect grant never allows listening.
 
-Plain TCP and UDP. No TLS claim; TLS is later. IPv4 and IPv6
+Plain TCP and UDP. No TLS claim yet; the TLS design is
+docs/tls-design.md, iteration 38, implementation pending
+maintainer decision. IPv4 and IPv6
 both work: grants bracket IPv6 literals, `tcp:[::1]:PORT`, and
 in a program the host string may be `::1` or `[::1]`, both
 canonicalized to one host. Native binaries accept the IPv6
