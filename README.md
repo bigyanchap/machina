@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="Machina logo" width="320"></p>
+
 # Machina
 
 /məˈʃiːnə/

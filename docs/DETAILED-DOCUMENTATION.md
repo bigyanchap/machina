@@ -1,3 +1,5 @@
+<p align="center"><img src="../assets/icon.png" alt="Machina icon" width="96"></p>
+
 # Machina detailed documentation
 
 The manual, book, and dictionary of Machina. One file. A stranger

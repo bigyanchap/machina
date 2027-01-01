@@ -1,3 +1,5 @@
+<p align="center"><img src="../assets/icon.png" alt="Machina icon" width="96"></p>
+
 # Machina blueprint
 
 Source: Bigyan's handwritten page, shared 2026-12-31. This is a transcription and working summary. Crossed-out text is ignored.

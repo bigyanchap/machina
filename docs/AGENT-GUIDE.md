@@ -1,3 +1,5 @@
+<p align="center"><img src="../assets/icon.png" alt="Machina icon" width="96"></p>
+
 # Agent guide: writing Machina
 
 You are an AI agent. This document teaches you to write Machina
