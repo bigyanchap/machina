@@ -27,6 +27,11 @@ Two campaigns, both seeded and deterministic:
 Run the big campaign with: make fuzz
 Fast subset (what make test runs):
     python3 tests/fuzz.py --valid 60 --mutations 300
+
+Shrink one failing program to a smaller one with the same
+failure class (iteration 33):
+    python3 tests/fuzz.py --shrink failing.machina
+    python3 tests/fuzz.py --shrink failing.machina --shrink-mode run
 """
 import argparse
 import concurrent.futures
@@ -1607,6 +1612,200 @@ def mutation_one(task):
     return counts, failures
 
 
+# ------------------------------------------------------------------
+# Shrink mode, iteration 33. A failing program shrinks while the
+# same failure class persists: token chunks are removed, then
+# single tokens are simplified toward 0 and 1, greedy and bounded.
+# Every candidate is resealed first, so the seal never masks the
+# real failure with E100. The class is the first E or R code in
+# stderr, so a checker rejection shrinks to a smaller program
+# rejected for the same reason, and a trap to a smaller trap.
+# ------------------------------------------------------------------
+
+def seal_tokens(tokens):
+    """The program seal, computed here so a checker-rejected
+    candidate can still carry a valid seal: machina seal itself
+    refuses checker-invalid programs, which is exactly the class
+    being shrunk."""
+    import hashlib
+    tokens = list(tokens)
+    if len(tokens) < 9:
+        return tokens
+    body = [v for i, v in enumerate(tokens) if not 5 <= i < 9]
+    h = hashlib.sha256()
+    h.update(b"machina-v3-seal\0")
+    h.update((len(tokens) - 4).to_bytes(8, "little"))
+    for v in body:
+        h.update((v % (1 << 64)).to_bytes(8, "little"))
+    digest = h.digest()
+    for i in range(4):
+        tokens[5 + i] = int.from_bytes(digest[i * 8:(i + 1) * 8],
+                                       "big")
+    return tokens
+
+
+def shrink_class(bin_path, tokens, mode, td):
+    prog = td / "shrink-candidate.machina"
+    prog.write_text(" ".join(map(str, seal_tokens(tokens)))
+                    + "\n")
+    argv = [bin_path, mode]
+    if mode == "run":
+        argv += ["--allow-effects", "33", "--max-steps", "200000"]
+    argv.append(str(prog))
+    rc, _, err = run_cmd(argv, timeout=5, cwd=td)
+    if rc == 0:
+        return None
+    import re
+    match = re.search(rb"[ER][0-9]{3}", err)
+    return match.group().decode() if match else f"rc{rc}"
+
+
+def operand_counts():
+    """Opcode operand counts parsed from the C source, so the
+    shrinker never drifts from the language dictionary."""
+    import re
+    src = (ROOT / "src" / "machina.c").read_text()
+    values = {name: int(num) for name, num in
+              re.findall(r"(OP_[A-Z0-9_]+) = (\d+)", src)}
+    counts = {}
+    body = src.split("static int operand_count", 1)[1]
+    body = body.split("default: return -2;", 1)[0]
+    for cases, ret in re.findall(
+            r"((?:case OP_[A-Z0-9_]+:\s*)+)return (-?\d+);", body):
+        for name in re.findall(r"case (OP_[A-Z0-9_]+):", cases):
+            if name in values:
+                counts[values[name]] = int(ret)
+    return counts
+
+
+def structural_candidates(tokens, counts):
+    """Smaller programs by structure: drop a whole function,
+    drop one instruction, drop a shape. Counts in headers are
+    fixed up; the failure class predicate decides acceptance,
+    so a wrong jump target or dangling call simply rejects."""
+    if len(tokens) < 9 or tokens[0] != 1001:
+        return []
+    out = []
+    pos = 9
+    shape_spans = []
+    for _ in range(tokens[4]):
+        if pos + 2 >= len(tokens) or tokens[pos] != 3001:
+            return []
+        span = 3 + tokens[pos + 2]
+        shape_spans.append((pos, pos + span))
+        pos += span
+    funcs = []
+    for _ in range(tokens[3]):
+        if pos >= len(tokens) or tokens[pos] != 2001:
+            return []
+        start = pos
+        fid = tokens[pos + 1]
+        params = tokens[pos + 2]
+        count_at = pos + 3 + params + 3
+        if count_at >= len(tokens):
+            return []
+        instr_count = tokens[count_at]
+        pos = count_at + 1
+        instr_spans = []
+        for _ in range(instr_count):
+            if pos >= len(tokens):
+                return []
+            op = tokens[pos]
+            if op == 104:  # PUSH_STRING, variable
+                if pos + 1 >= len(tokens):
+                    return []
+                span = 2 + tokens[pos + 1]
+            elif op in counts and counts[op] >= 0:
+                span = 1 + counts[op]
+            else:
+                return []
+            instr_spans.append((pos, pos + span))
+            pos += span
+        if pos >= len(tokens) or tokens[pos] != 2999:
+            return []
+        pos += 1
+        funcs.append((start, pos, fid, count_at, instr_spans))
+    for start, end in shape_spans:
+        cand = tokens[:start] + tokens[end:]
+        cand[4] -= 1
+        out.append(cand)
+    for start, end, fid, count_at, instr_spans in funcs:
+        if fid != tokens[2] and tokens[3] > 1:
+            cand = tokens[:start] + tokens[end:]
+            cand[3] -= 1
+            out.append(cand)
+        for istart, iend in instr_spans:
+            cand = tokens[:istart] + tokens[iend:]
+            cand[count_at] -= 1
+            out.append(cand)
+    return out
+
+
+def shrink_program(bin_path, path, mode, budget=500):
+    tokens = [int(t) for t in pathlib.Path(path).read_text().split()]
+    with tempfile.TemporaryDirectory() as td_text:
+        td = pathlib.Path(td_text)
+        want = shrink_class(bin_path, tokens, mode, td)
+        if want is None:
+            print(f"shrink: {path} does not fail under "
+                  f"{mode}; nothing to shrink")
+            return 1
+        evals = 1
+        # Structural removal first: whole functions, single
+        # instructions, shapes, greedy until stable.
+        counts = operand_counts()
+        improved = True
+        while improved and evals < budget:
+            improved = False
+            for cand in structural_candidates(tokens, counts):
+                if evals >= budget:
+                    break
+                evals += 1
+                if shrink_class(bin_path, cand, mode, td) == want:
+                    tokens = cand
+                    improved = True
+                    break
+        # Chunk removal, coarse to fine, repeated until stable.
+        improved = True
+        while improved and evals < budget:
+            improved = False
+            chunk = max(1, len(tokens) // 2)
+            while chunk >= 1 and evals < budget:
+                i = 0
+                while i < len(tokens) and evals < budget:
+                    cand = tokens[:i] + tokens[i + chunk:]
+                    if len(cand) < 9:
+                        i += chunk
+                        continue
+                    evals += 1
+                    if shrink_class(bin_path, cand, mode,
+                                    td) == want:
+                        tokens = cand
+                        improved = True
+                    else:
+                        i += chunk
+                chunk //= 2
+        # Token simplification toward 0 and 1.
+        for i in range(len(tokens)):
+            if evals >= budget:
+                break
+            for simpler in (0, 1):
+                if tokens[i] == simpler or evals >= budget:
+                    continue
+                cand = list(tokens)
+                cand[i] = simpler
+                evals += 1
+                if shrink_class(bin_path, cand, mode, td) == want:
+                    tokens = cand
+                    break
+        out = pathlib.Path(str(path) + ".shrunk.machina")
+        out.write_text(" ".join(map(str, seal_tokens(tokens)))
+                       + "\n")
+        print(f"shrink: class {want}, {evals} evaluations, "
+              f"wrote {out} ({len(tokens)} tokens)")
+        return 0
+
+
 def campaign(tasks, fn, jobs):
     totals = {}
     failures = []
@@ -1637,6 +1836,11 @@ def main():
     ap.add_argument("--asan-bin", default="")
     ap.add_argument("--fail-dir",
                     default="/tmp/machina-fuzz-failures")
+    ap.add_argument("--shrink", default="",
+                    help="shrink one failing program file while "
+                         "the same failure class persists")
+    ap.add_argument("--shrink-mode", default="check",
+                    choices=("check", "run"))
     args = ap.parse_args()
     bin_path = str(pathlib.Path(args.bin).resolve())
     asan_bin = str(pathlib.Path(args.asan_bin).resolve()) \
@@ -1645,6 +1849,9 @@ def main():
     if not pathlib.Path(bin_path).exists():
         print("machina binary missing; run make first")
         return 1
+    if args.shrink:
+        return shrink_program(bin_path, args.shrink,
+                              args.shrink_mode)
     import time
     start = time.time()
     valid_tasks = [(args.seed + i, bin_path, args.fail_dir)

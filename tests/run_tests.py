@@ -172,7 +172,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 22,
+          explain_ok == len(example_files) == 23,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -6075,6 +6075,131 @@ def main():
               linked.returncode == 0
               and "0 reused" not in linked.stderr,
               linked.stderr)
+
+        # Property tests and shrinking (iteration 33). Properties
+        # are bool functions with ids 8000 to 8999; inputs are
+        # seeded and deterministic; failures shrink to the
+        # smallest case with the same failure class.
+        prop_entry = (1, (), 0, 0, 1, [[505]])
+        demo = run(["prop", "--seed", "42", "--count", "50",
+                    str(ROOT / "examples" / "property.machina")])
+        check("prop example passes",
+              demo.returncode == 0
+              and "prop: PASS 5 properties, 50 cases each, "
+                  "seed 42" in demo.stdout,
+              demo.stdout + demo.stderr)
+
+        def prop_program(name, prop):
+            path = tmp / f"{name}.machina"
+            path.write_text(multi_program([prop_entry, prop]))
+            return path
+
+        false_int = prop_program(
+            "prop-false-int",
+            (8001, (1,), 0, 3, 0,
+             [[401, 0], push_int(10), [303], [504]]))
+        got = run(["prop", "--seed", "7", str(false_int)])
+        check("prop false int shrinks to 10",
+              got.returncode == 1
+              and "FAIL seed 7" in got.stdout
+              and "smallest: 8001(10)" in got.stdout,
+              got.stdout + got.stderr)
+        again = run(["prop", "--seed", "7", str(false_int)])
+        check("prop seed reproducible",
+              again.stdout == got.stdout
+              and again.returncode == got.returncode,
+              again.stdout)
+        false_str = prop_program(
+            "prop-false-str",
+            (8001, (4,), 0, 3, 0,
+             [[401, 0], [605], [107], [105], push_int(3),
+              [303], [504]]))
+        got = run(["prop", "--seed", "7", str(false_str)])
+        check("prop false string shrinks to aaa",
+              got.returncode == 1
+              and 'smallest: 8001("aaa")' in got.stdout,
+              got.stdout + got.stderr)
+        false_arr = prop_program(
+            "prop-false-arr",
+            (8001, (5,), 0, 3, 0,
+             [[401, 0], [604], [107], [105], push_int(2),
+              [303], [504]]))
+        got = run(["prop", "--seed", "7", str(false_arr)])
+        check("prop false array shrinks to two zeros",
+              got.returncode == 1
+              and "smallest: 8001([0, 0])" in got.stdout,
+              got.stdout + got.stderr)
+        trap_arr = prop_program(
+            "prop-trap-arr",
+            (8001, (5,), 0, 3, 0,
+             [[401, 0], push_int(100), [602], [107], [105],
+              push_int(0), [306], [504]]))
+        got = run(["prop", "--seed", "7", str(trap_arr)])
+        check("prop trap shrinks to empty array same class",
+              got.returncode == 1 and "R006" in got.stdout
+              and "smallest: 8001([])" in got.stdout,
+              got.stdout + got.stderr)
+        no_prop = tmp / "prop-none.machina"
+        no_prop.write_text(multi_program([prop_entry]))
+        got = run(["prop", str(no_prop)])
+        check("prop none found explains convention",
+              got.returncode == 1 and "8000 to 8999" in got.stderr,
+              got.stderr)
+        got = run(["prop", "--function", "1", str(false_int)])
+        check("prop non-bool refused",
+              got.returncode == 1 and "must return bool" in got.stderr,
+              got.stderr)
+        bad_param = prop_program(
+            "prop-bad-param",
+            (8001, (7,), 0, 3, 0, [[404, 0], [103, 1], [504]]))
+        got = run(["prop", str(bad_param)])
+        check("prop ungeneratable param refused",
+              got.returncode == 1
+              and "property inputs can be" in got.stderr,
+              got.stderr)
+        file_prop = prop_program(
+            "prop-file-effect",
+            (8001, (1,), 0, 3, 16,
+             [[401, 0], [401, 0], [301], [504]]))
+        got = run(["prop", str(file_prop)])
+        check("prop effects gated like run",
+              got.returncode == 1 and "E200" in got.stderr,
+              got.stderr)
+        got = run(["prop", "--allow-effects", "17",
+                   str(file_prop)])
+        check("prop granted effect passes",
+              got.returncode == 0 and "PASS" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["prop", "--count", "0", str(false_int)])
+        check("prop count validated",
+              got.returncode == 2 and "--count" in got.stderr,
+              got.stderr)
+
+        # Fuzz shrink mode: a checker-rejected program shrinks
+        # to fewer tokens rejected with the same error code.
+        junk = (2, (), 0, 1, 0,
+                [push_int(111), push_int(222), [201], [105],
+                 push_int(333), [105], [504]])
+        bad_entry2 = (1, (), 0, 0, 1,
+                      [push_int(1), [104, 1, 65], [201], [105],
+                       [505]])
+        failing = tmp / "fuzz-failing.machina"
+        failing.write_text(multi_program([bad_entry2, junk]))
+        before = len(failing.read_text().split())
+        got = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "fuzz.py"),
+             "--shrink", str(failing), "--bin", str(BIN)],
+            capture_output=True, text=True, timeout=120)
+        shrunk = pathlib.Path(str(failing) + ".shrunk.machina")
+        after = len(shrunk.read_text().split()) \
+            if shrunk.exists() else before
+        verdict = run(["check", str(shrunk)]) \
+            if shrunk.exists() else None
+        check("fuzz shrink keeps class, fewer tokens",
+              got.returncode == 0 and "class E140" in got.stdout
+              and after < before and verdict is not None
+              and "E140" in verdict.stderr,
+              got.stdout + got.stderr)
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

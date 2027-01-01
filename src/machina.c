@@ -11827,6 +11827,620 @@ static int run_program(Program *prog, uint64_t max_steps,
 }
 
 /* ------------------------------------------------------------------ */
+/* Property tests and shrinking, iteration 33.                         */
+/*                                                                     */
+/* A property is an ordinary Machina function returning bool. By      */
+/* convention property functions carry ids 8000 to 8999, so          */
+/* `machina prop file.machina` finds them with no new opcode and no   */
+/* format change; --function ID names one function directly. The     */
+/* runner generates seeded inputs for int, float, bool, string,      */
+/* int array, and float array parameters, calls the property in the  */
+/* interpreter, and on the first failure shrinks the input toward    */
+/* simple values while the same failure persists. Same seed, same    */
+/* inputs, same verdict, on every machine: the generator is a fixed  */
+/* splitmix64 stream, never the clock or the operating system.       */
+/* Effects are gated exactly like run: the property declared        */
+/* effects must fit inside the runner grant, never widened.          */
+/* ------------------------------------------------------------------ */
+
+#define PROP_ID_FIRST 8000ULL
+#define PROP_ID_LAST 8999ULL
+#define PROP_SHRINK_BUDGET 2000
+
+static uint64_t g_prop_seed = 1;
+static uint64_t g_prop_count = 100;
+static uint64_t g_prop_function = 0;
+
+typedef struct {
+    int type;
+    int64_t i;
+    double f;
+    bool b;
+    uint64_t *cps;      /* string codepoints */
+    int64_t *elems;     /* int array */
+    double *felems;     /* float array */
+    size_t len;         /* string, array, float array length */
+} PropInput;
+
+static uint64_t prop_rng_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static int64_t prop_gen_int(uint64_t *state) {
+    uint64_t r = prop_rng_next(state);
+    switch (r % 8) {
+        case 0: return 0;
+        case 1: return 1;
+        case 2: return -1;
+        case 3: return (int64_t)(prop_rng_next(state) % 201) - 100;
+        case 4: return (int64_t)(prop_rng_next(state) % 20001) - 10000;
+        case 5: return (int64_t)(prop_rng_next(state) % 2000001)
+                       - 1000000;
+        case 6: {
+            static const int64_t edges[] = {
+                2, -2, 9, 10, 99, 100, 127, 128, 255, 256,
+                1000, -1000, 65535, 65536, 2147483647LL,
+                -2147483648LL
+            };
+            return edges[prop_rng_next(state)
+                         % (sizeof(edges) / sizeof(edges[0]))];
+        }
+        default:
+            return (int64_t)(uint32_t)prop_rng_next(state)
+                   - 2147483648LL;
+    }
+}
+
+static double prop_gen_float(uint64_t *state) {
+    uint64_t r = prop_rng_next(state);
+    switch (r % 8) {
+        case 0: return 0.0;
+        case 1: return 1.0;
+        case 2: return -1.0;
+        case 3: return 0.5;
+        case 4: return -0.5;
+        case 5:
+            return ((double)(prop_rng_next(state) % 20001) - 10000.0)
+                   / 100.0;
+        case 6:
+            return ((double)(prop_rng_next(state) % 2000001)
+                    - 1000000.0) / 1000.0;
+        default:
+            return ((double)(prop_rng_next(state) % 2001) - 1000.0)
+                   * 1000.0;
+    }
+}
+
+static void prop_input_free(PropInput *in) {
+    free(in->cps);
+    free(in->elems);
+    free(in->felems);
+    memset(in, 0, sizeof(*in));
+}
+
+static PropInput prop_input_clone(const PropInput *in) {
+    PropInput out = *in;
+    out.cps = NULL;
+    out.elems = NULL;
+    out.felems = NULL;
+    if (in->cps) {
+        out.cps = xmalloc((in->len ? in->len : 1) * sizeof(uint64_t));
+        memcpy(out.cps, in->cps, in->len * sizeof(uint64_t));
+    }
+    if (in->elems) {
+        out.elems = xmalloc((in->len ? in->len : 1)
+                            * sizeof(int64_t));
+        memcpy(out.elems, in->elems, in->len * sizeof(int64_t));
+    }
+    if (in->felems) {
+        out.felems = xmalloc((in->len ? in->len : 1) * sizeof(double));
+        memcpy(out.felems, in->felems, in->len * sizeof(double));
+    }
+    return out;
+}
+
+static PropInput prop_gen_input(uint64_t *state, int type) {
+    PropInput in;
+    memset(&in, 0, sizeof(in));
+    in.type = type;
+    switch (type) {
+        case T_INT: in.i = prop_gen_int(state); break;
+        case T_FLOAT: in.f = prop_gen_float(state); break;
+        case T_BOOL: in.b = (prop_rng_next(state) & 1) != 0; break;
+        case T_STRING: {
+            size_t len = (size_t)(prop_rng_next(state) % 17);
+            in.len = len;
+            in.cps = xmalloc((len ? len : 1) * sizeof(uint64_t));
+            for (size_t k = 0; k < len; k++) {
+                uint64_t r = prop_rng_next(state) % 32;
+                in.cps[k] = r < 26 ? (uint64_t)('a' + r)
+                            : r < 29 ? (uint64_t)('0' + (r - 26))
+                            : r == 29 ? (uint64_t)' '
+                            : r == 30 ? (uint64_t)'A'
+                            : 233; /* e acute, one non-ASCII case */
+            }
+            break;
+        }
+        case T_ARRAY: {
+            size_t len = (size_t)(prop_rng_next(state) % 13);
+            in.len = len;
+            in.elems = xmalloc((len ? len : 1) * sizeof(int64_t));
+            for (size_t k = 0; k < len; k++)
+                in.elems[k] = prop_gen_int(state);
+            break;
+        }
+        case T_FARRAY: {
+            size_t len = (size_t)(prop_rng_next(state) % 13);
+            in.len = len;
+            in.felems = xmalloc((len ? len : 1) * sizeof(double));
+            for (size_t k = 0; k < len; k++)
+                in.felems[k] = prop_gen_float(state);
+            break;
+        }
+        default: break;
+    }
+    return in;
+}
+
+static bool prop_type_generatable(int type) {
+    return type == T_INT || type == T_FLOAT || type == T_BOOL
+           || type == T_STRING || type == T_ARRAY
+           || type == T_FARRAY;
+}
+
+static Value prop_input_value(const PropInput *in) {
+    switch (in->type) {
+        case T_INT: return value_int(in->i);
+        case T_FLOAT: return value_float(in->f);
+        case T_BOOL: return value_bool(in->b);
+        case T_STRING: return value_string(in->cps, in->len);
+        case T_ARRAY: {
+            MArray *arr = xcalloc(1, sizeof(MArray)
+                                  + in->len * sizeof(int64_t));
+            arr->len = (int64_t)in->len;
+            arr->cap = (int64_t)in->len;
+            memcpy(arr->data, in->elems,
+                   in->len * sizeof(int64_t));
+            Value x = { T_ARRAY, { .a = arr } };
+            return x;
+        }
+        case T_FARRAY: {
+            MFArray *arr = xcalloc(1, sizeof(MFArray)
+                                   + in->len * sizeof(double));
+            arr->len = (int64_t)in->len;
+            arr->cap = (int64_t)in->len;
+            memcpy(arr->data, in->felems, in->len * sizeof(double));
+            Value x = { T_FARRAY, { .fa = arr } };
+            return x;
+        }
+        default: return value_void();
+    }
+}
+
+static void prop_print_input(const PropInput *in) {
+    switch (in->type) {
+        case T_INT: printf("%" PRId64, in->i); break;
+        case T_FLOAT: printf("%.15g", in->f); break;
+        case T_BOOL: printf(in->b ? "true" : "false"); break;
+        case T_STRING: {
+            putchar('"');
+            for (size_t k = 0; k < in->len; k++) {
+                uint64_t cp = in->cps[k];
+                if (cp == '"' || cp == '\\') printf("\\%c", (int)cp);
+                else if (cp >= 32 && cp < 127) putchar((int)cp);
+                else printf("\\u%04" PRIx64, cp);
+            }
+            putchar('"');
+            break;
+        }
+        case T_ARRAY: {
+            putchar('[');
+            for (size_t k = 0; k < in->len; k++)
+                printf("%s%" PRId64, k ? ", " : "", in->elems[k]);
+            putchar(']');
+            break;
+        }
+        case T_FARRAY: {
+            putchar('[');
+            for (size_t k = 0; k < in->len; k++)
+                printf("%s%.15g", k ? ", " : "", in->felems[k]);
+            putchar(']');
+            break;
+        }
+        default: printf("?"); break;
+    }
+}
+
+static void prop_print_call(Function *fn, PropInput *inputs) {
+    printf("%" PRIu64 "(", fn->id);
+    for (int i = 0; i < fn->param_count; i++) {
+        if (i) printf(", ");
+        prop_print_input(&inputs[i]);
+    }
+    printf(")");
+}
+
+/* One property call. Returns true when the property holds.
+   On failure, class_out holds "false" for a false return or the
+   trap code, for example "R006", and msg_out the trap text.
+   Shrinking keeps the same class, so a false case never shrinks
+   into an unrelated trap. */
+static bool prop_eval(Program *prog, Function *fn, PropInput *inputs,
+                      uint64_t max_steps, char *class_out,
+                      size_t class_cap, char *msg_out,
+                      size_t msg_cap) {
+    if (!atomic_load(&g_host_mutex_ready)) {
+        mmutex_init(&g_host_mutex);
+        atomic_store(&g_host_mutex_ready, true);
+    }
+    atomic_store(&g_steps, 0);
+    atomic_store(&g_allocs, 0);
+    atomic_store(&g_alloc_bytes, 0);
+    g_run_max_steps = max_steps;
+    g_depth_offset = 0;
+    Value args[MAX_PARAMS];
+    for (int i = 0; i < fn->param_count; i++)
+        args[i] = prop_input_value(&inputs[i]);
+    Value result = value_void();
+    int rc = vm_call(prog, fn, fn->param_count ? args : NULL,
+                     &result);
+    if (rc != 0) {
+        if (g_error[0] == 'R' && g_error[1] >= '0'
+            && g_error[1] <= '9' && g_error[2] >= '0'
+            && g_error[2] <= '9' && g_error[3] >= '0'
+            && g_error[3] <= '9') {
+            snprintf(class_out, class_cap, "%.4s", g_error);
+        } else {
+            snprintf(class_out, class_cap, "trap");
+        }
+        snprintf(msg_out, msg_cap, "%s", g_error);
+        return false;
+    }
+    bool holds = result.type == T_BOOL && result.v.b;
+    value_drop(result);
+    if (!holds) {
+        snprintf(class_out, class_cap, "false");
+        snprintf(msg_out, msg_cap, "returned false");
+    }
+    return holds;
+}
+
+/* Simplicity score: lower is simpler. A shrink candidate is
+   accepted only when its score is strictly lower, which bounds
+   the search and guarantees termination even before the budget. */
+static double prop_score(const PropInput *in) {
+    switch (in->type) {
+        case T_INT: return in->i < 0 ? -(double)in->i : (double)in->i;
+        case T_FLOAT: return in->f < 0 ? -in->f : in->f;
+        case T_BOOL: return in->b ? 1.0 : 0.0;
+        case T_STRING: {
+            double s = (double)in->len * 100000.0;
+            for (size_t k = 0; k < in->len; k++)
+                s += in->cps[k] > 97 ? (double)(in->cps[k] - 97)
+                                     : (double)(97 - in->cps[k]);
+            return s;
+        }
+        case T_ARRAY: {
+            double s = (double)in->len * 1e12;
+            for (size_t k = 0; k < in->len; k++) {
+                double a = in->elems[k] < 0
+                               ? -(double)in->elems[k]
+                               : (double)in->elems[k];
+                s += a > 1e11 ? 1e11 : a;
+            }
+            return s;
+        }
+        case T_FARRAY: {
+            double s = (double)in->len * 1e12;
+            for (size_t k = 0; k < in->len; k++) {
+                double a = in->felems[k] < 0 ? -in->felems[k]
+                                             : in->felems[k];
+                s += a > 1e11 ? 1e11 : a;
+            }
+            return s;
+        }
+        default: return 0.0;
+    }
+}
+
+/* Candidate simpler values for one input, simplest first.
+   Returns the count; caller frees each candidate and the list. */
+static size_t prop_candidates(const PropInput *in,
+                              PropInput **out) {
+    size_t cap = 40, count = 0;
+    PropInput *list = xmalloc(cap * sizeof(PropInput));
+    #define PROP_ADD(cand) do { \
+        if (count == cap) { \
+            cap *= 2; \
+            list = xrealloc(list, cap * sizeof(PropInput)); \
+        } \
+        list[count++] = (cand); \
+    } while (0)
+    switch (in->type) {
+        case T_INT: {
+            int64_t v = in->i;
+            if (v != 0) {
+                int64_t sign = v > 0 ? 1 : -1;
+                int64_t tries[5] = { 0, sign, v / 2,
+                                     v - v / 2, v - sign };
+                for (int k = 0; k < 5; k++) {
+                    bool dup = false;
+                    for (int j = 0; j < k; j++)
+                        if (tries[j] == tries[k]) dup = true;
+                    if (dup || tries[k] == v) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.i = tries[k];
+                    PROP_ADD(c);
+                }
+            }
+            break;
+        }
+        case T_FLOAT: {
+            double v = in->f;
+            if (v != 0.0) {
+                double sign = v > 0 ? 1.0 : -1.0;
+                double tries[5] = { 0.0, sign, v / 2.0,
+                                    (double)(int64_t)v, v - sign };
+                for (int k = 0; k < 5; k++) {
+                    bool dup = false;
+                    for (int j = 0; j < k; j++)
+                        if (tries[j] == tries[k]) dup = true;
+                    if (dup || tries[k] == v) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.f = tries[k];
+                    PROP_ADD(c);
+                }
+            }
+            break;
+        }
+        case T_BOOL:
+            if (in->b) {
+                PropInput c = prop_input_clone(in);
+                c.b = false;
+                PROP_ADD(c);
+            }
+            break;
+        case T_STRING: {
+            if (in->len > 0) {
+                size_t lens[3] = { 0, in->len / 2, in->len - 1 };
+                for (int k = 0; k < 3; k++) {
+                    if (k > 0 && lens[k] == lens[k - 1]) continue;
+                    if (lens[k] == in->len) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.len = lens[k];
+                    PROP_ADD(c);
+                }
+                bool all_a = true;
+                for (size_t k = 0; k < in->len; k++)
+                    if (in->cps[k] != 97) all_a = false;
+                if (!all_a) {
+                    PropInput c = prop_input_clone(in);
+                    for (size_t k = 0; k < c.len; k++) c.cps[k] = 97;
+                    PROP_ADD(c);
+                    for (size_t k = 0; k < in->len && k < 16; k++) {
+                        if (in->cps[k] == 97) continue;
+                        PropInput d = prop_input_clone(in);
+                        d.cps[k] = 97;
+                        PROP_ADD(d);
+                    }
+                }
+            }
+            break;
+        }
+        case T_ARRAY: {
+            if (in->len > 0) {
+                size_t lens[3] = { 0, in->len / 2, in->len - 1 };
+                for (int k = 0; k < 3; k++) {
+                    if (k > 0 && lens[k] == lens[k - 1]) continue;
+                    if (lens[k] == in->len) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.len = lens[k];
+                    PROP_ADD(c);
+                }
+                for (size_t k = 0; k < in->len && k < 12; k++) {
+                    if (in->elems[k] == 0) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.elems[k] = 0;
+                    PROP_ADD(c);
+                    if (in->elems[k] / 2 != 0) {
+                        PropInput d = prop_input_clone(in);
+                        d.elems[k] = in->elems[k] / 2;
+                        PROP_ADD(d);
+                    }
+                }
+            }
+            break;
+        }
+        case T_FARRAY: {
+            if (in->len > 0) {
+                size_t lens[3] = { 0, in->len / 2, in->len - 1 };
+                for (int k = 0; k < 3; k++) {
+                    if (k > 0 && lens[k] == lens[k - 1]) continue;
+                    if (lens[k] == in->len) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.len = lens[k];
+                    PROP_ADD(c);
+                }
+                for (size_t k = 0; k < in->len && k < 12; k++) {
+                    if (in->felems[k] == 0.0) continue;
+                    PropInput c = prop_input_clone(in);
+                    c.felems[k] = 0.0;
+                    PROP_ADD(c);
+                    PropInput d = prop_input_clone(in);
+                    d.felems[k] = in->felems[k] / 2.0;
+                    PROP_ADD(d);
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    #undef PROP_ADD
+    *out = list;
+    return count;
+}
+
+/* Greedy shrink: walk the arguments, accept the first simpler
+   candidate that keeps the same failure class, restart that
+   argument. Bounded by PROP_SHRINK_BUDGET evaluations; the
+   score rule alone already guarantees termination. Returns
+   the number of shrink evaluations used. */
+static int prop_shrink(Program *prog, Function *fn,
+                       PropInput *inputs, const char *want_class,
+                       uint64_t max_steps) {
+    int evals = 0;
+    bool improved = true;
+    while (improved && evals < PROP_SHRINK_BUDGET) {
+        improved = false;
+        for (int i = 0; i < fn->param_count
+                        && evals < PROP_SHRINK_BUDGET; i++) {
+            bool arg_improved = true;
+            while (arg_improved && evals < PROP_SHRINK_BUDGET) {
+                arg_improved = false;
+                PropInput *cands = NULL;
+                size_t n = prop_candidates(&inputs[i], &cands);
+                for (size_t k = 0; k < n; k++) {
+                    if (evals >= PROP_SHRINK_BUDGET) {
+                        for (size_t j = k; j < n; j++)
+                            prop_input_free(&cands[j]);
+                        break;
+                    }
+                    if (prop_score(&cands[k])
+                        >= prop_score(&inputs[i])) {
+                        prop_input_free(&cands[k]);
+                        continue;
+                    }
+                    PropInput saved = inputs[i];
+                    inputs[i] = cands[k];
+                    char cls[16], msg[512];
+                    evals++;
+                    bool holds = prop_eval(prog, fn, inputs,
+                                           max_steps, cls,
+                                           sizeof(cls), msg,
+                                           sizeof(msg));
+                    if (!holds && strcmp(cls, want_class) == 0) {
+                        prop_input_free(&saved);
+                        arg_improved = true;
+                        improved = true;
+                        /* Remaining candidates belong to the
+                           old value; drop them and restart. */
+                        for (size_t j = k + 1; j < n; j++)
+                            prop_input_free(&cands[j]);
+                        break;
+                    }
+                    inputs[i] = saved;
+                    prop_input_free(&cands[k]);
+                }
+                free(cands);
+            }
+        }
+    }
+    return evals;
+}
+
+static int cmd_prop(Program *prog, uint64_t allowed_effects,
+                    uint64_t max_steps) {
+    Function *props[64];
+    size_t prop_count = 0;
+    if (g_prop_function != 0) {
+        Function *fn = find_function(prog, g_prop_function);
+        if (!fn) {
+            fprintf(stderr, "machina: no function %" PRIu64
+                            " in this program\n", g_prop_function);
+            return 1;
+        }
+        props[prop_count++] = fn;
+    } else {
+        for (size_t i = 0; i < prog->func_count; i++) {
+            Function *fn = &prog->funcs[i];
+            if (fn->id >= PROP_ID_FIRST && fn->id <= PROP_ID_LAST
+                && fn->return_type == T_BOOL
+                && prop_count < 64) {
+                props[prop_count++] = fn;
+            }
+        }
+        if (prop_count == 0) {
+            fprintf(stderr, "machina: no property functions found; "
+                            "a property is a function returning "
+                            "bool with id 8000 to 8999, or name "
+                            "one with --function ID\n");
+            return 1;
+        }
+    }
+    for (size_t p = 0; p < prop_count; p++) {
+        Function *fn = props[p];
+        if (fn->return_type != T_BOOL) {
+            fprintf(stderr, "machina: function %" PRIu64 " returns "
+                            "%s, a property must return bool\n",
+                    fn->id, type_name(fn->return_type));
+            return 1;
+        }
+        for (int i = 0; i < fn->param_count; i++) {
+            if (!prop_type_generatable(fn->param_types[i])) {
+                fprintf(stderr, "machina: function %" PRIu64
+                                " parameter %d is %s; property "
+                                "inputs can be int, float, bool, "
+                                "string, array, or float array\n",
+                        fn->id, i + 1,
+                        type_name(fn->param_types[i]));
+                return 1;
+            }
+        }
+        if ((fn->effects & ~allowed_effects) != 0) {
+            fprintf(stderr, "machina: E200: property %" PRIu64
+                            " declares effects %" PRIu64 " but "
+                            "this run grants only %" PRIu64
+                            "; grant more with --allow-effects "
+                            "if you trust it\n",
+                    fn->id, fn->effects, allowed_effects);
+            return 1;
+        }
+        uint64_t state = g_prop_seed
+                         ^ (fn->id * 0x9E3779B97F4A7C15ULL);
+        for (uint64_t c = 0; c < g_prop_count; c++) {
+            PropInput inputs[MAX_PARAMS];
+            for (int i = 0; i < fn->param_count; i++)
+                inputs[i] = prop_gen_input(&state,
+                                           fn->param_types[i]);
+            char cls[16], msg[512];
+            bool holds = prop_eval(prog, fn, inputs, max_steps,
+                                   cls, sizeof(cls), msg,
+                                   sizeof(msg));
+            if (!holds) {
+                printf("prop: function %" PRIu64 " FAIL seed %"
+                       PRIu64 " case %" PRIu64 " of %" PRIu64
+                       ": %s\n", fn->id, g_prop_seed, c + 1,
+                       g_prop_count, msg);
+                printf("  input:    ");
+                prop_print_call(fn, inputs);
+                printf("\n");
+                int evals = prop_shrink(prog, fn, inputs, cls,
+                                        max_steps);
+                printf("  smallest: ");
+                prop_print_call(fn, inputs);
+                printf("  (%d shrink evaluations)\n", evals);
+                for (int i = 0; i < fn->param_count; i++)
+                    prop_input_free(&inputs[i]);
+                return 1;
+            }
+            for (int i = 0; i < fn->param_count; i++)
+                prop_input_free(&inputs[i]);
+        }
+        printf("prop: function %" PRIu64 " PASS %" PRIu64
+               " cases seed %" PRIu64 "\n", fn->id, g_prop_count,
+               g_prop_seed);
+    }
+    printf("prop: PASS %zu propert%s, %" PRIu64 " cases each, "
+           "seed %" PRIu64 "\n", prop_count,
+           prop_count == 1 ? "y" : "ies", g_prop_count,
+           g_prop_seed);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Explain: the human trust surface.                                   */
 /*                                                                     */
 /* Programs are numbers for machines, but a human handing over or     */
@@ -59713,6 +60327,13 @@ static void usage(void) {
            "                  [--allow-net tcp:HOST:PORT]...\n"
            "                  [--allow-listen tcp:HOST:PORT]...\n"
            "                  <file> [-- args...]\n"
+           "  machina prop    [--seed N] [--count N]\n"
+           "                  [--function ID]\n"
+           "                  [--allow-effects MASK] <file>\n"
+           "                  property tests: bool functions\n"
+           "                  with ids 8000 to 8999, seeded\n"
+           "                  random inputs, failures shrink\n"
+           "                  to the smallest case\n"
            "  machina explain [--raw] <file>  plain summary and\n"
            "                  readable pseudocode; --raw is the exact\n"
            "                  opcode disassembly\n"
@@ -59788,6 +60409,18 @@ int main(int argc, char **argv) {
             g_check_stats = true;
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             g_cache_dir_override = argv[++i];
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            g_prop_seed = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--count") == 0 && i + 1 < argc) {
+            g_prop_count = strtoull(argv[++i], NULL, 10);
+            if (g_prop_count == 0 || g_prop_count > 1000000) {
+                fprintf(stderr, "machina: --count must be 1 to "
+                                "1000000\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--function") == 0
+                   && i + 1 < argc) {
+            g_prop_function = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--raw") == 0) {
             explain_raw = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
@@ -60078,6 +60711,13 @@ int main(int argc, char **argv) {
             }
             printf("OK: %zu function(s), %zu instruction(s), "
                    "%d warning(s)\n", prog.func_count, total, g_warnings);
+        }
+    } else if (strcmp(cmd, "prop") == 0) {
+        if (check_program(&prog, &tokens) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            rc = 1;
+        } else {
+            rc = cmd_prop(&prog, allowed_effects, max_steps);
         }
     } else if (strcmp(cmd, "run") == 0) {
         if (check_program(&prog, &tokens) != 0) {

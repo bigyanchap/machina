@@ -248,9 +248,13 @@ iteration 28. Concurrency landed in iteration 29.
    processing, GUI depth, systems programs, and servers only
    under the locked network rule in item 3. A package registry
    and version ranges wait for the hosting end work.
-2. **Stronger checking, continued.** Property tests written in
-   Machina itself and guard-based refinement on paths.
-   Incremental rechecking landed in iteration 32: unchanged
+2. **Stronger checking, continued.** Guard-based refinement
+   on paths. Property tests written in Machina itself landed
+   in iteration 33: bool functions with ids 8000 to 8999,
+   seeded inputs, failures shrink to the smallest case with
+   the same failure class, and the fuzzer shrinks a failing
+   program while its error code persists. Incremental
+   rechecking landed in iteration 32: unchanged
    functions are reused from an authenticated cache, body
    edits recheck one function, signature edits recheck direct
    callers, shape edits recheck shape users, and a corrupt

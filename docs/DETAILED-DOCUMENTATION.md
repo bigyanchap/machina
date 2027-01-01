@@ -1756,7 +1756,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 672 tests at iteration 32, including a
+Make test is the suite, 685 tests at iteration 33, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -1794,9 +1794,73 @@ examples verify PASS, explain shows no unknown, no forbidden
 words, no em dashes, README opening exact, this manual updated
 and its opcode dictionary complete against the source table.
 
+### 18.1 Property tests and shrinking
+
+A property is an ordinary Machina function returning bool. By
+convention property functions carry ids 8000 to 8999, so the
+runner finds them with no new opcode and no format change:
+
+```text
+./machina prop examples/property.machina
+prop: function 8001 PASS 100 cases seed 1
+prop: PASS 5 properties, 100 cases each, seed 1
+```
+
+`--seed N` picks the deterministic input stream, `--count N`
+the cases per property, 1 to 1000000, default 100.
+`--function ID` names one bool function directly, any id.
+Parameters can be int, float, bool, string, int array, or
+float array. Generated ints mix 0, 1, -1, small, medium,
+large, and edge values; strings run to 16 codepoints, arrays
+to 12 elements. Same seed, same inputs, same verdict on every
+machine: the generator is a fixed splitmix64 stream, never the
+clock or the operating system.
+
+On the first failure the runner reports seed, case, and input,
+then shrinks: each argument moves toward simple values, 0, 1,
+-1, halving, empty, shorter string or array, elements toward
+0, while the same failure persists. A false return shrinks as
+false; a trap shrinks keeping its trap code, so the smallest
+case is the same bug, not a different one. Shrinking is
+greedy, bounded at 2000 evaluations, and every accepted step
+is strictly simpler, so it always terminates. It finds a
+small case, not a proved minimum: a property false only at
+one isolated input shrinks only as far as greedy steps reach.
+
+```text
+prop: function 8001 FAIL seed 7 case 1 of 100: returned false
+  input:    8001(199815)
+  smallest: 8001(10)  (59 shrink evaluations)
+```
+
+Effects are gated exactly like run: the property declared
+effects must fit inside the runner grant, `--allow-effects`
+and network grants included, never widened. A property that
+declares file or network effects is refused without the same
+grant a run would need. Each case runs under the same step
+and allocation budgets as a run.
+
+The fuzzer shrinks programs too:
+
+```text
+python3 tests/fuzz.py --shrink failing.machina
+python3 tests/fuzz.py --shrink failing.machina --shrink-mode run
+```
+
+It drops whole functions, single instructions, and shapes,
+removes token chunks, and simplifies tokens toward 0 and 1,
+keeping the same first error or trap code, resealing every
+candidate so the seal never masks the failure. The result is
+written beside the original with `.shrunk.machina` added.
+Bounded at 500 evaluations. It shrinks checker rejections and
+interpreter traps; a differential interpreter-versus-native
+mismatch is shrunk by pointing the same mode at the saved
+program only when one side alone reproduces a failure class.
+
+
 ## 19. All examples
 
-Twenty-two sealed single-file examples, plus one modules example
+Twenty-three sealed single-file examples, plus one modules example
 made of three sealed module files and a local package. Run
 commands assume the tool is built with make. Outputs below are
 exact, verified by running.
@@ -1826,6 +1890,7 @@ exact, verified by running.
 
 | threads.machina | Producer thread sends squares 1 to 10 through a bounded channel, entry sums them | `./machina run --allow-effects 257 examples/threads.machina` | `385` |
 | server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
+| property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
 
 Every example verifies PASS with `./machina verify

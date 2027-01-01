@@ -40,6 +40,35 @@ the LICENSE file at the repository root.
    broken seal included. For exact review, the old opcode
    disassembly is `./machina explain --raw program.machina`.
 
+## Property tests
+
+Write a property as a bool function with an id from 8000 to
+8999. Parameters can be int, float, bool, string, array, or
+float array. Then:
+
+```text
+./machina prop program.machina
+./machina prop --seed 42 --count 500 program.machina
+./machina prop --function 8001 program.machina
+```
+
+The runner throws seeded random inputs at each property.
+Same seed, same inputs, same verdict everywhere. On failure
+it prints seed, case, and input, then shrinks the input to
+the smallest case it can reach with the same failure: a
+false property `x < 10` shrinks an input like 199815 down to
+exactly 10. Fix the code or the property, rerun the same
+seed, and the failure must be gone. Effects are gated like
+run: a property declaring file or network effects needs the
+same `--allow-effects` grant, never a wider one. See
+examples/property.machina.
+
+A failing fuzz program shrinks too:
+`python3 tests/fuzz.py --shrink failing.machina` writes
+`failing.machina.shrunk.machina`, fewer tokens, same error
+code. `--shrink-mode run` shrinks a trapping program keeping
+its trap code.
+
 ## Testing compiler changes
 
 If you change the compiler, interpreter, or an emitter, run:
