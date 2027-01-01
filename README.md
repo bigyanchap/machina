@@ -100,7 +100,10 @@ ungranted blank, self-signed rejected, `--tls-ca` accepted,
 pong received), and the Windows interpreter uses Schannel,
 all loaded at run time. Windows TLS is built and
 stub-compiled on Linux, unproved until a real Windows
-verdict. `examples/tls.machina` is the client demo. The example serves a
+verdict. A GitHub Actions workflow,
+`.github/workflows/windows-tls.yml`, runs the Windows TLS
+check on a Windows runner; Windows proof is pending its
+first green run. `examples/tls.machina` is the client demo. The example serves a
 tiny HTTP response to itself on loopback and prints it.
 
 ## Signed programs

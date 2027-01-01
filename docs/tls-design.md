@@ -12,7 +12,10 @@ pong received. Iteration 41 adds the Windows interpreter
 client through Schannel (secur32.dll) and the certificate
 chain API (crypt32.dll), loaded at run time, built and
 stub-compiled on Linux only and unproved until a real
-Windows verdict. Native TLS and the TLS server phase are
+Windows verdict. A GitHub Actions workflow,
+`.github/workflows/windows-tls.yml`, now carries the
+Windows check to a Windows runner with MSYS2 MinGW;
+Windows proof is pending its first green run. Native TLS and the TLS server phase are
 later steps. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 

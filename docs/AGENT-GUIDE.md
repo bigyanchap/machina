@@ -272,6 +272,12 @@ loaded at run time, manual credential validation with the
 SSL chain policy naming the granted host. Windows TLS is
 built and stub-compiled on Linux, unproved until a real
 Windows verdict; native emit refuses TLS_CONNECT E300 named.
+CI proof is pending the first green run of
+`.github/workflows/windows-tls.yml`, which builds with
+MSYS2 MinGW on a Windows runner and runs
+`tests/windows-tls-check.py`: ungranted blank, no-CA
+rejected, with-CA pong. The check script is portable and
+runs on Linux and macOS against `make tls-test-server`.
 See `examples/tls.machina`. Hand test: `make
 tls-test-server` in one terminal, then the client command it
 prints in a second terminal; the server answers on its own
