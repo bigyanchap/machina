@@ -3,10 +3,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 30. It is
+This manual covers everything built through iteration 34. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-210 opcodes.
+229 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -410,6 +410,9 @@ chapter 23.
 | 14 | listener | linear | Network listener. Close exactly once. Not sendable. |
 | 15 | connection | linear | Network connection. Close exactly once. Not sendable. |
 | 100 + shape id | record | owned | Record of the declared shape. Fields numbered from 0. A record holding a linear value, directly or nested, is linear too. |
+| 4000000 + value type | string map | owned | String keys to string values. Only the string value form exists today: 4000004. The token room is reserved so later value types need no renumbering. |
+| 5000000 + element type | string array | owned | Growable array of strings. Only the string element form exists today: 5000004. |
+| 6000000 + value type | result | owned | A value of the named type, or an error string. Exactly one side is live. The value type must be data: never void, linear, a thread or channel type, or another parameterized type. |
 
 Copy types are int, float, and bool. They copy freely. Owned
 types have exactly one owner at a time. Linear types must be
@@ -419,7 +422,8 @@ closes them.
 Arithmetic needs two ints or two floats. There is no silent
 mixing. Convert with 801 (int to float) and 802 (float to int).
 Equality needs the same type on both sides and rejects arrays,
-float arrays, maps, sets, builders, and records. String equality
+float arrays, maps, string maps, string arrays, results, sets,
+builders, and records. String equality
 compares bytes and consumes both sides.
 
 ## 5. Effects, grants, and confinement
@@ -550,7 +554,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 210 opcodes. Stack effect is written as `before -> after`,
+All 229 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -668,6 +672,17 @@ opcodes, network included.
 | 660 | STRING_REPEAT | `string int -> string string` | Repeat the string count times. Borrows. A negative count, or a result over 100000000 bytes, traps R017 before allocating. Count zero, or an empty string, gives an empty string. | none | emit-bin all 4; emit-asm E300 |
 | 661 | STRING_REPLACE | `string string string -> string string string string` | Replace non-overlapping occurrences of old with new, left to right. Borrows all three. An empty old copies the original. A result over 100000000 bytes traps R017 before allocating. | none | emit-bin all 4; emit-asm E300 |
 
+#### Results
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 662 | RESULT_OK | `value -> result` | Wrap a data value as an ok result. Consumes the value. | none | emit-bin all 4; emit-asm E300 |
+| 663 | RESULT_ERR | value type ; `string -> result` | Wrap an error string as an error result of the named value type. Consumes the string. | none | emit-bin all 4; emit-asm E300 |
+| 664 | RESULT_IS_OK | `result -> result bool` | True when the result holds a value. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 665 | RESULT_VALUE | `result -> value` | Take the value out. Traps R031 on an error result. Consumes the result. | none | emit-bin all 4; emit-asm E300 |
+| 666 | RESULT_ERROR | `result -> string` | Take the error string out. Traps R031 on an ok result. Consumes the result. | none | emit-bin all 4; emit-asm E300 |
+| 667 | RESULT_VALUE_OR | `result value -> value` | The value inside, or the default when the result is an error. The unused side is dropped. Consumes both. | none | emit-bin all 4; emit-asm E300 |
+
 #### Sets
 
 | Opcode | Name | Operands / stack | Meaning | Effect | Native |
@@ -678,6 +693,24 @@ opcodes, network included.
 | 673 | SET_HAS | `set int -> set bool` | Has a value. Borrows the set. | none | emit-bin all 4; emit-asm E300 |
 | 674 | SET_LEN | `set -> set int` | Live entry count. Borrows. | none | emit-bin all 4; emit-asm E300 |
 | 675 | SET_CLEAR | `set -> set` | Clear every entry, keeping capacity. | none | emit-bin all 4; emit-asm E300 |
+
+#### String maps, string arrays, split and join
+
+| Opcode | Name | Operands / stack | Meaning | Effect | Native |
+|---|---|---|---|---|---|
+| 680 | SMAP_NEW | `int -> string map` | New string map with capacity hint. Hint 0 to 100000000; outside that range traps R015. | none | emit-bin all 4; emit-asm E300 |
+| 681 | SMAP_PUT | `string map string string -> string map string bool` | Put a string value. Borrows map and key, moves the value in. Bool true if replaced; the old value is dropped. | none | emit-bin all 4; emit-asm E300 |
+| 682 | SMAP_GET | `string map string -> string map string string bool` | Get a copy of the value. Bool false if absent, value empty string. Borrows map and key. | none | emit-bin all 4; emit-asm E300 |
+| 683 | SMAP_REMOVE | `string map string -> string map string bool` | Remove. Bool true if present; the removed value is dropped. | none | emit-bin all 4; emit-asm E300 |
+| 684 | SMAP_LEN | `string map -> string map int` | Entry count. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 690 | SARRAY_NEW | `int -> string array` | New empty string array with capacity hint. Hint 0 to the array length limit; outside traps R005. | none | emit-bin all 4; emit-asm E300 |
+| 691 | SARRAY_PUSH | `string array string -> string array` | Append a string, growing by doubling. Consumes both. | none | emit-bin all 4; emit-asm E300 |
+| 692 | SARRAY_POP | `string array -> string array string bool` | Take the last string out. Bool false when empty, value empty string. Borrows the array. | none | emit-bin all 4; emit-asm E300 |
+| 693 | SARRAY_GET | `string array int -> string array string` | Copy of the element at index. Traps R006 out of bounds. Borrows the array. | none | emit-bin all 4; emit-asm E300 |
+| 694 | SARRAY_SET | `string array int string -> string array` | Replace the element at index; the old string is dropped. Traps R006 out of bounds. | none | emit-bin all 4; emit-asm E300 |
+| 695 | SARRAY_LEN | `string array -> string array int` | Length. Borrows. | none | emit-bin all 4; emit-asm E300 |
+| 696 | STRING_SPLIT | `string string -> string string string array` | Split at every delimiter occurrence, left to right, non-overlapping. Borrows both. An empty delimiter gives one piece, the whole string. An empty string gives one empty piece. A trailing delimiter gives a trailing empty piece. | none | emit-bin all 4; emit-asm E300 |
+| 697 | STRING_JOIN | `string array string -> string array string string` | Join the pieces with the delimiter between them. Borrows both. An empty array gives the empty string. A result over 100000000 bytes traps R017. | none | emit-bin all 4; emit-asm E300 |
 
 #### Host effects: console, clock, random, input, files
 
@@ -985,7 +1018,9 @@ checking. These are roadmap items.
 Parse and form errors are E0xx. Checker errors are E1xx and E2xx.
 Native emission errors are E300 to E303. Module, manifest, and
 link errors are E310 to E329. Concurrency checker errors are
-E330 to E339. Network checker errors are E340 to E345. Runtime errors are R0xx. The
+E330 to E339. Network checker errors are E340 to E345. Data checker errors
+for results, string maps, string arrays, split, and join are
+E346 to E363. Runtime errors are R0xx. The
 message names the function, instruction index, and opcode when it
 can. Error messages report numbers and never echo raw untrusted
 bytes.
@@ -1081,6 +1116,24 @@ bytes.
 | E343 | Write needs a connection and a string. |
 | E344 | Close given the wrong handle type. |
 | E345 | Bound port needs a listener. |
+| E346 | RESULT_OK needs a data value. |
+| E347 | RESULT_ERR operand must name a data value type, and the stack top must be an error string. |
+| E348 | RESULT_IS_OK needs a result. |
+| E349 | RESULT_VALUE needs a result. |
+| E350 | RESULT_ERROR needs a result. |
+| E351 | RESULT_VALUE_OR needs a result and a default of its value type. |
+| E352 | SMAP_NEW needs an int capacity. |
+| E353 | SMAP_PUT needs string map, key string, value string. |
+| E354 | String map get or remove needs string map, key string. |
+| E355 | SMAP_LEN needs a string map. |
+| E356 | SARRAY_NEW needs an int capacity. |
+| E357 | SARRAY_PUSH needs string array, string. |
+| E358 | SARRAY_POP needs a string array. |
+| E359 | SARRAY_GET needs string array, int. |
+| E360 | SARRAY_SET needs string array, int, string. |
+| E361 | SARRAY_LEN needs a string array. |
+| E362 | STRING_SPLIT needs string, delimiter string. |
+| E363 | STRING_JOIN needs string array, delimiter string. |
 
 ### 10.2 Runtime errors
 
@@ -1106,13 +1159,14 @@ the interpreter prints.
 | R014 | Record nesting deeper than 256. |
 | R015 | Map capacity out of range. |
 | R016 | Allocation failed, out of memory. |
-| R017 | String result too large: repeat or replace over 100000000 bytes, or a negative repeat count. Traps before allocating. |
+| R017 | String result too large: repeat, replace, or join over 100000000 bytes, or a negative repeat count. Traps before allocating. |
 | R018 | Set capacity hint out of range, 0 to 100000000. |
 | R020 | Assertion failed, ASSERT (810). |
 | R021 | Requirement failed, REQUIRE (811). The caller broke the contract. |
 | R022 | Promise failed, ENSURE (812). The function broke its contract. |
 | R023 | Value outside refined range, REFINE_RANGE (813). |
 | R030 | Channel capacity outside 1 to 1024, CHAN_NEW (932). |
+| R031 | Result unwrapped on the wrong side: RESULT_VALUE (665) on an error, or RESULT_ERROR (666) on an ok. |
 
 ## 11. Data in depth
 
@@ -1204,6 +1258,49 @@ Sets are owned like maps: clone, drop, record fields, parameters,
 and returns all work. Equality on sets is rejected. The table is
 open addressing with a keyed splitmix64 hash seeded from the
 operating system, growth at 70 percent used including tombstones.
+
+### 11.6 String maps, string arrays, split and join
+
+A string map (type token 4000004) is a map with string values.
+SMAP_NEW (680) to SMAP_LEN (684) mirror the int map operations:
+put borrows map and key and moves the value in, get answers a
+copy of the value or an empty string with ok false, remove drops
+the removed value, and replacing a value drops the old one. The
+table, hash, tombstones, and growth are the same as the int map.
+
+A string array (type token 5000004) holds owned strings.
+SARRAY_NEW (690) takes a capacity hint and starts empty. Push
+(691) moves a string in, pop (692) moves the last string out or
+answers empty with ok false, get (693) answers a copy, set (694)
+replaces and drops the old string, len (695) answers the count.
+Get and set trap R006 out of bounds.
+
+STRING_SPLIT (696) borrows a string and a delimiter and answers
+a string array of the pieces. An empty delimiter gives one
+piece, the whole string. An empty string gives one empty piece.
+A trailing delimiter gives a trailing empty piece, so joining
+the pieces with the same delimiter gives the original text.
+STRING_JOIN (697) borrows a string array and a delimiter and
+answers the joined string; an empty array gives the empty
+string. Both are byte exact for UTF-8, because a delimiter match
+always starts on a codepoint boundary.
+
+### 11.7 Results
+
+A result (type token 6000000 plus the value type) holds either a
+value or an error string, exactly one side live. RESULT_OK (662)
+wraps a value, RESULT_ERR (663) wraps an error string and names
+the value type as its operand, RESULT_IS_OK (664) asks which
+side, RESULT_VALUE (665) and RESULT_ERROR (666) take one side
+out and trap R031 on the wrong side, and RESULT_VALUE_OR (667)
+answers the value or a default and drops the unused side. The
+value type must be data: never void, linear, a thread or channel
+type, or another parameterized type, so a result of a result is
+refused by the checker. Results are owned like other data:
+clone is deep, drop frees exactly the live side, and records,
+parameters, returns, and channels can carry them. The old ok
+flag operations keep working; a result is the form to prefer
+when the error itself matters.
 
 ## 12. Math, statistics, and calculus in depth
 
@@ -1891,6 +1988,7 @@ exact, verified by running.
 | threads.machina | Producer thread sends squares 1 to 10 through a bounded channel, entry sums them | `./machina run --allow-effects 257 examples/threads.machina` | `385` |
 | server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
+| data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
 
 Every example verifies PASS with `./machina verify

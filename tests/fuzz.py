@@ -52,7 +52,8 @@ ACC, I, J, TMP, FACC, B = 0, 1, 2, 3, 4, 5
 S, S2, A, A2, FA, M, BD, FB, FB2 = 6, 7, 8, 9, 10, 11, 12, 13, 14
 R, R2, R3, M2, R4 = 15, 16, 17, 18, 19
 SET, SET2 = 20, 21
-LOCALS = 22
+SA, SM, RES = 22, 23, 24
+LOCALS = 25
 
 WORDS = ["machina", "numbers", "car", "road", "speed", "light",
          "x", "hello world", "a b c", "engine", "turbo", ""]
@@ -350,7 +351,7 @@ class Gen:
         choices = ["acc", "facc", "bool", "string", "array", "farray",
                    "map", "builder", "record", "gfx", "contract",
                    "recurse", "set", "power", "stats", "calculus",
-                   "json", "date"]
+                   "json", "date", "data"]
         if depth < 2:
             choices += ["branch", "loop"]
         kind = rng.choice(choices)
@@ -912,6 +913,69 @@ class Gen:
             else:
                 print_int(b)
         b.emit(105)
+
+    def stmt_data(self, depth):
+        rng, b = self.rng, self.b
+        # Split, count pieces, join back with another delimiter.
+        text = rng.choice(["a,b,c", "x,", "", "one two three",
+                           "machina", ",,"])
+        delim = rng.choice([",", " ", ""])
+        push_str(b, text)
+        push_str(b, delim)
+        b.emit(696)  # split: text delim parts
+        store(b, SA)
+        b.emit(105); b.emit(105)
+        load(b, SA)
+        b.emit(695)  # len
+        print_int(b)
+        store(b, SA)
+        load(b, SA)
+        push_str(b, rng.choice(["-", "|", ""]))
+        b.emit(697)  # join
+        b.emit(704); newline(b)
+        b.emit(105); b.emit(105)
+        store(b, SA)
+        b.emit(404, SA)
+        # String map put, get, remove, get absent.
+        push_int(b, 16)
+        b.emit(680)
+        store(b, SM)
+        key = rng.choice(WORDS)
+        load(b, SM)
+        push_str(b, key)
+        push_str(b, rng.choice(WORDS))
+        b.emit(681)  # put
+        b.emit(703); newline(b)
+        b.emit(105)
+        store(b, SM)
+        load(b, SM)
+        push_str(b, key)
+        b.emit(682)  # get
+        b.emit(703); newline(b)
+        b.emit(704); newline(b)
+        b.emit(105); b.emit(105)
+        store(b, SM)
+        load(b, SM)
+        push_str(b, key)
+        b.emit(683)  # remove
+        b.emit(703); newline(b)
+        b.emit(105)
+        store(b, SM)
+        b.emit(404, SM)
+        # Result ok and error paths.
+        if rng.random() < 0.5:
+            push_int(b, rng.randrange(-100, 100))
+            b.emit(662)  # ok
+        else:
+            push_str(b, rng.choice(WORDS))
+            b.emit(663, 1)  # err of int
+        store(b, RES)
+        load(b, RES)
+        b.emit(664)  # is ok
+        b.emit(703); newline(b)
+        push_int(b, 7)
+        b.emit(667)  # value or
+        print_int(b)
 
     def stmt_json(self, depth):
         rng, b = self.rng, self.b

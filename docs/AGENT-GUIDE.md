@@ -127,8 +127,10 @@ numbers that run are exactly the numbers that were checked.
 Types: `0` void, `1` int, `2` float, `3` bool, `4` string, `5` array,
 `6` builder, `7` file, `8` map, `9` float array,
 `10` framebuffer, `11` window, `12` audio, `13` set of ints,
-`14` listener, `15` connection, and
-`100 + shape id` for a record shape. Shapes are
+`14` listener, `15` connection,
+`100 + shape id` for a record shape, `4000004` string map,
+`5000004` string array, and `6000000 + value type` for a result
+holding that value type or an error string. Shapes are
 declared after the header, before the functions:
 `3001 <shape id> <field count> <field types...>`. The header shape
 count must match. See `examples/records.machina`.
@@ -308,6 +310,17 @@ that returns an int exit code.
   (661) trap R017 past 100000000 result bytes, before allocating.
   Each owned result counts one allocation; find, affixes, and
   parses count none. See `examples/power.machina`.
+- Data power (iteration 34): string maps (680-684, type
+  4000004) mirror the int map with string values, string arrays
+  (690-695, type 5000004) hold owned strings, split (696) and
+  join (697) convert between text and string arrays, and
+  results (662-667, type 6000000 plus the value type) hold a
+  value or an error string with exactly one side live. Split
+  with an empty delimiter gives one piece, the whole string;
+  a trailing delimiter gives a trailing empty piece; joining
+  an empty array gives the empty string. Taking the wrong
+  side of a result traps R031. Prefer a result over an ok flag
+  when the error itself matters. See `examples/data.machina`.
 - Sets (670-675, type 13) hold distinct ints and are owned like
   maps: clone, drop, record fields, parameters, and returns all
   work. Add answers true only when newly inserted. The set stays

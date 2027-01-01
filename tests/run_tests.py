@@ -85,6 +85,8 @@ def main():
         "ownership": "ownedowned\n24\n",
         "records": "30\nBigyan 2026\n",
         "maps": "3\n2\n10\n",
+        "data": "3\napple\napple,banana,cherry\ntruegreen\n"
+                "true42\nfalsenot found\n7\n",
         "contracts": "84\n",
         "power": "machina numbers\nMACHINA\n6\nmachina\n"
                  "true\n42\ntrue\n2.5\n3.14159265358979\n"
@@ -172,7 +174,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 23,
+          explain_ok == len(example_files) == 24,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -6200,6 +6202,137 @@ def main():
               and after < before and verdict is not None
               and "E140" in verdict.stderr,
               got.stdout + got.stderr)
+
+        # Iteration 34: data power. String map, string array,
+        # split and join, and a proper result type.
+        def ps(text):
+            return [104, len(text)] + [ord(ch) for ch in text]
+
+        got = run(["verify", str(ROOT / "examples" / "data.machina")])
+        check("verify data native parity PASS",
+              got.returncode == 0
+              and "native parity    PASS" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["explain", str(ROOT / "examples" / "data.machina")])
+        check("explain data in words",
+              got.returncode == 0
+              and "split at every" in got.stdout
+              and "ok result holding" in got.stdout
+              and "error result" in got.stdout,
+              got.stdout + got.stderr)
+
+        # Split edges: empty string, trailing delimiter, empty
+        # delimiter. Each prints the piece count.
+        body = []
+        for text, delim in (("", ","), ("a,", ","), ("abc", ""),
+                            ("a,,b", ",")):
+            body += [ps(text), ps(delim), [696], [695], [701],
+                     [705], [105], [105], [105]]
+        body += [[505]]
+        _, got = seal_and_run(tmp, "split-edges", program(body))
+        check("split edge cases",
+              got is not None and got.stdout == "1\n2\n1\n3\n",
+              got.stdout if got else "no run")
+
+        # Join of an empty array is the empty string.
+        body = [push_int(0), [690], ps("-"), [697], [605], [701],
+                [705], [105], [105], [105], [505]]
+        _, got = seal_and_run(tmp, "join-empty", program(body))
+        check("join empty array",
+              got is not None and got.stdout == "0\n",
+              got.stdout if got else "no run")
+
+        # String map replace, remove, tombstone reuse.
+        body = [push_int(16), [680], [402, 0]]
+        for key, value in (("a", "1"), ("b", "2"), ("a", "3")):
+            body += [[401, 0], ps(key), ps(value), [681], [703],
+                     [105], [402, 0], [705]]
+        body += [[401, 0], ps("a"), [682], [703], [704], [105],
+                 [105], [402, 0], [705]]
+        body += [[401, 0], ps("a"), [683], [703], [105], [402, 0],
+                 [705]]
+        body += [[401, 0], ps("a"), [682], [703], [704], [105],
+                 [105], [402, 0], [705]]
+        body += [[401, 0], ps("a"), ps("4"), [681], [703], [105],
+                 [402, 0], [705]]
+        body += [[401, 0], ps("a"), [682], [703], [704], [105],
+                 [105], [402, 0], [705], [404, 0], [505]]
+        _, got = seal_and_run(tmp, "smap-ops",
+                              program(body, locals_=1))
+        check("string map replace remove tombstone",
+              got is not None and got.stdout ==
+              "false\nfalse\ntrue\ntrue3\ntrue\nfalse\nfalse\n"
+              "true4\n",
+              got.stdout if got else "no run")
+
+        # Result wrong-side unwrap traps R031 both ways.
+        for label, body in (
+                ("result value on error",
+                 [ps("bad"), [663, 1], [665], [701], [505]]),
+                ("result error on ok",
+                 [push_int(1), [662], [666], [704], [105], [505]])):
+            path = tmp / (label.replace(" ", "-") + ".machina")
+            path.write_text(program(body))
+            run(["seal", str(path)])
+            got = run(["run", str(path)])
+            check(label + " traps R031",
+                  got.returncode != 0 and "R031" in got.stderr,
+                  got.stderr)
+
+        # Checker refusals for the new operations.
+        expect_seal_reject(
+            tmp, "result value on int refused",
+            program([push_int(1), [665], [701], [505]]), "E349")
+        expect_seal_reject(
+            tmp, "result err file type refused",
+            program([ps("bad"), [663, 7], [105], [505]]), "E347")
+        expect_seal_reject(
+            tmp, "result of result refused",
+            program([push_int(1), [662], [662], [105], [505]]),
+            "E346")
+        expect_seal_reject(
+            tmp, "smap put int value refused",
+            program([push_int(16), [680], ps("k"), push_int(1),
+                     [681], [105], [105], [105], [505]]), "E353")
+        expect_seal_reject(
+            tmp, "split int refused",
+            program([push_int(1), ps(","), [696], [105], [105],
+                     [105], [505]]), "E362")
+        expect_seal_reject(
+            tmp, "result value or wrong default refused",
+            program([push_int(1), [662], ps("x"), [667], [701],
+                     [505]]), "E351")
+
+        # Ownership nesting: a record holding a string array, a
+        # string map, and a result clones deep, the original
+        # drops, and the clone splits and drops clean.
+        body = [push_int(4), [690], ps("x"), [691], [402, 2],
+                push_int(16), [680], ps("k"), ps("v"), [681],
+                [105], [105], [402, 3],
+                ps("r"), [662], [402, 4],
+                [401, 2], [401, 3], [401, 4], [620, 1], [402, 0],
+                [401, 0], [108], [402, 1], [402, 0], [404, 0],
+                [401, 1], [623], [105], [105], [105],
+                [103, 1], [703], [705], [505]]
+        _, got = seal_and_run(
+            tmp, "data-nesting",
+            program(body, locals_=5,
+                    shapes=[(1, [5000004, 4000004, 6000004])]))
+        check("record of data types clone drop nesting",
+              got is not None and got.stdout == "true\n",
+              (got.stdout + got.stderr) if got else "no run")
+
+        # Property inputs refuse the new types by name.
+        path = tmp / "prop-data.machina"
+        path.write_text(
+            "1001 3 1 2 0 0 0 0 0\n"
+            "2001 1 0 0 0 1 1\n505\n2999\n"
+            "2001 8001 1 5000004 0 3 0 3\n404 0\n103 1\n504\n2999\n")
+        run(["seal", str(path)])
+        got = run(["prop", str(path)])
+        check("property refuses string array by name",
+              got.returncode != 0
+              and "string array" in got.stderr, got.stderr)
 
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus

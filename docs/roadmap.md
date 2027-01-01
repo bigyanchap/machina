@@ -241,10 +241,16 @@ iteration 28. Concurrency landed in iteration 29.
 - Allocation budget and run stats; pack strips dead functions;
   byte-packed checker state; single-allocation strings and arrays
 
+- Data power (iteration 34): string maps with string values,
+  string arrays, split and join, and a proper result type
+  holding a value or an error string, checker-proved and
+  native on all four targets. Example data splits CSV-like
+  text, joins it back, looks up a string map, and walks both
+  result paths. 24 examples, 229 opcodes.
+
 ## Next iterations
 
-1. **General-purpose power, continued.** Map values beyond int,
-   string split and join, data and text
+1. **General-purpose power, continued.** Data and text
    processing, GUI depth, systems programs, and servers only
    under the locked network rule in item 3. A package registry
    and version ranges wait for the hosting end work.

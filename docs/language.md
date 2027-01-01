@@ -76,6 +76,9 @@ the manual, chapter 23.
 | 12 | audio | Linear audio device. Close exactly once. |
 | 13 | set | Set of ints. Open addressing, keyed hash. |
 | 100 + shape id | record | A record of the declared shape. Fields are numbered from 0. |
+| 4000004 | string map | String keys to string values. Token is 4000000 plus the value type; only string values exist today. |
+| 5000004 | string array | Growable array of strings. Token is 5000000 plus the element type; only string elements exist today. |
+| 6000000 + value type | result | A value of the named type, or an error string. Exactly one side is live. The value type must be data, never void, linear, or parameterized. |
 
 ## Effects
 
@@ -268,6 +271,21 @@ effect is needed: these are pure computation.
 | 660 | `string int -> string string` | Repeat the string count times. Borrows. A negative count, or a result over 100000000 bytes, traps R017 before allocating. Count zero, or an empty string, gives an empty string. |
 | 661 | `string string string -> string string string string` | Replace non-overlapping occurrences of old with new, left to right. Borrows all three. An empty old copies the original. A result over 100000000 bytes traps R017 before allocating. |
 
+### Results
+
+A result holds a value or an error string. Prefer it over an ok
+flag when the error itself matters. The old ok flag operations
+keep working.
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 662 | `value -> result` | Wrap a data value as ok. Consumes the value. |
+| 663 | value type ; `string -> result` | Wrap an error string. The operand names the value type. Consumes the string. |
+| 664 | `result -> result bool` | True when ok. Borrows. |
+| 665 | `result -> value` | Take the value out. Traps R031 on an error. |
+| 666 | `result -> string` | Take the error out. Traps R031 on an ok. |
+| 667 | `result value -> value` | Value inside, or the default. The unused side is dropped. |
+
 ### Sets
 
 A set holds distinct ints. It is owned, not linear: clone it,
@@ -290,6 +308,24 @@ has, length, and clear count none.
 | 673 | `set int -> set bool` | Has a value. Borrows the set. |
 | 674 | `set -> set int` | Live entry count. Borrows. |
 | 675 | `set -> set` | Clear every entry, keeping capacity. |
+
+### String maps, string arrays, split and join
+
+| Opcode | Stack | Meaning |
+|---|---|---|
+| 680 | `int -> string map` | New string map with capacity hint. Outside 0 to 100000000 traps R015. |
+| 681 | `string map string string -> string map string bool` | Put a string value. Borrows map and key, moves the value. Bool true if replaced; old value dropped. |
+| 682 | `string map string -> string map string string bool` | Get a copy of the value, or empty string and false. Borrows. |
+| 683 | `string map string -> string map string bool` | Remove. Bool true if present; removed value dropped. |
+| 684 | `string map -> string map int` | Entry count. Borrows. |
+| 690 | `int -> string array` | New empty string array with capacity hint. |
+| 691 | `string array string -> string array` | Append a string. Consumes both. |
+| 692 | `string array -> string array string bool` | Take the last string out, or empty and false. Borrows the array. |
+| 693 | `string array int -> string array string` | Copy of element at index. Traps R006 out of bounds. |
+| 694 | `string array int string -> string array` | Replace element; old string dropped. Traps R006 out of bounds. |
+| 695 | `string array -> string array int` | Length. Borrows. |
+| 696 | `string string -> string string string array` | Split at every delimiter. Empty delimiter gives one piece, the whole string. Empty string gives one empty piece. Trailing delimiter gives a trailing empty piece. Borrows both. |
+| 697 | `string array string -> string array string string` | Join with the delimiter between pieces. Empty array gives empty string. Over 100000000 bytes traps R017. Borrows both. |
 
 ### Math
 

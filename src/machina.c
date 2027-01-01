@@ -108,9 +108,26 @@ enum {
 #define T_CHAN_SEND_BASE 512
 #define T_CHAN_RECV_BASE 768
 #define T_PARAM_LIMIT    1024
+/* Data types, iteration 34: a map from string to string, an
+   array of strings, and a result holding a value or an error
+   string. Same parameterized scheme, above the concurrency
+   ranges: map 1024 + code(T), string array 1280 + code(T),
+   result 1536 + code(T), where T is a plain type or record.
+   Only map(string) and array(string) exist today; the token
+   room is reserved so a later value type needs no renumbering.
+   A result value is data, never void, linear, or parameterized. */
+#define T_MAP_BASE       1024
+#define T_SARRAY_BASE    1280
+#define T_RESULT_BASE    1536
+#define T_DATA_LIMIT     1792
+#define T_SMAP           (T_MAP_BASE + T_STRING)
+#define T_SARRAY         (T_SARRAY_BASE + T_STRING)
 #define TOKEN_THREAD_BASE    1000000ULL
 #define TOKEN_CHAN_SEND_BASE 2000000ULL
 #define TOKEN_CHAN_RECV_BASE 3000000ULL
+#define TOKEN_MAP_BASE       4000000ULL
+#define TOKEN_SARRAY_BASE    5000000ULL
+#define TOKEN_RESULT_BASE    6000000ULL
 
 enum {
     E_CONSOLE = 1, E_INPUT = 2, E_CLOCK = 4, E_RANDOM = 8,
@@ -157,6 +174,19 @@ enum {
     OP_STRING_REPEAT = 660, OP_STRING_REPLACE = 661,
     OP_SET_NEW = 670, OP_SET_ADD = 671, OP_SET_REMOVE = 672,
     OP_SET_HAS = 673, OP_SET_LEN = 674, OP_SET_CLEAR = 675,
+    /* Data power, iteration 34. Result in the 660s beside the
+       string operations it replaces ok flags for, string map in
+       the 680s beside the set, string array and split/join in
+       the 690s. Shipped numbers never change. */
+    OP_RESULT_OK = 662, OP_RESULT_ERR = 663,
+    OP_RESULT_IS_OK = 664, OP_RESULT_VALUE = 665,
+    OP_RESULT_ERROR = 666, OP_RESULT_VALUE_OR = 667,
+    OP_SMAP_NEW = 680, OP_SMAP_PUT = 681, OP_SMAP_GET = 682,
+    OP_SMAP_REMOVE = 683, OP_SMAP_LEN = 684,
+    OP_SARRAY_NEW = 690, OP_SARRAY_PUSH = 691,
+    OP_SARRAY_POP = 692, OP_SARRAY_GET = 693,
+    OP_SARRAY_SET = 694, OP_SARRAY_LEN = 695,
+    OP_STRING_SPLIT = 696, OP_STRING_JOIN = 697,
     OP_INT_TO_FLOAT = 801, OP_FLOAT_TO_INT = 802,
     OP_ASSERT = 810, OP_REQUIRE = 811, OP_ENSURE = 812,
     OP_REFINE_RANGE = 813, OP_CHECK_RANGE = 814,
@@ -819,11 +849,22 @@ static bool is_chan_recv(int t) {
 static bool is_parameterized(int t) {
     return t >= T_THREAD_BASE && t < T_PARAM_LIMIT;
 }
+static bool is_smap(int t) { return t == T_SMAP; }
+static bool is_sarray(int t) { return t == T_SARRAY; }
+static bool is_result(int t) {
+    return t >= T_RESULT_BASE && t < T_DATA_LIMIT;
+}
+static bool is_data_param(int t) {
+    return is_smap(t) || is_sarray(t) || is_result(t);
+}
 /* Element or result type code inside a parameterized type. */
 static int param_elem(int t) {
     if (is_thread_type(t)) return t - T_THREAD_BASE;
     if (is_chan_send(t)) return t - T_CHAN_SEND_BASE;
     if (is_chan_recv(t)) return t - T_CHAN_RECV_BASE;
+    if (is_smap(t)) return t - T_MAP_BASE;
+    if (is_sarray(t)) return t - T_SARRAY_BASE;
+    if (is_result(t)) return t - T_RESULT_BASE;
     return T_VOID;
 }
 
@@ -850,6 +891,9 @@ static const char *type_name(int t) {
             if (is_thread_type(t)) return "thread handle";
             if (is_chan_send(t)) return "channel send end";
             if (is_chan_recv(t)) return "channel receive end";
+            if (is_smap(t)) return "string map";
+            if (is_sarray(t)) return "string array";
+            if (is_result(t)) return "result";
             return "unknown";
     }
 }
@@ -862,7 +906,8 @@ static bool is_owned(int t) {
            t == T_FILE || t == T_MAP || t == T_FARRAY ||
            t == T_FRAMEBUFFER || t == T_WINDOW || t == T_AUDIO ||
            t == T_SET || t == T_LISTENER || t == T_CONNECTION ||
-           is_record(t) || is_parameterized(t);
+           is_record(t) || is_parameterized(t) ||
+           is_data_param(t);
 }
 
 /* Linear types must be consumed exactly once: a file handle, a
@@ -1000,6 +1045,25 @@ static const char *opcode_name(uint64_t op) {
         case OP_SET_HAS: return "SET_HAS";
         case OP_SET_LEN: return "SET_LEN";
         case OP_SET_CLEAR: return "SET_CLEAR";
+        case OP_RESULT_OK: return "RESULT_OK";
+        case OP_RESULT_ERR: return "RESULT_ERR";
+        case OP_RESULT_IS_OK: return "RESULT_IS_OK";
+        case OP_RESULT_VALUE: return "RESULT_VALUE";
+        case OP_RESULT_ERROR: return "RESULT_ERROR";
+        case OP_RESULT_VALUE_OR: return "RESULT_VALUE_OR";
+        case OP_SMAP_NEW: return "SMAP_NEW";
+        case OP_SMAP_PUT: return "SMAP_PUT";
+        case OP_SMAP_GET: return "SMAP_GET";
+        case OP_SMAP_REMOVE: return "SMAP_REMOVE";
+        case OP_SMAP_LEN: return "SMAP_LEN";
+        case OP_SARRAY_NEW: return "SARRAY_NEW";
+        case OP_SARRAY_PUSH: return "SARRAY_PUSH";
+        case OP_SARRAY_POP: return "SARRAY_POP";
+        case OP_SARRAY_GET: return "SARRAY_GET";
+        case OP_SARRAY_SET: return "SARRAY_SET";
+        case OP_SARRAY_LEN: return "SARRAY_LEN";
+        case OP_STRING_SPLIT: return "STRING_SPLIT";
+        case OP_STRING_JOIN: return "STRING_JOIN";
         case OP_ABS_INT: return "ABS_INT";
         case OP_ABS_FLOAT: return "ABS_FLOAT";
         case OP_MIN_INT: return "MIN_INT";
@@ -1105,7 +1169,7 @@ static int operand_count(uint64_t op) {
         case OP_RECORD_NEW: case OP_RECORD_GET: case OP_RECORD_SET:
         case OP_DERIVATIVE: case OP_PARTIAL: case OP_GRADIENT:
         case OP_INTEGRAL: case OP_ROOT: case OP_MINIMIZE:
-        case OP_CHAN_NEW:
+        case OP_CHAN_NEW: case OP_RESULT_ERR:
             return 1;
         case OP_CALL: case OP_THREAD_SPAWN: return 2;
         case OP_POP: case OP_DUP: case OP_SWAP: case OP_CLONE:
@@ -1151,6 +1215,15 @@ static int operand_count(uint64_t op) {
         case OP_STRING_REPEAT: case OP_STRING_REPLACE:
         case OP_SET_NEW: case OP_SET_ADD: case OP_SET_REMOVE:
         case OP_SET_HAS: case OP_SET_LEN: case OP_SET_CLEAR:
+        case OP_RESULT_OK: case OP_RESULT_IS_OK:
+        case OP_RESULT_VALUE: case OP_RESULT_ERROR:
+        case OP_RESULT_VALUE_OR:
+        case OP_SMAP_NEW: case OP_SMAP_PUT: case OP_SMAP_GET:
+        case OP_SMAP_REMOVE: case OP_SMAP_LEN:
+        case OP_SARRAY_NEW: case OP_SARRAY_PUSH:
+        case OP_SARRAY_POP: case OP_SARRAY_GET:
+        case OP_SARRAY_SET: case OP_SARRAY_LEN:
+        case OP_STRING_SPLIT: case OP_STRING_JOIN:
         case OP_ABS_INT: case OP_ABS_FLOAT:
         case OP_MIN_INT: case OP_MAX_INT:
         case OP_MIN_FLOAT: case OP_MAX_FLOAT:
@@ -1534,7 +1607,8 @@ static bool type_sendable(Program *p, int t, bool *seen) {
     if (t == T_INT || t == T_FLOAT || t == T_BOOL ||
         t == T_STRING || t == T_ARRAY || t == T_BUILDER ||
         t == T_MAP || t == T_FARRAY || t == T_FRAMEBUFFER ||
-        t == T_SET) return true;
+        t == T_SET || is_smap(t) || is_sarray(t)) return true;
+    if (is_result(t)) return type_sendable(p, param_elem(t), seen);
     if (is_chan_send(t) || is_chan_recv(t)) return true;
     if (!is_record(t)) return false;
     int idx = t - RECORD_TYPE_BASE;
@@ -1572,8 +1646,27 @@ static int resolve_type(Program *p, uint64_t token, bool allow_void) {
     /* Parameterized tokens never nest: the element token is a
        plain type or record token below TOKEN_THREAD_BASE. A
        huge mutated token is refused here, never recursed on. */
-    if (token >= TOKEN_CHAN_RECV_BASE + TOKEN_THREAD_BASE)
+    if (token >= TOKEN_RESULT_BASE + TOKEN_THREAD_BASE)
         return -1;
+    if (token >= TOKEN_RESULT_BASE) {
+        int elem = resolve_type(p, token - TOKEN_RESULT_BASE,
+                                false);
+        if (elem < 0 || is_parameterized(elem) ||
+            is_data_param(elem) || is_linear(elem) ||
+            !is_sendable(p, elem)) return -1;
+        return T_RESULT_BASE + elem;
+    }
+    if (token >= TOKEN_SARRAY_BASE) {
+        int elem = resolve_type(p, token - TOKEN_SARRAY_BASE,
+                                false);
+        if (elem != T_STRING) return -1;
+        return T_SARRAY;
+    }
+    if (token >= TOKEN_MAP_BASE) {
+        int elem = resolve_type(p, token - TOKEN_MAP_BASE, false);
+        if (elem != T_STRING) return -1;
+        return T_SMAP;
+    }
     if (token >= TOKEN_CHAN_RECV_BASE) {
         int elem = resolve_type(p, token - TOKEN_CHAN_RECV_BASE,
                                 false);
@@ -1613,6 +1706,12 @@ static uint64_t type_token(Program *p, int code) {
         return TOKEN_CHAN_SEND_BASE + type_token(p, param_elem(code));
     if (is_chan_recv(code))
         return TOKEN_CHAN_RECV_BASE + type_token(p, param_elem(code));
+    if (is_smap(code))
+        return TOKEN_MAP_BASE + type_token(p, param_elem(code));
+    if (is_sarray(code))
+        return TOKEN_SARRAY_BASE + type_token(p, param_elem(code));
+    if (is_result(code))
+        return TOKEN_RESULT_BASE + type_token(p, param_elem(code));
     if (is_record(code)) {
         return RECORD_TYPE_TOKEN + p->shapes[code - RECORD_TYPE_BASE].id;
     }
@@ -1725,7 +1824,7 @@ static int parse_program(const Tokens *t, Program *prog) {
         shape->field_count = (int)fc;
         for (int i = 0; i < shape->field_count; i++) {
             if (next_token(&p, &v, "field type") != 0) return -1;
-            if (v > 3999999ULL) {
+            if (v > 6999999ULL) {
                 return fail("E032: bad field type in shape %" PRIu64,
                             shape->id);
             }
@@ -2841,6 +2940,169 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                     goto done;
                 }
                 break;
+            case OP_RESULT_OK:
+                CPOP(a);
+                if (a == T_VOID || is_parameterized(a) ||
+                    is_data_param(a) || holds_linear(prog, a) ||
+                    !is_sendable(prog, a)) {
+                    check_fail(fn, pc, "E346: RESULT_OK needs a "
+                        "data value, not %s", type_name(a));
+                    goto done;
+                }
+                CPUSH(T_RESULT_BASE + a); break;
+            case OP_RESULT_ERR: {
+                int elem = resolve_type(prog, in->ops[0], false);
+                if (elem < 0 || !is_result(T_RESULT_BASE + elem) ||
+                    is_parameterized(elem) || is_data_param(elem) ||
+                    holds_linear(prog, elem) ||
+                    !is_sendable(prog, elem)) {
+                    check_fail(fn, pc, "E347: RESULT_ERR operand "
+                        "must name a data value type");
+                    goto done;
+                }
+                CPOP(a);
+                if (a != T_STRING) {
+                    check_fail(fn, pc, "E347: RESULT_ERR needs an "
+                        "error string");
+                    goto done;
+                }
+                CPUSH(T_RESULT_BASE + elem); break;
+            }
+            case OP_RESULT_IS_OK:
+                if (work.depth < 1 ||
+                    !is_result(work.stack[work.depth - 1])) {
+                    check_fail(fn, pc, "E348: RESULT_IS_OK needs "
+                        "a result");
+                    goto done;
+                }
+                CPUSH(T_BOOL); break;
+            case OP_RESULT_VALUE:
+                CPOP(a);
+                if (!is_result(a)) {
+                    check_fail(fn, pc, "E349: RESULT_VALUE needs "
+                        "a result");
+                    goto done;
+                }
+                CPUSH(param_elem(a)); break;
+            case OP_RESULT_ERROR:
+                CPOP(a);
+                if (!is_result(a)) {
+                    check_fail(fn, pc, "E350: RESULT_ERROR needs "
+                        "a result");
+                    goto done;
+                }
+                CPUSH(T_STRING); break;
+            case OP_RESULT_VALUE_OR:
+                CPOP(b); CPOP(a);
+                if (!is_result(a) || b != param_elem(a)) {
+                    check_fail(fn, pc, "E351: RESULT_VALUE_OR "
+                        "needs a result and a default of its "
+                        "value type");
+                    goto done;
+                }
+                CPUSH(b); break;
+            case OP_SMAP_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E352: SMAP_NEW needs an "
+                        "int capacity");
+                    goto done;
+                }
+                CPUSH(T_SMAP); break;
+            case OP_SMAP_PUT:
+                if (work.depth < 3 ||
+                    work.stack[work.depth - 3] != T_SMAP ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E353: SMAP_PUT needs "
+                        "string map, key string, value string");
+                    goto done;
+                }
+                CPOP(a); CPUSH(T_BOOL); break;
+            case OP_SMAP_GET: case OP_SMAP_REMOVE:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_SMAP ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E354: string map "
+                        "operation needs string map, key string");
+                    goto done;
+                }
+                if (in->op == OP_SMAP_GET) CPUSH(T_STRING);
+                CPUSH(T_BOOL); break;
+            case OP_SMAP_LEN:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_SMAP) {
+                    check_fail(fn, pc, "E355: SMAP_LEN needs a "
+                        "string map");
+                    goto done;
+                }
+                CPUSH(T_INT); break;
+            case OP_SARRAY_NEW:
+                CPOP(a);
+                if (a != T_INT) {
+                    check_fail(fn, pc, "E356: SARRAY_NEW needs "
+                        "an int capacity");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); break;
+            case OP_SARRAY_PUSH:
+                CPOP(b); CPOP(a);
+                if (a != T_SARRAY || b != T_STRING) {
+                    check_fail(fn, pc, "E357: SARRAY_PUSH needs "
+                        "string array, string");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); break;
+            case OP_SARRAY_POP:
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_SARRAY) {
+                    check_fail(fn, pc, "E358: SARRAY_POP needs "
+                        "a string array");
+                    goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL); break;
+            case OP_SARRAY_GET:
+                CPOP(b); CPOP(a);
+                if (a != T_SARRAY || b != T_INT) {
+                    check_fail(fn, pc, "E359: SARRAY_GET needs "
+                        "string array, int");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); CPUSH(T_STRING); break;
+            case OP_SARRAY_SET:
+                CPOP(c); CPOP(b); CPOP(a);
+                if (a != T_SARRAY || b != T_INT || c != T_STRING) {
+                    check_fail(fn, pc, "E360: SARRAY_SET needs "
+                        "string array, int, string");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); break;
+            case OP_SARRAY_LEN:
+                CPOP(a);
+                if (a != T_SARRAY) {
+                    check_fail(fn, pc, "E361: SARRAY_LEN needs "
+                        "a string array");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); CPUSH(T_INT); break;
+            case OP_STRING_SPLIT:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_STRING ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E362: STRING_SPLIT needs "
+                        "string, delimiter string");
+                    goto done;
+                }
+                CPUSH(T_SARRAY); break;
+            case OP_STRING_JOIN:
+                if (work.depth < 2 ||
+                    work.stack[work.depth - 2] != T_SARRAY ||
+                    work.stack[work.depth - 1] != T_STRING) {
+                    check_fail(fn, pc, "E363: STRING_JOIN needs "
+                        "string array, delimiter string");
+                    goto done;
+                }
+                CPUSH(T_STRING); break;
             case OP_ABS_INT:
                 CPOP(a);
                 if (a != T_INT) {
@@ -3856,7 +4118,7 @@ done:
 /* functions were rechecked and how many were reused.                */
 /* ------------------------------------------------------------------ */
 
-#define CHECK_CACHE_VERSION 1ULL
+#define CHECK_CACHE_VERSION 2ULL
 #define CHECK_CACHE_MAX_ENTRIES 16384
 #define CHECK_CACHE_MAX_BYTES (32u * 1024u * 1024u)
 
@@ -4120,7 +4382,8 @@ static void hash_signature(KeyHash *s, Program *prog, Function *fn) {
 }
 
 static void shape_seed_type(Program *prog, int code, bool *used) {
-    if (is_parameterized(code)) code = param_elem(code);
+    if (is_parameterized(code) || is_data_param(code))
+        code = param_elem(code);
     if (is_record(code)) {
         int idx = code - RECORD_TYPE_BASE;
         if (idx >= 0 && idx < (int)prog->shape_count) used[idx] = true;
@@ -4183,7 +4446,8 @@ static void cache_function_key(Program *prog, Function *fn,
             hash_u64(&s, in->ops[0]);
             hash_u64(&s, shape ? 1 : 0);
             if (shape) shape_used[shape - prog->shapes] = true;
-        } else if (in->op == OP_CHAN_NEW) {
+        } else if (in->op == OP_CHAN_NEW ||
+                   in->op == OP_RESULT_ERR) {
             int elem = resolve_type(prog, in->ops[0], false);
             hash_u64(&s, 0x5eed0002ULL);
             hash_u64(&s, in->ops[0]);
@@ -4223,6 +4487,7 @@ static void cache_function_key(Program *prog, Function *fn,
             if (!shape_used[i]) continue;
             for (int f = 0; f < prog->shapes[i].field_count; f++) {
                 int code = prog->shapes[i].field_types[f];
+                if (is_data_param(code)) code = param_elem(code);
                 if (is_record(code) &&
                     !shape_used[code - RECORD_TYPE_BASE]) {
                     shape_used[code - RECORD_TYPE_BASE] = true;
@@ -4911,6 +5176,7 @@ typedef struct {
 
 typedef struct MThread MThread;
 typedef struct MChanEnd MChanEnd;
+typedef struct MResult MResult;
 
 /* A linear network listener or connection, iteration 30. One
    owner, consumed exactly once by its close or a drop. A dummy
@@ -4947,8 +5213,20 @@ typedef struct {
         MThread *thread;
         MChanEnd *chan;
         MNet *net;
+        MMap *smap;     /* values are MString pointers in slots */
+        MArray *sarr;   /* elements are MString pointers */
+        MResult *result;
     } v;
 } Value;
+
+/* A result, iteration 34: exactly one side is live. Ok holds
+   the value, err holds the error string. The other side is
+   void and null, so drop frees exactly what exists. */
+struct MResult {
+    bool ok;
+    Value value;
+    MString *error;
+};
 
 struct MRecord {
     Shape *shape;
@@ -5007,6 +5285,29 @@ static void value_drop(Value x) {
     else if (is_chan_send(x.type) || is_chan_recv(x.type)) {
         /* Dropping an end closes it, exactly once. */
         chan_end_drop(x.v.chan);
+    }
+    else if (is_smap(x.type)) {
+        for (size_t i = 0; i < x.v.smap->cap; i++) {
+            MString *key = x.v.smap->entries[i].key;
+            if (key && key != (MString *)1) {
+                free(key);
+                free((MString *)(intptr_t)
+                     x.v.smap->entries[i].value);
+            }
+        }
+        free(x.v.smap->entries);
+        free(x.v.smap);
+    }
+    else if (is_sarray(x.type)) {
+        for (int64_t i = 0; i < x.v.sarr->len; i++) {
+            free((MString *)(intptr_t)x.v.sarr->data[i]);
+        }
+        free(x.v.sarr);
+    }
+    else if (is_result(x.type)) {
+        if (x.v.result->ok) value_drop(x.v.result->value);
+        else free(x.v.result->error);
+        free(x.v.result);
     }
     else if (is_record(x.type)) {
         for (int i = 0; i < x.v.r->shape->field_count; i++) {
@@ -5131,6 +5432,56 @@ static Value value_clone(Value x) {
         fb->height = x.v.fb->height;
         memcpy(fb->pixels, x.v.fb->pixels, bytes);
         Value y = { T_FRAMEBUFFER, { .fb = fb } };
+        return y;
+    }
+    if (is_smap(x.type)) {
+        MMap *map = xmalloc(sizeof(MMap));
+        map->count = x.v.smap->count;
+        map->cap = x.v.smap->cap;
+        map->used = x.v.smap->count;
+        map->entries = xcalloc(map->cap, sizeof(MapEntry));
+        for (size_t i = 0; i < map->cap; i++) {
+            MString *key = x.v.smap->entries[i].key;
+            if (key && key != (MString *)1) {
+                Value kc = value_clone((Value){ T_STRING,
+                                                { .s = key } });
+                Value vc = value_clone((Value){ T_STRING,
+                    { .s = (MString *)(intptr_t)
+                           x.v.smap->entries[i].value } });
+                map->entries[i].key = kc.v.s;
+                map->entries[i].value = (int64_t)(intptr_t)vc.v.s;
+            }
+        }
+        Value y = { T_SMAP, { .smap = map } };
+        return y;
+    }
+    if (is_sarray(x.type)) {
+        MArray *arr = xmalloc(sizeof(MArray) +
+            (size_t)x.v.sarr->len * sizeof(int64_t));
+        arr->len = x.v.sarr->len;
+        arr->cap = x.v.sarr->len;
+        for (int64_t i = 0; i < arr->len; i++) {
+            Value ec = value_clone((Value){ T_STRING,
+                { .s = (MString *)(intptr_t)x.v.sarr->data[i] } });
+            arr->data[i] = (int64_t)(intptr_t)ec.v.s;
+        }
+        Value y = { T_SARRAY, { .sarr = arr } };
+        return y;
+    }
+    if (is_result(x.type)) {
+        MResult *res = xmalloc(sizeof(MResult));
+        res->ok = x.v.result->ok;
+        res->value = value_void();
+        res->error = NULL;
+        if (res->ok) {
+            Value v = x.v.result->value;
+            res->value = is_owned(v.type) ? value_clone(v) : v;
+        } else {
+            Value ec = value_clone((Value){ T_STRING,
+                                            { .s = x.v.result->error } });
+            res->error = ec.v.s;
+        }
+        Value y = { x.type, { .result = res } };
         return y;
     }
     /* Record: deep copy, field by field. */
@@ -10610,6 +10961,382 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 a.v.set->used = 0;
                 break;
             }
+            case OP_RESULT_OK: {
+                a = VPOP();
+                if (!count_alloc(sizeof(MResult))) {
+                    value_drop(a);
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MResult *res = xmalloc(sizeof(MResult));
+                res->ok = true;
+                res->value = a;
+                res->error = NULL;
+                Value y = { T_RESULT_BASE + a.type,
+                            { .result = res } };
+                VPUSH(y);
+                break;
+            }
+            case OP_RESULT_ERR: {
+                a = VPOP();
+                int elem = resolve_type(prog, in->ops[0], false);
+                if (!count_alloc(sizeof(MResult))) {
+                    value_drop(a);
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MResult *res = xmalloc(sizeof(MResult));
+                res->ok = false;
+                res->value = value_void();
+                res->error = a.v.s;
+                Value y = { T_RESULT_BASE + elem,
+                            { .result = res } };
+                VPUSH(y);
+                break;
+            }
+            case OP_RESULT_IS_OK:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_bool(a.v.result->ok));
+                break;
+            case OP_RESULT_VALUE: {
+                a = VPOP();
+                if (!a.v.result->ok) {
+                    fail("R031: RESULT_VALUE on an error result: %s",
+                         a.v.result->error->bytes);
+                    value_drop(a);
+                    goto done;
+                }
+                Value v = a.v.result->value;
+                free(a.v.result);
+                VPUSH(v);
+                break;
+            }
+            case OP_RESULT_ERROR: {
+                a = VPOP();
+                if (a.v.result->ok) {
+                    fail("R031: RESULT_ERROR on an ok result");
+                    value_drop(a);
+                    goto done;
+                }
+                MString *err = a.v.result->error;
+                free(a.v.result);
+                Value y = { T_STRING, { .s = err } };
+                VPUSH(y);
+                break;
+            }
+            case OP_RESULT_VALUE_OR: {
+                b = VPOP(); a = VPOP();
+                if (a.v.result->ok) {
+                    Value v = a.v.result->value;
+                    free(a.v.result);
+                    value_drop(b);
+                    VPUSH(v);
+                } else {
+                    value_drop(a);
+                    VPUSH(b);
+                }
+                break;
+            }
+            case OP_SMAP_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > 100000000) {
+                    fail("R015: map capacity %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                size_t cap = 16;
+                while (cap < (size_t)a.v.i * 2) cap *= 2;
+                if (!count_alloc(sizeof(MMap) + cap * sizeof(MapEntry))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MMap *map = xmalloc(sizeof(MMap));
+                map->count = 0;
+                map->cap = cap;
+                map->used = 0;
+                map->entries = xcalloc(cap, sizeof(MapEntry));
+                Value y = { T_SMAP, { .smap = map } };
+                VPUSH(y);
+                break;
+            }
+            case OP_SMAP_PUT: {
+                c = VPOP();
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                MMap *map = a.v.smap;
+                if ((map->used + 1) * 10 >= map->cap * 7) {
+                    count_alloc(map->cap * 2 * sizeof(MapEntry));
+                    map_grow(map);
+                    a.v.smap = map;
+                    frame->stack[frame->depth - 2] = a;
+                }
+                bool found;
+                size_t slot = map_slot(map, b.v.s, &found);
+                if (!found) {
+                    if (!map->entries[slot].key) map->used++;
+                    Value kc = value_clone(b);
+                    map->entries[slot].key = kc.v.s;
+                    map->count++;
+                    count_alloc(sizeof(MString) + b.v.s->byte_len + 1);
+                } else {
+                    free((MString *)(intptr_t)
+                         map->entries[slot].value);
+                }
+                map->entries[slot].value =
+                    (int64_t)(intptr_t)c.v.s;
+                VPUSH(value_bool(found));
+                break;
+            }
+            case OP_SMAP_GET: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool found;
+                size_t slot = map_slot(a.v.smap, b.v.s, &found);
+                Value y;
+                if (found) {
+                    y = value_clone((Value){ T_STRING,
+                        { .s = (MString *)(intptr_t)
+                               a.v.smap->entries[slot].value } });
+                    count_alloc(sizeof(MString) +
+                                y.v.s->byte_len + 1);
+                } else {
+                    y = (Value){ T_STRING,
+                                 { .s = make_string_bytes("", 0, 0) } };
+                    count_alloc(sizeof(MString) + 1);
+                }
+                VPUSH(y); VPUSH(value_bool(found));
+                break;
+            }
+            case OP_SMAP_REMOVE: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                bool found;
+                size_t slot = map_slot(a.v.smap, b.v.s, &found);
+                if (found) {
+                    free(a.v.smap->entries[slot].key);
+                    free((MString *)(intptr_t)
+                         a.v.smap->entries[slot].value);
+                    a.v.smap->entries[slot].key = (MString *)1;
+                    a.v.smap->entries[slot].value = 0;
+                    a.v.smap->count--;
+                }
+                VPUSH(value_bool(found));
+                break;
+            }
+            case OP_SMAP_LEN:
+                a = frame->stack[frame->depth - 1];
+                VPUSH(value_int((int64_t)a.v.smap->count));
+                break;
+            case OP_SARRAY_NEW: {
+                a = VPOP();
+                if (a.v.i < 0 || a.v.i > MAX_ARRAY_LEN) {
+                    fail("R005: array length %" PRId64 " out of range",
+                         a.v.i);
+                    goto done;
+                }
+                if (!count_alloc(sizeof(MArray) +
+                                 (size_t)a.v.i * sizeof(int64_t))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MArray *arr = xcalloc(1, sizeof(MArray) +
+                    (size_t)a.v.i * sizeof(int64_t));
+                arr->len = 0;
+                arr->cap = a.v.i;
+                Value y = { T_SARRAY, { .sarr = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_SARRAY_PUSH: {
+                b = VPOP(); a = VPOP();
+                MArray *arr = a.v.sarr;
+                if (arr->len == arr->cap) {
+                    int64_t ncap = arr->cap ? arr->cap * 2 : 8;
+                    if (!count_alloc(sizeof(MArray) +
+                        (size_t)ncap * sizeof(int64_t))) {
+                        value_drop(a); value_drop(b);
+                        fail("R011: allocation budget of %" PRIu64
+                             " exceeded", g_max_allocs);
+                        goto done;
+                    }
+                    arr = xrealloc(arr, sizeof(MArray) +
+                                   (size_t)ncap * sizeof(int64_t));
+                    arr->cap = ncap;
+                }
+                arr->data[arr->len++] = (int64_t)(intptr_t)b.v.s;
+                Value y = { T_SARRAY, { .sarr = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_SARRAY_POP: {
+                a = frame->stack[frame->depth - 1];
+                bool ok = a.v.sarr->len > 0;
+                Value y;
+                if (ok) {
+                    MString *s = (MString *)(intptr_t)
+                        a.v.sarr->data[--a.v.sarr->len];
+                    y = (Value){ T_STRING, { .s = s } };
+                } else {
+                    y = (Value){ T_STRING,
+                                 { .s = make_string_bytes("", 0, 0) } };
+                    count_alloc(sizeof(MString) + 1);
+                }
+                VPUSH(y); VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_SARRAY_GET: {
+                b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i >= a.v.sarr->len) {
+                    fail("R006: array index %" PRId64
+                         " out of bounds for length %" PRId64,
+                         b.v.i, a.v.sarr->len);
+                    value_drop(a);
+                    goto done;
+                }
+                Value y = value_clone((Value){ T_STRING,
+                    { .s = (MString *)(intptr_t)
+                           a.v.sarr->data[b.v.i] } });
+                count_alloc(sizeof(MString) + y.v.s->byte_len + 1);
+                VPUSH(a); VPUSH(y);
+                break;
+            }
+            case OP_SARRAY_SET: {
+                c = VPOP(); b = VPOP(); a = VPOP();
+                if (b.v.i < 0 || b.v.i >= a.v.sarr->len) {
+                    fail("R006: array index %" PRId64
+                         " out of bounds for length %" PRId64,
+                         b.v.i, a.v.sarr->len);
+                    value_drop(a); value_drop(c);
+                    goto done;
+                }
+                free((MString *)(intptr_t)a.v.sarr->data[b.v.i]);
+                a.v.sarr->data[b.v.i] = (int64_t)(intptr_t)c.v.s;
+                VPUSH(a);
+                break;
+            }
+            case OP_SARRAY_LEN:
+                a = VPOP();
+                VPUSH(a);
+                VPUSH(value_int(a.v.sarr->len));
+                break;
+            case OP_STRING_SPLIT: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                MString *src = a.v.s;
+                MString *delim = b.v.s;
+                size_t pieces = 1;
+                if (delim->byte_len > 0) {
+                    size_t pos = 0;
+                    while (pos + delim->byte_len <= src->byte_len) {
+                        if (memcmp(src->bytes + pos, delim->bytes,
+                                   delim->byte_len) == 0) {
+                            pieces++;
+                            pos += delim->byte_len;
+                        } else pos++;
+                    }
+                }
+                if (!count_alloc(sizeof(MArray) +
+                                 pieces * sizeof(int64_t))) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MArray *arr = xcalloc(1, sizeof(MArray) +
+                                      pieces * sizeof(int64_t));
+                arr->len = (int64_t)pieces;
+                arr->cap = (int64_t)pieces;
+                size_t start = 0;
+                size_t idx = 0;
+                if (delim->byte_len == 0) {
+                    Value ec = value_clone(a);
+                    arr->data[0] = (int64_t)(intptr_t)ec.v.s;
+                    count_alloc(sizeof(MString) +
+                                ec.v.s->byte_len + 1);
+                } else {
+                    size_t pos = 0;
+                    while (pos + delim->byte_len <= src->byte_len) {
+                        if (memcmp(src->bytes + pos, delim->bytes,
+                                   delim->byte_len) == 0) {
+                            size_t blen = pos - start;
+                            size_t cps = 0;
+                            for (size_t k = start; k < pos; k++) {
+                                unsigned char ch =
+                                    (unsigned char)src->bytes[k];
+                                if ((ch & 0xC0) != 0x80) cps++;
+                            }
+                            MString *piece = make_string_bytes(
+                                src->bytes + start, blen, cps);
+                            count_alloc(sizeof(MString) + blen + 1);
+                            arr->data[idx++] =
+                                (int64_t)(intptr_t)piece;
+                            pos += delim->byte_len;
+                            start = pos;
+                        } else pos++;
+                    }
+                    size_t blen = src->byte_len - start;
+                    size_t cps = 0;
+                    for (size_t k = start; k < src->byte_len; k++) {
+                        unsigned char ch =
+                            (unsigned char)src->bytes[k];
+                        if ((ch & 0xC0) != 0x80) cps++;
+                    }
+                    MString *piece = make_string_bytes(
+                        src->bytes + start, blen, cps);
+                    count_alloc(sizeof(MString) + blen + 1);
+                    arr->data[idx] = (int64_t)(intptr_t)piece;
+                }
+                Value y = { T_SARRAY, { .sarr = arr } };
+                VPUSH(y);
+                break;
+            }
+            case OP_STRING_JOIN: {
+                b = frame->stack[frame->depth - 1];
+                a = frame->stack[frame->depth - 2];
+                uint64_t total = 0;
+                uint64_t total_cp = 0;
+                for (int64_t i = 0; i < a.v.sarr->len; i++) {
+                    MString *s = (MString *)(intptr_t)
+                        a.v.sarr->data[i];
+                    total += s->byte_len;
+                    total_cp += s->cp_len;
+                    if (i + 1 < a.v.sarr->len) {
+                        total += b.v.s->byte_len;
+                        total_cp += b.v.s->cp_len;
+                    }
+                    if (total > MAX_STRING_BYTES) {
+                        fail("R017: string result too large");
+                        goto done;
+                    }
+                }
+                if (!count_alloc(sizeof(MString) + total + 1)) {
+                    fail("R011: allocation budget of %" PRIu64
+                         " exceeded", g_max_allocs);
+                    goto done;
+                }
+                MString *str = xmalloc(sizeof(MString) + total + 1);
+                str->byte_len = (size_t)total;
+                str->cp_len = (size_t)total_cp;
+                size_t pos = 0;
+                for (int64_t i = 0; i < a.v.sarr->len; i++) {
+                    MString *s = (MString *)(intptr_t)
+                        a.v.sarr->data[i];
+                    memcpy(str->bytes + pos, s->bytes, s->byte_len);
+                    pos += s->byte_len;
+                    if (i + 1 < a.v.sarr->len) {
+                        memcpy(str->bytes + pos, b.v.s->bytes,
+                               b.v.s->byte_len);
+                        pos += b.v.s->byte_len;
+                    }
+                }
+                str->bytes[pos] = '\0';
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                break;
+            }
             case OP_READ_LINE: {
                 MString *str = read_line_from(stdin);
                 bool ok = str != NULL;
@@ -13336,20 +14063,27 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_line(ctx, indent, "stop");
             return 0;
         case OP_ARRAY_NEW: case OP_FARRAY_NEW:
-        case OP_BUILDER_NEW: case OP_MAP_NEW: case OP_SET_NEW: {
+        case OP_BUILDER_NEW: case OP_MAP_NEW: case OP_SET_NEW:
+        case OP_SMAP_NEW: case OP_SARRAY_NEW: {
             XExpr *a = x_stack_pop(stack);
             const char *what = op == OP_ARRAY_NEW ? "new array of integers"
                 : op == OP_FARRAY_NEW ? "new array of floats"
                 : op == OP_BUILDER_NEW ? "new string builder"
                 : op == OP_SET_NEW ? "new set of integers"
+                : op == OP_SMAP_NEW ? "new map from string to string"
+                : op == OP_SARRAY_NEW ? "new array of strings"
                 : "new map";
             const char *arg = op == OP_BUILDER_NEW ||
                               op == OP_MAP_NEW ||
+                              op == OP_SMAP_NEW ||
+                              op == OP_SARRAY_NEW ||
                               op == OP_SET_NEW ? "capacity " : "length ";
             int type = op == OP_ARRAY_NEW ? T_ARRAY
                 : op == OP_FARRAY_NEW ? T_FARRAY
                 : op == OP_BUILDER_NEW ? T_BUILDER
-                : op == OP_SET_NEW ? T_SET : T_MAP;
+                : op == OP_SET_NEW ? T_SET
+                : op == OP_SMAP_NEW ? T_SMAP
+                : op == OP_SARRAY_NEW ? T_SARRAY : T_MAP;
             XExpr *e = x_expr(x_fmt("%s (%s%s)", what, arg, a->text),
                               5, type);
             e->side_effect = a->side_effect;
@@ -13382,10 +14116,12 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             return 0;
         }
         case OP_ARRAY_LEN: case OP_FARRAY_LEN:
-        case OP_STRING_LEN: case OP_MAP_LEN: case OP_SET_LEN: {
+        case OP_STRING_LEN: case OP_MAP_LEN: case OP_SET_LEN:
+        case OP_SMAP_LEN: case OP_SARRAY_LEN: {
             XExpr *owner = x_stack_pop(stack);
             x_borrow_owner(ctx, indent, owner);
-            const char *what = op == OP_MAP_LEN || op == OP_SET_LEN
+            const char *what = op == OP_MAP_LEN || op == OP_SET_LEN ||
+                               op == OP_SMAP_LEN
                                                ? "entry count of"
                                                : "length of";
             XExpr *e = x_expr(x_fmt("%s %s", what, owner->text), 5, T_INT);
@@ -13757,6 +14493,179 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_line(ctx, indent, "clear every entry from %s",
                    owner->text);
             x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_RESULT_OK: {
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt("ok result holding %s", a->text),
+                              5, T_RESULT_BASE + a->type);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RESULT_ERR: {
+            XExpr *a = x_stack_pop(stack);
+            int elem = resolve_type(prog, in->ops[0], false);
+            XExpr *e = x_expr(x_fmt("error result: %s", a->text), 5,
+                              elem >= 0 ? T_RESULT_BASE + elem
+                                        : T_STRING);
+            e->side_effect = a->side_effect;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RESULT_IS_OK: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            XExpr *e = x_expr(x_fmt("%s is ok", owner->text), 5,
+                              T_BOOL);
+            x_stack_push(stack, owner);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RESULT_VALUE: case OP_RESULT_ERROR: {
+            XExpr *a = x_stack_pop(stack);
+            bool is_value = op == OP_RESULT_VALUE;
+            XExpr *e = x_expr(x_fmt(is_value
+                ? "value inside %s, traps if it is an error"
+                : "error text inside %s, traps if it is ok",
+                a->text), 5,
+                is_value && is_result(a->type)
+                    ? param_elem(a->type) : T_STRING);
+            e->side_effect = true;
+            x_expr_free(a);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_RESULT_VALUE_OR: {
+            XExpr *def = x_stack_pop(stack);
+            XExpr *a = x_stack_pop(stack);
+            XExpr *e = x_expr(x_fmt(
+                "value inside %s, or %s if it is an error",
+                a->text, def->text), 5, def->type);
+            e->side_effect = def->side_effect;
+            x_expr_free(a);
+            x_expr_free(def);
+            x_stack_push(stack, e);
+            return 0;
+        }
+        case OP_SMAP_PUT: case OP_SMAP_GET:
+        case OP_SMAP_REMOVE: {
+            if (op == OP_SMAP_PUT) {
+                XExpr *value = x_stack_pop(stack);
+                XExpr *key = x_stack_pop(stack);
+                XExpr *owner = x_stack_pop(stack);
+                if (!owner->simple) x_materialize(ctx, indent, owner);
+                char *statement = x_fmt("%s[%s] = %s", owner->text,
+                                        key->text, value->text);
+                char *flag_text = x_fmt(
+                    "putting %s in %s replaced an old value",
+                    key->text, owner->text);
+                x_expr_free(value);
+                key->silent_drop = true;
+                x_stack_push(stack, owner);
+                x_stack_push(stack, key);
+                x_push_flag(stack, flag_text, statement,
+                            "replaced flag ignored", false);
+                return 0;
+            }
+            XExpr *key = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (op == OP_SMAP_GET) {
+                x_borrow_owner(ctx, indent, owner);
+                XExpr *e = x_expr(x_fmt("%s[%s]", owner->text,
+                                        key->text), 8, T_STRING);
+                e->side_effect = true;
+                char *flag_text = x_fmt("%s was present in %s",
+                                        key->text, owner->text);
+                key->silent_drop = true;
+                x_stack_push(stack, owner);
+                x_stack_push(stack, key);
+                x_stack_push(stack, e);
+                x_push_flag(stack, flag_text, NULL,
+                    "absent flag ignored; value is empty if absent",
+                    true);
+                return 0;
+            }
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            char *statement = x_fmt("remove %s from %s", key->text,
+                                    owner->text);
+            char *flag_text = x_fmt(
+                "removing %s from %s found an entry",
+                key->text, owner->text);
+            key->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, key);
+            x_push_flag(stack, flag_text, statement,
+                        "found flag ignored", false);
+            return 0;
+        }
+        case OP_SARRAY_PUSH: case OP_SARRAY_POP:
+        case OP_SARRAY_GET: case OP_SARRAY_SET: {
+            if (op == OP_SARRAY_PUSH) {
+                XExpr *value = x_stack_pop(stack);
+                XExpr *owner = x_stack_pop(stack);
+                if (!owner->simple) x_materialize(ctx, indent, owner);
+                x_line(ctx, indent, "append %s to %s", value->text,
+                       owner->text);
+                x_expr_free(value);
+                x_stack_push(stack, owner);
+                return 0;
+            }
+            if (op == OP_SARRAY_POP) {
+                XExpr *owner = x_stack_pop(stack);
+                if (!owner->simple) x_materialize(ctx, indent, owner);
+                XExpr *e = x_expr(x_fmt("last string of %s",
+                                        owner->text), 5, T_STRING);
+                e->side_effect = true;
+                char *flag_text = x_fmt("%s was not empty",
+                                        owner->text);
+                x_stack_push(stack, owner);
+                x_stack_push(stack, e);
+                x_push_flag(stack, flag_text, NULL,
+                    "empty flag ignored; value is empty if empty",
+                    true);
+                return 0;
+            }
+            if (op == OP_SARRAY_GET) {
+                XExpr *index = x_stack_pop(stack);
+                XExpr *owner = x_stack_pop(stack);
+                x_borrow_owner(ctx, indent, owner);
+                XExpr *e = x_expr(x_fmt("%s[%s]", owner->text,
+                                        index->text), 8, T_STRING);
+                e->side_effect = index->side_effect;
+                x_expr_free(index);
+                x_stack_push(stack, owner);
+                x_stack_push(stack, e);
+                return 0;
+            }
+            XExpr *value = x_stack_pop(stack);
+            XExpr *index = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            if (!owner->simple) x_materialize(ctx, indent, owner);
+            x_line(ctx, indent, "%s[%s] = %s", owner->text,
+                   index->text, value->text);
+            x_expr_free(index);
+            x_expr_free(value);
+            x_stack_push(stack, owner);
+            return 0;
+        }
+        case OP_STRING_SPLIT: case OP_STRING_JOIN: {
+            XExpr *delim = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            bool is_split = op == OP_STRING_SPLIT;
+            XExpr *e = x_expr(x_fmt(is_split
+                ? "%s split at every %s into a string array"
+                : "%s joined with %s between pieces",
+                owner->text, delim->text), 5,
+                is_split ? T_SARRAY : T_STRING);
+            e->side_effect = delim->side_effect;
+            delim->silent_drop = true;
+            x_stack_push(stack, owner);
+            x_stack_push(stack, delim);
+            x_stack_push(stack, e);
             return 0;
         }
         case OP_ABS_INT: case OP_ABS_FLOAT: case OP_FLOOR:
@@ -15322,6 +16231,15 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         case OP_STRING_REPEAT: case OP_STRING_REPLACE:
         case OP_SET_NEW: case OP_SET_ADD: case OP_SET_REMOVE:
         case OP_SET_HAS: case OP_SET_LEN: case OP_SET_CLEAR:
+        case OP_RESULT_OK: case OP_RESULT_ERR:
+        case OP_RESULT_IS_OK: case OP_RESULT_VALUE:
+        case OP_RESULT_ERROR: case OP_RESULT_VALUE_OR:
+        case OP_SMAP_NEW: case OP_SMAP_PUT: case OP_SMAP_GET:
+        case OP_SMAP_REMOVE: case OP_SMAP_LEN:
+        case OP_SARRAY_NEW: case OP_SARRAY_PUSH:
+        case OP_SARRAY_POP: case OP_SARRAY_GET:
+        case OP_SARRAY_SET: case OP_SARRAY_LEN:
+        case OP_STRING_SPLIT: case OP_STRING_JOIN:
         case OP_ABS_INT: case OP_ABS_FLOAT:
         case OP_MIN_INT: case OP_MAX_INT:
         case OP_MIN_FLOAT: case OP_MAX_FLOAT:
@@ -15612,6 +16530,8 @@ static bool prog_uses_maps(Program *prog) {
             switch (fn->instrs[pc].op) {
                 case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
                 case OP_MAP_REMOVE:
+                case OP_SMAP_NEW: case OP_SMAP_PUT:
+                case OP_SMAP_GET: case OP_SMAP_REMOVE:
                 case OP_SET_NEW: case OP_SET_ADD:
                 case OP_SET_REMOVE: case OP_SET_HAS:
                     return true;
@@ -15656,6 +16576,16 @@ static bool prog_uses_heap(Program *prog) {
                 case OP_RECORD_SET: case OP_RECORD_SPLIT:
                 case OP_MAP_NEW: case OP_MAP_PUT: case OP_MAP_GET:
                 case OP_MAP_REMOVE: case OP_MAP_LEN:
+                case OP_RESULT_OK: case OP_RESULT_ERR:
+                case OP_RESULT_IS_OK: case OP_RESULT_VALUE:
+                case OP_RESULT_ERROR: case OP_RESULT_VALUE_OR:
+                case OP_SMAP_NEW: case OP_SMAP_PUT:
+                case OP_SMAP_GET: case OP_SMAP_REMOVE:
+                case OP_SMAP_LEN:
+                case OP_SARRAY_NEW: case OP_SARRAY_PUSH:
+                case OP_SARRAY_POP: case OP_SARRAY_GET:
+                case OP_SARRAY_SET: case OP_SARRAY_LEN:
+                case OP_STRING_SPLIT: case OP_STRING_JOIN:
                 case OP_STRING_SLICE: case OP_STRING_FIND:
                 case OP_STRING_STARTS_WITH:
                 case OP_STRING_ENDS_WITH: case OP_STRING_TRIM:
@@ -15884,6 +16814,40 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_MAP_GET:
                     cur[d++] = T_INT; cur[d++] = T_BOOL; break;
                 case OP_MAP_REMOVE: cur[d++] = T_BOOL; break;
+                case OP_SMAP_LEN:
+                    cur[d++] = T_INT; break;
+                case OP_RESULT_OK:
+                    cur[d - 1] = (uint16_t)(T_RESULT_BASE +
+                                            cur[d - 1]);
+                    break;
+                case OP_RESULT_ERR: {
+                    int elem = resolve_type(prog, in->ops[0],
+                                            false);
+                    cur[d - 1] = (uint16_t)(T_RESULT_BASE +
+                        (elem >= 0 ? elem : T_INT));
+                    break;
+                }
+                case OP_RESULT_IS_OK: cur[d++] = T_BOOL; break;
+                case OP_RESULT_VALUE:
+                    cur[d - 1] = (uint16_t)param_elem(cur[d - 1]);
+                    break;
+                case OP_RESULT_ERROR: cur[d - 1] = T_STRING; break;
+                case OP_RESULT_VALUE_OR: d--; break;
+                case OP_SMAP_NEW: cur[d - 1] = T_SMAP; break;
+                case OP_SMAP_PUT: cur[d - 1] = T_BOOL; break;
+                case OP_SMAP_GET:
+                    cur[d++] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_SMAP_REMOVE: cur[d++] = T_BOOL; break;
+                case OP_SARRAY_NEW: cur[d - 1] = T_SARRAY; break;
+                case OP_SARRAY_PUSH: d--; break;
+                case OP_SARRAY_POP:
+                    cur[d++] = T_STRING; cur[d++] = T_BOOL; break;
+                case OP_SARRAY_GET:
+                    cur[d - 1] = T_STRING; break;
+                case OP_SARRAY_SET: d -= 2; break;
+                case OP_SARRAY_LEN: cur[d++] = T_INT; break;
+                case OP_STRING_SPLIT: cur[d++] = T_SARRAY; break;
+                case OP_STRING_JOIN: cur[d++] = T_STRING; break;
                 case OP_RECORD_NEW: {
                     Shape *shape = find_shape(prog, in->ops[0]);
                     int fc = shape ? shape->field_count : 0;
@@ -17344,6 +18308,10 @@ static void bin_ldrb_reg(BinCode *c, int rt, int rn, int rm) {
     bin_word(c, 0x38606800u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rt);
 }
+static void bin_ldrh_reg(BinCode *c, int rt, int rn, int rm) {
+    bin_word(c, 0x78606800u | ((uint32_t)rm << 16) |
+             ((uint32_t)rn << 5) | (uint32_t)rt);
+}
 static void bin_strb_reg(BinCode *c, int rt, int rn, int rm) {
     bin_word(c, 0x38206800u | ((uint32_t)rm << 16) |
              ((uint32_t)rn << 5) | (uint32_t)rt);
@@ -17553,7 +18521,7 @@ enum { DATA_TRUE = 0, DATA_FALSE, DATA_NEWLINE, DATA_MSG_OVERFLOW,
        DATA_MSG_ALLOC_FAIL, DATA_MSG_RECORD_DEPTH,
        DATA_MSG_MAP_CAP, DATA_MSG_RANDOM_BOUND, DATA_MSG_FLOAT_RANGE,
        DATA_MSG_CALL_DEPTH, DATA_MSG_STRING_SIZE,
-       DATA_MSG_SET_CAP, DATA_MSG_CHAN_CAP,
+       DATA_MSG_SET_CAP, DATA_MSG_CHAN_CAP, DATA_MSG_RESULT,
        DATA_FIXED_COUNT };
 
 /* Trap stub indexes, in message order from DATA_MSG_OVERFLOW. */
@@ -17563,7 +18531,7 @@ enum { TRAP_OVERFLOW = 0, TRAP_DIVZERO, TRAP_ASSERT, TRAP_REQUIRE,
        TRAP_BUILDER_CAP, TRAP_ALLOC_FAIL, TRAP_RECORD_DEPTH,
        TRAP_MAP_CAP, TRAP_RANDOM_BOUND, TRAP_FLOAT_RANGE,
        TRAP_CALL_DEPTH, TRAP_STRING_SIZE, TRAP_SET_CAP,
-       TRAP_CHAN_CAP, TRAP_COUNT };
+       TRAP_CHAN_CAP, TRAP_RESULT, TRAP_COUNT };
 
 static const char *const bin_messages[] = {
     "true", "false", "\n",
@@ -17588,6 +18556,7 @@ static const char *const bin_messages[] = {
     "machina: R017: string result too large\n",
     "machina: R018: set capacity out of range\n",
     "machina: R030: channel capacity out of range 1 to 1024\n",
+    "machina: R031: result unwrapped on the wrong side\n",
 };
 
 /* Native runtime splitting (iteration 31). A program carries
@@ -17612,9 +18581,11 @@ typedef struct {
     bool str_slice, str_find, str_affix, str_trim, str_case;
     bool parse_int, parse_float, str_repeat, str_replace;
     bool set_new, set_add, set_remove, set_has;
+    bool str_split, str_join, result_new;
     /* heap types that can exist at run time, for clone and
        drop dispatch simplification */
     bool type_map, type_set, type_record, type_framebuffer;
+    bool type_smap, type_sarray, type_result;
     /* math helpers */
     bool m_abs, m_min, m_max, m_trunc, m_floor, m_ceil, m_round;
     bool m_sqrt, m_sin_cos, m_exp, m_log, m_atan2, m_pow;
@@ -17657,6 +18628,19 @@ static void native_features(Program *prog, NativeFeatures *f) {
             if (ty >= RECORD_TYPE_BASE && ty < T_THREAD_BASE)
                 f->type_record = true;
             if (ty == T_FRAMEBUFFER) f->type_framebuffer = true;
+            if (is_smap(ty)) f->type_smap = true;
+            if (is_sarray(ty)) f->type_sarray = true;
+            if (is_result(ty)) {
+                f->type_result = true;
+                int inner = param_elem(ty);
+                if (inner == T_MAP) f->type_map = true;
+                if (inner == T_SET) f->type_set = true;
+                if (is_record(inner)) f->type_record = true;
+                if (inner == T_FRAMEBUFFER)
+                    f->type_framebuffer = true;
+                if (is_smap(inner)) f->type_smap = true;
+                if (is_sarray(inner)) f->type_sarray = true;
+            }
         }
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
@@ -17790,6 +18774,51 @@ static void native_features(Program *prog, NativeFeatures *f) {
                     break;
                 case OP_SET_LEN: case OP_SET_CLEAR:
                     f->type_set = true; break;
+                case OP_RESULT_OK: case OP_RESULT_ERR:
+                    f->result_new = true; f->type_result = true;
+                    break;
+                case OP_RESULT_IS_OK:
+                    f->type_result = true; break;
+                case OP_RESULT_VALUE: case OP_RESULT_ERROR:
+                    f->type_result = true;
+                    f->trap[TRAP_RESULT] = true; break;
+                case OP_RESULT_VALUE_OR:
+                    f->type_result = true; f->drop = true; break;
+                case OP_SMAP_NEW:
+                    f->map_new = true; f->type_smap = true;
+                    f->trap[TRAP_MAP_CAP] = true; break;
+                case OP_SMAP_PUT:
+                    f->map_put = true; f->type_smap = true;
+                    f->clone = true; f->drop = true; break;
+                case OP_SMAP_GET:
+                    f->map_get = true; f->type_smap = true;
+                    f->clone = true; f->str_from = true; break;
+                case OP_SMAP_REMOVE:
+                    f->map_remove = true; f->type_smap = true;
+                    f->drop = true; break;
+                case OP_SMAP_LEN: f->type_smap = true; break;
+                case OP_SARRAY_NEW:
+                    f->array_new = true; f->type_sarray = true;
+                    f->trap[TRAP_ARRAY_LEN] = true; break;
+                case OP_SARRAY_PUSH:
+                    f->array_push = true; f->type_sarray = true;
+                    break;
+                case OP_SARRAY_POP:
+                    f->type_sarray = true; f->str_from = true;
+                    f->trap[TRAP_ARRAY_INDEX] = true; break;
+                case OP_SARRAY_GET:
+                    f->type_sarray = true; f->clone = true;
+                    f->trap[TRAP_ARRAY_INDEX] = true; break;
+                case OP_SARRAY_SET:
+                    f->type_sarray = true; f->drop = true;
+                    f->trap[TRAP_ARRAY_INDEX] = true; break;
+                case OP_SARRAY_LEN: f->type_sarray = true; break;
+                case OP_STRING_SPLIT:
+                    f->str_split = true; f->type_sarray = true;
+                    break;
+                case OP_STRING_JOIN:
+                    f->str_join = true; f->type_sarray = true;
+                    f->trap[TRAP_STRING_SIZE] = true; break;
                 case OP_FLOAT_TO_INT:
                     f->trap[TRAP_FLOAT_RANGE] = true; break;
                 case OP_ABS_FLOAT: f->m_abs = true; break;
@@ -17888,6 +18917,17 @@ static void native_features(Program *prog, NativeFeatures *f) {
             if (ty == T_MAP) f->type_map = true;
             if (ty == T_SET) f->type_set = true;
             if (ty == T_FRAMEBUFFER) f->type_framebuffer = true;
+            if (is_smap(ty)) f->type_smap = true;
+            if (is_sarray(ty)) f->type_sarray = true;
+            if (is_result(ty)) {
+                f->type_result = true;
+                int inner = param_elem(ty);
+                if (inner == T_MAP) f->type_map = true;
+                if (inner == T_SET) f->type_set = true;
+                if (is_record(inner)) f->type_record = true;
+                if (inner == T_FRAMEBUFFER)
+                    f->type_framebuffer = true;
+            }
         }
     }
     /* Dependency closure. */
@@ -17899,7 +18939,8 @@ static void native_features(Program *prog, NativeFeatures *f) {
         f->int_format = true;
     if (f->concat || f->str_push || f->int_str ||
         f->str_slice || f->str_trim || f->str_case ||
-        f->str_repeat || f->str_replace || f->cli_args ||
+        f->str_repeat || f->str_replace || f->str_split ||
+        f->str_join || f->cli_args ||
         f->cli_env || f->cli_json || f->cli_escape ||
         f->cli_dates || f->cli_dir ||
         prog_uses_network(prog))
@@ -17979,6 +19020,7 @@ enum { HEAP_INIT = 0, HEAP_ALLOC, HEAP_ALLOC_RAW, HEAP_ALLOC_SOFT,
        HEAP_PARSE_FLOAT, HEAP_STR_REPEAT, HEAP_STR_REPLACE,
        HEAP_SET_NEW, HEAP_SET_HASH, HEAP_SET_SLOT, HEAP_SET_GROW,
        HEAP_SET_ADD, HEAP_SET_REMOVE, HEAP_SET_HAS,
+       HEAP_STR_SPLIT, HEAP_STR_JOIN, HEAP_RESULT_NEW,
        HEAP_COUNT };
 /* Concurrency runtime labels, iteration 29. The same label set
    serves the ARM64 and x64 emitters; each emits its own code.
@@ -21134,6 +22176,12 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         size_t owned = bin_new_label(c);
         size_t record = bin_new_label(c);
         size_t param = bin_new_label(c);
+        bin_cmp_imm(c, 0, T_RESULT_BASE);
+        bin_bcond(c, CC_HS, owned);
+        bin_cmp_imm(c, 0, T_SMAP);
+        bin_bcond(c, CC_EQ, owned);
+        bin_cmp_imm(c, 0, T_SARRAY);
+        bin_bcond(c, CC_EQ, owned);
         bin_cmp_imm(c, 0, T_THREAD_BASE);
         bin_bcond(c, CC_HS, param);
         bin_cmp_imm(c, 0, RECORD_TYPE_BASE);
@@ -21163,6 +22211,8 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, big);
         bin_cmp_imm(c, 9, T_SET);
         bin_bcond(c, CC_EQ, big);
+        bin_cmp_imm(c, 9, T_SMAP);
+        bin_bcond(c, CC_EQ, big);
         bin_movz(c, 0, 64, 0);
         bin_b(c, have_size);
         bin_set_label(c, big);
@@ -21181,7 +22231,23 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         size_t dummy_done = bin_new_label(c);
         bin_bcond(c, CC_EQ, set_cap);
         bin_cmp_imm(c, 9, T_SET);
-        bin_bcond(c, CC_NE, dummy_done);
+        bin_bcond(c, CC_EQ, set_cap);
+        bin_cmp_imm(c, 9, T_SMAP);
+        bin_bcond(c, CC_EQ, set_cap);
+        bin_cmp_imm(c, 9, T_RESULT_BASE);
+        bin_bcond(c, CC_LO, dummy_done);
+        /* Result dummy is an error with an empty string. */
+        bin_movz(c, 0, 32, 0);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BCS(c, 0, 3);
+        bin_movz(c, 1, 32, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BCL(c, 0, 3);
+        bin_movz(c, 9, T_STRING, 0);
+        bin_str_off(c, 9, 0, 24);
+        BCL(c, 9, 2);
+        bin_str_off(c, 0, 9, 40);
+        bin_b(c, dummy_done);
         bin_set_label(c, set_cap);
         bin_movz(c, 9, 16, 0);
         bin_str_off(c, 9, 0, 8);        /* capacity */
@@ -21191,9 +22257,9 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         /* Record: fields are dummies of the field types. */
         bin_set_label(c, record);
         bin_sub_imm(c, 9, 0, RECORD_TYPE_BASE);
-        bin_lsl_imm(c, 10, 9, 6);
+        bin_lsl_imm(c, 10, 9, 7);
         bin_lsl_imm(c, 9, 9, 3);
-        bin_add_reg(c, 9, 10, 9);       /* index * 72 */
+        bin_add_reg(c, 9, 10, 9);       /* index * 136 */
         bin_adr_data(c, 10, shape_meta_label);
         bin_add_reg(c, 9, 10, 9);
         BCS(c, 9, 3);                   /* metadata */
@@ -21222,8 +22288,10 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_HS, rec_done);
         BCL(c, 11, 3);
-        bin_add_imm(c, 11, 11, 1);
-        bin_ldrb_reg(c, 0, 11, 9);      /* field type */
+        bin_add_imm(c, 11, 11, 2);
+        bin_lsl_imm(c, 9, 9, 1);
+        bin_ldrh_reg(c, 0, 11, 9);      /* field type */
+        BCL(c, 9, 5);
         BCS(c, 0, 6);
         bin_bl(c, conc[CONC_DUMMY]);
         BCL(c, 9, 5);
@@ -21237,6 +22305,8 @@ static void bin_emit_concurrency(BinCode *c, bool macos,
         bin_cmp_imm(c, 9, RECORD_TYPE_BASE);
         size_t depth_done = bin_new_label(c);
         bin_bcond(c, CC_LO, depth_done);
+        bin_cmp_imm(c, 9, T_THREAD_BASE);
+        bin_bcond(c, CC_HS, depth_done);
         BCL(c, 0, 7);
         bin_ldr_off(c, 9, 0, 16);
         bin_add_imm(c, 9, 9, 1);
@@ -22945,8 +24015,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     if (uses_concurrency) {
         /* The checker refuses cloning a handle or channel end;
            keep the helper total with a shallow copy. */
-        bin_cmp_imm(c, 3, T_THREAD_BASE);
+        bin_cmp_imm(c, 3, T_MAP_BASE);
         size_t clone_not_param = bin_new_label(c);
+        bin_bcond(c, CC_HS, clone_not_param);
+        bin_cmp_imm(c, 3, T_THREAD_BASE);
         bin_bcond(c, CC_LO, clone_not_param);
         bin_ldr_off(c, 0, 31, 0);
         bin_add_imm(c, 31, 31, 96);
@@ -22981,12 +24053,22 @@ static void bin_emit_heap(BinCode *c, bool macos,
         bin_ldr_off(c, 3, 0, 24);
     }
     size_t clone_have_size = bin_new_label(c);
-    if (feat->type_map || feat->type_set) {
+    if (feat->type_result) {
+        bin_cmp_imm(c, 3, T_RESULT_BASE);
+        size_t clone_not_result = bin_new_label(c);
+        bin_bcond(c, CC_LO, clone_not_result);
+        bin_movz(c, 2, 48, 0);
+        bin_b(c, clone_have_size);
+        bin_set_label(c, clone_not_result);
+    }
+    if (feat->type_map || feat->type_set || feat->type_smap) {
         bin_cmp_imm(c, 3, T_MAP);
         size_t clone_not_map = bin_new_label(c);
         size_t clone_table_size = bin_new_label(c);
         bin_bcond(c, CC_EQ, clone_table_size);
         bin_cmp_imm(c, 3, T_SET);
+        bin_bcond(c, CC_EQ, clone_table_size);
+        bin_cmp_imm(c, 3, T_SMAP);
         bin_bcond(c, CC_NE, clone_not_map);
         bin_set_label(c, clone_table_size);
         bin_ldr_off(c, 2, 0, 8);          /* table capacity */
@@ -23001,9 +24083,17 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bcond(c, CC_EQ, clone_slots);
     bin_cmp_imm(c, 3, T_FARRAY);
     bin_bcond(c, CC_EQ, clone_slots);
+    if (feat->type_sarray) {
+        bin_cmp_imm(c, 3, T_SARRAY);
+        bin_bcond(c, CC_EQ, clone_slots);
+    }
     if (feat->type_record) {
         bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
-        bin_bcond(c, CC_HS, clone_slots);
+        size_t clone_not_record = bin_new_label(c);
+        bin_bcond(c, CC_LO, clone_not_record);
+        bin_cmp_imm(c, 3, T_THREAD_BASE);
+        bin_bcond(c, CC_LO, clone_slots);
+        bin_set_label(c, clone_not_record);
     }
     size_t clone_fb = bin_new_label(c);
     if (feat->type_framebuffer) {
@@ -23050,18 +24140,34 @@ static void bin_emit_heap(BinCode *c, bool macos,
     size_t clone_set = bin_new_label(c);
     size_t clone_map = bin_new_label(c);
     size_t clone_record = bin_new_label(c);
+    size_t clone_sarray = bin_new_label(c);
+    size_t clone_result = bin_new_label(c);
     size_t clone_done = bin_new_label(c);
     if (feat->type_set) {
         bin_cmp_imm(c, 3, T_SET);
         bin_bcond(c, CC_EQ, clone_set);
     }
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
         bin_cmp_imm(c, 3, T_MAP);
         bin_bcond(c, CC_EQ, clone_map);
+        bin_cmp_imm(c, 3, T_SMAP);
+        bin_bcond(c, CC_EQ, clone_map);
+    }
+    if (feat->type_sarray) {
+        bin_cmp_imm(c, 3, T_SARRAY);
+        bin_bcond(c, CC_EQ, clone_sarray);
+    }
+    if (feat->type_result) {
+        bin_cmp_imm(c, 3, T_RESULT_BASE);
+        bin_bcond(c, CC_HS, clone_result);
     }
     if (feat->type_record) {
         bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
-        bin_bcond(c, CC_HS, clone_record);
+        size_t clone_post_not_record = bin_new_label(c);
+        bin_bcond(c, CC_LO, clone_post_not_record);
+        bin_cmp_imm(c, 3, T_THREAD_BASE);
+        bin_bcond(c, CC_LO, clone_record);
+        bin_set_label(c, clone_post_not_record);
     }
     if (feat->type_framebuffer) {
         bin_cmp_imm(c, 3, T_FRAMEBUFFER);
@@ -23097,7 +24203,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 1, 31, 32);
     bin_b(c, clone_set_loop);
     }
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
     bin_set_label(c, clone_map);
     bin_ldr_off(c, 1, 0, 0);              /* live count */
     bin_str_off(c, 1, 0, 16);             /* used = count */
@@ -23127,18 +24233,100 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_bl(c, heap[HEAP_CLONE_RAW]);
     bin_ldr_off(c, 2, 31, 40);
     bin_str_off(c, 0, 2, 0);
+    if (feat->type_smap) {
+        bin_ldr_off(c, 0, 31, 16);
+        bin_ldr_off(c, 3, 0, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        size_t clone_map_value_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, clone_map_value_done);
+        bin_ldr_off(c, 2, 31, 40);
+        bin_ldr_off(c, 0, 2, 8);
+        bin_movz(c, 1, T_STRING, 0);
+        bin_bl(c, heap[HEAP_CLONE_RAW]);
+        bin_ldr_off(c, 2, 31, 40);
+        bin_str_off(c, 0, 2, 8);
+        bin_set_label(c, clone_map_value_done);
+    }
     bin_set_label(c, clone_map_next);
     bin_ldr_off(c, 1, 31, 32);
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 32);
     bin_b(c, clone_map_loop);
     }
+    if (feat->type_sarray) {
+    bin_set_label(c, clone_sarray);
+    bin_ldr_off(c, 1, 0, 0);
+    bin_str_off(c, 1, 0, 8);              /* cap = len */
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 32);
+    size_t clone_sarray_loop = bin_new_label(c);
+    bin_set_label(c, clone_sarray_loop);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_ldr_off(c, 2, 0, 0);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, clone_done);
+    bin_lsl_imm(c, 2, 1, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);
+    bin_str_off(c, 2, 31, 40);
+    bin_ldr_off(c, 0, 2, 0);
+    bin_movz(c, 1, T_STRING, 0);
+    bin_bl(c, heap[HEAP_CLONE_RAW]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_str_off(c, 0, 2, 0);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 32);
+    bin_b(c, clone_sarray_loop);
+    }
+    if (feat->type_result) {
+    bin_set_label(c, clone_result);
+    size_t clone_result_err = bin_new_label(c);
+    bin_ldr_off(c, 1, 0, 0);              /* ok tag */
+    bin_cbz(c, 1, clone_result_err);
+    bin_ldr_off(c, 3, 0, 24);
+    bin_sub_imm(c, 3, 3, T_RESULT_BASE);
+    bin_str_off(c, 3, 31, 32);            /* inner type */
+    bin_cmp_imm(c, 3, T_STRING);
+    size_t clone_result_owned = bin_new_label(c);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_ARRAY);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_BUILDER);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_MAP);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, T_SET);
+    bin_bcond(c, CC_EQ, clone_result_owned);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, clone_done);
+    bin_set_label(c, clone_result_owned);
+    bin_ldr_off(c, 0, 31, 16);
+    bin_ldr_off(c, 0, 0, 32);
+    bin_ldr_off(c, 1, 31, 32);
+    bin_bl(c, heap[HEAP_CLONE_RAW]);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 0, 2, 32);
+    bin_b(c, clone_done);
+    bin_set_label(c, clone_result_err);
+    bin_ldr_off(c, 0, 0, 40);
+    bin_movz(c, 1, T_STRING, 0);
+    bin_bl(c, heap[HEAP_CLONE_RAW]);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 0, 2, 40);
+    bin_b(c, clone_done);
+    }
     if (feat->type_record) {
     bin_set_label(c, clone_record);
     bin_sub_imm(c, 3, 3, RECORD_TYPE_BASE);
-    bin_lsl_imm(c, 4, 3, 6);
+    bin_lsl_imm(c, 4, 3, 7);
     bin_lsl_imm(c, 3, 3, 3);
-    bin_add_reg(c, 3, 4, 3);              /* shape index * 72 */
+    bin_add_reg(c, 3, 4, 3);              /* shape index * 136 */
     bin_adr_data(c, 4, shape_meta_label);
     bin_add_reg(c, 4, 4, 3);
     bin_str_off(c, 4, 31, 40);            /* metadata */
@@ -23152,8 +24340,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_reg(c, 1, 2);
     bin_bcond(c, CC_HS, clone_done);
     bin_ldr_off(c, 4, 31, 40);
-    bin_add_imm(c, 4, 4, 1);
-    bin_ldrb_reg(c, 3, 4, 1);             /* field type */
+    bin_add_imm(c, 4, 4, 2);
+    bin_lsl_imm(c, 3, 1, 1);
+    bin_ldrh_reg(c, 3, 4, 3);             /* field type */
     bin_str_off(c, 3, 31, 48);
     bin_cmp_imm(c, 3, T_STRING);
     size_t clone_field_owned = bin_new_label(c);
@@ -23476,8 +24665,10 @@ static void bin_emit_heap(BinCode *c, bool macos,
     if (uses_concurrency) {
         /* Dropping a thread handle joins it and discards the
            result. Dropping a channel end closes that end. */
-        bin_cmp_imm(c, 1, T_THREAD_BASE);
+        bin_cmp_imm(c, 1, T_MAP_BASE);
         size_t drop_not_param = bin_new_label(c);
+        bin_bcond(c, CC_HS, drop_not_param);
+        bin_cmp_imm(c, 1, T_THREAD_BASE);
         bin_bcond(c, CC_LO, drop_not_param);
         bin_cmp_imm(c, 1, T_CHAN_SEND_BASE);
         size_t drop_chan = bin_new_label(c);
@@ -23516,17 +24707,33 @@ static void bin_emit_heap(BinCode *c, bool macos,
     }
     size_t drop_map = bin_new_label(c);
     size_t drop_record = bin_new_label(c);
+    size_t drop_sarray = bin_new_label(c);
+    size_t drop_result = bin_new_label(c);
     size_t drop_free = bin_new_label(c);
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
         bin_cmp_imm(c, 1, T_MAP);
         bin_bcond(c, CC_EQ, drop_map);
+        bin_cmp_imm(c, 1, T_SMAP);
+        bin_bcond(c, CC_EQ, drop_map);
+    }
+    if (feat->type_sarray) {
+        bin_cmp_imm(c, 1, T_SARRAY);
+        bin_bcond(c, CC_EQ, drop_sarray);
+    }
+    if (feat->type_result) {
+        bin_cmp_imm(c, 1, T_RESULT_BASE);
+        bin_bcond(c, CC_HS, drop_result);
     }
     if (feat->type_record) {
         bin_cmp_imm(c, 1, RECORD_TYPE_BASE);
-        bin_bcond(c, CC_HS, drop_record);
+        size_t drop_not_record = bin_new_label(c);
+        bin_bcond(c, CC_LO, drop_not_record);
+        bin_cmp_imm(c, 1, T_THREAD_BASE);
+        bin_bcond(c, CC_LO, drop_record);
+        bin_set_label(c, drop_not_record);
     }
     bin_b(c, drop_free);
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
     bin_set_label(c, drop_map);
     bin_movz(c, 1, 0, 0);
     bin_str_off(c, 1, 31, 8);             /* index */
@@ -23544,20 +24751,85 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_imm(c, 3, 1);
     size_t drop_map_next = bin_new_label(c);
     bin_bcond(c, CC_LS, drop_map_next);
+    bin_str_off(c, 2, 31, 24);            /* entry */
     bin_mov_reg(c, 0, 3);
     bin_bl(c, heap[HEAP_FREE]);
+    if (feat->type_smap) {
+        bin_ldr_off(c, 0, 31, 0);
+        bin_ldr_off(c, 3, 0, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        bin_bcond(c, CC_NE, drop_map_next);
+        bin_ldr_off(c, 2, 31, 24);
+        bin_ldr_off(c, 0, 2, 8);
+        bin_bl(c, heap[HEAP_FREE]);
+    }
     bin_set_label(c, drop_map_next);
     bin_ldr_off(c, 1, 31, 8);
     bin_add_imm(c, 1, 1, 1);
     bin_str_off(c, 1, 31, 8);
     bin_b(c, drop_map_loop);
     }
+    if (feat->type_sarray) {
+    bin_set_label(c, drop_sarray);
+    bin_movz(c, 1, 0, 0);
+    bin_str_off(c, 1, 31, 8);
+    size_t drop_sarray_loop = bin_new_label(c);
+    bin_set_label(c, drop_sarray_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 0, 0);
+    bin_cmp_reg(c, 1, 2);
+    bin_bcond(c, CC_HS, drop_free);
+    bin_lsl_imm(c, 2, 1, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 0, 2);
+    bin_ldr_off(c, 0, 2, 0);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_add_imm(c, 1, 1, 1);
+    bin_str_off(c, 1, 31, 8);
+    bin_b(c, drop_sarray_loop);
+    }
+    if (feat->type_result) {
+    bin_set_label(c, drop_result);
+    size_t drop_result_err = bin_new_label(c);
+    bin_ldr_off(c, 1, 0, 0);
+    bin_cbz(c, 1, drop_result_err);
+    bin_ldr_off(c, 3, 0, 24);
+    bin_sub_imm(c, 3, 3, T_RESULT_BASE);
+    bin_cmp_imm(c, 3, T_STRING);
+    size_t drop_result_owned = bin_new_label(c);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_ARRAY);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_BUILDER);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_MAP);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_FARRAY);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_FRAMEBUFFER);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, T_SET);
+    bin_bcond(c, CC_EQ, drop_result_owned);
+    bin_cmp_imm(c, 3, RECORD_TYPE_BASE);
+    bin_bcond(c, CC_LO, drop_free);
+    bin_set_label(c, drop_result_owned);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 0, 0, 32);
+    bin_bl(c, heap[HEAP_DROP]);
+    bin_b(c, drop_free);
+    bin_set_label(c, drop_result_err);
+    bin_ldr_off(c, 0, 0, 40);
+    bin_bl(c, heap[HEAP_FREE]);
+    bin_b(c, drop_free);
+    }
     if (feat->type_record) {
     bin_set_label(c, drop_record);
     bin_sub_imm(c, 1, 1, RECORD_TYPE_BASE);
-    bin_lsl_imm(c, 2, 1, 6);
+    bin_lsl_imm(c, 2, 1, 7);
     bin_lsl_imm(c, 1, 1, 3);
-    bin_add_reg(c, 1, 2, 1);              /* shape index * 72 */
+    bin_add_reg(c, 1, 2, 1);              /* shape index * 136 */
     bin_adr_data(c, 2, shape_meta_label);
     bin_add_reg(c, 2, 2, 1);
     bin_str_off(c, 2, 31, 16);            /* metadata */
@@ -23571,8 +24843,9 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_cmp_reg(c, 1, 2);
     bin_bcond(c, CC_HS, drop_free);
     bin_ldr_off(c, 4, 31, 16);
-    bin_add_imm(c, 4, 4, 1);
-    bin_ldrb_reg(c, 3, 4, 1);             /* field type */
+    bin_add_imm(c, 4, 4, 2);
+    bin_lsl_imm(c, 3, 1, 1);
+    bin_ldrh_reg(c, 3, 4, 3);             /* field type */
     bin_cmp_imm(c, 3, T_STRING);
     size_t drop_field_owned = bin_new_label(c);
     size_t drop_field_next = bin_new_label(c);
@@ -23627,10 +24900,12 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ret(c);
 
     }
-    /* map_new(x0 capacity hint) -> map. Internal capacity is a
-       power of two, at least 16, at least twice the hint. */
+    /* map_new(x0 capacity hint, x1 kind) -> map. Internal
+       capacity is a power of two, at least 16, at least twice
+       the hint. Kind is T_MAP or T_SMAP. */
     if (feat->map_new) {
     bin_set_label(c, heap[HEAP_MAP_NEW]);
+    bin_mov_reg(c, 9, 1);                 /* kind */
     bin_cmp_imm0(c, 0);
     bin_bcond(c, CC_LT, trap_stub[TRAP_MAP_CAP]);
     bin_imm(c, 1, 100000000ULL);
@@ -23639,6 +24914,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_stp_pre(c, 29, 30);
     bin_mov_reg(c, 29, 31);
     bin_sub_imm(c, 31, 31, 48);
+    bin_str_off(c, 9, 31, 24);            /* kind */
     bin_lsl_imm(c, 1, 0, 1);              /* hint * 2 */
     bin_movz(c, 2, 16, 0);                /* capacity */
     size_t map_new_cap = bin_new_label(c);
@@ -23662,7 +24938,7 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_ldr_off(c, 1, 31, 0);
     bin_str_off(c, 1, 0, 8);              /* capacity */
     bin_str_off(c, 31, 0, 16);            /* used */
-    bin_movz(c, 1, T_MAP, 0);
+    bin_ldr_off(c, 1, 31, 24);
     bin_str_off(c, 1, 0, 24);
     bin_add_imm(c, 31, 31, 48);
     bin_ldp_post(c, 29, 30);
@@ -23799,7 +25075,8 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 2, 0, 16);             /* used = count */
     bin_ldr_off(c, 2, 31, 24);
     bin_str_off(c, 2, 0, 8);
-    bin_movz(c, 2, T_MAP, 0);
+    bin_ldr_off(c, 2, 31, 0);
+    bin_ldr_off(c, 2, 2, 24);
     bin_str_off(c, 2, 0, 24);
     bin_movz(c, 1, 0, 0);
     bin_str_off(c, 1, 31, 16);            /* index */
@@ -23905,6 +25182,15 @@ static void bin_emit_heap(BinCode *c, bool macos,
     size_t put_store = bin_new_label(c);
     bin_b(c, put_store);
     bin_set_label(c, put_replace);
+    if (feat->type_smap) {
+        bin_ldr_off(c, 2, 31, 0);
+        bin_ldr_off(c, 3, 2, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        bin_bcond(c, CC_NE, put_store);
+        bin_ldr_off(c, 0, 31, 40);
+        bin_ldr_off(c, 0, 0, 8);
+        bin_bl(c, heap[HEAP_FREE]);
+    }
     bin_set_label(c, put_store);
     bin_ldr_off(c, 0, 31, 40);
     bin_ldr_off(c, 2, 31, 16);
@@ -23933,8 +25219,33 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_add_reg(c, 0, 2, 0);
     bin_ldr_off(c, 0, 0, 8);
     size_t map_get_done = bin_new_label(c);
-    bin_b(c, map_get_done);
+    if (feat->type_smap) {
+        bin_str_off(c, 0, 31, 16);
+        bin_ldr_off(c, 2, 31, 0);
+        bin_ldr_off(c, 3, 2, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        bin_bcond(c, CC_NE, map_get_done);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_movz(c, 1, T_STRING, 0);
+        bin_bl(c, heap[HEAP_CLONE_SOFT]);
+        bin_b(c, map_get_done);
+    } else {
+        bin_b(c, map_get_done);
+    }
     bin_set_label(c, map_get_absent);
+    if (feat->type_smap) {
+        bin_ldr_off(c, 2, 31, 0);
+        bin_ldr_off(c, 3, 2, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        size_t map_get_absent_int = bin_new_label(c);
+        bin_bcond(c, CC_NE, map_get_absent_int);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, heap[HEAP_STR_FROM]);
+        bin_b(c, map_get_done);
+        bin_set_label(c, map_get_absent_int);
+    }
     bin_movz(c, 0, 0, 0);
     bin_set_label(c, map_get_done);
     bin_ldr_off(c, 1, 31, 8);
@@ -23962,6 +25273,17 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_str_off(c, 0, 31, 16);
     bin_ldr_off(c, 0, 0, 0);
     bin_bl(c, heap[HEAP_FREE]);
+    if (feat->type_smap) {
+        bin_ldr_off(c, 2, 31, 0);
+        bin_ldr_off(c, 3, 2, 24);
+        bin_cmp_imm(c, 3, T_SMAP);
+        size_t map_remove_value_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, map_remove_value_done);
+        bin_ldr_off(c, 0, 31, 16);
+        bin_ldr_off(c, 0, 0, 8);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, map_remove_value_done);
+    }
     bin_ldr_off(c, 0, 31, 16);
     bin_movz(c, 2, 1, 0);
     bin_str_off(c, 2, 0, 0);              /* tombstone */
@@ -23972,6 +25294,371 @@ static void bin_emit_heap(BinCode *c, bool macos,
     bin_set_label(c, map_remove_done);
     bin_ldr_off(c, 0, 31, 8);
     bin_add_imm(c, 31, 31, 64);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+    }
+    /* result_new(x0 value bits, x1 kind, x2 ok) -> result.
+       Layout: header, len is the ok tag, payload at 32,
+       error string pointer at 40. */
+    if (feat->result_new) {
+    bin_set_label(c, heap[HEAP_RESULT_NEW]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 48);
+    bin_str_off(c, 0, 31, 0);
+    bin_str_off(c, 1, 31, 8);
+    bin_str_off(c, 2, 31, 16);
+    bin_movz(c, 0, 48, 0);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 24);
+    bin_movz(c, 1, 48, 0);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 24);
+    bin_ldr_off(c, 1, 31, 16);
+    bin_str_off(c, 1, 0, 0);             /* ok tag */
+    bin_movz(c, 1, 1, 0);
+    bin_str_off(c, 1, 0, 8);             /* capacity */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_str_off(c, 1, 0, 24);            /* kind */
+    bin_ldr_off(c, 1, 31, 16);
+    size_t result_new_err = bin_new_label(c);
+    size_t result_new_done = bin_new_label(c);
+    bin_cbz(c, 1, result_new_err);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_str_off(c, 1, 0, 32);
+    bin_b(c, result_new_done);
+    bin_set_label(c, result_new_err);
+    bin_ldr_off(c, 1, 31, 0);
+    bin_str_off(c, 1, 0, 40);
+    bin_set_label(c, result_new_done);
+    bin_add_imm(c, 31, 31, 48);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+    }
+    /* str_split(x0 string, x1 delimiter) -> string array.
+       Empty delimiter gives one piece, the whole string.
+       Empty string gives one empty piece. A trailing
+       delimiter gives a trailing empty piece. */
+    if (feat->str_split) {
+    bin_set_label(c, heap[HEAP_STR_SPLIT]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);            /* src */
+    bin_str_off(c, 1, 31, 8);            /* delim */
+    bin_movz(c, 2, 1, 0);
+    bin_str_off(c, 2, 31, 16);           /* pieces */
+    bin_ldr_off(c, 3, 1, 0);             /* delim bytes */
+    size_t split_count_done = bin_new_label(c);
+    bin_cbz(c, 3, split_count_done);
+    bin_movz(c, 4, 0, 0);
+    bin_str_off(c, 4, 31, 24);           /* pos */
+    size_t split_count_loop = bin_new_label(c);
+    bin_set_label(c, split_count_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);             /* src bytes */
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_add_reg(c, 6, 4, 3);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HI, split_count_done);
+    /* memcmp src+pos, delim, delim_len */
+    bin_add_imm(c, 7, 0, 32);
+    bin_add_reg(c, 7, 7, 4);
+    bin_add_imm(c, 8, 1, 32);
+    bin_movz(c, 9, 0, 0);
+    size_t split_cmp_loop = bin_new_label(c);
+    size_t split_cmp_diff = bin_new_label(c);
+    bin_set_label(c, split_cmp_loop);
+    bin_cmp_reg(c, 9, 3);
+    size_t split_cmp_same = bin_new_label(c);
+    bin_bcond(c, CC_HS, split_cmp_same);
+    bin_ldrb_reg(c, 10, 7, 9);
+    bin_ldrb_reg(c, 11, 8, 9);
+    bin_cmp_reg(c, 10, 11);
+    bin_bcond(c, CC_NE, split_cmp_diff);
+    bin_add_imm(c, 9, 9, 1);
+    bin_b(c, split_cmp_loop);
+    bin_set_label(c, split_cmp_same);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_add_imm(c, 2, 2, 1);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    bin_add_reg(c, 4, 4, 3);
+    bin_str_off(c, 4, 31, 24);
+    bin_b(c, split_count_loop);
+    bin_set_label(c, split_cmp_diff);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 24);
+    bin_b(c, split_count_loop);
+    bin_set_label(c, split_count_done);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_lsl_imm(c, 0, 2, 3);
+    bin_add_imm(c, 0, 0, 32);
+    bin_str_off(c, 0, 31, 32);           /* array size */
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 40);           /* array */
+    bin_ldr_off(c, 1, 31, 32);
+    bin_bl(c, heap[HEAP_MEMSET0]);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 2, 0, 0);
+    bin_str_off(c, 2, 0, 8);
+    bin_movz(c, 2, T_SARRAY, 0);
+    bin_str_off(c, 2, 0, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    size_t split_fill = bin_new_label(c);
+    bin_cbnz(c, 3, split_fill);
+    /* empty delimiter: clone whole string */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_movz(c, 1, T_STRING, 0);
+    bin_bl(c, heap[HEAP_CLONE_SOFT]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_str_off(c, 0, 2, 32);
+    bin_mov_reg(c, 0, 2);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+    bin_set_label(c, split_fill);
+    bin_movz(c, 2, 0, 0);
+    bin_str_off(c, 2, 31, 48);           /* start */
+    bin_str_off(c, 2, 31, 56);           /* idx */
+    bin_str_off(c, 2, 31, 24);           /* pos */
+    size_t split_fill_loop = bin_new_label(c);
+    size_t split_last = bin_new_label(c);
+    bin_set_label(c, split_fill_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_add_reg(c, 6, 4, 3);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HI, split_last);
+    bin_add_imm(c, 7, 0, 32);
+    bin_add_reg(c, 7, 7, 4);
+    bin_add_imm(c, 8, 1, 32);
+    bin_movz(c, 9, 0, 0);
+    size_t split_fcmp_loop = bin_new_label(c);
+    size_t split_fcmp_diff = bin_new_label(c);
+    size_t split_fcmp_same = bin_new_label(c);
+    bin_set_label(c, split_fcmp_loop);
+    bin_cmp_reg(c, 9, 3);
+    bin_bcond(c, CC_HS, split_fcmp_same);
+    bin_ldrb_reg(c, 10, 7, 9);
+    bin_ldrb_reg(c, 11, 8, 9);
+    bin_cmp_reg(c, 10, 11);
+    bin_bcond(c, CC_NE, split_fcmp_diff);
+    bin_add_imm(c, 9, 9, 1);
+    bin_b(c, split_fcmp_loop);
+    bin_set_label(c, split_fcmp_diff);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_add_imm(c, 4, 4, 1);
+    bin_str_off(c, 4, 31, 24);
+    bin_b(c, split_fill_loop);
+    bin_set_label(c, split_fcmp_same);
+    /* piece [start, pos) */
+    bin_ldr_off(c, 0, 31, 0);
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_add_reg(c, 0, 0, 4);             /* piece bytes ptr */
+    bin_ldr_off(c, 5, 31, 24);
+    bin_sub_reg(c, 1, 5, 4);             /* byte len */
+    bin_str_off(c, 1, 31, 64);
+    /* count codepoints in piece */
+    bin_movz(c, 2, 0, 0);
+    bin_movz(c, 9, 0, 0);
+    size_t split_cp_loop = bin_new_label(c);
+    size_t split_cp_next = bin_new_label(c);
+    bin_set_label(c, split_cp_loop);
+    bin_cmp_reg(c, 9, 1);
+    size_t split_cp_done = bin_new_label(c);
+    bin_bcond(c, CC_HS, split_cp_done);
+    bin_ldrb_reg(c, 10, 0, 9);
+    bin_lsr_imm(c, 10, 10, 6);
+    bin_cmp_imm(c, 10, 2);
+    bin_bcond(c, CC_EQ, split_cp_next);
+    bin_add_imm(c, 2, 2, 1);
+    bin_set_label(c, split_cp_next);
+    bin_add_imm(c, 9, 9, 1);
+    bin_b(c, split_cp_loop);
+    bin_set_label(c, split_cp_done);
+    bin_bl(c, heap[HEAP_STR_FROM]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_ldr_off(c, 6, 31, 56);
+    bin_lsl_imm(c, 6, 6, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 2, 6);
+    bin_str_off(c, 0, 2, 0);
+    bin_ldr_off(c, 6, 31, 56);
+    bin_add_imm(c, 6, 6, 1);
+    bin_str_off(c, 6, 31, 56);
+    bin_ldr_off(c, 4, 31, 24);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    bin_add_reg(c, 4, 4, 3);
+    bin_str_off(c, 4, 31, 24);
+    bin_str_off(c, 4, 31, 48);           /* start = pos */
+    bin_b(c, split_fill_loop);
+    bin_set_label(c, split_last);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);             /* src bytes */
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_add_reg(c, 0, 0, 4);
+    bin_sub_reg(c, 1, 5, 4);
+    bin_movz(c, 2, 0, 0);
+    bin_movz(c, 9, 0, 0);
+    size_t split_lcp_loop = bin_new_label(c);
+    size_t split_lcp_next = bin_new_label(c);
+    size_t split_lcp_done = bin_new_label(c);
+    bin_set_label(c, split_lcp_loop);
+    bin_cmp_reg(c, 9, 1);
+    bin_bcond(c, CC_HS, split_lcp_done);
+    bin_ldrb_reg(c, 10, 0, 9);
+    bin_lsr_imm(c, 10, 10, 6);
+    bin_cmp_imm(c, 10, 2);
+    bin_bcond(c, CC_EQ, split_lcp_next);
+    bin_add_imm(c, 2, 2, 1);
+    bin_set_label(c, split_lcp_next);
+    bin_add_imm(c, 9, 9, 1);
+    bin_b(c, split_lcp_loop);
+    bin_set_label(c, split_lcp_done);
+    bin_bl(c, heap[HEAP_STR_FROM]);
+    bin_ldr_off(c, 2, 31, 40);
+    bin_ldr_off(c, 6, 31, 56);
+    bin_lsl_imm(c, 6, 6, 3);
+    bin_add_imm(c, 2, 2, 32);
+    bin_add_reg(c, 2, 2, 6);
+    bin_str_off(c, 0, 2, 0);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_add_imm(c, 31, 31, 96);
+    bin_ldp_post(c, 29, 30);
+    bin_ret(c);
+    }
+    /* str_join(x0 string array, x1 delimiter) -> string.
+       Empty array gives the empty string. */
+    if (feat->str_join) {
+    bin_set_label(c, heap[HEAP_STR_JOIN]);
+    bin_stp_pre(c, 29, 30);
+    bin_mov_reg(c, 29, 31);
+    bin_sub_imm(c, 31, 31, 96);
+    bin_str_off(c, 0, 31, 0);            /* array */
+    bin_str_off(c, 1, 31, 8);            /* delim */
+    bin_movz(c, 2, 0, 0);
+    bin_str_off(c, 2, 31, 16);           /* total bytes */
+    bin_str_off(c, 2, 31, 24);           /* total cps */
+    bin_str_off(c, 2, 31, 32);           /* index */
+    size_t join_count_loop = bin_new_label(c);
+    size_t join_count_done = bin_new_label(c);
+    bin_set_label(c, join_count_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);             /* len */
+    bin_ldr_off(c, 6, 31, 32);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HS, join_count_done);
+    bin_lsl_imm(c, 7, 6, 3);
+    bin_add_imm(c, 7, 7, 32);
+    bin_add_reg(c, 7, 0, 7);
+    bin_ldr_off(c, 7, 7, 0);             /* piece */
+    bin_ldr_off(c, 3, 7, 0);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_add_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 7, 16);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_add_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 24);
+    bin_add_imm(c, 6, 6, 1);
+    bin_str_off(c, 6, 31, 32);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HS, join_count_loop);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 3, 1, 0);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_add_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 16);
+    bin_ldr_off(c, 3, 1, 16);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_add_reg(c, 2, 2, 3);
+    bin_str_off(c, 2, 31, 24);
+    bin_b(c, join_count_loop);
+    bin_set_label(c, join_count_done);
+    bin_ldr_off(c, 2, 31, 16);
+    bin_imm(c, 3, 100000000ULL);
+    bin_cmp_reg(c, 2, 3);
+    bin_bcond(c, CC_HI, trap_stub[TRAP_STRING_SIZE]);
+    bin_add_imm(c, 0, 2, 33);
+    bin_bl(c, heap[HEAP_ALLOC]);
+    bin_str_off(c, 0, 31, 40);           /* result */
+    bin_ldr_off(c, 2, 31, 16);
+    bin_str_off(c, 2, 0, 0);
+    bin_str_off(c, 2, 0, 8);
+    bin_ldr_off(c, 2, 31, 24);
+    bin_str_off(c, 2, 0, 16);
+    bin_movz(c, 2, T_STRING, 0);
+    bin_str_off(c, 2, 0, 24);
+    bin_movz(c, 2, 0, 0);
+    bin_str_off(c, 2, 31, 32);           /* index */
+    bin_str_off(c, 2, 31, 48);           /* pos */
+    size_t join_fill_loop = bin_new_label(c);
+    size_t join_fill_done = bin_new_label(c);
+    bin_set_label(c, join_fill_loop);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);
+    bin_ldr_off(c, 6, 31, 32);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HS, join_fill_done);
+    bin_lsl_imm(c, 7, 6, 3);
+    bin_add_imm(c, 7, 7, 32);
+    bin_add_reg(c, 7, 0, 7);
+    bin_ldr_off(c, 7, 7, 0);
+    bin_str_off(c, 7, 31, 56);           /* piece */
+    bin_ldr_off(c, 0, 31, 40);
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_add_reg(c, 0, 0, 4);
+    bin_add_imm(c, 1, 7, 32);
+    bin_ldr_off(c, 2, 7, 0);
+    bin_str_off(c, 2, 31, 64);
+    bin_bl(c, heap[HEAP_MEMCPY]);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_ldr_off(c, 2, 31, 64);
+    bin_add_reg(c, 4, 4, 2);
+    bin_str_off(c, 4, 31, 48);
+    bin_ldr_off(c, 6, 31, 32);
+    bin_add_imm(c, 6, 6, 1);
+    bin_str_off(c, 6, 31, 32);
+    bin_ldr_off(c, 0, 31, 0);
+    bin_ldr_off(c, 5, 0, 0);
+    bin_cmp_reg(c, 6, 5);
+    bin_bcond(c, CC_HS, join_fill_loop);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_add_imm(c, 0, 0, 32);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_add_reg(c, 0, 0, 4);
+    bin_ldr_off(c, 1, 31, 8);
+    bin_ldr_off(c, 2, 1, 0);
+    bin_str_off(c, 2, 31, 64);
+    bin_add_imm(c, 1, 1, 32);
+    bin_bl(c, heap[HEAP_MEMCPY]);
+    bin_ldr_off(c, 4, 31, 48);
+    bin_ldr_off(c, 2, 31, 64);
+    bin_add_reg(c, 4, 4, 2);
+    bin_str_off(c, 4, 31, 48);
+    bin_b(c, join_fill_loop);
+    bin_set_label(c, join_fill_done);
+    bin_ldr_off(c, 0, 31, 40);
+    bin_ldr_off(c, 2, 0, 0);
+    bin_add_imm(c, 3, 0, 32);
+    bin_add_reg(c, 3, 3, 2);
+    bin_strb_off(c, 31, 3, 0);
+    bin_add_imm(c, 31, 31, 96);
     bin_ldp_post(c, 29, 30);
     bin_ret(c);
     }
@@ -32161,6 +33848,7 @@ static void x_load_byte(X64Code *c, int reg, int base, int index) {
     x_byte(c, x_modrm(0, reg, 4));
     x_byte(c, (uint8_t)(((index & 7) << 3) | (base & 7)));
 }
+static void x_load_word(X64Code *c, int reg, int base, int index);
 /* mov byte [base + index], reg low byte */
 static void x_store_byte(X64Code *c, int reg, int base, int index) {
     if (reg >= 4 || index >= 8 || base >= 8) {
@@ -35609,6 +37297,12 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         size_t owned = x_new_label(c);
         size_t record = x_new_label(c);
         size_t param = x_new_label(c);
+        x_alu_ri(c, 7, X_RCX, T_RESULT_BASE);
+        x_jcc(c, XCC_AE, owned);
+        x_alu_ri(c, 7, X_RCX, T_SMAP);
+        x_jcc(c, XCC_E, owned);
+        x_alu_ri(c, 7, X_RCX, T_SARRAY);
+        x_jcc(c, XCC_E, owned);
         x_alu_ri(c, 7, X_RCX, T_THREAD_BASE);
         x_jcc(c, XCC_AE, param);
         x_alu_ri(c, 7, X_RCX, RECORD_TYPE_BASE);
@@ -35649,6 +37343,8 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         x_jcc(c, XCC_E, big);
         x_alu_ri(c, 7, X_RAX, T_SET);
         x_jcc(c, XCC_E, big);
+        x_alu_ri(c, 7, X_RAX, T_SMAP);
+        x_jcc(c, XCC_E, big);
         x_mov_ri(c, X_RCX, 64);
         x_jmp(c, have_size);
         x_set_label(c, big);
@@ -35676,7 +37372,23 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         size_t dummy_done = x_new_label(c);
         x_jcc(c, XCC_E, set_cap);
         x_alu_ri(c, 7, X_RDX, T_SET);
-        x_jcc(c, XCC_NE, dummy_done);
+        x_jcc(c, XCC_E, set_cap);
+        x_alu_ri(c, 7, X_RDX, T_SMAP);
+        x_jcc(c, XCC_E, set_cap);
+        x_alu_ri(c, 7, X_RDX, T_RESULT_BASE);
+        x_jcc(c, XCC_B, dummy_done);
+        x_mov_ri(c, X_RCX, 32);
+        x_call(c, heap[HEAP_ALLOC_RAW]);
+        XCS(c, X_RAX, 3);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_mov_ri(c, X_RDX, 32);
+        x_call(c, heap[HEAP_MEMSET0]);
+        XCL(c, X_RAX, 3);
+        x_mov_ri(c, X_RDX, T_STRING);
+        x_store_mem(c, X_RDX, X_RAX, 24);
+        XCL(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 40);
+        x_jmp(c, dummy_done);
         x_set_label(c, set_cap);
         XCL(c, X_RAX, 2);
         x_mov_ri(c, X_RDX, 16);
@@ -35688,9 +37400,9 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         x_set_label(c, record);
         x_alu_ri(c, 5, X_RCX, RECORD_TYPE_BASE);
         x_mov_rr(c, X_R9, X_RCX);
-        x_shl_imm(c, X_R9, 6);
+        x_shl_imm(c, X_R9, 7);
         x_shl_imm(c, X_RCX, 3);
-        x_alu_rr(c, 0x01, X_RCX, X_R9);    /* index * 72 */
+        x_alu_rr(c, 0x01, X_RCX, X_R9);    /* index * 136 */
         x_lea_data(c, X_R9, shape_meta_label);
         x_alu_rr(c, 0x01, X_R9, X_RCX);
         XCS(c, X_R9, 3);                   /* metadata */
@@ -35722,9 +37434,9 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         x_alu_rr(c, 0x39, X_RAX, X_RDX);
         x_jcc(c, XCC_AE, rec_done);
         XCL(c, X_R9, 3);
-        x_lea_mem(c, X_R9, X_R9, 1);
+        x_lea_mem(c, X_R9, X_R9, 2);
         XCL(c, X_RDX, 5);
-        x_load_byte(c, X_RCX, X_R9, X_RDX);   /* field type */
+        x_load_word(c, X_RCX, X_R9, X_RDX);   /* field type */
         XCS(c, X_RCX, 6);
         x_call(c, conc[CONC_DUMMY]);
         XCL(c, X_RDX, 5);
@@ -35738,6 +37450,8 @@ static void x_emit_concurrency(X64Code *c, const size_t *heap,
         x_alu_ri(c, 7, X_RCX, RECORD_TYPE_BASE);
         size_t depth_done = x_new_label(c);
         x_jcc(c, XCC_B, depth_done);
+        x_alu_ri(c, 7, X_RCX, T_THREAD_BASE);
+        x_jcc(c, XCC_AE, depth_done);
         x_load_mem(c, X_RDX, X_RAX, 16);
         x_alu_ri(c, 0, X_RDX, 1);
         XCL(c, X_R9, 2);
@@ -37622,12 +39336,22 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         x_load_mem(c, X_R9, X_RCX, 24);
     }
     size_t clone_have_size = x_new_label(c);
-    if (feat->type_map || feat->type_set) {
+    if (feat->type_result) {
+        x_alu_ri(c, 7, X_R9, T_RESULT_BASE);
+        size_t clone_not_result = x_new_label(c);
+        x_jcc(c, XCC_B, clone_not_result);
+        x_mov_ri(c, X_R8, 48);
+        x_jmp(c, clone_have_size);
+        x_set_label(c, clone_not_result);
+    }
+    if (feat->type_map || feat->type_set || feat->type_smap) {
         x_alu_ri(c, 7, X_R9, T_MAP);
         size_t clone_not_map = x_new_label(c);
         size_t clone_table_size = x_new_label(c);
         x_jcc(c, XCC_E, clone_table_size);
         x_alu_ri(c, 7, X_R9, T_SET);
+        x_jcc(c, XCC_E, clone_table_size);
+        x_alu_ri(c, 7, X_R9, T_SMAP);
         x_jcc(c, XCC_NE, clone_not_map);
         x_set_label(c, clone_table_size);
         x_load_mem(c, X_R8, X_RCX, 8);    /* table capacity */
@@ -37642,9 +39366,17 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_jcc(c, XCC_E, clone_slots);
     x_alu_ri(c, 7, X_R9, T_FARRAY);
     x_jcc(c, XCC_E, clone_slots);
+    if (feat->type_sarray) {
+        x_alu_ri(c, 7, X_R9, T_SARRAY);
+        x_jcc(c, XCC_E, clone_slots);
+    }
     if (feat->type_record) {
         x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
-        x_jcc(c, XCC_AE, clone_slots);
+        size_t clone_not_record = x_new_label(c);
+        x_jcc(c, XCC_B, clone_not_record);
+        x_alu_ri(c, 7, X_R9, T_THREAD_BASE);
+        x_jcc(c, XCC_B, clone_slots);
+        x_set_label(c, clone_not_record);
     }
     size_t clone_fb = x_new_label(c);
     if (feat->type_framebuffer) {
@@ -37693,17 +39425,31 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     size_t clone_set = x_new_label(c);
     size_t clone_map = x_new_label(c);
     size_t clone_record = x_new_label(c);
+    size_t clone_sarray = x_new_label(c);
+    size_t clone_result = x_new_label(c);
     size_t clone_done = x_new_label(c);
     if (feat->type_set) {
         x_alu_ri(c, 7, X_R9, T_SET);
         x_jcc(c, XCC_E, clone_set);
     }
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
         x_alu_ri(c, 7, X_R9, T_MAP);
         x_jcc(c, XCC_E, clone_map);
+        x_alu_ri(c, 7, X_R9, T_SMAP);
+        x_jcc(c, XCC_E, clone_map);
     }
-    x_alu_ri(c, 7, X_R9, T_THREAD_BASE);
+    if (feat->type_sarray) {
+        x_alu_ri(c, 7, X_R9, T_SARRAY);
+        x_jcc(c, XCC_E, clone_sarray);
+    }
+    if (feat->type_result) {
+        x_alu_ri(c, 7, X_R9, T_RESULT_BASE);
+        x_jcc(c, XCC_AE, clone_result);
+    }
+    x_alu_ri(c, 7, X_R9, T_MAP_BASE);
     size_t clone_param = x_new_label(c);
+    x_jcc(c, XCC_AE, clone_param);
+    x_alu_ri(c, 7, X_R9, T_THREAD_BASE);
     x_jcc(c, XCC_AE, clone_param);
     if (feat->type_record) {
         x_alu_ri(c, 7, X_R9, RECORD_TYPE_BASE);
@@ -37750,7 +39496,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RDX, X_RSP, 32);
     x_jmp(c, clone_set_loop);
     }
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
     x_set_label(c, clone_map);
     x_load_mem(c, X_RDX, X_RAX, 0);       /* live count */
     x_store_mem(c, X_RDX, X_RAX, 16);     /* used = count */
@@ -37782,19 +39528,103 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_call(c, heap[HEAP_CLONE_RAW]);
     x_load_mem(c, X_R9, X_RSP, 40);
     x_store_mem(c, X_RAX, X_R9, 0);
+    if (feat->type_smap) {
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_load_mem(c, X_R10, X_RAX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        size_t clone_map_value_done = x_new_label(c);
+        x_jcc(c, XCC_NE, clone_map_value_done);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_load_mem(c, X_RCX, X_R9, 8);
+        x_mov_ri(c, X_RDX, T_STRING);
+        x_call(c, heap[HEAP_CLONE_RAW]);
+        x_load_mem(c, X_R9, X_RSP, 40);
+        x_store_mem(c, X_RAX, X_R9, 8);
+        x_set_label(c, clone_map_value_done);
+    }
     x_set_label(c, clone_map_next);
     x_load_mem(c, X_RDX, X_RSP, 32);
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 32);
     x_jmp(c, clone_map_loop);
     }
+    if (feat->type_sarray) {
+    x_set_label(c, clone_sarray);
+    x_load_mem(c, X_RDX, X_RAX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    size_t clone_sarray_loop = x_new_label(c);
+    x_set_label(c, clone_sarray_loop);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, clone_done);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_store_mem(c, X_R9, X_RSP, 40);
+    x_load_mem(c, X_RCX, X_R9, 0);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_call(c, heap[HEAP_CLONE_RAW]);
+    x_load_mem(c, X_R9, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_R9, 0);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_jmp(c, clone_sarray_loop);
+    }
+    if (feat->type_result) {
+    x_set_label(c, clone_result);
+    size_t clone_result_err = x_new_label(c);
+    x_load_mem(c, X_RDX, X_RAX, 0);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, clone_result_err);
+    x_load_mem(c, X_R11, X_RAX, 24);
+    x_alu_ri(c, 5, X_R11, T_RESULT_BASE);
+    x_store_mem(c, X_R11, X_RSP, 32);
+    size_t clone_result_owned = x_new_label(c);
+    x_alu_ri(c, 7, X_R11, T_STRING);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_ARRAY);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_BUILDER);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_MAP);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_FARRAY);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, T_SET);
+    x_jcc(c, XCC_E, clone_result_owned);
+    x_alu_ri(c, 7, X_R11, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, clone_done);
+    x_set_label(c, clone_result_owned);
+    x_load_mem(c, X_RAX, X_RSP, 16);
+    x_load_mem(c, X_RCX, X_RAX, 32);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_call(c, heap[HEAP_CLONE_RAW]);
+    x_load_mem(c, X_R9, X_RSP, 16);
+    x_store_mem(c, X_RAX, X_R9, 32);
+    x_jmp(c, clone_done);
+    x_set_label(c, clone_result_err);
+    x_load_mem(c, X_RCX, X_RAX, 40);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_call(c, heap[HEAP_CLONE_RAW]);
+    x_load_mem(c, X_R9, X_RSP, 16);
+    x_store_mem(c, X_RAX, X_R9, 40);
+    x_jmp(c, clone_done);
+    }
     if (feat->type_record) {
     x_set_label(c, clone_record);
     x_alu_ri(c, 5, X_R9, RECORD_TYPE_BASE);
     x_mov_rr(c, X_R10, X_R9);
-    x_shl_imm(c, X_R10, 6);
+    x_shl_imm(c, X_R10, 7);
     x_shl_imm(c, X_R9, 3);
-    x_alu_rr(c, 0x01, X_R9, X_R10);       /* shape index * 72 */
+    x_alu_rr(c, 0x01, X_R9, X_R10);       /* shape index * 136 */
     x_lea_data(c, X_R10, shape_meta_label);
     x_alu_rr(c, 0x01, X_R10, X_R9);
     x_store_mem(c, X_R10, X_RSP, 40);     /* metadata */
@@ -37808,8 +39638,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_rr(c, 0x39, X_RDX, X_R8);
     x_jcc(c, XCC_AE, clone_done);
     x_load_mem(c, X_R10, X_RSP, 40);
-    x_lea_mem(c, X_R10, X_R10, 1);
-    x_load_byte(c, X_R11, X_R10, X_RDX);  /* field type */
+    x_lea_mem(c, X_R10, X_R10, 2);
+    x_load_word(c, X_R11, X_R10, X_RDX);  /* field type */
     x_store_mem(c, X_R11, X_RSP, 48);
     size_t clone_field_owned = x_new_label(c);
     size_t clone_field_next = x_new_label(c);
@@ -38138,9 +39968,11 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
         /* Dropping a handle joins it; dropping an end closes
            it. Both exactly once, here and nested in records
            (records cannot hold them, the checker forbids). */
-        x_alu_ri(c, 7, X_R8, T_THREAD_BASE);
+        x_alu_ri(c, 7, X_R8, T_MAP_BASE);
         size_t drop_param = x_new_label(c);
         size_t drop_not_param = x_new_label(c);
+        x_jcc(c, XCC_AE, drop_not_param);
+        x_alu_ri(c, 7, X_R8, T_THREAD_BASE);
         x_jcc(c, XCC_AE, drop_param);
         x_jmp(c, drop_not_param);
         x_set_label(c, drop_param);
@@ -38184,17 +40016,33 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     }
     size_t drop_map = x_new_label(c);
     size_t drop_record = x_new_label(c);
+    size_t drop_sarray = x_new_label(c);
+    size_t drop_result = x_new_label(c);
     size_t drop_free = x_new_label(c);
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
         x_alu_ri(c, 7, X_R8, T_MAP);
         x_jcc(c, XCC_E, drop_map);
+        x_alu_ri(c, 7, X_R8, T_SMAP);
+        x_jcc(c, XCC_E, drop_map);
+    }
+    if (feat->type_sarray) {
+        x_alu_ri(c, 7, X_R8, T_SARRAY);
+        x_jcc(c, XCC_E, drop_sarray);
+    }
+    if (feat->type_result) {
+        x_alu_ri(c, 7, X_R8, T_RESULT_BASE);
+        x_jcc(c, XCC_AE, drop_result);
     }
     if (feat->type_record) {
         x_alu_ri(c, 7, X_R8, RECORD_TYPE_BASE);
-        x_jcc(c, XCC_AE, drop_record);
+        size_t drop_not_record = x_new_label(c);
+        x_jcc(c, XCC_B, drop_not_record);
+        x_alu_ri(c, 7, X_R8, T_THREAD_BASE);
+        x_jcc(c, XCC_B, drop_record);
+        x_set_label(c, drop_not_record);
     }
     x_jmp(c, drop_free);
-    if (feat->type_map) {
+    if (feat->type_map || feat->type_smap) {
     x_set_label(c, drop_map);
     x_mov_ri(c, X_RDX, 0);
     x_store_mem(c, X_RDX, X_RSP, 8);      /* index */
@@ -38213,21 +40061,90 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_ri(c, 7, X_R10, 1);
     size_t drop_map_next = x_new_label(c);
     x_jcc(c, XCC_BE, drop_map_next);
+    x_store_mem(c, X_R9, X_RSP, 24);      /* entry */
     x_mov_rr(c, X_RCX, X_R10);
     x_call(c, heap[HEAP_FREE]);
+    if (feat->type_smap) {
+        x_load_mem(c, X_RAX, X_RSP, 0);
+        x_load_mem(c, X_R10, X_RAX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        x_jcc(c, XCC_NE, drop_map_next);
+        x_load_mem(c, X_R9, X_RSP, 24);
+        x_load_mem(c, X_RCX, X_R9, 8);
+        x_call(c, heap[HEAP_FREE]);
+    }
     x_set_label(c, drop_map_next);
     x_load_mem(c, X_RDX, X_RSP, 8);
     x_alu_ri(c, 0, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RSP, 8);
     x_jmp(c, drop_map_loop);
     }
+    if (feat->type_sarray) {
+    x_set_label(c, drop_sarray);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    size_t drop_sarray_loop = x_new_label(c);
+    x_set_label(c, drop_sarray_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_AE, drop_free);
+    x_mov_rr(c, X_R9, X_RDX);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_RCX, X_R9, 0);
+    x_call(c, heap[HEAP_FREE]);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_jmp(c, drop_sarray_loop);
+    }
+    if (feat->type_result) {
+    x_set_label(c, drop_result);
+    size_t drop_result_err = x_new_label(c);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_load_mem(c, X_RDX, X_RCX, 0);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, drop_result_err);
+    x_load_mem(c, X_R10, X_RCX, 24);
+    x_alu_ri(c, 5, X_R10, T_RESULT_BASE);
+    size_t drop_result_owned = x_new_label(c);
+    x_alu_ri(c, 7, X_R10, T_STRING);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_ARRAY);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_BUILDER);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_MAP);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_FARRAY);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_FRAMEBUFFER);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, T_SET);
+    x_jcc(c, XCC_E, drop_result_owned);
+    x_alu_ri(c, 7, X_R10, RECORD_TYPE_BASE);
+    x_jcc(c, XCC_B, drop_free);
+    x_set_label(c, drop_result_owned);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RCX, X_RAX, 32);
+    x_call(c, heap[HEAP_DROP]);
+    x_jmp(c, drop_free);
+    x_set_label(c, drop_result_err);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_RCX, X_RAX, 40);
+    x_call(c, heap[HEAP_FREE]);
+    x_jmp(c, drop_free);
+    }
     if (feat->type_record) {
     x_set_label(c, drop_record);
     x_alu_ri(c, 5, X_R8, RECORD_TYPE_BASE);
     x_mov_rr(c, X_R9, X_R8);
-    x_shl_imm(c, X_R9, 6);
+    x_shl_imm(c, X_R9, 7);
     x_shl_imm(c, X_R8, 3);
-    x_alu_rr(c, 0x01, X_R8, X_R9);        /* shape index * 72 */
+    x_alu_rr(c, 0x01, X_R8, X_R9);        /* shape index * 136 */
     x_lea_data(c, X_R9, shape_meta_label);
     x_alu_rr(c, 0x01, X_R9, X_R8);
     x_store_mem(c, X_R9, X_RSP, 16);      /* metadata */
@@ -38241,8 +40158,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_rr(c, 0x39, X_RDX, X_R8);
     x_jcc(c, XCC_AE, drop_free);
     x_load_mem(c, X_R9, X_RSP, 16);
-    x_lea_mem(c, X_R9, X_R9, 1);
-    x_load_byte(c, X_R10, X_R9, X_RDX);   /* field type */
+    x_lea_mem(c, X_R9, X_R9, 2);
+    x_load_word(c, X_R10, X_R9, X_RDX);   /* field type */
     size_t drop_field_owned = x_new_label(c);
     size_t drop_field_next = x_new_label(c);
     x_alu_ri(c, 7, X_R10, T_STRING);
@@ -38301,10 +40218,12 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_ret(c);
 
     }
-    /* map_new(rcx capacity hint) -> rax map. Internal capacity
-       is a power of two, at least 16, at least twice the hint. */
+    /* map_new(rcx capacity hint, rdx kind) -> rax map. Internal
+       capacity is a power of two, at least 16, at least twice
+       the hint. Kind is T_MAP or T_SMAP. */
     if (feat->map_new) {
     x_set_label(c, heap[HEAP_MAP_NEW]);
+    x_mov_rr(c, X_R8, X_RDX);             /* kind */
     x_alu_ri(c, 7, X_RCX, 0);
     x_jcc(c, XCC_L, trap_stub[TRAP_MAP_CAP]);
     x_mov_ri(c, X_RDX, 100000000ULL);
@@ -38313,6 +40232,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
     x_alu_ri(c, 5, X_RSP, 48);
+    x_store_mem(c, X_R8, X_RSP, 24);      /* kind */
     x_shl_imm(c, X_RCX, 1);               /* hint * 2 */
     x_mov_ri(c, X_RDX, 16);               /* capacity */
     size_t map_new_cap = x_new_label(c);
@@ -38339,7 +40259,7 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RDX, X_RAX, 16);     /* used */
     x_load_mem(c, X_RDX, X_RSP, 0);
     x_store_mem(c, X_RDX, X_RAX, 8);      /* capacity */
-    x_mov_ri(c, X_RDX, T_MAP);
+    x_load_mem(c, X_RDX, X_RSP, 24);
     x_store_mem(c, X_RDX, X_RAX, 24);
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
@@ -38484,7 +40404,8 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_R8, X_RAX, 16);      /* used = count */
     x_load_mem(c, X_R8, X_RSP, 24);
     x_store_mem(c, X_R8, X_RAX, 8);
-    x_mov_ri(c, X_R8, T_MAP);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RDX, 24);
     x_store_mem(c, X_R8, X_RAX, 24);
     x_mov_ri(c, X_RDX, 0);
     x_store_mem(c, X_RDX, X_RSP, 16);     /* index */
@@ -38595,6 +40516,15 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     size_t put_store = x_new_label(c);
     x_jmp(c, put_store);
     x_set_label(c, put_replace);
+    if (feat->type_smap) {
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_load_mem(c, X_R10, X_RDX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        x_jcc(c, XCC_NE, put_store);
+        x_load_mem(c, X_RAX, X_RSP, 40);
+        x_load_mem(c, X_RCX, X_RAX, 8);
+        x_call(c, heap[HEAP_FREE]);
+    }
     x_set_label(c, put_store);
     x_load_mem(c, X_RAX, X_RSP, 40);
     x_load_mem(c, X_R8, X_RSP, 16);
@@ -38624,8 +40554,33 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_alu_rr(c, 0x01, X_RAX, X_RDX);
     x_load_mem(c, X_RAX, X_RAX, 8);
     size_t map_get_done = x_new_label(c);
-    x_jmp(c, map_get_done);
+    if (feat->type_smap) {
+        x_store_mem(c, X_RAX, X_RSP, 16);
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_load_mem(c, X_R10, X_RDX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        x_jcc(c, XCC_NE, map_get_done);
+        x_load_mem(c, X_RCX, X_RSP, 16);
+        x_mov_ri(c, X_RDX, T_STRING);
+        x_call(c, heap[HEAP_CLONE_SOFT]);
+        x_jmp(c, map_get_done);
+    } else {
+        x_jmp(c, map_get_done);
+    }
     x_set_label(c, map_get_absent);
+    if (feat->type_smap) {
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_load_mem(c, X_R10, X_RDX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        size_t map_get_absent_int = x_new_label(c);
+        x_jcc(c, XCC_NE, map_get_absent_int);
+        x_mov_ri(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_call(c, heap[HEAP_STR_FROM]);
+        x_jmp(c, map_get_done);
+        x_set_label(c, map_get_absent_int);
+    }
     x_mov_ri(c, X_RAX, 0);
     x_set_label(c, map_get_done);
     x_load_mem(c, X_RDX, X_RSP, 8);
@@ -38654,6 +40609,17 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_RAX, X_RSP, 16);
     x_load_mem(c, X_RCX, X_RAX, 0);
     x_call(c, heap[HEAP_FREE]);
+    if (feat->type_smap) {
+        x_load_mem(c, X_RDX, X_RSP, 0);
+        x_load_mem(c, X_R10, X_RDX, 24);
+        x_alu_ri(c, 7, X_R10, T_SMAP);
+        size_t map_remove_value_done = x_new_label(c);
+        x_jcc(c, XCC_NE, map_remove_value_done);
+        x_load_mem(c, X_RAX, X_RSP, 16);
+        x_load_mem(c, X_RCX, X_RAX, 8);
+        x_call(c, heap[HEAP_FREE]);
+        x_set_label(c, map_remove_value_done);
+    }
     x_load_mem(c, X_RAX, X_RSP, 16);
     x_mov_ri(c, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RAX, 0);      /* tombstone */
@@ -38663,6 +40629,385 @@ static void x_emit_heap(X64Code *c, const size_t *trap_stub,
     x_store_mem(c, X_R8, X_RDX, 0);       /* count */
     x_set_label(c, map_remove_done);
     x_load_mem(c, X_RAX, X_RSP, 8);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+    }
+    /* result_new(rcx value bits, rdx kind, r8 ok) -> rax result */
+    if (feat->result_new) {
+    x_set_label(c, heap[HEAP_RESULT_NEW]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 48);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_mov_ri(c, X_RCX, 48);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 24);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, 48);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 24);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    size_t result_new_err = x_new_label(c);
+    size_t result_new_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, result_new_err);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RAX, 32);
+    x_jmp(c, result_new_done);
+    x_set_label(c, result_new_err);
+    x_load_mem(c, X_RDX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RAX, 40);
+    x_set_label(c, result_new_done);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+    }
+    /* str_split(rcx string, rdx delimiter) -> rax string array.
+       Empty delimiter gives one piece, the whole string. */
+    if (feat->str_split) {
+    x_set_label(c, heap[HEAP_STR_SPLIT]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_mov_ri(c, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 16);     /* pieces */
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 24);     /* pos */
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_RDX, X_RDX, 0);
+    size_t split_count_done = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_E, split_count_done);
+    size_t split_count_loop = x_new_label(c);
+    x_set_label(c, split_count_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R9, X_RDX, 0);
+    x_load_mem(c, X_R10, X_RSP, 24);
+    x_mov_rr(c, X_R11, X_R10);
+    x_alu_rr(c, 0x01, X_R11, X_R9);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_A, split_count_done);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_lea_mem(c, X_RDX, X_RDX, 32);
+    x_mov_ri(c, X_R11, 0);
+    size_t split_cmp_loop = x_new_label(c);
+    size_t split_cmp_diff = x_new_label(c);
+    size_t split_cmp_same = x_new_label(c);
+    x_set_label(c, split_cmp_loop);
+    x_alu_rr(c, 0x39, X_R11, X_R9);
+    x_jcc(c, XCC_AE, split_cmp_same);
+    x_load_byte(c, X_RAX, X_RCX, X_R11);
+    x_push(c, X_RAX);
+    x_load_byte(c, X_RAX, X_RDX, X_R11);
+    x_pop(c, X_R8);
+    x_alu_rr(c, 0x39, X_R8, X_RAX);
+    x_jcc(c, XCC_NE, split_cmp_diff);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, split_cmp_loop);
+    x_set_label(c, split_cmp_same);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 16);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_load_mem(c, X_R8, X_RSP, 8);
+    x_load_mem(c, X_R8, X_R8, 0);
+    x_alu_rr(c, 0x01, X_RDX, X_R8);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_jmp(c, split_count_loop);
+    x_set_label(c, split_cmp_diff);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_jmp(c, split_count_loop);
+    x_set_label(c, split_count_done);
+    x_load_mem(c, X_RCX, X_RSP, 16);
+    x_shl_imm(c, X_RCX, 3);
+    x_alu_ri(c, 0, X_RCX, 32);
+    x_store_mem(c, X_RCX, X_RSP, 32);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_load_mem(c, X_RDX, X_RSP, 32);
+    x_call(c, heap[HEAP_MEMSET0]);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_mov_ri(c, X_RDX, T_SARRAY);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_RDX, X_RDX, 0);
+    size_t split_fill = x_new_label(c);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_jcc(c, XCC_NE, split_fill);
+    x_load_mem(c, X_RCX, X_RSP, 0);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_call(c, heap[HEAP_CLONE_SOFT]);
+    x_load_mem(c, X_RDX, X_RSP, 40);
+    x_store_mem(c, X_RAX, X_RDX, 32);
+    x_mov_rr(c, X_RAX, X_RDX);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+    x_set_label(c, split_fill);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 48);     /* start */
+    x_store_mem(c, X_RDX, X_RSP, 56);     /* idx */
+    x_store_mem(c, X_RDX, X_RSP, 24);     /* pos */
+    size_t split_fill_loop = x_new_label(c);
+    size_t split_last = x_new_label(c);
+    x_set_label(c, split_fill_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R9, X_RDX, 0);
+    x_load_mem(c, X_R10, X_RSP, 24);
+    x_mov_rr(c, X_R11, X_R10);
+    x_alu_rr(c, 0x01, X_R11, X_R9);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_A, split_last);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_lea_mem(c, X_RDX, X_RDX, 32);
+    x_mov_ri(c, X_R11, 0);
+    size_t split_fcmp_loop = x_new_label(c);
+    size_t split_fcmp_diff = x_new_label(c);
+    size_t split_fcmp_same = x_new_label(c);
+    x_set_label(c, split_fcmp_loop);
+    x_alu_rr(c, 0x39, X_R11, X_R9);
+    x_jcc(c, XCC_AE, split_fcmp_same);
+    x_load_byte(c, X_RAX, X_RCX, X_R11);
+    x_push(c, X_RAX);
+    x_load_byte(c, X_RAX, X_RDX, X_R11);
+    x_pop(c, X_R8);
+    x_alu_rr(c, 0x39, X_R8, X_RAX);
+    x_jcc(c, XCC_NE, split_fcmp_diff);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, split_fcmp_loop);
+    x_set_label(c, split_fcmp_diff);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_jmp(c, split_fill_loop);
+    x_set_label(c, split_fcmp_same);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_alu_rr(c, 0x29, X_RDX, X_R10);      /* byte len */
+    x_store_mem(c, X_RCX, X_RSP, 64);
+    x_store_mem(c, X_RDX, X_RSP, 72);
+    x_mov_ri(c, X_R8, 0);
+    x_mov_ri(c, X_R11, 0);
+    size_t split_cp_loop = x_new_label(c);
+    size_t split_cp_next = x_new_label(c);
+    size_t split_cp_done = x_new_label(c);
+    x_set_label(c, split_cp_loop);
+    x_alu_rr(c, 0x39, X_R11, X_RDX);
+    x_jcc(c, XCC_AE, split_cp_done);
+    x_load_byte(c, X_RAX, X_RCX, X_R11);
+    x_shr_imm(c, X_RAX, 6);
+    x_alu_ri(c, 7, X_RAX, 2);
+    x_jcc(c, XCC_E, split_cp_next);
+    x_alu_ri(c, 0, X_R8, 1);
+    x_set_label(c, split_cp_next);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, split_cp_loop);
+    x_set_label(c, split_cp_done);
+    x_load_mem(c, X_RCX, X_RSP, 64);
+    x_load_mem(c, X_RDX, X_RSP, 72);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_load_mem(c, X_RDX, X_RSP, 40);
+    x_load_mem(c, X_R11, X_RSP, 56);
+    x_shl_imm(c, X_R11, 3);
+    x_lea_mem(c, X_RDX, X_RDX, 32);
+    x_alu_rr(c, 0x01, X_RDX, X_R11);
+    x_store_mem(c, X_RAX, X_RDX, 0);
+    x_load_mem(c, X_RDX, X_RSP, 56);
+    x_alu_ri(c, 0, X_RDX, 1);
+    x_store_mem(c, X_RDX, X_RSP, 56);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_load_mem(c, X_R8, X_RSP, 8);
+    x_load_mem(c, X_R8, X_R8, 0);
+    x_alu_rr(c, 0x01, X_RDX, X_R8);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_store_mem(c, X_RDX, X_RSP, 48);
+    x_jmp(c, split_fill_loop);
+    x_set_label(c, split_last);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_mov_rr(c, X_RDX, X_R8);
+    x_alu_rr(c, 0x29, X_RDX, X_R10);
+    x_store_mem(c, X_RCX, X_RSP, 64);
+    x_store_mem(c, X_RDX, X_RSP, 72);
+    x_mov_ri(c, X_R8, 0);
+    x_mov_ri(c, X_R11, 0);
+    size_t split_lcp_loop = x_new_label(c);
+    size_t split_lcp_next = x_new_label(c);
+    size_t split_lcp_done = x_new_label(c);
+    x_set_label(c, split_lcp_loop);
+    x_alu_rr(c, 0x39, X_R11, X_RDX);
+    x_jcc(c, XCC_AE, split_lcp_done);
+    x_load_byte(c, X_RAX, X_RCX, X_R11);
+    x_shr_imm(c, X_RAX, 6);
+    x_alu_ri(c, 7, X_RAX, 2);
+    x_jcc(c, XCC_E, split_lcp_next);
+    x_alu_ri(c, 0, X_R8, 1);
+    x_set_label(c, split_lcp_next);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_jmp(c, split_lcp_loop);
+    x_set_label(c, split_lcp_done);
+    x_load_mem(c, X_RCX, X_RSP, 64);
+    x_load_mem(c, X_RDX, X_RSP, 72);
+    x_call(c, heap[HEAP_STR_FROM]);
+    x_load_mem(c, X_RDX, X_RSP, 40);
+    x_load_mem(c, X_R11, X_RSP, 56);
+    x_shl_imm(c, X_R11, 3);
+    x_lea_mem(c, X_RDX, X_RDX, 32);
+    x_alu_rr(c, 0x01, X_RDX, X_R11);
+    x_store_mem(c, X_RAX, X_RDX, 0);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_mov_rr(c, X_RSP, X_RBP);
+    x_pop(c, X_RBP);
+    x_ret(c);
+    }
+    /* str_join(rcx string array, rdx delimiter) -> rax string */
+    if (feat->str_join) {
+    x_set_label(c, heap[HEAP_STR_JOIN]);
+    x_push(c, X_RBP);
+    x_mov_rr(c, X_RBP, X_RSP);
+    x_alu_ri(c, 5, X_RSP, 96);
+    x_store_mem(c, X_RCX, X_RSP, 0);
+    x_store_mem(c, X_RDX, X_RSP, 8);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    size_t join_count_loop = x_new_label(c);
+    size_t join_count_done = x_new_label(c);
+    x_set_label(c, join_count_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_load_mem(c, X_R11, X_RSP, 32);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_AE, join_count_done);
+    x_mov_rr(c, X_R9, X_R11);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_R9, X_R9, 0);         /* piece */
+    x_load_mem(c, X_R10, X_R9, 0);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_alu_rr(c, 0x01, X_RDX, X_R10);
+    x_store_mem(c, X_RDX, X_RSP, 16);
+    x_load_mem(c, X_R10, X_R9, 16);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_alu_rr(c, 0x01, X_RDX, X_R10);
+    x_store_mem(c, X_RDX, X_RSP, 24);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_store_mem(c, X_R11, X_RSP, 32);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_AE, join_count_loop);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R10, X_RDX, 0);
+    x_load_mem(c, X_R8, X_RSP, 16);
+    x_alu_rr(c, 0x01, X_R8, X_R10);
+    x_store_mem(c, X_R8, X_RSP, 16);
+    x_load_mem(c, X_R10, X_RDX, 16);
+    x_load_mem(c, X_R8, X_RSP, 24);
+    x_alu_rr(c, 0x01, X_R8, X_R10);
+    x_store_mem(c, X_R8, X_RSP, 24);
+    x_jmp(c, join_count_loop);
+    x_set_label(c, join_count_done);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_mov_ri(c, X_R8, 100000000ULL);
+    x_alu_rr(c, 0x39, X_RDX, X_R8);
+    x_jcc(c, XCC_A, trap_stub[TRAP_STRING_SIZE]);
+    x_mov_rr(c, X_RCX, X_RDX);
+    x_alu_ri(c, 0, X_RCX, 33);
+    x_call(c, heap[HEAP_ALLOC]);
+    x_store_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_RDX, X_RSP, 16);
+    x_store_mem(c, X_RDX, X_RAX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 8);
+    x_load_mem(c, X_RDX, X_RSP, 24);
+    x_store_mem(c, X_RDX, X_RAX, 16);
+    x_mov_ri(c, X_RDX, T_STRING);
+    x_store_mem(c, X_RDX, X_RAX, 24);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RSP, 32);
+    x_store_mem(c, X_RDX, X_RSP, 48);
+    size_t join_fill_loop = x_new_label(c);
+    size_t join_fill_done = x_new_label(c);
+    x_set_label(c, join_fill_loop);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_load_mem(c, X_R11, X_RSP, 32);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_AE, join_fill_done);
+    x_mov_rr(c, X_R9, X_R11);
+    x_shl_imm(c, X_R9, 3);
+    x_lea_mem(c, X_R9, X_R9, 32);
+    x_alu_rr(c, 0x01, X_R9, X_RAX);
+    x_load_mem(c, X_R9, X_R9, 0);
+    x_store_mem(c, X_R9, X_RSP, 56);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_lea_mem(c, X_RDX, X_R9, 32);
+    x_load_mem(c, X_R8, X_R9, 0);
+    x_store_mem(c, X_R8, X_RSP, 64);
+    x_call(c, heap[HEAP_MEMCPY]);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_load_mem(c, X_R8, X_RSP, 64);
+    x_alu_rr(c, 0x01, X_R10, X_R8);
+    x_store_mem(c, X_R10, X_RSP, 48);
+    x_load_mem(c, X_R11, X_RSP, 32);
+    x_alu_ri(c, 0, X_R11, 1);
+    x_store_mem(c, X_R11, X_RSP, 32);
+    x_load_mem(c, X_RAX, X_RSP, 0);
+    x_load_mem(c, X_R8, X_RAX, 0);
+    x_alu_rr(c, 0x39, X_R11, X_R8);
+    x_jcc(c, XCC_AE, join_fill_loop);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_alu_rr(c, 0x01, X_RCX, X_R10);
+    x_load_mem(c, X_RDX, X_RSP, 8);
+    x_load_mem(c, X_R8, X_RDX, 0);
+    x_store_mem(c, X_R8, X_RSP, 64);
+    x_lea_mem(c, X_RDX, X_RDX, 32);
+    x_call(c, heap[HEAP_MEMCPY]);
+    x_load_mem(c, X_R10, X_RSP, 48);
+    x_load_mem(c, X_R8, X_RSP, 64);
+    x_alu_rr(c, 0x01, X_R10, X_R8);
+    x_store_mem(c, X_R10, X_RSP, 48);
+    x_jmp(c, join_fill_loop);
+    x_set_label(c, join_fill_done);
+    x_load_mem(c, X_RAX, X_RSP, 40);
+    x_load_mem(c, X_RDX, X_RAX, 0);
+    x_lea_mem(c, X_RCX, X_RAX, 32);
+    x_alu_rr(c, 0x01, X_RCX, X_RDX);
+    x_byte(c, 0xC6); x_byte(c, 0x01); x_byte(c, 0);
     x_mov_rr(c, X_RSP, X_RBP);
     x_pop(c, X_RBP);
     x_ret(c);
@@ -53045,6 +55390,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_store_mem(&c, X_RCX, X_RAX, 24);
                     break;
                 case OP_ARRAY_PUSH: case OP_FARRAY_PUSH:
+                case OP_SARRAY_PUSH:
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
                     x_call(&c, heap[HEAP_ARRAY_PUSH]);
@@ -53087,8 +55433,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     int fc = shape->field_count;
                     x_mov_ri(&c, X_R8, 1);
                     for (int f = 0; f < fc; f++) {
-                        if (shape->field_types[f] <
-                                RECORD_TYPE_BASE) {
+                        if (!is_record(shape->field_types[f])) {
                             continue;
                         }
                         x_load_at(&c, X_RAX, fc - f);
@@ -53160,12 +55505,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_call(&c, heap[HEAP_FREE]);
                     break;
                 }
-                case OP_MAP_NEW:
+                case OP_MAP_NEW: case OP_SMAP_NEW:
                     x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, in->op == OP_SMAP_NEW
+                                 ? T_SMAP : T_MAP);
                     x_call(&c, heap[HEAP_MAP_NEW]);
                     x_store_top(&c, X_RAX);
                     break;
-                case OP_MAP_PUT:
+                case OP_MAP_PUT: case OP_SMAP_PUT:
                     x_load_at(&c, X_RCX, 3);
                     x_load_at(&c, X_RDX, 2);
                     x_load_at(&c, X_R8, 1);
@@ -53173,25 +55520,178 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_store_at(&c, X_RDX, 3);
                     x_store_at(&c, X_RAX, 1);
                     break;
-                case OP_MAP_GET:
+                case OP_MAP_GET: case OP_SMAP_GET:
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
                     x_call(&c, heap[HEAP_MAP_GET]);
                     x_push_val(&c, X_RAX);
                     x_push_val(&c, X_RDX);
                     break;
-                case OP_MAP_REMOVE:
+                case OP_MAP_REMOVE: case OP_SMAP_REMOVE:
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
                     x_call(&c, heap[HEAP_MAP_REMOVE]);
                     x_push_val(&c, X_RAX);
                     break;
-                case OP_MAP_LEN:
+                case OP_MAP_LEN: case OP_SMAP_LEN:
                     x_top_val(&c, X_RAX);
                     x_load_mem(&c, X_RAX, X_RAX, 0);
                     x_push_val(&c, X_RAX);
                     break;
 
+                case OP_RESULT_OK:
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, T_RESULT_BASE + top);
+                    x_mov_ri(&c, X_R8, 1);
+                    x_call(&c, heap[HEAP_RESULT_NEW]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_RESULT_ERR: {
+                    int elem = resolve_type(prog, in->ops[0],
+                                            false);
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, T_RESULT_BASE + elem);
+                    x_mov_ri(&c, X_R8, 0);
+                    x_call(&c, heap[HEAP_RESULT_NEW]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                }
+                case OP_RESULT_IS_OK:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX, 0);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_RESULT_VALUE: case OP_RESULT_ERROR: {
+                    bool is_value = in->op == OP_RESULT_VALUE;
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RCX, X_RAX, 0);
+                    x_alu_rr(&c, 0x85, X_RCX, X_RCX);
+                    x_jcc(&c, is_value ? XCC_E : XCC_NE,
+                          lbl_trap_stub[TRAP_RESULT]);
+                    x_load_mem(&c, X_RDX, X_RAX,
+                               is_value ? 32 : 40);
+                    x_push(&c, X_RDX);
+                    x_mov_rr(&c, X_RCX, X_RAX);
+                    x_call(&c, heap[HEAP_FREE]);
+                    x_pop(&c, X_RAX);
+                    x_store_top(&c, X_RAX);
+                    break;
+                }
+                case OP_RESULT_VALUE_OR: {
+                    int inner = param_elem(second);
+                    x_load_at(&c, X_RAX, 2);
+                    x_load_mem(&c, X_RCX, X_RAX, 0);
+                    x_alu_rr(&c, 0x85, X_RCX, X_RCX);
+                    size_t value_or_err = x_new_label(&c);
+                    size_t value_or_done = x_new_label(&c);
+                    x_jcc(&c, XCC_E, value_or_err);
+                    x_load_mem(&c, X_RDX, X_RAX, 32);
+                    x_push(&c, X_RDX);
+                    x_mov_rr(&c, X_RCX, X_RAX);
+                    x_call(&c, heap[HEAP_FREE]);
+                    if (is_native_heap(inner)) {
+                        x_load_at(&c, X_RCX, 1);
+                        x_call(&c, heap[HEAP_DROP]);
+                    }
+                    x_pop(&c, X_RAX);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    x_store_top(&c, X_RAX);
+                    x_jmp(&c, value_or_done);
+                    x_set_label(&c, value_or_err);
+                    x_mov_rr(&c, X_RCX, X_RAX);
+                    x_call(&c, heap[HEAP_DROP]);
+                    x_load_at(&c, X_RAX, 1);
+                    x_alu_ri(&c, 5, X_R12, 1);
+                    x_store_top(&c, X_RAX);
+                    x_set_label(&c, value_or_done);
+                    break;
+                }
+                case OP_SARRAY_NEW:
+                    x_top_val(&c, X_RCX);
+                    x_mov_ri(&c, X_RDX, T_SARRAY);
+                    x_call(&c, heap[HEAP_ARRAY_NEW]);
+                    x_load_mem(&c, X_RCX, X_RAX, 0);
+                    x_mov_ri(&c, X_RDX, 0);
+                    x_store_mem(&c, X_RDX, X_RAX, 0);
+                    x_store_mem(&c, X_RCX, X_RAX, 8);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_SARRAY_POP: {
+                    size_t pop_empty = x_new_label(&c);
+                    size_t pop_done = x_new_label(&c);
+                    x_top_val(&c, X_RDX);
+                    x_load_mem(&c, X_RCX, X_RDX, 0);
+                    x_alu_rr(&c, 0x85, X_RCX, X_RCX);
+                    x_jcc(&c, XCC_E, pop_empty);
+                    x_alu_ri(&c, 5, X_RCX, 1);
+                    x_store_mem(&c, X_RCX, X_RDX, 0);
+                    x_shl_imm(&c, X_RCX, 3);
+                    x_lea_mem(&c, X_RDX, X_RDX, 32);
+                    x_alu_rr(&c, 0x01, X_RDX, X_RCX);
+                    x_load_mem(&c, X_RAX, X_RDX, 0);
+                    x_push_val(&c, X_RAX);
+                    x_mov_ri(&c, X_RAX, 1);
+                    x_push_val(&c, X_RAX);
+                    x_jmp(&c, pop_done);
+                    x_set_label(&c, pop_empty);
+                    x_mov_ri(&c, X_RCX, 0);
+                    x_mov_ri(&c, X_RDX, 0);
+                    x_mov_ri(&c, X_R8, 0);
+                    x_call(&c, heap[HEAP_STR_FROM]);
+                    x_push_val(&c, X_RAX);
+                    x_mov_ri(&c, X_RAX, 0);
+                    x_push_val(&c, X_RAX);
+                    x_set_label(&c, pop_done);
+                    break;
+                }
+                case OP_SARRAY_GET:
+                    x_load_at(&c, X_RCX, 1);
+                    x_load_at(&c, X_RDX, 2);
+                    x_load_mem(&c, X_R8, X_RDX, 0);
+                    x_alu_rr(&c, 0x39, X_RCX, X_R8);
+                    x_jcc(&c, XCC_AE,
+                          lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    x_shl_imm(&c, X_RCX, 3);
+                    x_lea_mem(&c, X_RDX, X_RDX, 32);
+                    x_alu_rr(&c, 0x01, X_RDX, X_RCX);
+                    x_load_mem(&c, X_RCX, X_RDX, 0);
+                    x_mov_ri(&c, X_RDX, T_STRING);
+                    x_call(&c, heap[HEAP_CLONE_SOFT]);
+                    x_store_top(&c, X_RAX);
+                    break;
+                case OP_SARRAY_SET:
+                    x_load_at(&c, X_RAX, 1);
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 3);
+                    x_load_mem(&c, X_R8, X_RDX, 0);
+                    x_alu_rr(&c, 0x39, X_RCX, X_R8);
+                    x_jcc(&c, XCC_AE,
+                          lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    x_shl_imm(&c, X_RCX, 3);
+                    x_lea_mem(&c, X_RDX, X_RDX, 32);
+                    x_alu_rr(&c, 0x01, X_RDX, X_RCX);
+                    x_push(&c, X_RDX);
+                    x_push(&c, X_RAX);
+                    x_load_mem(&c, X_RCX, X_RDX, 0);
+                    x_call(&c, heap[HEAP_FREE]);
+                    x_pop(&c, X_RAX);
+                    x_pop(&c, X_RDX);
+                    x_store_mem(&c, X_RAX, X_RDX, 0);
+                    x_alu_ri(&c, 5, X_R12, 2);
+                    break;
+                case OP_SARRAY_LEN:
+                    x_top_val(&c, X_RAX);
+                    x_load_mem(&c, X_RAX, X_RAX, 0);
+                    x_push_val(&c, X_RAX);
+                    break;
+                case OP_STRING_SPLIT: case OP_STRING_JOIN:
+                    x_load_at(&c, X_RCX, 2);
+                    x_load_at(&c, X_RDX, 1);
+                    x_call(&c, heap[in->op == OP_STRING_SPLIT
+                                    ? HEAP_STR_SPLIT
+                                    : HEAP_STR_JOIN]);
+                    x_push_val(&c, X_RAX);
+                    break;
                 case OP_STRING_SLICE:
                     x_load_at(&c, X_RCX, 3);
                     x_load_at(&c, X_RDX, 2);
@@ -53932,18 +56432,22 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             XDATA_PUSH(0);
         }
     }
-    /* Shape metadata after strings, aligned: 72 bytes per shape,
-       field count byte, then field type bytes. */
+    /* Shape metadata after strings, aligned: 136 bytes per
+       shape, field count byte, pad, then 64 field types as
+       little-endian 16-bit codes, padded. */
     while (data_len % 8 != 0) XDATA_PUSH(0);
     data_offset[shape_meta_label] = data_len;
     for (size_t i = 0; i < prog->shape_count; i++) {
         Shape *shape = &prog->shapes[i];
         XDATA_PUSH(shape->field_count);
+        XDATA_PUSH(0);
         for (int f = 0; f < 64; f++) {
-            XDATA_PUSH(f < shape->field_count
-                           ? shape->field_types[f] : 0);
+            int ty = f < shape->field_count
+                         ? shape->field_types[f] : 0;
+            XDATA_PUSH(ty & 0xFF);
+            XDATA_PUSH((ty >> 8) & 0xFF);
         }
-        for (int f = 0; f < 7; f++) XDATA_PUSH(0);
+        for (int f = 0; f < 6; f++) XDATA_PUSH(0);
     }
     /* Window strings, only in window programs: the wide class
        name on Windows, the X11 strings on Linux. */
@@ -56739,6 +59243,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_off(&c, 11, 10, 24);
                     break;
                 case OP_ARRAY_PUSH: case OP_FARRAY_PUSH:
+                case OP_SARRAY_PUSH:
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -56789,8 +59294,7 @@ static int emit_bin(Program *prog, const char *out_path,
                        field, capped at 256 like the interpreter. */
                     bin_movz(&c, 10, 1, 0);
                     for (int f = 0; f < fc; f++) {
-                        if (shape->field_types[f] <
-                                RECORD_TYPE_BASE) {
+                        if (!is_record(shape->field_types[f])) {
                             continue;
                         }
                         bin_sub_imm(&c, 9, 20, fc - f);
@@ -56882,14 +59386,16 @@ static int emit_bin(Program *prog, const char *out_path,
                     if (fc > 1) bin_add_imm(&c, 20, 20, fc - 1);
                     break;
                 }
-                case OP_MAP_NEW:
+                case OP_MAP_NEW: case OP_SMAP_NEW:
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, in->op == OP_SMAP_NEW
+                                        ? T_SMAP : T_MAP, 0);
                     bin_bl(&c, heap[HEAP_MAP_NEW]);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
-                case OP_MAP_PUT:
+                case OP_MAP_PUT: case OP_SMAP_PUT:
                     /* Map and key stay, value slot becomes found.
                        Growth may move the map, so store it back. */
                     bin_sub_imm(&c, 9, 20, 3);
@@ -56904,7 +59410,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
-                case OP_MAP_GET:
+                case OP_MAP_GET: case OP_SMAP_GET:
                     /* Map and key stay below value and found. */
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
@@ -56916,7 +59422,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_stack(&c, 1, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
-                case OP_MAP_REMOVE:
+                case OP_MAP_REMOVE: case OP_SMAP_REMOVE:
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -56925,7 +59431,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
-                case OP_MAP_LEN:
+                case OP_MAP_LEN: case OP_SMAP_LEN:
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 10, 19, 9);
                     bin_ldr_off(&c, 10, 10, 0);
@@ -56933,6 +59439,195 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_add_imm(&c, 20, 20, 1);
                     break;
 
+                case OP_RESULT_OK: {
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, T_RESULT_BASE + top, 0);
+                    bin_movz(&c, 2, 1, 0);
+                    bin_bl(&c, heap[HEAP_RESULT_NEW]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                }
+                case OP_RESULT_ERR: {
+                    int elem = resolve_type(prog, in->ops[0],
+                                            false);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, T_RESULT_BASE + elem, 0);
+                    bin_movz(&c, 2, 0, 0);
+                    bin_bl(&c, heap[HEAP_RESULT_NEW]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                }
+                case OP_RESULT_IS_OK:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 10, 10, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_RESULT_VALUE: case OP_RESULT_ERROR: {
+                    bool is_value = in->op == OP_RESULT_VALUE;
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 11, 10, 0);
+                    if (is_value) {
+                        bin_cbz(&c, 11,
+                                lbl_trap_stub[TRAP_RESULT]);
+                    } else {
+                        bin_cbnz(&c, 11,
+                                 lbl_trap_stub[TRAP_RESULT]);
+                    }
+                    bin_ldr_off(&c, 11, 10, is_value ? 32 : 40);
+                    bin_mov_reg(&c, 0, 10);
+                    bin_str_off(&c, 11, 31, 8);
+                    bin_bl(&c, heap[HEAP_FREE]);
+                    bin_ldr_off(&c, 11, 31, 8);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 11, 19, 9);
+                    break;
+                }
+                case OP_RESULT_VALUE_OR: {
+                    int inner = param_elem(second);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 11, 10, 0);
+                    size_t value_or_err = bin_new_label(&c);
+                    size_t value_or_done = bin_new_label(&c);
+                    bin_cbz(&c, 11, value_or_err);
+                    /* ok: keep payload, drop default */
+                    bin_ldr_off(&c, 11, 10, 32);
+                    bin_str_off(&c, 11, 31, 8);
+                    bin_mov_reg(&c, 0, 10);
+                    bin_bl(&c, heap[HEAP_FREE]);
+                    if (is_native_heap(inner)) {
+                        bin_sub_imm(&c, 9, 20, 1);
+                        bin_ldr_stack(&c, 0, 19, 9);
+                        bin_bl(&c, heap[HEAP_DROP]);
+                    }
+                    bin_ldr_off(&c, 11, 31, 8);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 11, 19, 9);
+                    bin_b(&c, value_or_done);
+                    bin_set_label(&c, value_or_err);
+                    bin_mov_reg(&c, 0, 10);
+                    bin_bl(&c, heap[HEAP_DROP]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_sub_imm(&c, 20, 20, 1);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 11, 19, 9);
+                    bin_set_label(&c, value_or_done);
+                    break;
+                }
+                case OP_SARRAY_NEW:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_movz(&c, 1, T_SARRAY, 0);
+                    bin_bl(&c, heap[HEAP_ARRAY_NEW]);
+                    bin_ldr_off(&c, 10, 0, 0);
+                    bin_movz(&c, 11, 0, 0);
+                    bin_str_off(&c, 11, 0, 0);
+                    bin_str_off(&c, 10, 0, 8);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                case OP_SARRAY_POP: {
+                    size_t pop_empty = bin_new_label(&c);
+                    size_t pop_done = bin_new_label(&c);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_ldr_off(&c, 12, 11, 0);
+                    bin_cbz(&c, 12, pop_empty);
+                    bin_sub_imm(&c, 12, 12, 1);
+                    bin_str_off(&c, 12, 11, 0);
+                    bin_add_imm(&c, 11, 11, 32);
+                    bin_ldr_stack(&c, 10, 11, 12);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_movz(&c, 10, 1, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_b(&c, pop_done);
+                    bin_set_label(&c, pop_empty);
+                    bin_movz(&c, 0, 0, 0);
+                    bin_movz(&c, 1, 0, 0);
+                    bin_movz(&c, 2, 0, 0);
+                    bin_bl(&c, heap[HEAP_STR_FROM]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_movz(&c, 10, 0, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    bin_set_label(&c, pop_done);
+                    break;
+                }
+                case OP_SARRAY_GET: {
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_cmp_imm0(&c, 11);
+                    bin_bcond(&c, CC_LT,
+                              lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    bin_ldr_off(&c, 12, 10, 0);
+                    bin_cmp_reg(&c, 11, 12);
+                    bin_bcond(&c, CC_HS,
+                              lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    bin_add_imm(&c, 10, 10, 32);
+                    bin_ldr_stack(&c, 0, 10, 11);
+                    bin_movz(&c, 1, T_STRING, 0);
+                    bin_bl(&c, heap[HEAP_CLONE_SOFT]);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_str_stack(&c, 0, 19, 9);
+                    break;
+                }
+                case OP_SARRAY_SET: {
+                    bin_sub_imm(&c, 9, 20, 3);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_cmp_imm0(&c, 11);
+                    bin_bcond(&c, CC_LT,
+                              lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    bin_ldr_off(&c, 12, 10, 0);
+                    bin_cmp_reg(&c, 11, 12);
+                    bin_bcond(&c, CC_HS,
+                              lbl_trap_stub[TRAP_ARRAY_INDEX]);
+                    bin_add_imm(&c, 10, 10, 32);
+                    bin_lsl_imm(&c, 12, 11, 3);
+                    bin_add_reg(&c, 10, 10, 12);
+                    bin_str_off(&c, 10, 31, 8);
+                    bin_ldr_off(&c, 0, 10, 0);
+                    bin_bl(&c, heap[HEAP_FREE]);
+                    bin_ldr_off(&c, 10, 31, 8);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 11, 19, 9);
+                    bin_str_off(&c, 11, 10, 0);
+                    bin_sub_imm(&c, 20, 20, 2);
+                    break;
+                }
+                case OP_SARRAY_LEN:
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 10, 19, 9);
+                    bin_ldr_off(&c, 10, 10, 0);
+                    bin_str_stack(&c, 10, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
+                case OP_STRING_SPLIT: case OP_STRING_JOIN:
+                    bin_sub_imm(&c, 9, 20, 2);
+                    bin_ldr_stack(&c, 0, 19, 9);
+                    bin_sub_imm(&c, 9, 20, 1);
+                    bin_ldr_stack(&c, 1, 19, 9);
+                    bin_bl(&c, heap[in->op == OP_STRING_SPLIT
+                                    ? HEAP_STR_SPLIT
+                                    : HEAP_STR_JOIN]);
+                    bin_str_stack(&c, 0, 19, 20);
+                    bin_add_imm(&c, 20, 20, 1);
+                    break;
                 case OP_STRING_SLICE:
                     bin_sub_imm(&c, 9, 20, 3);
                     bin_ldr_stack(&c, 0, 19, 9);
@@ -57880,18 +60575,22 @@ static int emit_bin(Program *prog, const char *out_path,
             DATA_PUSH(0);
         }
     }
-    /* Shape metadata after strings, aligned: 72 bytes per shape,
-       field count byte, then field type bytes. */
+    /* Shape metadata after strings, aligned: 136 bytes per
+       shape, field count byte, pad, then 64 field types as
+       little-endian 16-bit codes, padded. */
     while (data_len % 8 != 0) DATA_PUSH(0);
     data_offset[shape_meta_label] = data_len;
     for (size_t i = 0; i < prog->shape_count; i++) {
         Shape *shape = &prog->shapes[i];
         DATA_PUSH(shape->field_count);
+        DATA_PUSH(0);
         for (int f = 0; f < 64; f++) {
-            DATA_PUSH(f < shape->field_count
-                          ? shape->field_types[f] : 0);
+            int ty = f < shape->field_count
+                         ? shape->field_types[f] : 0;
+            DATA_PUSH(ty & 0xFF);
+            DATA_PUSH((ty >> 8) & 0xFF);
         }
-        for (int f = 0; f < 7; f++) DATA_PUSH(0);
+        for (int f = 0; f < 6; f++) DATA_PUSH(0);
     }
     /* Window runtime strings, only in window-using binaries,
        so every other program keeps its exact data layout. */
@@ -59326,13 +62025,16 @@ static void tok_emit(TokBuf *buf, uint64_t value) {
    look-alike shapes from different modules stay different types. */
 static int linked_type_token(LoadedModule *from, int code,
                              uint64_t *out) {
-    if (is_parameterized(code)) {
+    if (is_parameterized(code) || is_data_param(code)) {
         uint64_t elem;
         if (linked_type_token(from, param_elem(code), &elem) != 0)
             return -1;
         uint64_t base = is_thread_type(code) ? TOKEN_THREAD_BASE
             : is_chan_send(code) ? TOKEN_CHAN_SEND_BASE
-                                 : TOKEN_CHAN_RECV_BASE;
+            : is_chan_recv(code) ? TOKEN_CHAN_RECV_BASE
+            : is_smap(code) ? TOKEN_MAP_BASE
+            : is_sarray(code) ? TOKEN_SARRAY_BASE
+                              : TOKEN_RESULT_BASE;
         *out = base + elem;
         return 0;
     }
@@ -59562,7 +62264,8 @@ static int link_manifest_tokens(const char *manifest_path, Tokens *out,
                             goto done;
                         }
                         operand = origin->shape_new[index];
-                    } else if (o == 0 && in->op == OP_CHAN_NEW) {
+                    } else if (o == 0 && (in->op == OP_CHAN_NEW ||
+                                          in->op == OP_RESULT_ERR)) {
                         int elem = resolve_type(&lm->mod.prog,
                                                 operand, false);
                         if (elem < 0) goto done;
