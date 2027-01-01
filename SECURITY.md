@@ -240,6 +240,26 @@ source is a security bug, not a cosmetic bug.
   host, and it is unproved until a real Windows verdict;
   a missing library or symbol answers ok false, never plain
   fallback. Native emit refuses TLS_CONNECT by name.
+  TLS server, iteration 42, Linux interpreter first:
+  NET_LISTEN under an exact tls listen grant makes a TLS
+  listener, TLS_ACCEPT (964) completes the handshake
+  before the program sees a connection, and the runner
+  supplies --tls-cert and --tls-key together. Bad or
+  mismatched files exit 2 before anything runs, a key
+  readable by group or others warns to chmod 600, and
+  the key never enters the program or a grant. Both tcp
+  and tls listen grants for one destination are ambiguous
+  and refused, a plain listener cannot be TLS-accepted,
+  and plain TCP to a TLS port fails the handshake with
+  no plaintext read or sent. TLS 1.2 floor, authenticated
+  encryption with forward secrecy only, ALPN http/1.1,
+  no renegotiation, no session tickets or cache, SNI
+  ignored with one certificate, and no client
+  certificate is requested in version 1, so any client
+  that can reach the granted port can connect; the grant
+  and the bind address are the access control. The macOS
+  and Windows TLS server are not built yet and refuse,
+  never plain. Native emit refuses TLS_ACCEPT by name.
   Revocation is whatever the operating system stack does;
   Machina adds no side channel that breaks the grant rule.
   On Windows chain building is cache-only for URL

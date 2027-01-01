@@ -174,7 +174,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 27,
+          explain_ok == len(example_files) == 28,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -5628,7 +5628,7 @@ def main():
         check("server explain grant in words",
               "TCP, UDP, and encrypted TLS" in got.stdout
               and "runner granted" in got.stdout
-              and "listen plain TCP" in got.stdout
+              and "plain TCP under a tcp grant" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
         for bad in ("bogus", "udp:127.0.0.1", "tcp:[::1]",
                     "udp:[::1]x:0", "udp:*:80",
@@ -6405,6 +6405,251 @@ def main():
                           and server.received == [],
                           f"{got.stdout if got else None!r} "
                           f"{got.stderr if got else ''!r}")
+
+        # TLS server (iteration 42): Linux interpreter first.
+        # NET_LISTEN under an exact tls listen grant makes a
+        # TLS listener, TLS_ACCEPT 964 handshakes before the
+        # program sees a connection, runner --tls-cert and
+        # --tls-key only, plain TCP refused, never plain.
+        tls_server_path = ROOT / "examples" / "tls-server.machina"
+        got = run(["check", str(tls_server_path)])
+        check("tls server example checks",
+              got.returncode == 0, got.stderr)
+        got = run(["run", "--allow-effects", "65",
+                   str(tls_server_path)])
+        check("tls server ungranted blank",
+              got.returncode == 0 and got.stdout == "\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["explain", str(tls_server_path)])
+        check("tls server explain in words",
+              "encrypted TLS under a tls grant" in got.stdout
+              and "next encrypted TLS connection accepted"
+                  in got.stdout
+              and "plain TCP is refused" in got.stdout
+              and "unknown value" not in got.stdout, got.stdout)
+        got = run(["verify", str(tls_server_path)])
+        check("tls server verify notes linux and native refusal",
+              "tls server" in got.stdout
+              and "--tls-cert" in got.stdout
+              and "TLS_ACCEPT (964)" in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        for target in ("linux-x64", "windows-x64"):
+            out = tmp / f"tls-server-{target}"
+            got = run(["emit-bin", "--target", target,
+                       str(tls_server_path), str(out)])
+            check(f"tls server emit-bin {target} refuses E300",
+                  got.returncode != 0 and "E300" in got.stderr
+                  and "TLS_ACCEPT" in got.stderr, got.stderr)
+        expect_seal_reject(
+            tmp, "tls accept needs listener",
+            program([push_int(1), [964], [105], [955], [105],
+                     [505]], effects=65), "E372")
+        expect_seal_reject(
+            tmp, "tls accept needs declared effect",
+            program([ps("localhost"), push_int(18444), [951],
+                     [402, 1], [402, 0], [401, 0], [964],
+                     [402, 1], [402, 2], [402, 0], [401, 2],
+                     [955], [105], [401, 0], [956], [105],
+                     [505]], locals_=3, effects=1), "E120")
+        got = run(["run", "--allow-effects", "65",
+                   "--tls-cert", str(tmp / "no-cert.pem"),
+                   str(tls_server_path)])
+        check("tls cert without key exits 2",
+              got.returncode == 2 and "--tls-cert" in got.stderr
+              and "--tls-key" in got.stderr, got.stderr)
+        bad_cert = tmp / "bad-cert.pem"
+        bad_cert.write_text("not a certificate\n")
+        bad_key = tmp / "bad-key.pem"
+        bad_key.write_text("not a key\n")
+        got = run(["run", "--allow-effects", "65",
+                   "--tls-cert", str(bad_cert),
+                   "--tls-key", str(bad_key),
+                   str(tls_server_path)])
+        check("tls bad cert or key exits 2",
+              got.returncode == 2
+              and "bad or they do not match" in got.stderr,
+              f"rc={got.returncode} {got.stderr!r}")
+        check("tls server symbols named",
+              all(name in mac_source for name in (
+                  "TLS_server_method", "SSL_accept",
+                  "SSL_CTX_use_certificate_chain_file",
+                  "SSL_CTX_use_PrivateKey_file",
+                  "SSL_CTX_check_private_key",
+                  "SSL_CTX_set_alpn_select_cb",
+                  "SSL_select_next_proto",
+                  "tls_server_ctx_new", "net_accept_tls"))
+              and "no client certificate is" in mac_source
+              and "SNI ignored" in mac_source,
+              "tls server symbol missing from source")
+        check("tls server test target",
+              "tls-server-test:" in makefile
+              and "tests/tls-server-test.py" in makefile,
+              "tls-server-test target missing")
+
+        def tls_server_program(port):
+            body = [
+                ps("localhost"), push_int(port), [951],
+                [402, 1], [402, 0],
+                [401, 0], [964], [402, 1], [402, 2], [402, 0],
+                [401, 2], push_int(4096), [953],
+                [402, 1], [402, 3], [402, 2],
+                [401, 3], [704], [105], [705],
+                [401, 2], ps("pong from Machina\n"), [954],
+                [402, 1], [105], [402, 2],
+                [401, 2], [955], [105],
+                [401, 0], [956], [105], [505]]
+            return program(body, locals_=4, effects=65)
+
+        def free_port():
+            probe = _tls_socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            return port
+
+        if sys.platform.startswith("linux"):
+            scert, skey, smade = make_cert(
+                "tls-server-localhost", "localhost")
+            check("tls server certificate made",
+                  smade.returncode == 0 and scert.exists(),
+                  smade.stderr)
+            if smade.returncode == 0:
+                import os as _os
+                _os.chmod(skey, 0o644)
+                sport = free_port()
+                sname, sgot = seal_net(
+                    "tls-server-tcp-grant",
+                    tls_server_program(sport),
+                    ["--allow-effects", "65", "--allow-listen",
+                     f"tcp:localhost:{sport}",
+                     "--tls-cert", str(scert),
+                     "--tls-key", str(skey)])
+                check("tls accept on tcp listener fails closed",
+                      sgot is not None
+                      and sgot.stdout == "\n"
+                      and "chmod 600" in sgot.stderr,
+                      f"{sgot.stdout if sgot else None!r} "
+                      f"{sgot.stderr if sgot else ''!r}")
+                _os.chmod(skey, 0o600)
+                _, sgot = seal_net(
+                    "tls-server-both-grants",
+                    tls_server_program(sport),
+                    ["--allow-effects", "65",
+                     "--allow-listen",
+                     f"tcp:localhost:{sport}",
+                     "--allow-listen",
+                     f"tls:localhost:{sport}",
+                     "--tls-cert", str(scert),
+                     "--tls-key", str(skey)])
+                check("tls both listen grants ambiguous refused",
+                      sgot is not None
+                      and sgot.stdout == "\n"
+                      and "ambiguous" in sgot.stderr,
+                      f"{sgot.stdout if sgot else None!r} "
+                      f"{sgot.stderr if sgot else ''!r}")
+                _, sgot = seal_net(
+                    "tls-server-no-cert",
+                    tls_server_program(sport),
+                    ["--allow-effects", "65",
+                     "--allow-listen",
+                     f"tls:localhost:{sport}"])
+                check("tls listen without cert key refused",
+                      sgot is not None
+                      and sgot.stdout == "\n"
+                      and "--tls-cert" in sgot.stderr,
+                      f"{sgot.stdout if sgot else None!r} "
+                      f"{sgot.stderr if sgot else ''!r}")
+                # Mismatched pair exits 2 at startup.
+                other_cert, other_key, other_made = make_cert(
+                    "tls-server-other", "localhost")
+                if other_made.returncode == 0:
+                    got = run(
+                        ["run", "--allow-effects", "65",
+                         "--tls-cert", str(scert),
+                         "--tls-key", str(other_key),
+                         str(tls_server_path)])
+                    check("tls mismatched cert key exits 2",
+                          got.returncode == 2
+                          and "do not match" in got.stderr,
+                          f"rc={got.returncode} {got.stderr!r}")
+                # Real encrypted client, ALPN and version.
+                sealed_path = tmp / "tls-server-live.machina"
+                sealed_path.write_text(
+                    tls_server_program(sport))
+                run(["seal", str(sealed_path)])
+                import time as _time
+                server_proc = subprocess.Popen(
+                    [str(BIN), "run", "--allow-effects", "65",
+                     "--allow-listen",
+                     f"tls:localhost:{sport}",
+                     "--tls-cert", str(scert),
+                     "--tls-key", str(skey),
+                     str(sealed_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                _time.sleep(0.5)
+                client_ctx = _ssl.create_default_context(
+                    cafile=str(scert))
+                client_ctx.minimum_version = \
+                    _ssl.TLSVersion.TLSv1_2
+                client_ctx.set_alpn_protocols(["http/1.1"])
+                reply = b""
+                version = None
+                alpn = None
+                try:
+                    with client_ctx.wrap_socket(
+                            _tls_socket.create_connection(
+                                ("localhost", sport),
+                                timeout=5),
+                            server_hostname="localhost") as tls:
+                        version = tls.version()
+                        alpn = tls.selected_alpn_protocol()
+                        tls.sendall(b"ping from client\n")
+                        reply = tls.recv(4096)
+                except Exception as exc:
+                    reply = f"error {exc}".encode()
+                sout, serr = server_proc.communicate(
+                    timeout=10)
+                check("tls server encrypted pong alpn version",
+                      reply == b"pong from Machina\n"
+                      and version in ("TLSv1.3", "TLSv1.2")
+                      and alpn == "http/1.1"
+                      and "ping from client" in sout,
+                      f"{reply!r} {version} {alpn} "
+                      f"{sout!r} {serr!r}")
+                # Plain TCP to the TLS port: no plaintext.
+                server_proc = subprocess.Popen(
+                    [str(BIN), "run", "--allow-effects", "65",
+                     "--allow-listen",
+                     f"tls:localhost:{sport}",
+                     "--tls-cert", str(scert),
+                     "--tls-key", str(skey),
+                     str(sealed_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                _time.sleep(0.5)
+                plain_reply = b""
+                try:
+                    with _tls_socket.create_connection(
+                            ("localhost", sport),
+                            timeout=5) as plain:
+                        plain.sendall(
+                            b"GET / HTTP/1.0\r\n\r\n")
+                        plain.settimeout(5)
+                        try:
+                            plain_reply = plain.recv(4096)
+                        except OSError:
+                            plain_reply = b""
+                except OSError:
+                    plain_reply = b""
+                sout, serr = server_proc.communicate(
+                    timeout=10)
+                check("tls server plain tcp refused no leak",
+                      b"pong" not in plain_reply
+                      and b"HTTP" not in plain_reply
+                      and "GET" not in sout
+                      and "handshake failed" in serr,
+                      f"{plain_reply!r} {sout!r} {serr!r}")
 
         # Feature-split native runtime (iteration 31): programs
         # carry only the helpers they use. Scalar fib has no heap

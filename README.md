@@ -108,8 +108,18 @@ Windows CI compile found real portability errors, a
 Windows macro name, missing declarations, and format
 rules; those are fixed. A GitHub Actions workflow,
 `.github/workflows/windows-tls.yml`, runs the Windows TLS
-check on a Windows runner on every push. `examples/tls.machina` is the client demo. The example serves a
-tiny HTTP response to itself on loopback and prints it.
+check on a Windows runner on every push. `examples/tls.machina` is the client demo.
+
+TLS server, iteration 42, Linux interpreter first:
+`examples/tls-server.machina` listens encrypted under an
+exact `--allow-listen tls:localhost:18444` grant with
+runner `--tls-cert FILE --tls-key FILE`, and answers one
+HTTPS request. The private key never enters the program.
+Plain TCP to the TLS port is refused, never read. Prove
+it with `make tls-server-test`. The macOS and Windows TLS
+server are not built yet and refuse, never plain. The plain
+example serves a tiny HTTP response to itself on loopback
+and prints it.
 
 ## Signed programs
 

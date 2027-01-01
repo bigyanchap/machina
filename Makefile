@@ -84,7 +84,13 @@ small: src/machina.c
 tls-test-server: machina
 	@$(PYTHON) -u tests/tls-test-server.py
 
+# Prove the Machina TLS server example (iteration 42, Linux
+# interpreter): fresh localhost test certificate, curl fetch
+# trusting it, plain TCP refused, ungranted blank.
+tls-server-test: machina
+	@$(PYTHON) -u tests/tls-server-test.py
+
 clean:
 	rm -f machina machina-asan machina-small
 
-.PHONY: test test-asan fuzz bench small clean tls-test-server
+.PHONY: test test-asan fuzz bench small clean tls-test-server tls-server-test

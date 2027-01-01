@@ -71,8 +71,8 @@ are the checking mechanisms Machina adopts next. See
 Parse and form errors are E0xx, checker errors E1xx and E2xx, module
 link errors E310-E329, concurrency errors E330-E339, network errors E340-E345, data errors E346-E363, UDP errors E364-E367, signing errors
 E368-E370 (manifest with --require-signature, unsigned,
-signature or key mismatch), TLS error E371 (TLS_CONNECT
-operand types), runtime errors R0xx. The message always names the function, instruction index, and
+signature or key mismatch), TLS errors E371-E372
+(TLS_CONNECT operand types, TLS_ACCEPT needs a listener), runtime errors R0xx. The message always names the function, instruction index, and
 opcode when it can.
 
 | Code | Meaning |

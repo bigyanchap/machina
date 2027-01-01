@@ -817,10 +817,10 @@ version, so sealed programs stay valid.
 ## Locked network
 
 TCP, UDP, and encrypted TLS, locked. Never a general
-unrestricted socket. Opcodes 950 to 963: NET_CONNECT,
+unrestricted socket. Opcodes 950 to 964: NET_CONNECT,
 NET_LISTEN, NET_ACCEPT, NET_READ, NET_WRITE, NET_CLOSE_CONN,
 NET_CLOSE_LISTENER, NET_LISTENER_PORT, UDP_BIND, UDP_CONNECT,
-UDP_SEND, UDP_RECV, UDP_PORT, TLS_CONNECT. UDP sockets reuse the connection type and close
+UDP_SEND, UDP_RECV, UDP_PORT, TLS_CONNECT, TLS_ACCEPT. UDP sockets reuse the connection type and close
 with NET_CLOSE_CONN. A bound UDP socket replies to the last
 sender; one datagram is at most 16384 bytes. Connect and listen take a host string and a
 port int and answer a handle and ok. Accept, read, write, and
@@ -830,8 +830,8 @@ open answers a dummy handle and ok false; close the dummy once.
 
 The runner grants destinations exactly, `--allow-net
 tcp:HOST:PORT`, `udp:HOST:PORT`, or `tls:HOST:PORT` for connect and
-`--allow-listen tcp:HOST:PORT` or `udp:HOST:PORT` for listen
-or UDP bind, IPv6 bracketed as `tcp:[::1]:PORT`, at most 16 grants, strict parsing, no wildcards,
+`--allow-listen tcp:HOST:PORT`, `udp:HOST:PORT`, or
+`tls:HOST:PORT` for listen, UDP bind, or TLS serve, IPv6 bracketed as `tcp:[::1]:PORT`, at most 16 grants, strict parsing, no wildcards,
 exact host match. The grant is checked before DNS or any
 socket. Port 0 listen is ephemeral only under a port 0 grant;
 a port 0 connect grant reaches only a live listener this same
@@ -852,6 +852,40 @@ chain API loaded at run time from secur32.dll and
 crypt32.dll, built and stub-compiled on Linux and unproved
 until a real Windows verdict. Native emit refuses
 TLS_CONNECT by name with E300. Read, write, and close reuse 953, 954, and 955.
+TLS server, iteration 42, Linux interpreter first:
+NET_LISTEN (951) under an exact `--allow-listen
+tls:HOST:PORT` grant makes a TLS listener, and TLS_ACCEPT
+(964) `listener -> listener connection bool` accepts one
+connection and completes the server handshake inside one
+5 second deadline before the program sees it. Both a tcp
+and a tls listen grant for one host and port are ambiguous
+and refused. A tcp grant alone makes a plain listener and
+TLS_ACCEPT on it fails closed; NET_ACCEPT on a TLS listener
+also fails closed. There is no downgrade path. The runner
+supplies `--tls-cert FILE` and `--tls-key FILE` together;
+missing, unreadable, bad, or mismatched files exit 2 before
+anything runs, and a key file readable by group or others
+warns on stderr to chmod 600 it. The private key never
+enters the program or a grant, and the program cannot read
+it. TLS 1.3 is preferred with a TLS 1.2 floor, only
+authenticated encryption suites with forward secrecy,
+ALPN `http/1.1`, no compression, no renegotiation, no
+session tickets or cache. SNI is ignored in version 1, one
+certificate for the listener, and no client certificate is
+requested. Plain TCP to a TLS port fails the handshake,
+answers a dummy connection and ok false, and no plaintext
+is read or sent. Read, write, and close reuse 953, 954,
+and 955 with the same limits. Linux uses OpenSSL loaded at
+run time, fail closed. The macOS and Windows TLS server
+are not built yet: a tls listen grant there refuses and
+never listens plain. Native emit refuses TLS_ACCEPT by
+name with E300. `examples/tls-server.machina` listens on
+localhost port 18444 and answers one HTTPS request with a
+tiny HTTP response. Prove it with one command,
+`make tls-server-test`: fresh localhost test certificate,
+curl fetch trusting it, plain TCP refused, ungranted
+blank. Delete the test certificate and key after.
+
 Native binaries parse the same grant flags and do
 not resolve hostnames; use IP literals natively. A server
 serves one connection at a time in an accept loop, or passes

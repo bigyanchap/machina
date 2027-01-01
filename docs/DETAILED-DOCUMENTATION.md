@@ -5,7 +5,7 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 41. It is
+This manual covers everything built through iteration 42. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
 235 opcodes.
@@ -567,8 +567,9 @@ top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
 windows-x64, and linux-x64, plus emit-asm support where named.
-Every opcode is native in emit-bin. There are no interpreter-only
-opcodes, network included.
+Almost every opcode is native in emit-bin. TLS_CONNECT
+(963) and TLS_ACCEPT (964) are interpreter only for now
+and refuse E300 named.
 
 #### Constants and stack
 
@@ -906,8 +907,8 @@ chapter 12.
 | Opcode | Name | Operands / stack | Meaning | Effect | Native |
 |---|---|---|---|---|---|
 | 950 | NET_CONNECT | `string int -> connection bool` | Connect plain TCP to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tcp:HOST:PORT` and effect 64 is granted. The grant is checked before DNS or any socket. Refused, timed out, or failed answers a dummy connection and ok false. Port 0 is refused, except the ephemeral self-connect rule in chapter 25. | network 64 | emit-bin all 4; emit-asm E300 |
-| 951 | NET_LISTEN | `string int -> listener bool` | Listen plain TCP on the host and port, only when the runner granted that exact host, port, and protocol with `--allow-listen tcp:HOST:PORT` and effect 64 is granted. Port 0 asks the operating system for a free port, only under a port 0 grant. Refused or failed answers a dummy listener and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
-| 952 | NET_ACCEPT | `listener -> listener connection bool` | Wait up to 5 seconds for the next connection. Borrows the listener. Timeout or failure answers a dummy connection and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 951 | NET_LISTEN | `string int -> listener bool` | Listen on the host and port, plain TCP under `--allow-listen tcp:HOST:PORT` or encrypted TLS under `--allow-listen tls:HOST:PORT`, only when the runner granted that exact host, port, and protocol and effect 64 is granted. Both tcp and tls grants for one host and port are ambiguous and refused. Port 0 asks the operating system for a free port, only under a port 0 grant. Refused or failed answers a dummy listener and ok false. | network 64 | emit-bin all 4 for plain TCP; emit-asm E300 |
+| 952 | NET_ACCEPT | `listener -> listener connection bool` | Wait up to 5 seconds for the next plain connection on a plain listener. Borrows the listener. On a TLS listener it fails closed. Timeout or failure answers a dummy connection and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 953 | NET_READ | `connection int -> connection string bool` | Read up to the given byte count, 1 to 65536. Borrows the connection. End of stream, timeout after 5 seconds, error, or a bad count answers an empty string and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 954 | NET_WRITE | `connection string -> connection int bool` | Write all string bytes, looping over partial writes, bounded by a 5 second write timeout. Borrows the connection, consumes the string, answers bytes written and ok. A write past the per-connection byte cap writes nothing and answers 0 and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 955 | NET_CLOSE_CONN | `connection -> bool` | Close, consuming the connection exactly once. Closing a dummy succeeds. | network 64 | emit-bin all 4; emit-asm E300 |
@@ -919,6 +920,7 @@ chapter 12.
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
 | 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL loaded at run time; macOS and Windows server not built yet, refuse, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1156,6 +1158,7 @@ bytes.
 | E369 | Program is not signed, and this run requires a signature. |
 | E370 | Signature, program, or key mismatch; refused before anything runs. |
 | E371 | TLS_CONNECT needs host string, port int. |
+| E372 | TLS_ACCEPT needs a network listener. |
 
 ### 10.2 Runtime errors
 
@@ -1949,7 +1952,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 793 tests at iteration 41, including a
+Make test is the suite, 812 tests at iteration 42, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2161,6 +2164,7 @@ exact, verified by running.
 | udp.machina | Locked UDP loopback echo in one program, bind and connect under exact grants | `./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina` | `ping from Machina`, `pong from Machina`; without grants two blank lines |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
 | tls.machina | Encrypted TLS client to localhost port 18443, certificate must name localhost | `./machina run --allow-effects 65 --allow-net tls:localhost:18443 examples/tls.machina`, plus `--tls-ca FILE` for a private or self-signed test server | The echoed `ping from Machina` from a TLS echo server; without the grant, or with an unverified certificate, one blank line and no program bytes sent |
+| tls-server.machina | Encrypted TLS server on localhost port 18444, one HTTPS request, tiny HTTP response | `make tls-server-test` proves it end to end; by hand `./machina run --allow-effects 65 --allow-listen tls:localhost:18444 --tls-cert FILE --tls-key FILE examples/tls-server.machina` then `curl --cacert FILE https://localhost:18444/` | The request line printed, `pong from Machina` fetched by curl; without the grant one blank line and nothing listening; plain TCP refused |
 | fake-services.machina | Fake file system, clock, random, stdin, and env in one deterministic run | `./machina run --allow-effects 31 --fake-file 'seed.txt=hello seed\nsecond line\n' --fake-clock 1000 --fake-random 42 --fake-stdin 'typed line\n' --fake-env MACHINA_FAKE=fake-env-value examples/fake-services.machina` | `hello seed`, `written in memory`, `out.txt`, `seed.txt`, `1000`, `1001`, `674`, `typed line`, `fake-env-value`; no real file created |
 | data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
@@ -2646,6 +2650,8 @@ Grant syntax, exact:
 --allow-listen udp:[::1]:PORT
 --allow-net tls:HOST:PORT
 --allow-net tls:[::1]:PORT
+--allow-listen tls:HOST:PORT
+--allow-listen tls:[::1]:PORT
 ```
 
 Both grants are required together: effect 64 in

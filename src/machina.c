@@ -287,7 +287,11 @@ enum {
     OP_UDP_SEND = 960, OP_UDP_RECV = 961, OP_UDP_PORT = 962,
     /* TLS client, iteration 39, Route A operating system TLS.
        Interpreter only for now; native emit refuses it by name. */
-    OP_TLS_CONNECT = 963
+    OP_TLS_CONNECT = 963,
+    /* TLS server, iteration 42, Linux interpreter first.
+       NET_LISTEN under a tls listen grant makes a TLS
+       listener; TLS_ACCEPT handshakes one connection. */
+    OP_TLS_ACCEPT = 964
 };
 
 #define MAX_PARAMS        16
@@ -1289,6 +1293,7 @@ static const char *opcode_name(uint64_t op) {
         case OP_UDP_RECV: return "UDP_RECV";
         case OP_UDP_PORT: return "UDP_PORT";
         case OP_TLS_CONNECT: return "TLS_CONNECT";
+        case OP_TLS_ACCEPT: return "TLS_ACCEPT";
         default: return "UNKNOWN";
     }
 }
@@ -1388,7 +1393,7 @@ static int operand_count(uint64_t op) {
         case OP_NET_LISTENER_PORT:
         case OP_UDP_BIND: case OP_UDP_CONNECT:
         case OP_UDP_SEND: case OP_UDP_RECV: case OP_UDP_PORT:
-        case OP_TLS_CONNECT:
+        case OP_TLS_CONNECT: case OP_TLS_ACCEPT:
             return 0;
         default: return -2;
     }
@@ -4201,6 +4206,18 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 CPUSH(T_CONNECTION); CPUSH(T_BOOL);
                 break;
+            case OP_TLS_ACCEPT:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_LISTENER) {
+                    check_fail(fn, pc, "E372: TLS_ACCEPT needs "
+                        "a network listener");
+                    goto done;
+                }
+                CPUSH(T_CONNECTION); CPUSH(T_BOOL);
+                break;
             default:
                 check_fail(fn, pc, "E199: unhandled opcode"); goto done;
         }
@@ -4323,7 +4340,7 @@ done:
 /* functions were rechecked and how many were reused.                */
 /* ------------------------------------------------------------------ */
 
-#define CHECK_CACHE_VERSION 3ULL
+#define CHECK_CACHE_VERSION 4ULL
 #define CHECK_CACHE_MAX_ENTRIES 16384
 #define CHECK_CACHE_MAX_BYTES (32u * 1024u * 1024u)
 
@@ -5409,8 +5426,9 @@ typedef struct MResult MResult;
    granted host string a listener was opened with. */
 typedef struct {
     int kind;   /* 0 TCP conn, 1 TCP listener, 2 UDP bound,
-                   3 UDP connected, 4 TLS conn; UDP and TLS
-                   reuse the connection type */
+                   3 UDP connected, 4 TLS conn, 5 TLS
+                   listener; UDP and TLS reuse the
+                   connection and listener types */
     int64_t fd;
     int64_t port;
     int64_t bytes_in;
@@ -5421,7 +5439,8 @@ typedef struct {
     int peer_len;
     bool has_peer;
     void *tls_ssl;              /* OpenSSL SSL, kind 4 only */
-    void *tls_ctx;              /* OpenSSL SSL_CTX, kind 4 only */
+    void *tls_ctx;              /* OpenSSL SSL_CTX, kind 4 client
+                                   or kind 5 server listener */
 #if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
     void *win_tls;              /* Schannel state, kind 4 only */
 #endif
@@ -7673,6 +7692,11 @@ static int g_net_grant_count = 0;
 /* Runner-only extra CA file for TLS, iteration 39. The program
    cannot set, read, or widen it. NULL means system trust only. */
 static const char *g_tls_ca = NULL;
+/* Runner-only TLS server certificate and private key files,
+   iteration 42. The program cannot set, read, or widen them;
+   the key never enters the program or a grant. */
+static const char *g_tls_cert = NULL;
+static const char *g_tls_key = NULL;
 static _Atomic int64_t g_net_live_conns = 0;
 static _Atomic int64_t g_net_live_listeners = 0;
 static _Atomic int64_t g_net_total_conns = 0;
@@ -7890,7 +7914,7 @@ static void net_release(bool listener) {
 }
 
 static bool net_is_listener_kind(int kind) {
-    return kind == 1 || kind == 2;
+    return kind == 1 || kind == 2 || kind == 5;
 }
 
 
@@ -7930,10 +7954,26 @@ typedef void *(*TlsPeerCertFn)(void *);
 typedef void *(*TlsParamFn)(void *);
 typedef int (*TlsParamIpFn)(void *, const char *);
 typedef void (*TlsX509FreeFn)(void *);
+typedef int (*TlsCtxFileFn)(void *, const char *, int);
+typedef int (*TlsCtxCheckKeyFn)(void *);
+typedef int (*TlsSelectNextProtoFn)(unsigned char **,
+    unsigned char *, const unsigned char *, unsigned int,
+    const unsigned char *, unsigned int);
+typedef void (*TlsCtxAlpnCbFn)(void *,
+    int (*)(void *, const unsigned char **, unsigned char *,
+             const unsigned char *, unsigned int, void *),
+    void *);
 static struct {
     bool tried;
     bool ok;
     TlsMethodFn client_method;
+    TlsMethodFn server_method;
+    TlsCtxFileFn ctx_use_certificate_chain_file;
+    TlsCtxFileFn ctx_use_private_key_file;
+    TlsCtxCheckKeyFn ctx_check_private_key;
+    TlsIoFn ssl_accept;
+    TlsCtxAlpnCbFn ctx_set_alpn_select_cb;
+    TlsSelectNextProtoFn select_next_proto;
     TlsCtxNewFn ctx_new;
     TlsCtxFreeFn ctx_free;
     TlsCtxSetVerifyFn ctx_set_verify;
@@ -7980,6 +8020,16 @@ static bool tls_load(void) {
 #define TLS_SYM(field, name) \
     g_tls.field = (__typeof__(g_tls.field))dlsym(lib, name)
     TLS_SYM(client_method, "TLS_client_method");
+    TLS_SYM(server_method, "TLS_server_method");
+    TLS_SYM(ctx_use_certificate_chain_file,
+            "SSL_CTX_use_certificate_chain_file");
+    TLS_SYM(ctx_use_private_key_file,
+            "SSL_CTX_use_PrivateKey_file");
+    TLS_SYM(ctx_check_private_key, "SSL_CTX_check_private_key");
+    TLS_SYM(ssl_accept, "SSL_accept");
+    TLS_SYM(ctx_set_alpn_select_cb,
+            "SSL_CTX_set_alpn_select_cb");
+    TLS_SYM(select_next_proto, "SSL_select_next_proto");
     TLS_SYM(ctx_new, "SSL_CTX_new");
     TLS_SYM(ctx_free, "SSL_CTX_free");
     TLS_SYM(ctx_set_verify, "SSL_CTX_set_verify");
@@ -8011,7 +8061,12 @@ static bool tls_load(void) {
     g_tls.param_set1_ip_asc = (TlsParamIpFn)
         dlsym(crypto, "X509_VERIFY_PARAM_set1_ip_asc");
     g_tls.x509_free = (TlsX509FreeFn)dlsym(crypto, "X509_free");
-    g_tls.ok = g_tls.client_method && g_tls.ctx_new &&
+    g_tls.ok = g_tls.client_method && g_tls.server_method &&
+        g_tls.ctx_use_certificate_chain_file &&
+        g_tls.ctx_use_private_key_file &&
+        g_tls.ctx_check_private_key && g_tls.ssl_accept &&
+        g_tls.ctx_set_alpn_select_cb &&
+        g_tls.select_next_proto && g_tls.ctx_new &&
         g_tls.ctx_free && g_tls.ctx_set_verify &&
         g_tls.ctx_default_paths && g_tls.ctx_load_locations &&
         g_tls.ctx_ctrl && g_tls.ctx_set_options &&
@@ -8073,7 +8128,97 @@ static void tls_refuse_reason(const char *host, long verify) {
     fprintf(stderr, "tls: %s for %s, connection refused\n",
             why, host);
 }
+
+/* ALPN selection for the TLS server, iteration 42: offer
+   http/1.1 only. A client offering no overlap gets no ALPN
+   acknowledgement, never a different protocol silently. */
+static int tls_server_alpn_select(void *ssl,
+                                  const unsigned char **out,
+                                  unsigned char *out_len,
+                                  const unsigned char *in,
+                                  unsigned int in_len,
+                                  void *arg) {
+    (void)ssl; (void)arg;
+    static const unsigned char offered[] = "\x08http/1.1";
+    unsigned char *chosen = NULL;
+    int rc = g_tls.select_next_proto(
+        &chosen, out_len, offered,
+        (unsigned int)(sizeof(offered) - 1), in, in_len);
+    /* OPENSSL_NPN_NEGOTIATED is 1. */
+    if (rc != 1 || !chosen) return 3; /* NOACK */
+    *out = chosen;
+    return 0; /* SSL_TLSEXT_ERR_OK */
+}
+
+/* Build the TLS server context from the runner-only
+   certificate and key files. TLS 1.2 floor, TLS 1.3
+   preferred, authenticated encryption with forward secrecy
+   only, no compression, no renegotiation, no session
+   tickets or cache, ALPN http/1.1, SNI ignored (one
+   certificate, version 1), and no client certificate is
+   requested. Returns NULL on any failure; the caller fails
+   closed and never listens plain. */
+static void *tls_server_ctx_new(void) {
+    if (!g_tls_cert || !g_tls_key || !tls_load()) return NULL;
+    void *ctx = g_tls.ctx_new(g_tls.server_method());
+    if (!ctx) return NULL;
+    bool good = false;
+    if (g_tls.ctx_ctrl(ctx, 123, 0x0303, NULL) != 1) goto done;
+    if (g_tls.ctx_ctrl(ctx, 124, 0x0304, NULL) != 1) goto done;
+    /* No compression, no SSLv3, no TLS 1.0 or 1.1, no
+       renegotiation, no session tickets. */
+    g_tls.ctx_set_options(ctx, 0x00020000L | 0x02000000L |
+                               0x04000000L | 0x10000000L |
+                               0x40000000L | 0x00004000L);
+    /* Session cache off, SSL_CTX_ctrl command 44, mode 0:
+       every connection handshakes fresh with forward
+       secrecy, nothing resumable is kept. */
+    g_tls.ctx_ctrl(ctx, 44, 0, NULL);
+    if (g_tls.ctx_set_cipher_list(ctx,
+            "ECDHE-ECDSA-AES128-GCM-SHA256:"
+            "ECDHE-RSA-AES128-GCM-SHA256:"
+            "ECDHE-ECDSA-AES256-GCM-SHA384:"
+            "ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:"
+            "ECDHE-RSA-CHACHA20-POLY1305") != 1) goto done;
+    if (g_tls.ctx_set_ciphersuites(ctx,
+            "TLS_AES_256_GCM_SHA384:"
+            "TLS_CHACHA20_POLY1305_SHA256:"
+            "TLS_AES_128_GCM_SHA256") != 1) goto done;
+    /* SSL_FILETYPE_PEM is 1. Chain file first, then the
+       private key, then prove they match. */
+    if (g_tls.ctx_use_certificate_chain_file(
+            ctx, g_tls_cert, 1) != 1) goto done;
+    if (g_tls.ctx_use_private_key_file(
+            ctx, g_tls_key, 1) != 1) goto done;
+    if (g_tls.ctx_check_private_key(ctx) != 1) goto done;
+    g_tls.ctx_set_alpn_select_cb(ctx, tls_server_alpn_select,
+                                 NULL);
+    good = true;
+done:
+    if (!good) {
+        g_tls.ctx_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
 #endif /* __linux__ */
+
+/* Validate the runner TLS server files at startup. Linux
+   builds a throwaway context so a bad certificate, bad key,
+   or mismatched pair exits 2 before anything runs. Other
+   platforms have no TLS server yet and only file presence
+   is checked by the caller. */
+static bool tls_server_files_valid(void) {
+#if defined(__linux__)
+    void *ctx = tls_server_ctx_new();
+    if (!ctx) return false;
+    g_tls.ctx_free(ctx);
+    return true;
+#else
+    return true;
+#endif
+}
 
 
 /* TLS client through SecureTransport loaded at run time,
@@ -9711,13 +9856,20 @@ static void tls_destroy_conn(MNet *net) {
 static bool net_destroy(MNet *net) {
     bool ok = true;
     if (net->kind == 4) tls_destroy_conn(net);
+#if defined(__linux__)
+    if (net->kind == 5 && net->tls_ctx) {
+        if (g_tls.ok) g_tls.ctx_free(net->tls_ctx);
+        net->tls_ctx = NULL;
+    }
+#endif
     if (net->fd >= 0) {
         if (net_is_listener_kind(net->kind) && net->port != 0) {
             host_lock();
             for (int i = 0; i < g_net_ephemeral_count; i++) {
                 if (g_net_ephemeral[i].port == net->port &&
                     g_net_ephemeral[i].proto ==
-                        (net->kind == 2 ? 1 : 0) &&
+                        (net->kind == 2 ? 1 :
+                         net->kind == 5 ? 2 : 0) &&
                     strcmp(g_net_ephemeral[i].host,
                            net->host) == 0) {
                     g_net_ephemeral[i] =
@@ -10239,9 +10391,9 @@ done:
 static Value net_open(int proto, bool is_listen,
                       MString *host_text, int64_t port,
                       bool *ok_out) {
-    int type = (proto == 0 && is_listen) ? T_LISTENER
-                                         : T_CONNECTION;
-    int kind = proto == 2 ? 4
+    int type = is_listen && proto != 1 ? T_LISTENER
+                                       : T_CONNECTION;
+    int kind = proto == 2 ? (is_listen ? 5 : 4)
              : proto == 1 ? (is_listen ? 2 : 3)
                           : (is_listen ? 1 : 0);
     *ok_out = false;
@@ -10259,8 +10411,65 @@ static Value net_open(int proto, bool is_listen,
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
+    if (proto == 0 && is_listen) {
+        /* NET_LISTEN under an exact tls listen grant makes a
+           TLS listener, iteration 42. Both tcp and tls
+           grants for one host and port are ambiguous and
+           refused, so encryption is never a guess. A tcp
+           grant alone makes a plain listener, and
+           TLS_ACCEPT on it fails closed. */
+        bool tcp_grant = net_granted(0, true, host, port);
+        bool tls_grant = net_granted(2, true, host, port);
+        if (tls_grant && tcp_grant) {
+            fprintf(stderr, "tls: both tcp and tls listen "
+                            "grants for %s port %" PRId64
+                            ", refusing ambiguous listener\n",
+                    host, port);
+            Value y = { type, { .net = net_dummy(5) } };
+            return y;
+        }
+        if (tls_grant) {
+            proto = 2;
+            kind = 5;
+        }
+    }
+    void *server_ctx = NULL;
+    if (proto == 2 && is_listen) {
+        /* Grant first, before DNS, socket, or certificate
+           use. Then runner files and platform, all before
+           the socket exists. */
+        if (!net_granted(proto, is_listen, host, port)) {
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+        if (!g_tls_cert || !g_tls_key) {
+            fprintf(stderr, "tls: TLS listener needs runner "
+                            "--tls-cert FILE and --tls-key "
+                            "FILE, refusing\n");
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+#if defined(__linux__)
+        server_ctx = tls_server_ctx_new();
+        if (!server_ctx) {
+            fprintf(stderr, "tls: cannot load --tls-cert or "
+                            "--tls-key, refusing to listen\n");
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+#else
+        fprintf(stderr, "tls: TLS server is not built on "
+                        "this platform yet, refusing to "
+                        "listen plain\n");
+        Value y = { type, { .net = net_dummy(kind) } };
+        return y;
+#endif
+    }
     if (!net_granted(proto, is_listen, host, port) ||
         !net_platform_init() || !net_reserve(is_listen)) {
+#if defined(__linux__)
+        if (server_ctx) g_tls.ctx_free(server_ctx);
+#endif
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
@@ -10348,12 +10557,15 @@ static Value net_open(int proto, bool is_listen,
     }
     if (s == NET_INVALID_SOCKET) {
         net_release(is_listen);
+#if defined(__linux__)
+        if (server_ctx) g_tls.ctx_free(server_ctx);
+#endif
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
     void *tls_ssl = NULL;
-    void *tls_ctx = NULL;
-    if (proto == 2 &&
+    void *tls_ctx = server_ctx;
+    if (proto == 2 && !is_listen &&
         !tls_handshake(s, host, is_ip, &tls_ssl, &tls_ctx)) {
         net_close_socket(s);
         net_release(is_listen);
@@ -10378,7 +10590,7 @@ static Value net_open(int proto, bool is_listen,
     net->tls_ssl = tls_ssl;
     net->tls_ctx = tls_ctx;
 #if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
-    if (proto == 2) {
+    if (proto == 2 && !is_listen) {
         net->win_tls = tls_ctx;
         net->tls_ctx = NULL;
     }
@@ -10426,6 +10638,86 @@ static Value net_accept(MNet *listener, bool *ok_out) {
     *ok_out = true;
     Value y = { T_CONNECTION, { .net = net } };
     return y;
+}
+
+/* TLS_ACCEPT, iteration 42: accept one connection on a TLS
+   listener and complete the server handshake inside one
+   5 second deadline before the program sees a connection.
+   Plain TCP to a TLS port fails the handshake and answers a
+   dummy with ok false; no plaintext is read or sent. A
+   plain listener, a dummy, or a non-Linux platform also
+   answers ok false, never a plain accept. The accepted
+   connection reuses NET_READ, NET_WRITE, and
+   NET_CLOSE_CONN with the same byte limits. */
+static Value net_accept_tls(MNet *listener, bool *ok_out) {
+    *ok_out = false;
+    if (listener->fd < 0 || listener->kind != 5 ||
+        !net_reserve(false)) {
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+#if !defined(__linux__)
+    net_release(false);
+    fprintf(stderr, "tls: TLS server is not built on this "
+                    "platform yet, connection refused\n");
+    Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+    return y;
+#else
+    if (!net_wait((NetSocket)listener->fd, false)) {
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    NetSocket s = accept((NetSocket)listener->fd, NULL, NULL);
+    void *ssl = NULL;
+    bool good = s != NET_INVALID_SOCKET && g_tls.ok &&
+                listener->tls_ctx &&
+                net_set_nonblocking(s, true);
+    if (good) {
+        ssl = g_tls.ssl_new(listener->tls_ctx);
+        good = ssl && g_tls.ssl_set_fd(ssl, (int)s) == 1;
+    }
+    if (good) {
+        int64_t deadline = tls_deadline();
+        for (;;) {
+            int rc = g_tls.ssl_accept(ssl);
+            if (rc == 1) break;
+            int err = g_tls.ssl_get_error(ssl, rc);
+            if ((err != 2 && err != 3) ||
+                !tls_wait((int)s, err, deadline)) {
+                fprintf(stderr, "tls: server handshake "
+                                "failed, connection "
+                                "refused\n");
+                good = false;
+                break;
+            }
+        }
+    }
+    if (good && g_tls.ssl_version(ssl) < 0x0303) good = false;
+    if (good &&
+        (!net_set_nonblocking(s, false) ||
+         !net_set_timeouts(s)))
+        good = false;
+    if (!good) {
+        if (ssl) g_tls.ssl_free(ssl);
+        if (s != NET_INVALID_SOCKET) net_close_socket(s);
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = 4;
+    net->fd = (int64_t)s;
+    net->tls_ssl = ssl;
+    /* tls_ctx stays NULL: the listener owns the shared
+       server context, OpenSSL reference counts it for this
+       connection, and closing either side is safe. */
+    snprintf(net->host, sizeof(net->host), "%s",
+             listener->host);
+    *ok_out = true;
+    Value y = { T_CONNECTION, { .net = net } };
+    return y;
+#endif
 }
 
 static MString *net_read(MNet *conn, int64_t max_bytes,
@@ -16028,7 +16320,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 VPUSH(value_bool(ok));
                 break;
             }
-            case OP_NET_ACCEPT: {
+            case OP_NET_ACCEPT: case OP_TLS_ACCEPT: {
                 a = frame->stack[frame->depth - 1];
                 if (!count_alloc(sizeof(MNet))) {
                     fail("R011: allocation budget of %" PRIu64
@@ -16036,7 +16328,9 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                     goto done;
                 }
                 bool ok;
-                Value conn = net_accept(a.v.net, &ok);
+                Value conn = in->op == OP_TLS_ACCEPT
+                    ? net_accept_tls(a.v.net, &ok)
+                    : net_accept(a.v.net, &ok);
                 VPUSH(conn);
                 VPUSH(value_bool(ok));
                 break;
@@ -19242,18 +19536,26 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
         case OP_UDP_BIND: case OP_UDP_CONNECT: {
             XExpr *port = x_stack_pop(stack);
             XExpr *host = x_stack_pop(stack);
-            XExpr *e = x_expr(
-                x_fmt("%s plain %s %s %s port %s, only if the "
-                      "runner granted that exact host, port, "
-                      "and protocol (a dummy handle if refused)",
-                      op == OP_NET_LISTEN ? "listen" :
-                      op == OP_UDP_BIND ? "bind UDP" : "connect",
-                      op >= OP_UDP_BIND ? "UDP" : "TCP",
-                      op == OP_NET_LISTEN ||
-                          op == OP_UDP_BIND ? "on" : "to",
-                      host->text, port->text),
-                8, op == OP_NET_LISTEN ? T_LISTENER
-                                        : T_CONNECTION);
+            XExpr *e;
+            if (op == OP_NET_LISTEN) {
+                e = x_expr(x_fmt(
+                    "listen on %s port %s, plain TCP under "
+                    "a tcp grant or encrypted TLS under a "
+                    "tls grant, only if the runner granted "
+                    "that exact host, port, and protocol "
+                    "(a dummy handle if refused)",
+                    host->text, port->text), 8, T_LISTENER);
+            } else {
+                e = x_expr(x_fmt(
+                    "%s plain %s %s %s port %s, only if the "
+                    "runner granted that exact host, port, "
+                    "and protocol (a dummy handle if "
+                    "refused)",
+                    op == OP_UDP_BIND ? "bind UDP" : "connect",
+                    op >= OP_UDP_BIND ? "UDP" : "TCP",
+                    op == OP_UDP_BIND ? "on" : "to",
+                    host->text, port->text), 8, T_CONNECTION);
+            }
             e->side_effect = true;
             x_stack_push(stack, e);
             x_push_flag(stack,
@@ -19298,6 +19600,27 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_push_flag(stack, x_strdup("a connection was "
                                         "accepted"),
                         NULL, "accept refusal ignored", true);
+            return 0;
+        }
+        case OP_TLS_ACCEPT: {
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("next encrypted TLS connection accepted "
+                      "from %s, handshake completed before "
+                      "any program byte, waiting up to 5 "
+                      "seconds (a dummy connection if none "
+                      "came or the handshake failed; plain "
+                      "TCP is refused, never read)",
+                      owner->text),
+                8, T_CONNECTION);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("a TLS connection "
+                                        "was accepted"),
+                        NULL, "TLS accept refusal ignored",
+                        true);
             return 0;
         }
         case OP_NET_READ: {
@@ -69384,8 +69707,9 @@ static void usage(void) {
            "                  [--require-signature KEY]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
            "                  [--allow-net tcp|udp|tls:HOST:PORT]...\n"
-           "                  [--allow-listen tcp|udp:HOST:PORT]...\n"
-           "                  [--tls-ca FILE]\n"
+           "                  [--allow-listen tcp|udp|tls:HOST:PORT]...\n"
+           "                  [--tls-ca FILE] [--tls-cert FILE]\n"
+           "                  [--tls-key FILE]\n"
            "                  [--fake-fs] [--fake-file PATH=TEXT]...\n"
            "                  [--fake-clock MS] [--fake-random SEED]\n"
            "                  [--fake-stdin TEXT] [--fake-env NAME=VALUE]...\n"
@@ -69433,7 +69757,11 @@ static void usage(void) {
            "Network needs effect 64 granted and one exact grant\n"
            "per destination: --allow-net tcp|udp|tls:HOST:PORT\n"
            "to connect, IPv6 bracketed tcp:[::1]:PORT,\n"
-           "--allow-listen tcp|udp:HOST:PORT to listen or bind.\n"
+           "--allow-listen tcp|udp|tls:HOST:PORT to listen,\n"
+           "bind, or serve TLS. TLS server (Linux interpreter)\n"
+           "needs runner --tls-cert FILE and --tls-key FILE;\n"
+           "the key never enters the program. Mac and Windows\n"
+           "TLS server not built yet, refuses, never plain.\n"
            "TLS is encrypted, certificate chain, expiry, and\n"
            "hostname checked, no insecure bypass. --tls-ca FILE\n"
            "names one extra runner-trusted CA for a private\n"
@@ -69572,6 +69900,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--tls-ca") == 0
                    && i + 1 < argc) {
             g_tls_ca = argv[++i];
+        } else if (strcmp(argv[i], "--tls-cert") == 0
+                   && i + 1 < argc) {
+            g_tls_cert = argv[++i];
+        } else if (strcmp(argv[i], "--tls-key") == 0
+                   && i + 1 < argc) {
+            g_tls_key = argv[++i];
         } else if ((strcmp(argv[i], "--allow-net") == 0 ||
                     strcmp(argv[i], "--allow-listen") == 0) &&
                    i + 1 < argc) {
@@ -69596,6 +69930,35 @@ int main(int argc, char **argv) {
         fprintf(stderr, "machina: --tls-ca file %s is not "
                         "readable\n", g_tls_ca);
         return 2;
+    }
+    if ((g_tls_cert == NULL) != (g_tls_key == NULL)) {
+        fprintf(stderr, "machina: --tls-cert and --tls-key "
+                        "must be given together\n");
+        return 2;
+    }
+    if (g_tls_cert &&
+        (access(g_tls_cert, R_OK) != 0 ||
+         access(g_tls_key, R_OK) != 0)) {
+        fprintf(stderr, "machina: --tls-cert or --tls-key "
+                        "file is not readable\n");
+        return 2;
+    }
+    if (g_tls_key) {
+#ifndef _WIN32
+        struct stat key_stat;
+        if (stat(g_tls_key, &key_stat) == 0 &&
+            (key_stat.st_mode & 0077) != 0)
+            fprintf(stderr, "machina: warning, --tls-key "
+                            "file %s is readable by group or "
+                            "others; chmod 600 it\n",
+                    g_tls_key);
+#endif
+        if (!tls_server_files_valid()) {
+            fprintf(stderr, "machina: --tls-cert or "
+                            "--tls-key is bad or they do "
+                            "not match\n");
+            return 2;
+        }
     }
 
     if (g_require_signature &&
@@ -69699,6 +70062,19 @@ int main(int argc, char **argv) {
                    "                   --allow-listen, and effect 64 "
                    "granted;\n"
                    "                   no grant means no network\n");
+            if (prog_uses_op(&prog, OP_TLS_ACCEPT, 0, 0, 0)) {
+                printf("  tls server     NOTE  encrypted TLS "
+                       "server, runner\n"
+                       "                   --tls-cert and "
+                       "--tls-key, key never in\n"
+                       "                   the program; Linux "
+                       "interpreter only,\n"
+                       "                   Mac and Windows "
+                       "server not built yet,\n"
+                       "                   native emit refuses "
+                       "TLS_ACCEPT (964)\n"
+                       "                   by name for now\n");
+            }
             if (prog_uses_op(&prog, OP_TLS_CONNECT, 0, 0, 0)) {
                 printf("  tls              NOTE  encrypted TLS "
                        "client, certificate\n"

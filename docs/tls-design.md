@@ -17,8 +17,20 @@ Linux guard job green in the same run. A GitHub Actions
 workflow, `.github/workflows/windows-tls.yml`, carries
 the Windows check to a Windows runner with MSYS2 UCRT64
 and `mingw32-make CC=gcc` (the mingw make package
-installs `mingw32-make.exe`, not `make.exe`) on every push. Native TLS and the TLS server phase are
-later steps. Plain TCP and
+installs `mingw32-make.exe`, not `make.exe`) on every push. Iteration 42
+builds the TLS server phase, Linux interpreter first:
+NET_LISTEN under an exact tls listen grant makes a TLS
+listener, opcode 964 is TLS_ACCEPT (the optional
+TLS_NEGOTIATED idea is cut), runner --tls-cert and
+--tls-key together, bad or mismatched files exit 2, key
+permissions warn, TLS 1.2 floor, strong suites, ALPN
+http/1.1, no renegotiation, no session tickets, SNI
+ignored with one certificate, no client certificate
+requested in version 1, plain TCP refused with no
+plaintext leak, proved by make tls-server-test with
+curl. The macOS and Windows TLS server are not built
+yet and refuse, never plain. Native TLS is a later
+step. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully

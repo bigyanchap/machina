@@ -240,7 +240,8 @@ and `959` UDP_CONNECT `string int -> connection bool`, `960`
 UDP_SEND `connection string -> connection int bool`, `961`
 UDP_RECV `connection int -> connection string bool`, `962`
 UDP_PORT `connection -> connection int`, `963` TLS_CONNECT
-`string int -> connection bool`. UDP sockets reuse the
+`string int -> connection bool`, `964` TLS_ACCEPT
+`listener -> listener connection bool`. UDP sockets reuse the
 connection type and close with 955. UDP_BIND needs a listen
 grant, UDP_CONNECT a net grant, protocol must match: a TCP
 grant never allows UDP. A bound socket replies to the last
@@ -277,6 +278,40 @@ commit f020b6ec; the first Windows CI compile found real
 portability errors, now fixed, and the rerun went green,
 Linux guard job green in the same run.
 Native emit refuses TLS_CONNECT E300 named.
+TLS server, iteration 42, Linux interpreter first:
+NET_LISTEN (951) under an exact `--allow-listen
+tls:HOST:PORT` grant makes a TLS listener, and TLS_ACCEPT
+(964) `listener -> listener connection bool` accepts one
+connection and completes the server handshake inside one
+5 second deadline before the program sees it. Both a tcp
+and a tls listen grant for one host and port are ambiguous
+and refused. A tcp grant alone makes a plain listener and
+TLS_ACCEPT on it fails closed; NET_ACCEPT on a TLS listener
+also fails closed. There is no downgrade path. The runner
+supplies `--tls-cert FILE` and `--tls-key FILE` together;
+missing, unreadable, bad, or mismatched files exit 2 before
+anything runs, and a key file readable by group or others
+warns on stderr to chmod 600 it. The private key never
+enters the program or a grant, and the program cannot read
+it. TLS 1.3 is preferred with a TLS 1.2 floor, only
+authenticated encryption suites with forward secrecy,
+ALPN `http/1.1`, no compression, no renegotiation, no
+session tickets or cache. SNI is ignored in version 1, one
+certificate for the listener, and no client certificate is
+requested. Plain TCP to a TLS port fails the handshake,
+answers a dummy connection and ok false, and no plaintext
+is read or sent. Read, write, and close reuse 953, 954,
+and 955 with the same limits. Linux uses OpenSSL loaded at
+run time, fail closed. The macOS and Windows TLS server
+are not built yet: a tls listen grant there refuses and
+never listens plain. Native emit refuses TLS_ACCEPT by
+name with E300. `examples/tls-server.machina` listens on
+localhost port 18444 and answers one HTTPS request with a
+tiny HTTP response. Prove it with one command,
+`make tls-server-test`: fresh localhost test certificate,
+curl fetch trusting it, plain TCP refused, ungranted
+blank. Delete the test certificate and key after.
+
 CI proof is `.github/workflows/windows-tls.yml`, which builds with
 MSYS2 UCRT64 on a Windows runner, builds with
 `mingw32-make CC=gcc`, and runs
