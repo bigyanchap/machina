@@ -707,8 +707,8 @@ on Windows. Native emit-bin binaries do the same: the Mac
 binary binds only dlopen and dlsym and loads AudioToolbox, the
 Linux binary opens /dev/dsp with raw syscalls and stays
 static, and the Windows binary imports winmm only for audio
-programs. ALSA is not spoken yet: a Linux machine with only
-ALSA and no OSS device returns a dummy and ok false, and
+programs. The interpreter speaks ALSA through dlopen with
+OSS as fallback; native Linux binaries are OSS only, and
 verify names that limit. emit-asm refuses audio opcodes by
 name (E300).
 
@@ -815,26 +815,29 @@ version, so sealed programs stay valid.
 
 ## Locked network
 
-Plain TCP only, locked. Never a general unrestricted socket.
-Opcodes 950 to 957: NET_CONNECT, NET_LISTEN, NET_ACCEPT,
+Plain TCP and UDP, locked. Never a general unrestricted socket.
+Opcodes 950 to 962: NET_CONNECT, NET_LISTEN, NET_ACCEPT,
 NET_READ, NET_WRITE, NET_CLOSE_CONN, NET_CLOSE_LISTENER,
-NET_LISTENER_PORT. Connect and listen take a host string and a
+NET_LISTENER_PORT, UDP_BIND, UDP_CONNECT, UDP_SEND, UDP_RECV,
+UDP_PORT. UDP sockets reuse the connection type and close
+with NET_CLOSE_CONN. A bound UDP socket replies to the last
+sender; one datagram is at most 16384 bytes. Connect and listen take a host string and a
 port int and answer a handle and ok. Accept, read, write, and
 bound port borrow the handle, leaving it below the results.
 Close consumes the handle exactly once. A refused or failed
 open answers a dummy handle and ok false; close the dummy once.
 
 The runner grants destinations exactly, `--allow-net
-tcp:HOST:PORT` for connect and `--allow-listen tcp:HOST:PORT`
-for listen, at most 16 grants, strict parsing, no wildcards,
+tcp:HOST:PORT` or `udp:HOST:PORT` for connect and
+`--allow-listen tcp:HOST:PORT` or `udp:HOST:PORT` for listen
+or UDP bind, IPv6 bracketed as `tcp:[::1]:PORT`, at most 16 grants, strict parsing, no wildcards,
 exact host match. The grant is checked before DNS or any
 socket. Port 0 listen is ephemeral only under a port 0 grant;
 a port 0 connect grant reaches only a live listener this same
 run created under a port 0 listen grant on the same host.
 Limits: 64 live connections, 16 live listeners, 1024 total
 connections per run, read chunk 1 to 65536 bytes, 16 MiB in
-and out per connection, 5 second timeouts. No TLS, no UDP,
-IPv4 only. Native binaries parse the same grant flags and do
+and out per connection, 5 second timeouts. No TLS yet. Native binaries parse the same grant flags and do
 not resolve hostnames; use IP literals natively. A server
 serves one connection at a time in an accept loop, or passes
 strings through channels to workers; the connection itself

@@ -114,8 +114,9 @@ iteration 28. Concurrency landed in iteration 29.
   through the same dlopen and dlsym binding, OSS /dev/dsp
   on Linux over raw syscalls with the ELF staying static,
   waveOut winmm imports only for audio programs on Windows.
-  ALSA is not spoken yet; a Linux machine with only ALSA
-  gets a dummy, and verify names that limit. The demo revs
+  The interpreter speaks ALSA through dlopen with OSS
+  fallback; native Linux binaries are OSS only, and verify
+  names that limit. The demo revs
   like an engine and prints false headless. No sound device
   on the build machine, so the dummy path is what is proved
   here; the Mac hearing verdict is pending. Non-audio
@@ -269,17 +270,17 @@ iteration 28. Concurrency landed in iteration 29.
    framebuffer core landed in iteration 17, windows open on
    macOS, Linux, and Windows in the interpreter and in
    native binaries since iterations 18, 19, and 21, and
-   audio landed in iteration 22. Next in this area: ALSA on
-   Linux, so a machine with only ALSA stops getting a dummy.
-   Locked network landed in iteration 30: plain TCP only,
+   audio landed in iteration 22, and ALSA in the interpreter
+   in iteration 35. Locked network landed in iteration 30,
+   UDP and IPv6 in iteration 35: plain TCP and UDP,
    never a general unrestricted socket like Node or Go. The
    program declares network effect 64, the runner grants only
    an approved host, port, and protocol with `--allow-net` or
    `--allow-listen`, explain shows the permission in plain
    words before running, and time, response size, and
    connection count have limits. A program without that grant
-   cannot use the network at all. TLS and UDP are later, under
-   the same grant rule.
+   cannot use the network at all. TLS is later, under the
+   same grant rule.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
    (iteration 11), and Windows PE32+ (iteration 13) directly,

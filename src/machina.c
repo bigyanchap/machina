@@ -46,7 +46,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <time.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 #endif
 #ifndef _WIN32
@@ -239,12 +239,15 @@ enum {
     OP_CHAN_TRY_SEND = 935, OP_CHAN_TRY_RECV = 936,
     OP_CHAN_CLOSE_SEND = 937, OP_CHAN_CLOSE_RECV = 938,
     OP_THREAD_SLEEP_MS = 939, OP_THREAD_YIELD = 940,
-    /* Locked network, iteration 30: plain TCP only, and only to
+    /* Locked network, iteration 30 TCP, 35 UDP and IPv6, only to
        a host, port, and protocol the runner granted. */
     OP_NET_CONNECT = 950, OP_NET_LISTEN = 951,
     OP_NET_ACCEPT = 952, OP_NET_READ = 953, OP_NET_WRITE = 954,
     OP_NET_CLOSE_CONN = 955, OP_NET_CLOSE_LISTENER = 956,
-    OP_NET_LISTENER_PORT = 957
+    OP_NET_LISTENER_PORT = 957,
+    /* UDP datagrams, iteration 35, same locked grant rule. */
+    OP_UDP_BIND = 958, OP_UDP_CONNECT = 959,
+    OP_UDP_SEND = 960, OP_UDP_RECV = 961, OP_UDP_PORT = 962
 };
 
 #define MAX_PARAMS        16
@@ -282,6 +285,8 @@ enum {
 #define MAX_NET_READ_CHUNK  65536LL
 #define MAX_NET_BYTES       (16LL * 1024 * 1024)
 #define NET_TIMEOUT_MS      5000
+#define MAX_NET_DATAGRAM    16384LL
+#define MAX_NET_DATAGRAMS   100000LL
 #define MAX_CHAN_CAP     1024LL
 #define THREAD_STACK_BYTES (8ULL * 1024 * 1024)
 
@@ -1152,6 +1157,11 @@ static const char *opcode_name(uint64_t op) {
         case OP_NET_CLOSE_CONN: return "NET_CLOSE_CONN";
         case OP_NET_CLOSE_LISTENER: return "NET_CLOSE_LISTENER";
         case OP_NET_LISTENER_PORT: return "NET_LISTENER_PORT";
+        case OP_UDP_BIND: return "UDP_BIND";
+        case OP_UDP_CONNECT: return "UDP_CONNECT";
+        case OP_UDP_SEND: return "UDP_SEND";
+        case OP_UDP_RECV: return "UDP_RECV";
+        case OP_UDP_PORT: return "UDP_PORT";
         default: return "UNKNOWN";
     }
 }
@@ -1249,6 +1259,8 @@ static int operand_count(uint64_t op) {
         case OP_NET_ACCEPT: case OP_NET_READ: case OP_NET_WRITE:
         case OP_NET_CLOSE_CONN: case OP_NET_CLOSE_LISTENER:
         case OP_NET_LISTENER_PORT:
+        case OP_UDP_BIND: case OP_UDP_CONNECT:
+        case OP_UDP_SEND: case OP_UDP_RECV: case OP_UDP_PORT:
             return 0;
         default: return -2;
     }
@@ -3996,6 +4008,58 @@ static int check_function(Program *prog, Function *fn, bool is_entry) {
                 }
                 CPUSH(T_INT);
                 break;
+            case OP_UDP_BIND: case OP_UDP_CONNECT:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b); CPOP(a);
+                if (a != T_STRING || b != T_INT) {
+                    check_fail(fn, pc, "E364: %s needs host "
+                        "string, port int", opcode_name(in->op));
+                    goto done;
+                }
+                CPUSH(T_CONNECTION); CPUSH(T_BOOL);
+                break;
+            case OP_UDP_SEND:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_CONNECTION ||
+                    b != T_STRING) {
+                    check_fail(fn, pc, "E365: UDP_SEND needs a "
+                        "network connection, string");
+                    goto done;
+                }
+                CPUSH(T_INT); CPUSH(T_BOOL);
+                break;
+            case OP_UDP_RECV:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                CPOP(b);
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_CONNECTION ||
+                    b != T_INT) {
+                    check_fail(fn, pc, "E366: UDP_RECV needs a "
+                        "network connection, max bytes int");
+                    goto done;
+                }
+                CPUSH(T_STRING); CPUSH(T_BOOL);
+                break;
+            case OP_UDP_PORT:
+                if (require_effect(fn, pc, E_NETWORK,
+                                   "the network") != 0)
+                    goto done;
+                if (work.depth < 1 ||
+                    work.stack[work.depth - 1] != T_CONNECTION) {
+                    check_fail(fn, pc, "E367: UDP_PORT needs a "
+                        "network connection");
+                    goto done;
+                }
+                CPUSH(T_INT);
+                break;
             default:
                 check_fail(fn, pc, "E199: unhandled opcode"); goto done;
         }
@@ -4118,7 +4182,7 @@ done:
 /* functions were rechecked and how many were reused.                */
 /* ------------------------------------------------------------------ */
 
-#define CHECK_CACHE_VERSION 2ULL
+#define CHECK_CACHE_VERSION 3ULL
 #define CHECK_CACHE_MAX_ENTRIES 16384
 #define CHECK_CACHE_MAX_BYTES (32u * 1024u * 1024u)
 
@@ -5169,6 +5233,7 @@ typedef struct {
     volatile int buffer_state[AUDIO_BUFFERS]; /* 0 free, 1 queued */
     int64_t buffer_frames[AUDIO_BUFFERS];
     void *win_handle;           /* Windows waveOut handle */
+    void *alsa;                 /* Linux ALSA snd_pcm_t */
     unsigned char win_headers[AUDIO_BUFFERS][64];
     unsigned char win_pcm[AUDIO_BUFFERS]
                          [AUDIO_BUFFER_FRAMES * 2 * 2];
@@ -5185,12 +5250,17 @@ typedef struct MResult MResult;
    dummy. port is the bound port of a listener. host is the
    granted host string a listener was opened with. */
 typedef struct {
-    int kind;                   /* 0 connection, 1 listener */
+    int kind;   /* 0 TCP conn, 1 TCP listener, 2 UDP bound,
+                   3 UDP connected; UDP reuses connection type */
     int64_t fd;
     int64_t port;
     int64_t bytes_in;
     int64_t bytes_out;
+    int64_t datagrams;
     char host[254];
+    unsigned char peer[128];    /* last UDP sender, for reply */
+    int peer_len;
+    bool has_peer;
 } MNet;
 
 typedef struct {
@@ -6653,48 +6723,62 @@ static bool count_alloc(uint64_t bytes) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Locked network, iteration 30. Plain TCP only. No TLS, no UDP.     */
+/* Locked network, iterations 30 and 35. Plain TCP and UDP.          */
 /*                                                                    */
 /* The program declares effect 64, and the runner grants exact       */
-/* destinations with --allow-net tcp:HOST:PORT (connect) and         */
-/* --allow-listen tcp:HOST:PORT (listen). Both are required: the     */
+/* destinations with --allow-net PROTO:HOST:PORT (connect) and       */
+/* --allow-listen PROTO:HOST:PORT (listen or UDP bind), PROTO tcp    */
+/* or udp. IPv6 literals are bracketed in grants:                    */
+/* tcp:[::1]:PORT. In a program the host string may be ::1 or        */
+/* [::1]; both canonicalize to ::1. Both gates are required: the     */
 /* effect gate refuses the whole run without 64 granted, and each    */
-/* connect or listen is checked against the grants before any DNS    */
-/* lookup or socket exists. No grant means no network, and an        */
-/* ungranted destination is an ok false value, never a connection    */
-/* attempt and never a DNS query. The program cannot widen a grant:  */
-/* host matching is exact after ASCII lowercasing, there are no      */
-/* wildcards, and a redirect is just bytes the program reads, so      */
-/* following one to a new host needs a grant for that host too.      */
+/* open is checked against the grants, protocol included, before     */
+/* any DNS lookup or socket exists. No grant means no network, and   */
+/* an ungranted destination is an ok false value, never a            */
+/* connection attempt, never a datagram, never a DNS query. Host     */
+/* matching is exact after ASCII lowercasing and IPv6                */
+/* canonicalization; there are no wildcards. A TCP grant never       */
+/* allows UDP and a UDP grant never allows TCP.                      */
 /*                                                                    */
-/* A connect grant with port 0 is special and narrow: it allows      */
-/* connecting only to a listener this same run created under a       */
-/* port 0 listen grant on the same host, at the ephemeral port the   */
-/* operating system chose. That is how a program serves itself on    */
-/* loopback without a fixed port and without a broad any-port        */
-/* grant. It never reaches a port some other process opened.         */
+/* A connect grant with port 0 allows connecting only to a listener  */
+/* or UDP bind this same run created under a port 0 listen grant     */
+/* of the same protocol on the same host, at the ephemeral port      */
+/* the operating system chose. It never reaches another process.     */
 /*                                                                    */
 /* Hostnames: only a granted hostname is resolved, once, and the     */
-/* connection goes to the resolved address, never a second lookup.   */
-/* A granted name may still resolve to a private address; granting   */
-/* the name is the runner trusting that name, stated in SECURITY.    */
-/* IPv4 only this iteration. Native binaries take the same flags     */
-/* and the same strictness, but connect and listen there accept IP   */
-/* literals only, because a static binary has no resolver.           */
+/* socket goes to a resolved address, never a second lookup.         */
+/* Resolution may return IPv4 or IPv6. A granted name may resolve    */
+/* to a private address; granting the name is the runner trusting    */
+/* that name, stated in SECURITY. Native binaries take the same      */
+/* flags and strictness, but accept IP literals only, because a      */
+/* static binary has no resolver.                                    */
 /*                                                                    */
-/* Limits: 64 live connections, 16 live listeners, 1024 total        */
-/* connections per run, one read chunk at most 65536 bytes, 16 MiB   */
-/* in and 16 MiB out per connection, and a 5000 millisecond timeout  */
-/* on connect, accept, read, and write. Listener and connection      */
-/* are linear and not sendable, so they stay in one thread.          */
+/* UDP: UDP_BIND binds under a listen grant, UDP_CONNECT connects    */
+/* a datagram socket to one granted peer. UDP_SEND on a bound        */
+/* socket replies to the last sender UDP_RECV heard from; with no    */
+/* sender yet it answers ok false. One datagram is at most 16384     */
+/* bytes; a larger send writes nothing and answers 0, false. At      */
+/* most 100000 datagrams and 16 MiB each way per socket, and every   */
+/* wait times out at 5000 milliseconds. UDP sockets reuse the        */
+/* linear connection type and NET_CLOSE_CONN; NET_READ and           */
+/* NET_WRITE on a UDP socket, and UDP_SEND or UDP_RECV on a TCP      */
+/* connection, answer ok false.                                      */
+/*                                                                    */
+/* Limits: 64 live connections, 16 live listeners and UDP binds,     */
+/* 1024 total connections per run, one read chunk at most 65536      */
+/* bytes, 16 MiB in and 16 MiB out per socket. Listener,             */
+/* connection, and UDP socket are linear and not sendable.           */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    bool listen;                /* false connect, true listen */
-    char host[254];             /* lowercased, exact match */
-    int64_t port;               /* 0 only as documented */
+    bool listen;
+    int proto;                  /* 0 tcp, 1 udp */
+    char host[254];
+    int64_t port;
     bool is_ip;
-    uint32_t ip;                /* host order a.b.c.d packed */
+    int family;                 /* AF_INET, AF_INET6, or 0 name */
+    uint32_t ip;
+    unsigned char ip6[16];
 } NetGrant;
 
 static NetGrant g_net_grants[MAX_NET_GRANTS];
@@ -6702,9 +6786,7 @@ static int g_net_grant_count = 0;
 static _Atomic int64_t g_net_live_conns = 0;
 static _Atomic int64_t g_net_live_listeners = 0;
 static _Atomic int64_t g_net_total_conns = 0;
-/* Ephemeral listeners live in this run, for the port 0 connect
-   grant. Guarded by the host lock. */
-static struct { char host[254]; int64_t port; }
+static struct { char host[254]; int64_t port; int proto; }
     g_net_ephemeral[MAX_NET_LISTENERS];
 static int g_net_ephemeral_count = 0;
 
@@ -6724,16 +6806,12 @@ static void net_close_socket(NetSocket s) { closesocket(s); }
 typedef int NetSocket;
 #define NET_INVALID_SOCKET (-1)
 static bool net_platform_init(void) {
-    /* A write to a closed connection must be an ok false value,
-       never a signal that kills the process. */
     signal(SIGPIPE, SIG_IGN);
     return true;
 }
 static void net_close_socket(NetSocket s) { close(s); }
 #endif
 
-/* Strict IPv4 literal: four decimal parts, no leading zeros
-   except zero itself, so no octal reading can differ. */
 static bool net_parse_ipv4(const char *s, size_t len,
                            uint32_t *out) {
     uint32_t parts[4];
@@ -6760,16 +6838,30 @@ static bool net_parse_ipv4(const char *s, size_t len,
     return true;
 }
 
-/* Host shape shared by grants and program requests: letters,
-   digits, dot, hyphen. Labels are 1 to 63, never start or end
-   with a hyphen, the whole name is at most 253, and a name made
-   only of digits and dots must be a strict IPv4 literal, so a
-   malformed address cannot slip through as a hostname. Output
-   is lowercased. Returns false on any other shape. */
+/* Host shape: hostname labels, strict IPv4, or IPv6 literal
+   with optional brackets. Output lowercased, IPv6 in canonical
+   compressed form, so ::1 and 0:0:0:0:0:0:0:1 are one host. */
 static bool net_normalize_host(const char *s, size_t len,
                                char out[254], bool *is_ip,
-                               uint32_t *ip) {
+                               uint32_t *ip, int *family,
+                               unsigned char ip6[16]) {
+    *is_ip = false; *ip = 0; *family = 0;
+    memset(ip6, 0, 16);
+    if (len >= 2 && s[0] == '[' && s[len - 1] == ']') {
+        s++; len -= 2;
+    }
     if (len == 0 || len > 253) return false;
+    bool has_colon = memchr(s, ':', len) != NULL;
+    if (has_colon) {
+        char buf[254];
+        memcpy(buf, s, len); buf[len] = '\0';
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, buf, &addr) != 1) return false;
+        if (!inet_ntop(AF_INET6, &addr, out, 254)) return false;
+        memcpy(ip6, &addr, 16);
+        *is_ip = true; *family = AF_INET6;
+        return true;
+    }
     bool digits_dots = true;
     size_t label = 0;
     for (size_t i = 0; i < len; i++) {
@@ -6793,31 +6885,39 @@ static bool net_normalize_host(const char *s, size_t len,
     if (label == 0 || label > 63) return false;
     if (out[len - 1] == '-') return false;
     out[len] = '\0';
-    *is_ip = false;
-    *ip = 0;
     if (digits_dots) {
         if (!net_parse_ipv4(out, len, ip)) return false;
-        *is_ip = true;
+        *is_ip = true; *family = AF_INET;
     }
     return true;
 }
 
-/* Parse one runner grant: tcp:HOST:PORT exactly. Strict: the
-   protocol word is tcp, the host has the shape above, the port
-   is decimal with no leading zeros except zero itself. A bad
-   grant is a runner error before the program starts. */
 static int net_add_grant(bool listen, const char *text) {
     if (g_net_grant_count >= MAX_NET_GRANTS)
         return fail("bad network grant: too many, at most %d",
                     MAX_NET_GRANTS);
-    size_t len = strlen(text);
-    if (len < 9 || memcmp(text, "tcp:", 4) != 0)
-        return fail("bad network grant; want tcp:HOST:PORT");
-    const char *colon = strrchr(text, ':');
-    if (colon == text + 3)
-        return fail("bad network grant; want tcp:HOST:PORT");
-    size_t host_len = (size_t)(colon - (text + 4));
-    const char *port_text = colon + 1;
+    int proto;
+    const char *rest;
+    if (strncmp(text, "tcp:", 4) == 0) { proto = 0; rest = text + 4; }
+    else if (strncmp(text, "udp:", 4) == 0) { proto = 1; rest = text + 4; }
+    else return fail("bad network grant; want tcp:HOST:PORT, "
+                     "udp:HOST:PORT, or tcp:[IPv6]:PORT");
+    const char *host_start = rest;
+    size_t host_len;
+    const char *port_text;
+    if (rest[0] == '[') {
+        const char *close_bracket = strstr(rest, "]:");
+        if (!close_bracket)
+            return fail("bad network grant; want tcp:[IPv6]:PORT");
+        host_len = (size_t)(close_bracket - rest) + 1;
+        port_text = close_bracket + 2;
+    } else {
+        const char *colon = strrchr(rest, ':');
+        if (!colon || colon == rest)
+            return fail("bad network grant; want tcp:HOST:PORT");
+        host_len = (size_t)(colon - rest);
+        port_text = colon + 1;
+    }
     if (!*port_text) return fail("bad network grant port");
     if (port_text[0] == '0' && port_text[1] != '\0')
         return fail("bad network grant port");
@@ -6831,22 +6931,22 @@ static int net_add_grant(bool listen, const char *text) {
     NetGrant *grant = &g_net_grants[g_net_grant_count];
     memset(grant, 0, sizeof(*grant));
     grant->listen = listen;
+    grant->proto = proto;
     grant->port = port;
-    if (!net_normalize_host(text + 4, host_len, grant->host,
-                            &grant->is_ip, &grant->ip))
+    if (!net_normalize_host(host_start, host_len, grant->host,
+                            &grant->is_ip, &grant->ip,
+                            &grant->family, grant->ip6))
         return fail("bad network grant host");
     g_net_grant_count++;
     return 0;
 }
 
-/* Is this exact destination granted? Checked before DNS and
-   before any socket. The port 0 connect grant matches only a
-   live ephemeral listener from this same run on the same host. */
-static bool net_granted(bool listen, const char *host,
+static bool net_granted(int proto, bool listen, const char *host,
                         int64_t port) {
     for (int i = 0; i < g_net_grant_count; i++) {
         NetGrant *grant = &g_net_grants[i];
-        if (grant->listen != listen) continue;
+        if (grant->listen != listen || grant->proto != proto)
+            continue;
         if (strcmp(grant->host, host) != 0) continue;
         if (grant->port == port) return true;
         if (!listen && grant->port == 0 && port != 0) {
@@ -6854,6 +6954,7 @@ static bool net_granted(bool listen, const char *host,
             bool live = false;
             for (int k = 0; k < g_net_ephemeral_count; k++) {
                 if (g_net_ephemeral[k].port == port &&
+                    g_net_ephemeral[k].proto == proto &&
                     strcmp(g_net_ephemeral[k].host, host) == 0)
                     live = true;
             }
@@ -6871,8 +6972,6 @@ static MNet *net_dummy(int kind) {
     return net;
 }
 
-/* Reserve one live slot and, for connections, one total slot.
-   Returns false at a cap; the caller answers ok false. */
 static bool net_reserve(bool listener) {
     if (listener) {
         int64_t live = atomic_fetch_add(&g_net_live_listeners, 1);
@@ -6898,16 +6997,19 @@ static void net_release(bool listener) {
     else atomic_fetch_sub(&g_net_live_conns, 1);
 }
 
-/* Close exactly once and free. A dummy frees quietly. Dropping
-   a value and NET_CLOSE both land here; the checker guarantees
-   one of them, never both, never neither. */
+static bool net_is_listener_kind(int kind) {
+    return kind == 1 || kind == 2;
+}
+
 static bool net_destroy(MNet *net) {
     bool ok = true;
     if (net->fd >= 0) {
-        if (net->kind == 1 && net->port != 0) {
+        if (net_is_listener_kind(net->kind) && net->port != 0) {
             host_lock();
             for (int i = 0; i < g_net_ephemeral_count; i++) {
                 if (g_net_ephemeral[i].port == net->port &&
+                    g_net_ephemeral[i].proto ==
+                        (net->kind == 2 ? 1 : 0) &&
                     strcmp(g_net_ephemeral[i].host,
                            net->host) == 0) {
                     g_net_ephemeral[i] =
@@ -6922,7 +7024,7 @@ static bool net_destroy(MNet *net) {
 #else
         if (close((int)net->fd) != 0) ok = false;
 #endif
-        net_release(net->kind == 1);
+        net_release(net_is_listener_kind(net->kind));
     }
     free(net);
     return ok;
@@ -6958,7 +7060,6 @@ static bool net_set_nonblocking(NetSocket s, bool on) {
 #endif
 }
 
-/* Wait until writable or readable, bounded by the timeout. */
 static bool net_wait(NetSocket s, bool writable) {
 #ifdef _WIN32
     fd_set set;
@@ -6984,25 +7085,52 @@ static bool net_wait(NetSocket s, bool writable) {
 #endif
 }
 
-static void net_fill_addr(struct sockaddr_in *addr, uint32_t ip,
-                          int64_t port) {
+/* Build a sockaddr for an IP literal, either family. */
+static int net_fill_sockaddr(struct sockaddr_storage *addr,
+                             int family, uint32_t ip,
+                             const unsigned char ip6[16],
+                             int64_t port) {
     memset(addr, 0, sizeof(*addr));
-    addr->sin_family = AF_INET;
-    addr->sin_port = htons((uint16_t)port);
-    addr->sin_addr.s_addr = htonl(ip);
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)addr;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons((uint16_t)port);
+        memcpy(&a->sin6_addr, ip6, 16);
+        return (int)sizeof(*a);
+    }
+    struct sockaddr_in *a = (struct sockaddr_in *)addr;
+    a->sin_family = AF_INET;
+    a->sin_port = htons((uint16_t)port);
+    a->sin_addr.s_addr = htonl(ip);
+    return (int)sizeof(*a);
 }
 
-/* Connect to one already resolved address with a timeout. */
-static NetSocket net_connect_addr(uint32_t ip, int64_t port) {
-    NetSocket s = socket(AF_INET, SOCK_STREAM, 0);
+static int64_t net_sockaddr_port(struct sockaddr_storage *addr) {
+    if (addr->ss_family == AF_INET6)
+        return ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
+    return ntohs(((struct sockaddr_in *)addr)->sin_port);
+}
+
+/* Connect one resolved address, TCP with timeout or UDP at once. */
+static NetSocket net_connect_addr(int proto,
+                                  struct sockaddr *addr,
+                                  int addr_len) {
+    NetSocket s = socket(addr->sa_family,
+                         proto ? SOCK_DGRAM : SOCK_STREAM, 0);
     if (s == NET_INVALID_SOCKET) return NET_INVALID_SOCKET;
-    struct sockaddr_in addr;
-    net_fill_addr(&addr, ip, port);
+    if (proto == 1) {
+        if (connect(s, addr, addr_len) != 0 ||
+            !net_set_timeouts(s)) {
+            net_close_socket(s);
+            return NET_INVALID_SOCKET;
+        }
+        return s;
+    }
     if (!net_set_nonblocking(s, true)) {
         net_close_socket(s);
         return NET_INVALID_SOCKET;
     }
-    int rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+    int rc = connect(s, addr, addr_len);
     if (rc != 0) {
 #ifdef _WIN32
         bool pending = WSAGetLastError() == WSAEWOULDBLOCK;
@@ -7038,126 +7166,131 @@ static NetSocket net_connect_addr(uint32_t ip, int64_t port) {
     return s;
 }
 
-/* NET_CONNECT and NET_LISTEN share the grant gate. The host
-   string is consumed by the caller either way. On any refusal
-   the result is a dummy handle and ok false. */
-static Value net_open(bool is_listen, MString *host_text,
-                      int64_t port, bool *ok_out) {
-    int type = is_listen ? T_LISTENER : T_CONNECTION;
-    int kind = is_listen ? 1 : 0;
+/* Open TCP connect or listen, UDP connect or bind. The host
+   string is consumed by the caller either way. Refusal answers
+   a dummy handle and ok false, before DNS and before socket. */
+static Value net_open(int proto, bool is_listen,
+                      MString *host_text, int64_t port,
+                      bool *ok_out) {
+    int type = (proto == 0 && is_listen) ? T_LISTENER
+                                         : T_CONNECTION;
+    int kind = proto ? (is_listen ? 2 : 3)
+                     : (is_listen ? 1 : 0);
     *ok_out = false;
     char host[254];
     bool is_ip = false;
     uint32_t ip = 0;
+    int family = 0;
+    unsigned char ip6[16];
     bool shape = !memchr(host_text->bytes, '\0',
                          host_text->byte_len) &&
         net_normalize_host(host_text->bytes, host_text->byte_len,
-                           host, &is_ip, &ip);
+                           host, &is_ip, &ip, &family, ip6);
     if (!shape || port < 0 || port > 65535 ||
         (!is_listen && port == 0)) {
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
-    /* The grant check comes before DNS and before any socket.
-       An ungranted destination leaks nothing. */
-    if (!net_granted(is_listen, host, port) ||
+    if (!net_granted(proto, is_listen, host, port) ||
         !net_platform_init() || !net_reserve(is_listen)) {
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
     NetSocket s = NET_INVALID_SOCKET;
     int64_t bound_port = port;
-    if (is_listen) {
-        /* A is_listen host must be an address this machine owns,
-           so a hostname is resolved once and bound by address.
-           The grant still names the exact host string. */
-        uint32_t bind_ip = ip;
-        if (!is_ip) {
-            struct addrinfo hints;
-            memset(&hints, 0, sizeof(hints));
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            struct addrinfo *result = NULL;
-            if (getaddrinfo(host, NULL, &hints, &result) != 0 ||
-                !result) {
-                if (result) freeaddrinfo(result);
-                net_release(true);
-                Value y = { type, { .net = net_dummy(kind) } };
-                return y;
-            }
-            bind_ip = ntohl(((struct sockaddr_in *)
-                             result->ai_addr)->sin_addr.s_addr);
-            freeaddrinfo(result);
-        }
-        s = socket(AF_INET, SOCK_STREAM, 0);
-        bool good = s != NET_INVALID_SOCKET;
-        if (good) {
-            int one = 1;
-            setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+    if (is_ip) {
+        struct sockaddr_storage addr;
+        int addr_len = net_fill_sockaddr(&addr, family, ip, ip6,
+                                         port);
+        if (is_listen) {
+            s = socket(family, proto ? SOCK_DGRAM : SOCK_STREAM, 0);
+            bool good = s != NET_INVALID_SOCKET;
+            if (good) {
+                int one = 1;
+                setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
 #ifdef _WIN32
-                       (const char *)&one,
+                           (const char *)&one,
 #else
-                       &one,
+                           &one,
 #endif
-                       sizeof(one));
-            struct sockaddr_in addr;
-            net_fill_addr(&addr, bind_ip, port);
-            good = bind(s, (struct sockaddr *)&addr,
-                        sizeof(addr)) == 0 &&
-                   listen(s, 16) == 0 && net_set_timeouts(s);
-            if (good && port == 0) {
-                struct sockaddr_in bound;
-#ifdef _WIN32
-                int bound_len = sizeof(bound);
-#else
-                socklen_t bound_len = sizeof(bound);
-#endif
-                good = getsockname(s,
-                                   (struct sockaddr *)&bound,
-                                   &bound_len) == 0;
-                if (good) bound_port = ntohs(bound.sin_port);
+                           sizeof(one));
+                good = bind(s, (struct sockaddr *)&addr,
+                            addr_len) == 0 &&
+                       (proto == 1 || listen(s, 16) == 0) &&
+                       net_set_timeouts(s);
             }
-        }
-        if (!good) {
-            if (s != NET_INVALID_SOCKET) net_close_socket(s);
-            net_release(true);
-            Value y = { type, { .net = net_dummy(kind) } };
-            return y;
-        }
-    } else if (is_ip) {
-        s = net_connect_addr(ip, port);
-        if (s == NET_INVALID_SOCKET) {
-            net_release(false);
-            Value y = { type, { .net = net_dummy(kind) } };
-            return y;
+            if (!good) {
+                if (s != NET_INVALID_SOCKET) net_close_socket(s);
+                s = NET_INVALID_SOCKET;
+            }
+        } else {
+            s = net_connect_addr(proto, (struct sockaddr *)&addr,
+                                 addr_len);
         }
     } else {
-        /* Resolve the granted name once, then connect to the
-           resolved addresses directly. No second lookup, so a
-           name cannot change its answer between check and
-           connect. Each address gets the connect timeout. */
         struct addrinfo hints;
         memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = proto ? SOCK_DGRAM : SOCK_STREAM;
         struct addrinfo *result = NULL;
         if (getaddrinfo(host, NULL, &hints, &result) != 0) {
-            net_release(false);
-            Value y = { type, { .net = net_dummy(kind) } };
-            return y;
+            result = NULL;
         }
-        for (struct addrinfo *at = result; at; at = at->ai_next) {
-            uint32_t addr_ip = ntohl(((struct sockaddr_in *)
-                at->ai_addr)->sin_addr.s_addr);
-            s = net_connect_addr(addr_ip, port);
-            if (s != NET_INVALID_SOCKET) break;
+        for (struct addrinfo *at = result; at && s == NET_INVALID_SOCKET;
+             at = at->ai_next) {
+            if (at->ai_family != AF_INET &&
+                at->ai_family != AF_INET6) continue;
+            struct sockaddr_storage addr;
+            memcpy(&addr, at->ai_addr, at->ai_addrlen);
+            if (addr.ss_family == AF_INET6)
+                ((struct sockaddr_in6 *)&addr)->sin6_port =
+                    htons((uint16_t)port);
+            else
+                ((struct sockaddr_in *)&addr)->sin_port =
+                    htons((uint16_t)port);
+            if (is_listen) {
+                NetSocket cand = socket(at->ai_family,
+                    proto ? SOCK_DGRAM : SOCK_STREAM, 0);
+                if (cand == NET_INVALID_SOCKET) continue;
+                int one = 1;
+                setsockopt(cand, SOL_SOCKET, SO_REUSEADDR,
+#ifdef _WIN32
+                           (const char *)&one,
+#else
+                           &one,
+#endif
+                           sizeof(one));
+                if (bind(cand, (struct sockaddr *)&addr,
+                         (int)at->ai_addrlen) == 0 &&
+                    (proto == 1 || listen(cand, 16) == 0) &&
+                    net_set_timeouts(cand)) {
+                    s = cand;
+                } else {
+                    net_close_socket(cand);
+                }
+            } else {
+                s = net_connect_addr(proto,
+                                     (struct sockaddr *)&addr,
+                                     (int)at->ai_addrlen);
+            }
         }
-        freeaddrinfo(result);
-        if (s == NET_INVALID_SOCKET) {
-            net_release(false);
-            Value y = { type, { .net = net_dummy(kind) } };
-            return y;
-        }
+        if (result) freeaddrinfo(result);
+    }
+    if (s == NET_INVALID_SOCKET) {
+        net_release(is_listen);
+        Value y = { type, { .net = net_dummy(kind) } };
+        return y;
+    }
+    {
+        struct sockaddr_storage bound;
+#ifdef _WIN32
+        int bound_len = sizeof(bound);
+#else
+        socklen_t bound_len = sizeof(bound);
+#endif
+        if (getsockname(s, (struct sockaddr *)&bound,
+                        &bound_len) == 0)
+            bound_port = net_sockaddr_port(&bound);
     }
     MNet *net = xcalloc(1, sizeof(MNet));
     net->kind = kind;
@@ -7171,6 +7304,7 @@ static Value net_open(bool is_listen, MString *host_text,
                      254, "%s", host);
             g_net_ephemeral[g_net_ephemeral_count].port =
                 bound_port;
+            g_net_ephemeral[g_net_ephemeral_count].proto = proto;
             g_net_ephemeral_count++;
         }
         host_unlock();
@@ -7180,10 +7314,10 @@ static Value net_open(bool is_listen, MString *host_text,
     return y;
 }
 
-/* NET_ACCEPT: wait bounded, then one linear connection. */
 static Value net_accept(MNet *listener, bool *ok_out) {
     *ok_out = false;
-    if (listener->fd < 0 || !net_reserve(false)) {
+    if (listener->fd < 0 || listener->kind != 1 ||
+        !net_reserve(false)) {
         Value y = { T_CONNECTION, { .net = net_dummy(0) } };
         return y;
     }
@@ -7207,15 +7341,10 @@ static Value net_accept(MNet *listener, bool *ok_out) {
     return y;
 }
 
-/* NET_READ: at most max bytes, at most the remaining byte cap.
-   The bytes are raw. A string keeps them as bytes; the
-   codepoint count counts non-continuation bytes, the same
-   rough count raw bytes get elsewhere. End of stream, timeout,
-   and error are empty string and ok false. */
 static MString *net_read(MNet *conn, int64_t max_bytes,
                          bool *ok_out) {
     *ok_out = false;
-    if (conn->fd < 0 || max_bytes < 1 ||
+    if (conn->fd < 0 || conn->kind != 0 || max_bytes < 1 ||
         max_bytes > MAX_NET_READ_CHUNK) {
         return make_string_bytes("", 0, 0);
     }
@@ -7246,14 +7375,10 @@ static MString *net_read(MNet *conn, int64_t max_bytes,
     return str;
 }
 
-/* NET_WRITE: all bytes or an honest count. A write that would
-   pass the byte cap writes nothing and answers 0, false.
-   Partial sends loop until done, timeout, or error; the count
-   says how many bytes left before a failure. */
 static int64_t net_write(MNet *conn, MString *data,
                          bool *ok_out) {
     *ok_out = false;
-    if (conn->fd < 0) return 0;
+    if (conn->fd < 0 || conn->kind != 0) return 0;
     if ((int64_t)data->byte_len >
         MAX_NET_BYTES - conn->bytes_out) return 0;
     size_t sent = 0;
@@ -7279,6 +7404,92 @@ static int64_t net_write(MNet *conn, MString *data,
     return (int64_t)sent;
 }
 
+/* UDP_SEND: one datagram, all or nothing. Connected sockets
+   send to their peer; bound sockets reply to the last sender. */
+static int64_t udp_send(MNet *sock, MString *data, bool *ok_out) {
+    *ok_out = false;
+    if (sock->fd < 0 || (sock->kind != 2 && sock->kind != 3))
+        return 0;
+    if ((int64_t)data->byte_len > MAX_NET_DATAGRAM ||
+        (int64_t)data->byte_len >
+            MAX_NET_BYTES - sock->bytes_out ||
+        sock->datagrams >= MAX_NET_DATAGRAMS)
+        return 0;
+    if (sock->kind == 2 && !sock->has_peer) return 0;
+    if (sock->kind == 2) {
+        /* Reply connects the bound socket to its sender, so
+           later datagrams come only from that peer. */
+        if (connect((NetSocket)sock->fd,
+                    (struct sockaddr *)sock->peer,
+                    sock->peer_len) != 0)
+            return 0;
+        sock->has_peer = true;
+    }
+    int64_t sent;
+#ifdef _WIN32
+    sent = send((NetSocket)sock->fd, data->bytes,
+                (int)data->byte_len, 0);
+#else
+    do {
+        sent = send((int)sock->fd, data->bytes,
+                    data->byte_len, 0);
+    } while (sent < 0 && errno == EINTR);
+#endif
+    if (sent != (int64_t)data->byte_len) return 0;
+    sock->bytes_out += sent;
+    sock->datagrams++;
+    *ok_out = true;
+    return sent;
+}
+
+/* UDP_RECV: one datagram, sender remembered for reply. A
+   datagram larger than max is truncated by the operating
+   system, the standard datagram rule, stated in the manual. */
+static MString *udp_recv(MNet *sock, int64_t max_bytes,
+                         bool *ok_out) {
+    *ok_out = false;
+    if (sock->fd < 0 || (sock->kind != 2 && sock->kind != 3) ||
+        max_bytes < 1 || max_bytes > MAX_NET_READ_CHUNK ||
+        sock->datagrams >= MAX_NET_DATAGRAMS) {
+        return make_string_bytes("", 0, 0);
+    }
+    int64_t remaining = MAX_NET_BYTES - sock->bytes_in;
+    if (remaining <= 0) return make_string_bytes("", 0, 0);
+    if (max_bytes > remaining) max_bytes = remaining;
+    char *buf = xmalloc((size_t)max_bytes);
+    struct sockaddr_storage from;
+#ifdef _WIN32
+    int from_len = sizeof(from);
+    int got = recvfrom((NetSocket)sock->fd, buf,
+                       (int)max_bytes, 0,
+                       (struct sockaddr *)&from, &from_len);
+#else
+    socklen_t from_len = sizeof(from);
+    ssize_t got;
+    do {
+        from_len = sizeof(from);
+        got = recvfrom((int)sock->fd, buf, (size_t)max_bytes, 0,
+                       (struct sockaddr *)&from, &from_len);
+    } while (got < 0 && errno == EINTR);
+#endif
+    if (got < 0) {
+        free(buf);
+        return make_string_bytes("", 0, 0);
+    }
+    memcpy(sock->peer, &from, (size_t)from_len);
+    sock->peer_len = from_len;
+    sock->has_peer = true;
+    sock->bytes_in += got;
+    sock->datagrams++;
+    size_t cps = 0;
+    for (int64_t i = 0; i < got; i++) {
+        if (((unsigned char)buf[i] & 0xC0) != 0x80) cps++;
+    }
+    MString *str = make_string_bytes(buf, (size_t)got, cps);
+    free(buf);
+    *ok_out = true;
+    return str;
+}
 
 /* Graphics: a software framebuffer a racing game can render
    into. No window yet; frames are saved as PPM through the same
@@ -8807,8 +9018,8 @@ static bool window_poll_key(MWindow *win, int64_t *key) {
 /* interpreter plays through AudioQueue on macOS, loaded with         */
 /* dlopen from the fixed AudioToolbox path, through the OSS device    */
 /* /dev/dsp on Linux when present, and through waveOut on Windows.    */
-/* ALSA is not spoken yet: a Linux machine with only ALSA and no      */
-/* OSS device returns a dummy and ok false. One device at a time:     */
+/* Linux ALSA through dlopen, iteration 35, OSS fallback; native      */
+/* Linux binaries stay OSS only. One device at a time:     */
 /* a second open while one is live returns a dummy. Rate 8000 to      */
 /* 192000, channels 1 or 2; anything else is a dummy. AUDIO_WRITE     */
 /* never blocks: it queues as many whole frames as the queue has      */
@@ -9098,7 +9309,89 @@ static void mac_audio_destroy(MAudio *audio, bool drain) {
 #define OSS_GETOSPACE 0x8010500CUL
 #define OSS_SYNC 0x5001UL
 
+/* ALSA through dlopen, iteration 35: no link dependency, the
+   same route as Mac AudioQueue. libasound is loaded only when
+   audio opens; absence or failure falls back to OSS, then to
+   a clean dummy. */
+typedef int (*AlsaOpenFn)(void **, const char *, int, int);
+typedef int (*AlsaSetParamsFn)(void *, int, int, unsigned int,
+                               unsigned int, int, unsigned int);
+typedef long (*AlsaWriteFn)(void *, const void *,
+                            unsigned long);
+typedef long (*AlsaAvailFn)(void *);
+typedef int (*AlsaSimpleFn)(void *);
+static struct {
+    bool tried;
+    AlsaOpenFn open;
+    AlsaSetParamsFn set_params;
+    AlsaWriteFn writei;
+    AlsaAvailFn avail;
+    AlsaSimpleFn drain, close, prepare;
+} g_alsa;
+static void alsa_quiet(const char *file, int line,
+                       const char *function, int err,
+                       const char *fmt, ...) {
+    (void)file; (void)line; (void)function; (void)err;
+    (void)fmt;
+}
+static bool alsa_load(void) {
+    if (g_alsa.tried) return g_alsa.open != NULL;
+    g_alsa.tried = true;
+    void *lib = dlopen("libasound.so.2", RTLD_NOW);
+    if (!lib) lib = dlopen("libasound.so", RTLD_NOW);
+    if (!lib) return false;
+    /* Silence ALSA config noise on machines with no card: a
+       dummy answer must stay clean on stderr. */
+    typedef int (*AlsaErrFn)(void (*)(const char *, int,
+                                      const char *, int,
+                                      const char *, ...));
+    AlsaErrFn set_handler = (AlsaErrFn)
+        dlsym(lib, "snd_lib_error_set_handler");
+    if (set_handler) set_handler(alsa_quiet);
+    g_alsa.open = (AlsaOpenFn)dlsym(lib, "snd_pcm_open");
+    g_alsa.set_params = (AlsaSetParamsFn)
+        dlsym(lib, "snd_pcm_set_params");
+    g_alsa.writei = (AlsaWriteFn)dlsym(lib, "snd_pcm_writei");
+    g_alsa.avail = (AlsaAvailFn)
+        dlsym(lib, "snd_pcm_avail_update");
+    g_alsa.drain = (AlsaSimpleFn)dlsym(lib, "snd_pcm_drain");
+    g_alsa.close = (AlsaSimpleFn)dlsym(lib, "snd_pcm_close");
+    g_alsa.prepare = (AlsaSimpleFn)dlsym(lib, "snd_pcm_prepare");
+    if (!g_alsa.open || !g_alsa.set_params || !g_alsa.writei ||
+        !g_alsa.avail || !g_alsa.drain || !g_alsa.close ||
+        !g_alsa.prepare) {
+        memset(&g_alsa, 0, sizeof(g_alsa));
+        g_alsa.tried = true;
+        return false;
+    }
+    return true;
+}
+static bool alsa_audio_open(MAudio *audio) {
+    if (!alsa_load()) return false;
+    void *pcm = NULL;
+    /* stream 0 playback, mode 1 nonblocking */
+    if (g_alsa.open(&pcm, "default", 0, 1) != 0 || !pcm)
+        return false;
+    /* format 2 S16_LE, access 3 rw interleaved */
+    if (g_alsa.set_params(pcm, 2, 3,
+                          (unsigned int)audio->channels,
+                          (unsigned int)audio->rate, 1,
+                          500000) != 0) {
+        g_alsa.close(pcm);
+        return false;
+    }
+    audio->alsa = pcm;
+    return true;
+}
+static void alsa_audio_destroy(MAudio *audio, bool drain) {
+    if (!audio->alsa) return;
+    if (drain) g_alsa.drain(audio->alsa);
+    g_alsa.close(audio->alsa);
+    audio->alsa = NULL;
+}
+
 static bool linux_audio_open(MAudio *audio) {
+    if (alsa_audio_open(audio)) return true;
     int fd = open("/dev/dsp", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return false;
     int format = OSS_AFMT_S16_LE;
@@ -9118,6 +9411,15 @@ static bool linux_audio_open(MAudio *audio) {
 }
 
 static int64_t linux_audio_space(MAudio *audio) {
+    if (audio->alsa) {
+        long avail = g_alsa.avail(audio->alsa);
+        if (avail < 0) {
+            g_alsa.prepare(audio->alsa);
+            return 0;
+        }
+        int64_t cap = AUDIO_BUFFERS * AUDIO_BUFFER_FRAMES;
+        return avail > cap ? cap : avail;
+    }
     struct { int fragments, fragstotal, fragsize, bytes; } info;
     memset(&info, 0, sizeof(info));
     if (ioctl(audio->fd, OSS_GETOSPACE, &info) != 0)
@@ -9211,6 +9513,7 @@ static void audio_destroy(MAudio *audio) {
     mac_audio_destroy(audio, true);
 #endif
 #ifdef __linux__
+    alsa_audio_destroy(audio, true);
     if (audio->fd >= 0) {
         ioctl(audio->fd, OSS_SYNC, 0);
         close(audio->fd);
@@ -9268,6 +9571,7 @@ static MAudio *audio_open(int64_t rate, int64_t channels,
     mac_audio_destroy(audio, false);
 #endif
 #ifdef __linux__
+    alsa_audio_destroy(audio, false);
     if (audio->fd >= 0) close(audio->fd);
 #endif
 #ifdef _WIN32
@@ -9308,6 +9612,15 @@ static int64_t audio_queue_pcm(MAudio *audio, const int16_t *pcm,
                                int64_t frames) {
     if (!audio || audio->dummy || frames <= 0) return 0;
 #ifdef __linux__
+    if (audio->alsa) {
+        long wrote = g_alsa.writei(audio->alsa, pcm,
+                                   (unsigned long)frames);
+        if (wrote == -32) {          /* underrun */
+            g_alsa.prepare(audio->alsa);
+            return 0;
+        }
+        return wrote < 0 ? 0 : wrote;
+    }
     int64_t frame_bytes = audio->channels * 2;
     ssize_t wrote = write(audio->fd, pcm,
                           (size_t)(frames * frame_bytes));
@@ -12445,7 +12758,8 @@ static int vm_call(Program *prog, Function *entry, Value *args,
             case OP_THREAD_YIELD:
                 thread_yield();
                 break;
-            case OP_NET_CONNECT: case OP_NET_LISTEN: {
+            case OP_NET_CONNECT: case OP_NET_LISTEN:
+            case OP_UDP_BIND: case OP_UDP_CONNECT: {
                 b = VPOP(); a = VPOP();
                 if (!count_alloc(sizeof(MNet))) {
                     fail("R011: allocation budget of %" PRIu64
@@ -12455,7 +12769,10 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 }
                 bool ok;
                 Value handle = net_open(
-                    in->op == OP_NET_LISTEN, a.v.s, b.v.i, &ok);
+                    in->op >= OP_UDP_BIND ? 1 : 0,
+                    in->op == OP_NET_LISTEN ||
+                        in->op == OP_UDP_BIND,
+                    a.v.s, b.v.i, &ok);
                 value_drop(a);
                 VPUSH(handle);
                 VPUSH(value_bool(ok));
@@ -12501,10 +12818,32 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 VPUSH(value_bool(net_destroy(a.v.net)));
                 break;
             case OP_NET_LISTENER_PORT:
+            case OP_UDP_PORT:
                 a = frame->stack[frame->depth - 1];
                 VPUSH(value_int(a.v.net->fd < 0 ? 0
                                                 : a.v.net->port));
                 break;
+            case OP_UDP_SEND: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool ok;
+                int64_t sent = udp_send(a.v.net, b.v.s, &ok);
+                value_drop(b);
+                VPUSH(value_int(sent));
+                VPUSH(value_bool(ok));
+                break;
+            }
+            case OP_UDP_RECV: {
+                b = VPOP();
+                a = frame->stack[frame->depth - 1];
+                bool ok;
+                MString *str = udp_recv(a.v.net, b.v.i, &ok);
+                count_alloc(sizeof(MString) + str->byte_len + 1);
+                Value y = { T_STRING, { .s = str } };
+                VPUSH(y);
+                VPUSH(value_bool(ok));
+                break;
+            }
             default:
                 fail("R010: unhandled opcode %" PRIu64, in->op);
                 goto done;
@@ -13289,7 +13628,7 @@ static const struct XEffectWord X_EFFECTS[] = {
                   "touch files" },
     { E_GRAPHICS, "draw pictures into a framebuffer and open a window",
                   "draw graphics or open a window" },
-    { E_NETWORK,  "use plain TCP only to a host and port the "
+    { E_NETWORK,  "use plain TCP and UDP only to a host and port the "
                   "runner granted with --allow-net or "
                   "--allow-listen; no grant means no network",
                   "use the network" },
@@ -15646,24 +15985,28 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
         case OP_THREAD_YIELD:
             x_line(ctx, indent, "yield the processor to other threads");
             return 0;
-        case OP_NET_CONNECT: case OP_NET_LISTEN: {
+        case OP_NET_CONNECT: case OP_NET_LISTEN:
+        case OP_UDP_BIND: case OP_UDP_CONNECT: {
             XExpr *port = x_stack_pop(stack);
             XExpr *host = x_stack_pop(stack);
             XExpr *e = x_expr(
-                x_fmt("%s plain TCP %s %s port %s, only if the "
-                      "runner granted that exact host and port "
-                      "(a dummy handle if refused)",
-                      op == OP_NET_CONNECT ? "connect" : "listen",
-                      op == OP_NET_CONNECT ? "to" : "on",
+                x_fmt("%s plain %s %s %s port %s, only if the "
+                      "runner granted that exact host, port, "
+                      "and protocol (a dummy handle if refused)",
+                      op == OP_NET_LISTEN ? "listen" :
+                      op == OP_UDP_BIND ? "bind UDP" : "connect",
+                      op >= OP_UDP_BIND ? "UDP" : "TCP",
+                      op == OP_NET_LISTEN ||
+                          op == OP_UDP_BIND ? "on" : "to",
                       host->text, port->text),
-                8, op == OP_NET_CONNECT ? T_CONNECTION
-                                        : T_LISTENER);
+                8, op == OP_NET_LISTEN ? T_LISTENER
+                                        : T_CONNECTION);
             e->side_effect = true;
             x_stack_push(stack, e);
             x_push_flag(stack,
-                x_strdup(op == OP_NET_CONNECT
-                             ? "the connection opened"
-                             : "the listener opened"),
+                x_strdup(op == OP_NET_LISTEN
+                             ? "the listener opened"
+                             : "the socket opened"),
                 NULL, "network refusal ignored", false);
             x_expr_free(host); x_expr_free(port);
             return 0;
@@ -15727,13 +16070,44 @@ static size_t x_render_instr(XCtx *ctx, size_t pc, size_t end,
             x_expr_free(a);
             return 0;
         }
-        case OP_NET_LISTENER_PORT: {
+        case OP_NET_LISTENER_PORT: case OP_UDP_PORT: {
             XExpr *owner = x_stack_pop(stack);
             x_borrow_owner(ctx, indent, owner);
             x_stack_push(stack, owner);
             x_stack_push(stack, x_expr(
                 x_fmt("bound port of %s", owner->text),
                 8, T_INT));
+            return 0;
+        }
+        case OP_UDP_SEND: {
+            XExpr *value = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("one UDP datagram of %s sent from %s",
+                      value->text, owner->text), 8, T_INT);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("the datagram was sent"),
+                        NULL, "send failure ignored", true);
+            x_expr_free(value);
+            return 0;
+        }
+        case OP_UDP_RECV: {
+            XExpr *max = x_stack_pop(stack);
+            XExpr *owner = x_stack_pop(stack);
+            x_borrow_owner(ctx, indent, owner);
+            x_stack_push(stack, owner);
+            XExpr *e = x_expr(
+                x_fmt("one UDP datagram up to %s bytes received "
+                      "on %s (empty on timeout or error)",
+                      max->text, owner->text), 8, T_STRING);
+            e->side_effect = true;
+            x_stack_push(stack, e);
+            x_push_flag(stack, x_strdup("a datagram arrived"),
+                        NULL, "receive timeout ignored", true);
+            x_expr_free(max);
             return 0;
         }
         default:
@@ -16192,7 +16566,7 @@ static bool emit_supported(uint64_t op) {
    dlsym and loads AudioToolbox, the Linux ELF opens the OSS
    device /dev/dsp with raw syscalls and stays static, and the
    Windows PE imports winmm only for audio programs. Linux
-   ALSA is not spoken yet, so verify names that limit. */
+   ALSA is interpreter-only through dlopen; verify names that. */
 /* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64. */
 static bool emit_bin_supported_target(uint64_t op, int target) {
     (void)target;   /* window and audio are native everywhere */
@@ -16204,7 +16578,7 @@ static bool emit_bin_supported_target(uint64_t op, int target) {
         return true;
     if (op >= OP_THREAD_SPAWN && op <= OP_THREAD_YIELD)
         return true;
-    if (op >= OP_NET_CONNECT && op <= OP_NET_LISTENER_PORT)
+    if (op >= OP_NET_CONNECT && op <= OP_UDP_PORT)
         return true;
     if (emit_supported(op)) return true;
     switch (op) {
@@ -16509,7 +16883,7 @@ static bool prog_uses_network(Program *prog) {
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
             if (op >= OP_NET_CONNECT &&
-                op <= OP_NET_LISTENER_PORT)
+                op <= OP_UDP_PORT)
                 return true;
         }
     }
@@ -17003,9 +17377,10 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_THREAD_SLEEP_MS: d--; break;
                 case OP_THREAD_YIELD: break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
+                case OP_UDP_BIND: case OP_UDP_CONNECT:
                     cur[d - 2] = (uint16_t)(
-                        in->op == OP_NET_CONNECT ? T_CONNECTION
-                                                 : T_LISTENER);
+                        in->op == OP_NET_LISTEN ? T_LISTENER
+                                                 : T_CONNECTION);
                     cur[d - 1] = T_BOOL;
                     break;
                 case OP_NET_ACCEPT:
@@ -17014,13 +17389,16 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_NET_READ:
                     d--; cur[d++] = T_STRING; cur[d++] = T_BOOL;
                     break;
-                case OP_NET_WRITE:
+                case OP_NET_WRITE: case OP_UDP_SEND:
                     d--; cur[d++] = T_INT; cur[d++] = T_BOOL;
+                    break;
+                case OP_UDP_RECV:
+                    d--; cur[d++] = T_STRING; cur[d++] = T_BOOL;
                     break;
                 case OP_NET_CLOSE_CONN:
                 case OP_NET_CLOSE_LISTENER:
                     cur[d - 1] = T_BOOL; break;
-                case OP_NET_LISTENER_PORT:
+                case OP_NET_LISTENER_PORT: case OP_UDP_PORT:
                     cur[d++] = T_INT; break;
                 default: break;
             }
@@ -19041,16 +19419,22 @@ enum { CONC_LOCK = 0, CONC_UNLOCK, CONC_MUTEX_LOCK,
 enum { CG_ALLOC_LOCK = 1024, CG_HOST_LOCK = 1152,
        CG_LIVE_THREADS = 1280, CG_LIVE_CHANNELS = 1288,
        CG_TRAP_TABLE = 2048, CG_TRAP_ENTRIES = 128 };
-/* Locked network runtime labels, iteration 30. Same label set
-   for ARM64 and x64; each emitter writes its own code. State
-   sits in the allocator globals page between the concurrency
-   counts and the trap table: a spinlock, live and total counts,
-   the grant table (16 entries of 32 bytes: kind, port, packed
-   address and host length, host pointer into the command line),
-   then ephemeral listener entries (16 packed address and port
-   words). A network object is 64 bytes: socket at 0, bound
-   port at 8, bytes in at 16, kind at 24, bytes out at 32,
-   bound address at 40. A dummy socket is -1. */
+/* Locked network runtime labels, iterations 30 and 35. Same
+   label set for ARM64 and x64; each emitter writes its own
+   code. State sits in the allocator globals page between the
+   concurrency counts and the trap table: a spinlock, live and
+   total counts, the grant table (16 entries of 32 bytes: kind
+   bits (1 listen, 2 hostname, 4 UDP, 8 IPv6), port, packed
+   low-32 address and host length, host pointer into the
+   command line, inside the brackets for an IPv6 grant), then
+   ephemeral entries (16 words: low-32 address, port at bit 32,
+   UDP at bit 48, IPv6 at bit 49). Object kinds: 0 TCP
+   connection, 1 TCP listener, 2 UDP bound, 3 UDP connected.
+   A network object is 128 bytes: socket at 0, bound port at 8,
+   bytes in at 16, type at 24, bytes out at 32, bound low-32
+   address at 40, kind at 48, family code at 56 (1 IPv4,
+   2 IPv6), peer sockaddr at 64 (28 bytes), peer length at 96,
+   has peer at 104, datagrams at 112. A dummy socket is -1. */
 enum { NET_INIT = 0, NET_LOCK, NET_UNLOCK, NET_DUMMY,
        NET_MATCH, NET_OPEN, NET_ACCEPT, NET_READ, NET_WRITE,
        NET_CLOSE, NET_DROP, NET_COUNT };
@@ -33488,15 +33872,16 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_LEAVE_CRITICAL, XIMP_DELETE_CRITICAL,
        XIMP_SLEEP_CONDITION, XIMP_WAKE_CONDITION,
        XIMP_WAKE_ALL_CONDITION,
-       /* Network imports, iteration 30: ws2_32, only in network
-          programs, plus GetCommandLineA in its own kernel32
-          group so the grant flags can be parsed. Appended after
-          every older identity, so slot order never moves. */
+       /* Network imports, iterations 30 and 35: ws2_32, only
+          in network programs, plus GetCommandLineA in its own
+          kernel32 group so the grant flags can be parsed.
+          Appended after every older identity, so slot order
+          never moves. */
        XIMP_WSA_STARTUP, XIMP_SOCKET, XIMP_CONNECT, XIMP_BIND,
        XIMP_LISTEN, XIMP_ACCEPT, XIMP_CLOSE_SOCKET, XIMP_RECV,
        XIMP_SEND, XIMP_SET_SOCK_OPT, XIMP_GET_SOCK_OPT,
        XIMP_GET_SOCK_NAME, XIMP_IOCTL_SOCKET, XIMP_SELECT,
-       XIMP_WSA_GET_LAST_ERROR,
+       XIMP_WSA_GET_LAST_ERROR, XIMP_RECVFROM, XIMP_SENDTO,
        XIMP_GET_COMMAND_LINE_A,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
@@ -52509,18 +52894,22 @@ static void ce_emit_all(Ce *e, size_t cli_label,
 }
 
 
-/* Locked network runtime for x64, iteration 30. Plain TCP only.
-   Grants come from the command line flags --allow-effects,
-   --allow-net tcp:HOST:PORT, and --allow-listen tcp:HOST:PORT,
-   parsed strictly at entry; a bad grant writes one line to
-   standard error and exits 2 before the entry function runs.
-   No grant means no network: every open answers a dummy handle
-   and ok false, and no socket is created. Native connect and
-   listen accept IP literals only, because a static binary has
-   no resolver; a hostname grant parses and matches by name,
-   then the open refuses. The interpreter resolves granted
-   hostnames. Helpers take rcx, rdx, r8, return rax with a
-   second result in rdx, and preserve rbx, r12 to r15. */
+/* Locked network runtime for x64, iterations 30 and 35. TCP
+   and UDP, IPv4 and IPv6. Grants come from the command line
+   flags --allow-effects, --allow-net PROTO:HOST:PORT, and
+   --allow-listen PROTO:HOST:PORT with PROTO tcp or udp and an
+   IPv6 host bracketed, tcp:[::1]:PORT, parsed strictly at
+   entry; a bad grant writes one line to standard error and
+   exits 2 before the entry function runs. No grant means no
+   network: every open answers a dummy handle and ok false,
+   and no socket is created. Native opens accept IP literals
+   only, because a static binary has no resolver; a hostname
+   grant parses and matches by name, then the open refuses.
+   The interpreter resolves granted hostnames. Native IPv6
+   text forms are ::, ::1, and a full eight hex groups, and
+   grant and program text must match after lowercasing,
+   brackets aside. Helpers take rcx, rdx, r8, return rax with
+   a second result in rdx, and preserve rbx, r12 to r15. */
 static void xn_state_load(X64Code *c, int reg, int off) {
     x_load_mem(c, reg, X_R14, off);
 }
@@ -52559,6 +52948,34 @@ static void xn_lea_pair(X64Code *c, int reg, int index,
     x_u32(c, (uint32_t)disp);
 }
 
+/* rax holds one byte; turn it into its hex value 0 to 15, or
+   jump to bad when it is not a hex digit. */
+static void xn_hex_digit(X64Code *c, size_t bad) {
+    size_t digit = x_new_label(c);
+    size_t upper = x_new_label(c);
+    size_t done = x_new_label(c);
+    xn_cmp_imm(c, X_RAX, '0');
+    x_jcc(c, XCC_B, bad);
+    xn_cmp_imm(c, X_RAX, '9');
+    x_jcc(c, XCC_BE, digit);
+    xn_cmp_imm(c, X_RAX, 'a');
+    x_jcc(c, XCC_B, upper);
+    xn_cmp_imm(c, X_RAX, 'f');
+    x_jcc(c, XCC_A, bad);
+    x_alu_ri(c, 5, X_RAX, 'a' - 10);
+    x_jmp(c, done);
+    x_set_label(c, upper);
+    xn_cmp_imm(c, X_RAX, 'A');
+    x_jcc(c, XCC_B, bad);
+    xn_cmp_imm(c, X_RAX, 'F');
+    x_jcc(c, XCC_A, bad);
+    x_alu_ri(c, 5, X_RAX, 'A' - 10);
+    x_jmp(c, done);
+    x_set_label(c, digit);
+    x_alu_ri(c, 5, X_RAX, '0');
+    x_set_label(c, done);
+}
+
 static void x_emit_network(X64Code *c, const size_t *heap,
                            size_t *net) {
     size_t lbl_parse_dec = x_new_label(c);
@@ -52593,8 +53010,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_dword_imm(c, X_R14, NG_LOCK, 0);
     x_ret(c);
 
-    /* dummy(rcx kind 0 connection, 1 listener) -> rax object.
-       Socket -1, every operation on it fails, close succeeds. */
+    /* dummy(rcx kind 0 to 3) -> rax object. Socket -1, every
+       operation on it fails, close succeeds. Only kind 1, the
+       TCP listener, carries the listener type; UDP sockets
+       carry the connection type, like the interpreter. */
     x_set_label(c, net[NET_DUMMY]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -52602,20 +53021,21 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_byte(c, 0xF0);
     x_alu_ri(c, 5, X_RSP, 128);
     x_loc_store(c, X_RCX, 0);
-    x_mov_ri(c, X_RCX, 64);
+    x_mov_ri(c, X_RCX, 128);
     x_call(c, heap[HEAP_ALLOC]);
     x_loc_store(c, X_RAX, 1);
     x_mov_rr(c, X_RCX, X_RAX);
-    x_mov_ri(c, X_RDX, 64);
+    x_mov_ri(c, X_RDX, 128);
     x_call(c, heap[HEAP_MEMSET0]);
     x_loc_load(c, X_RAX, 1);
     x_mov_ri(c, X_RDX, (uint64_t)-1);
     x_store_mem(c, X_RDX, X_RAX, 0);
     x_loc_load(c, X_RDX, 0);
-    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
+    xn_cmp_imm(c, X_RDX, 1);
     size_t dummy_conn = x_new_label(c);
     size_t dummy_done = x_new_label(c);
-    x_jcc(c, XCC_E, dummy_conn);
+    x_jcc(c, XCC_NE, dummy_conn);
     x_mov_ri(c, X_RDX, T_LISTENER);
     x_jmp(c, dummy_done);
     x_set_label(c, dummy_conn);
@@ -52676,10 +53096,14 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_io_epilogue(c);
 
     /* host_check(rcx ptr, rdx len, r8 lower in place) ->
-       rax ok, rdx packed address, r8 is IP literal. Same host
-       shape as the interpreter: letters, digits, dot, hyphen,
-       labels 1 to 63, no hyphen at a label edge, and a name of
-       digits and dots only must be a strict IPv4 literal. */
+       rax ok, rdx packed low-32 address, r8 family code
+       (0 hostname, 1 IPv4, 2 IPv6). Same host shape as the
+       interpreter: letters, digits, dot, hyphen, labels 1 to
+       63, no hyphen at a label edge, and a name of digits and
+       dots only must be a strict IPv4 literal. A colon means
+       IPv6, and native supports only ::, ::1, and a full
+       eight hex groups; other compressed forms refuse here,
+       where the interpreter canonicalizes every form. */
     x_set_label(c, lbl_host_check);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
@@ -52698,6 +53122,166 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, hc_bad);
     xn_cmp_imm(c, X_RAX, 253);
     x_jcc(c, XCC_A, hc_bad);
+    /* a colon anywhere means the IPv6 path */
+    x_loc_zero(c, 3);
+    {
+        size_t hc6_scan = x_new_label(c);
+        size_t hc6_found = x_new_label(c);
+        size_t hc6_ok = x_new_label(c);
+        x_set_label(c, hc6_scan);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        size_t hc6_none = x_new_label(c);
+        x_jcc(c, XCC_AE, hc6_none);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_E, hc6_found);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, hc6_scan);
+        x_set_label(c, hc6_none);
+        x_loc_zero(c, 3);                /* hostname scan from 0 */
+        x_jmp(c, hc_loop);
+        x_set_label(c, hc6_found);
+        /* lower in place when asked, like the hostname path */
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t hc6_parse = x_new_label(c);
+        x_jcc(c, XCC_E, hc6_parse);
+        x_loc_zero(c, 3);
+        size_t hc6_lower = x_new_label(c);
+        x_set_label(c, hc6_lower);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, hc6_parse);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, 'A');
+        size_t hc6_lower_next = x_new_label(c);
+        x_jcc(c, XCC_B, hc6_lower_next);
+        xn_cmp_imm(c, X_RAX, 'Z');
+        x_jcc(c, XCC_A, hc6_lower_next);
+        x_alu_ri(c, 0, X_RAX, 32);
+        x_loc_load(c, X_RCX, 0);
+        x_loc_load(c, X_R8, 3);
+        x_store_byte(c, X_RAX, X_RCX, X_R8);
+        x_set_label(c, hc6_lower_next);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, hc6_lower);
+        x_set_label(c, hc6_parse);
+        /* exact :: and ::1 */
+        x_loc_load(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t hc6_not_two = x_new_label(c);
+        x_jcc(c, XCC_NE, hc6_not_two);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_NE, hc_bad);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte_disp(c, X_RAX, X_RCX, 1);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_NE, hc_bad);
+        x_loc_zero(c, 6);
+        x_jmp(c, hc6_ok);
+        x_set_label(c, hc6_not_two);
+        x_loc_load(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, 3);
+        size_t hc6_groups = x_new_label(c);
+        x_jcc(c, XCC_NE, hc6_groups);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_NE, hc_bad);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte_disp(c, X_RAX, X_RCX, 1);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_NE, hc_bad);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte_disp(c, X_RAX, X_RCX, 2);
+        xn_cmp_imm(c, X_RAX, '1');
+        x_jcc(c, XCC_NE, hc_bad);
+        x_mov_ri(c, X_RAX, 1);
+        x_loc_store(c, X_RAX, 6);
+        x_jmp(c, hc6_ok);
+        /* full eight hex groups, 1 to 4 digits each; the
+           packed word keeps the last two groups */
+        x_set_label(c, hc6_groups);
+        x_loc_zero(c, 3);                /* i */
+        x_loc_zero(c, 6);                /* packed low 32 */
+        x_loc_zero(c, 8);                /* group */
+        size_t hc6_group = x_new_label(c);
+        size_t hc6_digit = x_new_label(c);
+        size_t hc6_group_done = x_new_label(c);
+        x_set_label(c, hc6_group);
+        x_loc_zero(c, 9);                /* value */
+        x_loc_zero(c, 10);               /* digits */
+        x_set_label(c, hc6_digit);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, hc6_group_done);
+        x_loc_load(c, X_RCX, 0);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_E, hc6_group_done);
+        xn_hex_digit(c, hc_bad);
+        x_loc_load(c, X_RDX, 10);
+        x_alu_ri(c, 0, X_RDX, 1);
+        xn_cmp_imm(c, X_RDX, 4);
+        x_jcc(c, XCC_A, hc_bad);
+        x_loc_store(c, X_RDX, 10);
+        x_loc_load(c, X_RDX, 9);
+        x_shl_imm(c, X_RDX, 4);
+        x_alu_rr(c, 0x09, X_RDX, X_RAX);
+        x_loc_store(c, X_RDX, 9);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, hc6_digit);
+        x_set_label(c, hc6_group_done);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, hc_bad);
+        x_loc_load(c, X_RAX, 6);
+        x_shl_imm(c, X_RAX, 16);
+        x_loc_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_mov_ri(c, X_RDX, 0xFFFFFFFFULL);
+        x_alu_rr(c, 0x21, X_RAX, X_RDX);
+        x_loc_store(c, X_RAX, 6);
+        x_loc_load(c, X_RAX, 8);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 8);
+        xn_cmp_imm(c, X_RAX, 8);
+        size_t hc6_more = x_new_label(c);
+        x_jcc(c, XCC_NE, hc6_more);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_NE, hc_bad);
+        x_jmp(c, hc6_ok);
+        x_set_label(c, hc6_more);
+        x_loc_load(c, X_R8, 3);
+        x_loc_load(c, X_R9, 1);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, hc_bad);
+        x_loc_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 3);        /* consume the colon */
+        x_jmp(c, hc6_group);
+        x_set_label(c, hc6_ok);
+        x_loc_load(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 2);
+        x_mov_ri(c, X_RAX, 1);
+        x_io_epilogue(c);
+    }
     x_set_label(c, hc_loop);
     x_loc_load(c, X_R8, 3);
     x_loc_load(c, X_R9, 1);
@@ -52948,8 +53532,9 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_set_label(c, net[NET_INIT]);
     x_io_prologue(c, 3200);
     /* locals: 0 count, 1 i, 2 token ptr, 3 token len,
-       4 kind, 5 host ptr, 6 host len, 7 port, 8 ip, 9 is_ip,
-       10 colon index, 11 value, 12 scan i */
+       4 kind bits, 5 host ptr, 6 host len, 7 port, 8 packed
+       address, 9 family code, 10 colon index, 11 value,
+       12 scan i */
     x_loc_zero(c, 0);
     if (g_x64_linux) {
         xn_state_load(c, X_RAX, 40);     /* argc */
@@ -53163,17 +53748,40 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_load_mem(c, X_RDX, X_RAX, 8);
         x_loc_store(c, X_RCX, 2);
         x_loc_store(c, X_RDX, 3);
-        /* tcp:HOST:PORT exactly */
+        /* PROTO:HOST:PORT exactly, PROTO tcp or udp; an IPv6
+           host is bracketed, tcp:[::1]:PORT, and the stored
+           host span sits inside the brackets */
         xn_cmp_imm(c, X_RDX, 9);
         x_jcc(c, XCC_B, lbl_bad_grant);
         {
-            const char *prefix = "tcp:";
-            for (int i = 0; i < 4; i++) {
+            size_t prefix_tcp = x_new_label(c);
+            size_t prefix_done = x_new_label(c);
+            x_loc_load(c, X_RCX, 2);
+            x_load_byte_disp(c, X_RAX, X_RCX, 0);
+            xn_cmp_imm(c, X_RAX, 't');
+            x_jcc(c, XCC_E, prefix_tcp);
+            xn_cmp_imm(c, X_RAX, 'u');
+            x_jcc(c, XCC_NE, lbl_bad_grant);
+            const char *udp_rest = "dp:";
+            for (int i = 0; i < 3; i++) {
                 x_loc_load(c, X_RCX, 2);
-                x_load_byte_disp(c, X_RAX, X_RCX, i);
-                xn_cmp_imm(c, X_RAX, prefix[i]);
+                x_load_byte_disp(c, X_RAX, X_RCX, i + 1);
+                xn_cmp_imm(c, X_RAX, udp_rest[i]);
                 x_jcc(c, XCC_NE, lbl_bad_grant);
             }
+            x_loc_load(c, X_RAX, 4);
+            x_alu_ri(c, 1, X_RAX, 4);    /* UDP grant bit */
+            x_loc_store(c, X_RAX, 4);
+            x_jmp(c, prefix_done);
+            x_set_label(c, prefix_tcp);
+            const char *tcp_rest = "cp:";
+            for (int i = 0; i < 3; i++) {
+                x_loc_load(c, X_RCX, 2);
+                x_load_byte_disp(c, X_RAX, X_RCX, i + 1);
+                xn_cmp_imm(c, X_RAX, tcp_rest[i]);
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+            }
+            x_set_label(c, prefix_done);
         }
         /* last colon */
         x_mov_ri(c, X_RAX, (uint64_t)-1);
@@ -53209,6 +53817,32 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_loc_load(c, X_RAX, 10);
         x_alu_ri(c, 5, X_RAX, 4);
         x_loc_store(c, X_RAX, 6);
+        /* bracketed IPv6: store inside the brackets only; a
+           bracket that does not close at the span end stays in
+           the span and host_check refuses it */
+        {
+            size_t host_plain = x_new_label(c);
+            x_loc_load(c, X_RAX, 6);
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_B, host_plain);
+            x_loc_load(c, X_RCX, 5);
+            x_load_byte_disp(c, X_RAX, X_RCX, 0);
+            xn_cmp_imm(c, X_RAX, '[');
+            x_jcc(c, XCC_NE, host_plain);
+            x_loc_load(c, X_RCX, 5);
+            x_loc_load(c, X_R8, 6);
+            x_alu_ri(c, 5, X_R8, 1);
+            x_load_byte(c, X_RAX, X_RCX, X_R8);
+            xn_cmp_imm(c, X_RAX, ']');
+            x_jcc(c, XCC_NE, host_plain);
+            x_loc_load(c, X_RAX, 5);
+            x_alu_ri(c, 0, X_RAX, 1);
+            x_loc_store(c, X_RAX, 5);
+            x_loc_load(c, X_RAX, 6);
+            x_alu_ri(c, 5, X_RAX, 2);
+            x_loc_store(c, X_RAX, 6);
+            x_set_label(c, host_plain);
+        }
         x_loc_load(c, X_RCX, 2);
         x_loc_load(c, X_RAX, 10);
         x_alu_rr(c, 0x01, X_RCX, X_RAX);
@@ -53237,13 +53871,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_shl_imm(c, X_R8, 5);           /* entry 32 bytes */
         x_lea_mem(c, X_RCX, X_R14, NG_GRANTS);
         x_alu_rr(c, 0x01, X_RCX, X_R8);
-        x_loc_load(c, X_RAX, 4);         /* kind */
-        x_loc_load(c, X_RDX, 9);
-        x_alu_rr(c, 0x85, X_RDX, X_RDX);
-        size_t grant_ip = x_new_label(c);
-        x_jcc(c, XCC_NE, grant_ip);
-        x_alu_ri(c, 1, X_RAX, 2);        /* hostname flag */
-        x_set_label(c, grant_ip);
+        x_loc_load(c, X_RAX, 4);         /* kind bits */
+        x_loc_load(c, X_RDX, 9);         /* family code */
+        xn_cmp_imm(c, X_RDX, 0);
+        size_t grant_not_name = x_new_label(c);
+        size_t grant_bits_done = x_new_label(c);
+        x_jcc(c, XCC_NE, grant_not_name);
+        x_alu_ri(c, 1, X_RAX, 2);        /* hostname bit */
+        x_jmp(c, grant_bits_done);
+        x_set_label(c, grant_not_name);
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_NE, grant_bits_done);
+        x_alu_ri(c, 1, X_RAX, 8);        /* IPv6 bit */
+        x_set_label(c, grant_bits_done);
         x_store_mem(c, X_RAX, X_RCX, 0);
         x_loc_load(c, X_RAX, 7);
         x_store_mem(c, X_RAX, X_RCX, 8);
@@ -53279,16 +53919,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     }
     x_io_epilogue(c);
 
-    /* release(rcx kind): one live slot back, under the lock. */
+    /* release(rcx kind): one live slot back, under the lock.
+       Kinds 1 and 2 hold a listener slot, 0 and 3 a
+       connection slot, like the interpreter. */
     x_set_label(c, lbl_release);
     x_io_prologue(c, 128);
     x_loc_store(c, X_RCX, 0);
     x_call(c, net[NET_LOCK]);
     x_loc_load(c, X_RAX, 0);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t rel_listener = x_new_label(c);
     size_t rel_done = x_new_label(c);
-    x_jcc(c, XCC_NE, rel_listener);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, rel_listener);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, rel_listener);
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     x_alu_ri(c, 5, X_RAX, 1);
     xn_state_store(c, X_RAX, NG_LIVE_CONNS);
@@ -53474,17 +54118,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     }
 
     /* match(rcx kind, rdx host string, r8 port) -> rax granted,
-       rdx packed address, r8 is IP literal. Checked before any
-       socket exists. Exact host match after lowercasing, no
-       wildcards. A port 0 connect grant matches only a live
-       ephemeral listener from this same run. */
+       rdx packed low-32 address, r8 family code. Checked
+       before any socket exists. Exact host match after
+       lowercasing and bracket stripping, no wildcards, and
+       the grant protocol must equal the kind protocol. A port
+       0 connect grant matches only a live ephemeral listener
+       or UDP bind of the same protocol and family from this
+       same run. */
     x_set_label(c, net[NET_MATCH]);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
     x_loc_store(c, X_RDX, 1);
     x_loc_store(c, X_R8, 2);
-    x_loc_zero(c, 3);                    /* ip */
-    x_loc_zero(c, 4);                    /* is_ip */
+    x_loc_zero(c, 3);                    /* packed address */
+    x_loc_zero(c, 4);                    /* family code */
     size_t match_no = x_new_label(c);
     size_t match_yes = x_new_label(c);
     xn_state_load(c, X_RAX, NG_EFFECTS_OK);
@@ -53496,16 +54143,45 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     xn_cmp_imm(c, X_RAX, 65535);
     x_jcc(c, XCC_G, match_no);
     x_loc_load(c, X_RAX, 0);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t match_port_ok = x_new_label(c);
-    x_jcc(c, XCC_NE, match_port_ok);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, match_port_ok);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, match_port_ok);
     x_loc_load(c, X_RAX, 2);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     x_jcc(c, XCC_E, match_no);           /* connect port 0 */
     x_set_label(c, match_port_ok);
+    /* host span, brackets stripped: locals 9 ptr, 10 len */
     x_loc_load(c, X_RCX, 1);
     x_load_mem(c, X_RDX, X_RCX, 0);      /* byte length */
     x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_loc_store(c, X_RCX, 9);
+    x_loc_store(c, X_RDX, 10);
+    {
+        size_t match_plain = x_new_label(c);
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_B, match_plain);
+        x_loc_load(c, X_RCX, 9);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, '[');
+        x_jcc(c, XCC_NE, match_plain);
+        x_loc_load(c, X_RCX, 9);
+        x_loc_load(c, X_R8, 10);
+        x_alu_ri(c, 5, X_R8, 1);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ']');
+        x_jcc(c, XCC_NE, match_plain);
+        x_loc_load(c, X_RAX, 9);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 9);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_ri(c, 5, X_RAX, 2);
+        x_loc_store(c, X_RAX, 10);
+        x_set_label(c, match_plain);
+    }
+    x_loc_load(c, X_RCX, 9);
+    x_loc_load(c, X_RDX, 10);
     x_mov_ri(c, X_R8, 0);
     x_call(c, lbl_host_check);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
@@ -53526,16 +54202,41 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_alu_rr(c, 0x01, X_RCX, X_R8);
     x_loc_store(c, X_RCX, 6);            /* grant entry */
     x_load_mem(c, X_RAX, X_RCX, 0);
-    x_alu_ri(c, 4, X_RAX, 1);
+    x_loc_store(c, X_RAX, 11);           /* grant kind bits */
+    x_alu_ri(c, 4, X_RAX, 1);            /* listen bit */
     x_loc_load(c, X_RDX, 0);
+    xn_cmp_imm(c, X_RDX, 1);
+    size_t match_bind_kind = x_new_label(c);
+    size_t match_listen_cmp = x_new_label(c);
+    x_jcc(c, XCC_E, match_bind_kind);
+    xn_cmp_imm(c, X_RDX, 2);
+    x_jcc(c, XCC_E, match_bind_kind);
+    x_mov_ri(c, X_RDX, 0);
+    x_jmp(c, match_listen_cmp);
+    x_set_label(c, match_bind_kind);
+    x_mov_ri(c, X_RDX, 1);
+    x_set_label(c, match_listen_cmp);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, match_next);
+    x_loc_load(c, X_RAX, 11);
+    x_alu_ri(c, 4, X_RAX, 4);            /* UDP bit */
+    x_loc_load(c, X_RDX, 0);
+    xn_cmp_imm(c, X_RDX, 2);
+    size_t match_udp_kind = x_new_label(c);
+    size_t match_udp_cmp = x_new_label(c);
+    x_jcc(c, XCC_AE, match_udp_kind);
+    x_mov_ri(c, X_RDX, 0);
+    x_jmp(c, match_udp_cmp);
+    x_set_label(c, match_udp_kind);
+    x_mov_ri(c, X_RDX, 4);
+    x_set_label(c, match_udp_cmp);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_NE, match_next);
     /* host length and bytes, lowercased on the program side */
     x_loc_load(c, X_RCX, 6);
     x_load_mem(c, X_RAX, X_RCX, 16);
     x_shr_imm(c, X_RAX, 32);
-    x_loc_load(c, X_RDX, 1);
-    x_load_mem(c, X_RDX, X_RDX, 0);
+    x_loc_load(c, X_RDX, 10);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_NE, match_next);
     x_loc_zero(c, 7);                    /* byte index */
@@ -53543,12 +54244,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t match_bytes_done = x_new_label(c);
     x_set_label(c, match_bytes);
     x_loc_load(c, X_R8, 7);
-    x_loc_load(c, X_RDX, 1);
-    x_load_mem(c, X_R9, X_RDX, 0);
+    x_loc_load(c, X_R9, 10);
     x_alu_rr(c, 0x39, X_R8, X_R9);
     x_jcc(c, XCC_AE, match_bytes_done);
-    x_loc_load(c, X_RCX, 1);
-    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_loc_load(c, X_RCX, 9);
     x_load_byte(c, X_RAX, X_RCX, X_R8);
     xn_cmp_imm(c, X_RAX, 'A');
     size_t match_not_upper = x_new_label(c);
@@ -53576,8 +54275,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t match_found = x_new_label(c);
     x_jcc(c, XCC_E, match_found);
     x_loc_load(c, X_RAX, 0);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
-    x_jcc(c, XCC_NE, match_next);        /* listen: exact only */
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, match_next);         /* bind: exact only */
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, match_next);
     x_loc_load(c, X_RCX, 6);
     x_load_mem(c, X_RAX, X_RCX, 8);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
@@ -53594,6 +54295,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RDX, 2);
     x_shl_imm(c, X_RDX, 32);
     x_alu_rr(c, 0x09, X_RAX, X_RDX);     /* packed entry */
+    x_loc_load(c, X_RDX, 11);
+    x_alu_ri(c, 4, X_RDX, 4);
+    size_t match_eph_tcp = x_new_label(c);
+    x_jcc(c, XCC_E, match_eph_tcp);
+    x_mov_ri(c, X_RDX, 1ULL << 48);      /* UDP ephemeral */
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_set_label(c, match_eph_tcp);
+    x_loc_load(c, X_RDX, 11);
+    x_alu_ri(c, 4, X_RDX, 8);
+    size_t match_eph_v4 = x_new_label(c);
+    x_jcc(c, XCC_E, match_eph_v4);
+    x_mov_ri(c, X_RDX, 1ULL << 49);      /* IPv6 ephemeral */
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_set_label(c, match_eph_v4);
     x_loc_store(c, X_RAX, 8);
     x_loc_zero(c, 7);
     size_t eph_loop = x_new_label(c);
@@ -53620,15 +54335,23 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RDX, 0xFFFFFFFFULL);
     x_alu_rr(c, 0x21, X_RAX, X_RDX);
     x_loc_store(c, X_RAX, 3);
-    x_loc_load(c, X_RCX, 6);
-    x_load_mem(c, X_RAX, X_RCX, 0);
+    x_loc_load(c, X_RAX, 11);
+    x_alu_ri(c, 4, X_RAX, 8);
+    size_t match_not_v6 = x_new_label(c);
+    size_t match_family_done = x_new_label(c);
+    x_jcc(c, XCC_E, match_not_v6);
+    x_mov_ri(c, X_RAX, 2);
+    x_loc_store(c, X_RAX, 4);
+    x_jmp(c, match_family_done);
+    x_set_label(c, match_not_v6);
+    x_loc_load(c, X_RAX, 11);
     x_alu_ri(c, 4, X_RAX, 2);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t match_hostname = x_new_label(c);
     x_jcc(c, XCC_NE, match_hostname);
     x_mov_ri(c, X_RAX, 1);
     x_loc_store(c, X_RAX, 4);
     x_set_label(c, match_hostname);
+    x_set_label(c, match_family_done);
     x_call(c, net[NET_UNLOCK]);
     x_jmp(c, match_yes);
     x_set_label(c, match_next);
@@ -53650,7 +54373,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_io_epilogue(c);
 
     /* open(rcx kind, rdx host string, r8 port) -> rax object,
-       rdx ok. Grant first, socket second, always. */
+       rdx ok. Grant first, socket second, always. Kinds 1 and
+       2 bind (TCP also listens), kind 0 connects with a
+       bounded wait, kind 3 connects a datagram socket at
+       once and learns its bound port. */
     x_set_label(c, net[NET_OPEN]);
     x_io_prologue(c, 320);
     x_loc_store(c, X_RCX, 0);
@@ -53662,18 +54388,60 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_call(c, net[NET_MATCH]);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     x_jcc(c, XCC_E, open_dummy);
-    x_loc_store(c, X_RDX, 3);            /* ip */
-    x_loc_store(c, X_R8, 4);             /* is_ip */
+    x_loc_store(c, X_RDX, 3);            /* packed address */
+    x_loc_store(c, X_R8, 4);             /* family code */
     x_alu_rr(c, 0x85, X_R8, X_R8);
     x_jcc(c, XCC_E, open_dummy);         /* no native resolver */
+    /* stripped host span in locals 10 and 11, for the IPv6
+       address parse; addrlen in local 9 */
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 0);
+    x_lea_mem(c, X_RCX, X_RCX, 32);
+    x_loc_store(c, X_RCX, 10);
+    x_loc_store(c, X_RDX, 11);
+    {
+        size_t open_plain = x_new_label(c);
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_B, open_plain);
+        x_loc_load(c, X_RCX, 10);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, '[');
+        x_jcc(c, XCC_NE, open_plain);
+        x_loc_load(c, X_RCX, 10);
+        x_loc_load(c, X_R8, 11);
+        x_alu_ri(c, 5, X_R8, 1);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ']');
+        x_jcc(c, XCC_NE, open_plain);
+        x_loc_load(c, X_RAX, 10);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 10);
+        x_loc_load(c, X_RAX, 11);
+        x_alu_ri(c, 5, X_RAX, 2);
+        x_loc_store(c, X_RAX, 11);
+        x_set_label(c, open_plain);
+    }
+    x_loc_load(c, X_RAX, 4);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t open_len16 = x_new_label(c);
+    size_t open_len_done = x_new_label(c);
+    x_jcc(c, XCC_NE, open_len16);
+    x_mov_ri(c, X_RAX, 28);
+    x_jmp(c, open_len_done);
+    x_set_label(c, open_len16);
+    x_mov_ri(c, X_RAX, 16);
+    x_set_label(c, open_len_done);
+    x_loc_store(c, X_RAX, 9);
     /* reserve under the lock */
     x_call(c, net[NET_LOCK]);
     x_loc_load(c, X_RAX, 0);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t reserve_listener = x_new_label(c);
     size_t reserve_full = x_new_label(c);
     size_t reserve_done = x_new_label(c);
-    x_jcc(c, XCC_NE, reserve_listener);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, reserve_listener);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, reserve_listener);
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
     x_jcc(c, XCC_AE, reserve_full);
@@ -53700,27 +54468,76 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jmp(c, open_dummy);
     x_set_label(c, reserve_done);
     x_call(c, net[NET_UNLOCK]);
-    /* socket */
+    /* socket: family from the grant, datagram for UDP kinds */
     if (g_x64_linux) {
+        x_loc_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t sock_v4 = x_new_label(c);
+        size_t sock_fam_done = x_new_label(c);
+        x_jcc(c, XCC_NE, sock_v4);
+        x_mov_ri(c, X_RDI, 10);          /* AF_INET6, Linux */
+        x_jmp(c, sock_fam_done);
+        x_set_label(c, sock_v4);
         x_mov_ri(c, X_RDI, 2);           /* AF_INET */
+        x_set_label(c, sock_fam_done);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t sock_stream = x_new_label(c);
+        size_t sock_type_done = x_new_label(c);
+        x_jcc(c, XCC_B, sock_stream);
+        x_mov_ri(c, X_RSI, 2);           /* SOCK_DGRAM */
+        x_jmp(c, sock_type_done);
+        x_set_label(c, sock_stream);
         x_mov_ri(c, X_RSI, 1);           /* SOCK_STREAM */
+        x_set_label(c, sock_type_done);
         x_mov_ri(c, X_RDX, 0);
         x_syscall(c, 41);                /* socket */
     } else {
-        x_mov_ri(c, X_RCX, 2);
-        x_mov_ri(c, X_RDX, 1);
+        x_loc_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t sock_v4 = x_new_label(c);
+        size_t sock_fam_done = x_new_label(c);
+        x_jcc(c, XCC_NE, sock_v4);
+        x_mov_ri(c, X_RCX, 23);          /* AF_INET6, Windows */
+        x_jmp(c, sock_fam_done);
+        x_set_label(c, sock_v4);
+        x_mov_ri(c, X_RCX, 2);           /* AF_INET */
+        x_set_label(c, sock_fam_done);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t sock_stream = x_new_label(c);
+        size_t sock_type_done = x_new_label(c);
+        x_jcc(c, XCC_B, sock_stream);
+        x_mov_ri(c, X_RDX, 2);           /* SOCK_DGRAM */
+        x_jmp(c, sock_type_done);
+        x_set_label(c, sock_stream);
+        x_mov_ri(c, X_RDX, 1);           /* SOCK_STREAM */
+        x_set_label(c, sock_type_done);
         x_mov_ri(c, X_R8, 0);
         x_call_iat(c, XIMP_SOCKET);
     }
     x_loc_store(c, X_RAX, 5);            /* socket */
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_L, open_fail);
-    /* sockaddr at rsp+192: family, port and address in network
-       byte order, zero padding */
+    /* sockaddr at rsp+192: sockaddr_in, or sockaddr_in6 with
+       flowinfo and scope zero. Family, port and address in
+       network byte order, zero padding. Scratch moves to
+       rsp+224, past the 28-byte form. */
     x_mov_ri(c, X_RAX, 0);
     x_store_mem(c, X_RAX, X_RSP, 192);
     x_store_mem(c, X_RAX, X_RSP, 200);
+    x_store_mem(c, X_RAX, X_RSP, 208);
+    x_store_mem(c, X_RAX, X_RSP, 216);
+    x_loc_load(c, X_RAX, 4);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t addr_v4 = x_new_label(c);
+    size_t addr_fam_done = x_new_label(c);
+    x_jcc(c, XCC_NE, addr_v4);
+    x_store_word_imm(c, X_RSP, 192, g_x64_linux ? 10 : 23);
+    x_jmp(c, addr_fam_done);
+    x_set_label(c, addr_v4);
     x_store_word_imm(c, X_RSP, 192, 2);
+    x_set_label(c, addr_fam_done);
     x_loc_load(c, X_RAX, 2);             /* port */
     x_mov_rr(c, X_RDX, X_RAX);
     x_alu_ri(c, 4, X_RDX, 0xFF);
@@ -53745,50 +54562,138 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_rr(c, X_RDX, X_RAX);
     x_alu_ri(c, 4, X_RDX, 0xFF);
     x_store_byte_imm(c, X_RSP, 199, X_RDX);
+    x_loc_load(c, X_RAX, 4);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t addr_done = x_new_label(c);
+    x_jcc(c, XCC_NE, addr_done);
+    /* IPv6 address at rsp+200: the host text was already
+       validated in match, in one of the native forms */
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 196);
+    x_store_mem(c, X_RAX, X_RSP, 204);
+    x_store_mem(c, X_RAX, X_RSP, 212);
+    x_loc_load(c, X_RAX, 11);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, addr_done);          /* :: is all zero */
+    xn_cmp_imm(c, X_RAX, 3);
+    size_t addr6_groups = x_new_label(c);
+    x_jcc(c, XCC_NE, addr6_groups);
+    x_mov_ri(c, X_RAX, 1);
+    x_store_byte_imm(c, X_RSP, 215, X_RAX);   /* ::1 */
+    x_jmp(c, addr_done);
+    x_set_label(c, addr6_groups);
+    x_loc_zero(c, 12);                   /* i */
+    x_loc_zero(c, 13);                   /* group */
+    {
+        size_t addr6_group = x_new_label(c);
+        size_t addr6_digit = x_new_label(c);
+        size_t addr6_group_done = x_new_label(c);
+        x_set_label(c, addr6_group);
+        x_loc_zero(c, 14);               /* value */
+        x_set_label(c, addr6_digit);
+        x_loc_load(c, X_R8, 12);
+        x_loc_load(c, X_R9, 11);
+        x_alu_rr(c, 0x39, X_R8, X_R9);
+        x_jcc(c, XCC_AE, addr6_group_done);
+        x_loc_load(c, X_RCX, 10);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ':');
+        x_jcc(c, XCC_E, addr6_group_done);
+        xn_hex_digit(c, open_fail_sock);
+        x_loc_load(c, X_RDX, 14);
+        x_shl_imm(c, X_RDX, 4);
+        x_alu_rr(c, 0x09, X_RDX, X_RAX);
+        x_loc_store(c, X_RDX, 14);
+        x_loc_load(c, X_RAX, 12);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 12);
+        x_jmp(c, addr6_digit);
+        x_set_label(c, addr6_group_done);
+        x_loc_load(c, X_RAX, 14);
+        x_shr_imm(c, X_RAX, 8);
+        x_alu_ri(c, 4, X_RAX, 0xFF);
+        x_lea_mem(c, X_RCX, X_RSP, 200);
+        x_loc_load(c, X_R8, 13);
+        x_shl_imm(c, X_R8, 1);
+        x_store_byte(c, X_RAX, X_RCX, X_R8);
+        x_loc_load(c, X_RAX, 14);
+        x_alu_ri(c, 4, X_RAX, 0xFF);
+        x_lea_mem(c, X_RCX, X_RSP, 200);
+        x_loc_load(c, X_R8, 13);
+        x_shl_imm(c, X_R8, 1);
+        x_alu_ri(c, 0, X_R8, 1);
+        x_store_byte(c, X_RAX, X_RCX, X_R8);
+        x_loc_load(c, X_RAX, 13);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 13);
+        xn_cmp_imm(c, X_RAX, 8);
+        x_jcc(c, XCC_E, addr_done);
+        x_loc_load(c, X_RAX, 12);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_loc_store(c, X_RAX, 12);       /* consume the colon */
+        x_jmp(c, addr6_group);
+    }
+    x_set_label(c, addr_done);
     x_loc_load(c, X_RAX, 0);
-    x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t open_connect = x_new_label(c);
-    x_jcc(c, XCC_E, open_connect);
-    /* listen path */
+    size_t open_bind = x_new_label(c);
+    size_t open_udp_connect = x_new_label(c);
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_E, open_bind);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, open_bind);
+    x_jmp(c, open_connect);
+    x_set_label(c, open_bind);
+    /* bind path: TCP listens after bind, UDP does not */
     if (g_x64_linux) {
-        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_store_dword_imm(c, X_RSP, 224, 1);
         x_loc_load(c, X_RDI, 5);
         x_mov_ri(c, X_RSI, 1);
         x_mov_ri(c, X_RDX, 2);           /* SO_REUSEADDR */
-        x_lea_mem(c, X_R10, X_RSP, 208);
+        x_lea_mem(c, X_R10, X_RSP, 224);
         x_mov_ri(c, X_R8, 4);
         x_syscall(c, 54);
         x_loc_load(c, X_RDI, 5);
         x_lea_mem(c, X_RSI, X_RSP, 192);
-        x_mov_ri(c, X_RDX, 16);
+        x_loc_load(c, X_RDX, 9);
         x_syscall(c, 49);                /* bind */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t bind_no_listen = x_new_label(c);
+        x_jcc(c, XCC_NE, bind_no_listen);
         x_loc_load(c, X_RDI, 5);
         x_mov_ri(c, X_RSI, 16);
         x_syscall(c, 50);                /* listen */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
+        x_set_label(c, bind_no_listen);
     } else {
-        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_store_dword_imm(c, X_RSP, 224, 1);
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 0xFFFF);
         x_mov_ri(c, X_R8, 4);            /* SO_REUSEADDR */
-        x_lea_mem(c, X_R9, X_RSP, 208);
+        x_lea_mem(c, X_R9, X_RSP, 224);
         x_mov_ri(c, X_RAX, 4);
         x_store_mem(c, X_RAX, X_RSP, 32);
         x_call_iat(c, XIMP_SET_SOCK_OPT);
         x_loc_load(c, X_RCX, 5);
         x_lea_mem(c, X_RDX, X_RSP, 192);
-        x_mov_ri(c, X_R8, 16);
+        x_loc_load(c, X_R8, 9);
         x_call_iat(c, XIMP_BIND);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t bind_no_listen = x_new_label(c);
+        x_jcc(c, XCC_NE, bind_no_listen);
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 16);
         x_call_iat(c, XIMP_LISTEN);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
+        x_set_label(c, bind_no_listen);
     }
     x_loc_load(c, X_RCX, 5);
     x_call(c, lbl_timeouts);
@@ -53801,18 +54706,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_NE, open_make);
     /* ephemeral: learn the chosen port, register it */
     if (g_x64_linux) {
-        x_store_dword_imm(c, X_RSP, 208, 16);
+        x_loc_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RSP, 224);
         x_loc_load(c, X_RDI, 5);
         x_lea_mem(c, X_RSI, X_RSP, 192);
-        x_lea_mem(c, X_RDX, X_RSP, 208);
+        x_lea_mem(c, X_RDX, X_RSP, 224);
         x_syscall(c, 51);                /* getsockname */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
     } else {
-        x_store_dword_imm(c, X_RSP, 208, 16);
+        x_loc_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RSP, 224);
         x_loc_load(c, X_RCX, 5);
         x_lea_mem(c, X_RDX, X_RSP, 192);
-        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_lea_mem(c, X_R8, X_RSP, 224);
         x_call_iat(c, XIMP_GET_SOCK_NAME);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
@@ -53835,6 +54742,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RDX, 6);
     x_shl_imm(c, X_RDX, 32);
     x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_loc_load(c, X_RDX, 0);
+    xn_cmp_imm(c, X_RDX, 2);
+    size_t eph_tcp = x_new_label(c);
+    x_jcc(c, XCC_NE, eph_tcp);
+    x_mov_ri(c, X_RDX, 1ULL << 48);
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_set_label(c, eph_tcp);
+    x_loc_load(c, X_RDX, 4);
+    xn_cmp_imm(c, X_RDX, 2);
+    size_t eph_v4 = x_new_label(c);
+    x_jcc(c, XCC_NE, eph_v4);
+    x_mov_ri(c, X_RDX, 1ULL << 49);
+    x_alu_rr(c, 0x09, X_RAX, X_RDX);
+    x_set_label(c, eph_v4);
     x_store_mem(c, X_RAX, X_RCX, 0);
     xn_state_load(c, X_RAX, NG_EPH_COUNT);
     x_alu_ri(c, 0, X_RAX, 1);
@@ -53842,8 +54763,12 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_set_label(c, eph_full);
     x_call(c, net[NET_UNLOCK]);
     x_jmp(c, open_make);
-    /* connect path: nonblocking connect, bounded wait */
+    /* connect path: TCP nonblocking with a bounded wait;
+       UDP plain connect below */
     x_set_label(c, open_connect);
+    x_loc_load(c, X_RAX, 0);
+    xn_cmp_imm(c, X_RAX, 3);
+    x_jcc(c, XCC_E, open_udp_connect);
     if (g_x64_linux) {
         x_loc_load(c, X_RDI, 5);
         x_mov_ri(c, X_RSI, 3);           /* F_GETFL */
@@ -53861,7 +54786,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_jcc(c, XCC_NE, open_fail_sock);
         x_loc_load(c, X_RDI, 5);
         x_lea_mem(c, X_RSI, X_RSP, 192);
-        x_mov_ri(c, X_RDX, 16);
+        x_loc_load(c, X_RDX, 9);
         x_syscall(c, 42);                /* connect */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         size_t conn_done = x_new_label(c);
@@ -53873,17 +54798,17 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_call(c, lbl_wait);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_E, open_fail_sock);
-        x_store_dword_imm(c, X_RSP, 208, 4);
+        x_store_dword_imm(c, X_RSP, 224, 4);
         x_loc_load(c, X_RDI, 5);
         x_mov_ri(c, X_RSI, 1);
         x_mov_ri(c, X_RDX, 4);           /* SO_ERROR */
-        x_lea_mem(c, X_R10, X_RSP, 208);
-        x_lea_mem(c, X_R8, X_RSP, 212);
-        x_store_dword_imm(c, X_RSP, 212, 4);
+        x_lea_mem(c, X_R10, X_RSP, 224);
+        x_lea_mem(c, X_R8, X_RSP, 228);
+        x_store_dword_imm(c, X_RSP, 228, 4);
         x_syscall(c, 55);                /* getsockopt */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
-        x_load_dword_disp(c, X_RAX, X_RSP, 208);
+        x_load_dword_disp(c, X_RAX, X_RSP, 224);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
         x_set_label(c, conn_done);
@@ -53894,16 +54819,16 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
     } else {
-        x_store_dword_imm(c, X_RSP, 208, 1);
+        x_store_dword_imm(c, X_RSP, 224, 1);
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 0x8004667EULL);   /* FIONBIO */
-        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_lea_mem(c, X_R8, X_RSP, 224);
         x_call_iat(c, XIMP_IOCTL_SOCKET);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
         x_loc_load(c, X_RCX, 5);
         x_lea_mem(c, X_RDX, X_RSP, 192);
-        x_mov_ri(c, X_R8, 16);
+        x_loc_load(c, X_R8, 9);
         x_call_iat(c, XIMP_CONNECT);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         size_t conn_done = x_new_label(c);
@@ -53916,24 +54841,24 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_call(c, lbl_wait);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_E, open_fail_sock);
-        x_store_dword_imm(c, X_RSP, 212, 4);
+        x_store_dword_imm(c, X_RSP, 228, 4);
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 0xFFFF);
         x_mov_ri(c, X_R8, 0x1007);       /* SO_ERROR */
-        x_lea_mem(c, X_R9, X_RSP, 208);
-        x_lea_mem(c, X_RAX, X_RSP, 212);
+        x_lea_mem(c, X_R9, X_RSP, 224);
+        x_lea_mem(c, X_RAX, X_RSP, 228);
         x_store_mem(c, X_RAX, X_RSP, 32);
         x_call_iat(c, XIMP_GET_SOCK_OPT);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
-        x_load_dword_disp(c, X_RAX, X_RSP, 208);
+        x_load_dword_disp(c, X_RAX, X_RSP, 224);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
         x_set_label(c, conn_done);
-        x_store_dword_imm(c, X_RSP, 208, 0);
+        x_store_dword_imm(c, X_RSP, 224, 0);
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 0x8004667EULL);
-        x_lea_mem(c, X_R8, X_RSP, 208);
+        x_lea_mem(c, X_R8, X_RSP, 224);
         x_call_iat(c, XIMP_IOCTL_SOCKET);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
@@ -53944,13 +54869,72 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, open_fail_sock);
     x_loc_load(c, X_RAX, 2);
     x_loc_store(c, X_RAX, 6);
+    x_jmp(c, open_make);
+    /* UDP connect: plain connect, timeouts, then the bound
+       port the operating system chose, best effort like the
+       interpreter */
+    x_set_label(c, open_udp_connect);
+    if (g_x64_linux) {
+        x_loc_load(c, X_RDI, 5);
+        x_lea_mem(c, X_RSI, X_RSP, 192);
+        x_loc_load(c, X_RDX, 9);
+        x_syscall(c, 42);                /* connect */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    } else {
+        x_loc_load(c, X_RCX, 5);
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        x_loc_load(c, X_R8, 9);
+        x_call_iat(c, XIMP_CONNECT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_fail_sock);
+    }
+    x_loc_load(c, X_RCX, 5);
+    x_call(c, lbl_timeouts);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, open_fail_sock);
+    x_loc_load(c, X_RAX, 2);
+    x_loc_store(c, X_RAX, 6);
+    if (g_x64_linux) {
+        x_loc_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RSP, 224);
+        x_loc_load(c, X_RDI, 5);
+        x_lea_mem(c, X_RSI, X_RSP, 192);
+        x_lea_mem(c, X_RDX, X_RSP, 224);
+        x_syscall(c, 51);                /* getsockname */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t udp_name_done = x_new_label(c);
+        x_jcc(c, XCC_NE, udp_name_done);
+        x_load_byte_disp(c, X_RAX, X_RSP, 194);
+        x_shl_imm(c, X_RAX, 8);
+        x_load_byte_disp(c, X_RDX, X_RSP, 195);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_loc_store(c, X_RAX, 6);
+        x_set_label(c, udp_name_done);
+    } else {
+        x_loc_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RSP, 224);
+        x_loc_load(c, X_RCX, 5);
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        x_lea_mem(c, X_R8, X_RSP, 224);
+        x_call_iat(c, XIMP_GET_SOCK_NAME);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t udp_name_done = x_new_label(c);
+        x_jcc(c, XCC_NE, udp_name_done);
+        x_load_byte_disp(c, X_RAX, X_RSP, 194);
+        x_shl_imm(c, X_RAX, 8);
+        x_load_byte_disp(c, X_RDX, X_RSP, 195);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_loc_store(c, X_RAX, 6);
+        x_set_label(c, udp_name_done);
+    }
     /* make the object */
     x_set_label(c, open_make);
-    x_mov_ri(c, X_RCX, 64);
+    x_mov_ri(c, X_RCX, 128);
     x_call(c, heap[HEAP_ALLOC]);
     x_loc_store(c, X_RAX, 8);
     x_mov_rr(c, X_RCX, X_RAX);
-    x_mov_ri(c, X_RDX, 64);
+    x_mov_ri(c, X_RDX, 128);
     x_call(c, heap[HEAP_MEMSET0]);
     x_loc_load(c, X_RAX, 8);
     x_loc_load(c, X_RDX, 5);
@@ -53958,10 +54942,11 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RDX, 6);
     x_store_mem(c, X_RDX, X_RAX, 8);
     x_loc_load(c, X_RDX, 0);
-    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
+    xn_cmp_imm(c, X_RDX, 1);
     size_t make_conn = x_new_label(c);
     size_t make_done = x_new_label(c);
-    x_jcc(c, XCC_E, make_conn);
+    x_jcc(c, XCC_NE, make_conn);
     x_mov_ri(c, X_RDX, T_LISTENER);
     x_jmp(c, make_done);
     x_set_label(c, make_conn);
@@ -53970,6 +54955,8 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_mem(c, X_RDX, X_RAX, 24);
     x_loc_load(c, X_RDX, 3);
     x_store_mem(c, X_RDX, X_RAX, 40);
+    x_loc_load(c, X_RDX, 4);
+    x_store_mem(c, X_RDX, X_RAX, 56);    /* family code */
     x_mov_ri(c, X_RDX, 1);
     x_io_epilogue(c);
     /* failure with a socket: close it, release, dummy */
@@ -53998,6 +54985,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_load_mem(c, X_RAX, X_RCX, 0);
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_L, accept_dummy);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 48);     /* kind */
+    xn_cmp_imm(c, X_RAX, 1);
+    x_jcc(c, XCC_NE, accept_dummy);
     x_call(c, net[NET_LOCK]);
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
@@ -54047,17 +55038,22 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t accept_fail_sock = x_new_label(c);
     x_jcc(c, XCC_E, accept_fail_sock);
-    x_mov_ri(c, X_RCX, 64);
+    x_mov_ri(c, X_RCX, 128);
     x_call(c, heap[HEAP_ALLOC]);
     x_loc_store(c, X_RAX, 2);
     x_mov_rr(c, X_RCX, X_RAX);
-    x_mov_ri(c, X_RDX, 64);
+    x_mov_ri(c, X_RDX, 128);
     x_call(c, heap[HEAP_MEMSET0]);
     x_loc_load(c, X_RAX, 2);
     x_loc_load(c, X_RDX, 1);
     x_store_mem(c, X_RDX, X_RAX, 0);
     x_mov_ri(c, X_RDX, T_CONNECTION);
     x_store_mem(c, X_RDX, X_RAX, 24);
+    x_mov_ri(c, X_RDX, 0);
+    x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RDX, X_RCX, 56);     /* listener family */
+    x_store_mem(c, X_RDX, X_RAX, 56);
     x_mov_ri(c, X_RDX, 1);
     x_io_epilogue(c);
     x_set_label(c, accept_fail_sock);
@@ -54072,17 +55068,43 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RDX, 0);
     x_io_epilogue(c);
 
-    /* read(rcx connection, rdx max) -> rax string, rdx ok.
-       Raw bytes. End of stream, timeout, and error are empty
-       string and ok false. */
+    /* read(rcx socket, rdx max, r8 mode 0 TCP 1 UDP) ->
+       rax string, rdx ok. Raw bytes. End of stream, timeout,
+       and error are empty string and ok false; an empty UDP
+       datagram is empty string and ok true. UDP captures the
+       sender as the reply peer. A mode and kind mismatch
+       answers empty and false, like the interpreter. */
     x_set_label(c, net[NET_READ]);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
     x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 7);             /* mode */
     size_t read_empty = x_new_label(c);
     x_load_mem(c, X_RAX, X_RCX, 0);
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_L, read_empty);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 48);     /* kind */
+    x_loc_load(c, X_RDX, 7);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t read_udp_kind = x_new_label(c);
+    size_t read_kind_ok = x_new_label(c);
+    x_jcc(c, XCC_NE, read_udp_kind);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_NE, read_empty);
+    x_jmp(c, read_kind_ok);
+    x_set_label(c, read_udp_kind);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t read_cap = x_new_label(c);
+    x_jcc(c, XCC_E, read_cap);
+    xn_cmp_imm(c, X_RAX, 3);
+    x_jcc(c, XCC_NE, read_empty);
+    x_set_label(c, read_cap);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 112);    /* datagrams */
+    xn_cmp_imm(c, X_RAX, MAX_NET_DATAGRAMS);
+    x_jcc(c, XCC_AE, read_empty);
+    x_set_label(c, read_kind_ok);
     x_loc_load(c, X_RAX, 1);
     xn_cmp_imm(c, X_RAX, 1);
     x_jcc(c, XCC_L, read_empty);
@@ -54111,19 +55133,53 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_loc_load(c, X_RSI, 2);
         x_loc_load(c, X_RDX, 1);
         x_mov_ri(c, X_R10, 0);
+        x_loc_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t read_tcp_args = x_new_label(c);
+        size_t read_args_done = x_new_label(c);
+        x_jcc(c, XCC_E, read_tcp_args);
+        x_mov_ri(c, X_RAX, 28);
+        x_loc_store(c, X_RAX, 8);        /* peer capacity */
+        x_loc_load(c, X_R8, 0);
+        x_lea_mem(c, X_R8, X_R8, 64);    /* peer sockaddr */
+        x_lea_mem(c, X_R9, X_RSP, 128);  /* local 8 */
+        x_jmp(c, read_args_done);
+        x_set_label(c, read_tcp_args);
         x_mov_ri(c, X_R8, 0);
         x_mov_ri(c, X_R9, 0);
+        x_set_label(c, read_args_done);
         x_syscall(c, 45);                /* recvfrom */
         xn_cmp_imm(c, X_RAX, -4);        /* EINTR */
         x_jcc(c, XCC_E, read_retry);
         x_loc_store(c, X_RAX, 3);        /* got */
     } else {
+        x_loc_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t read_tcp_call = x_new_label(c);
+        size_t read_call_done = x_new_label(c);
+        x_jcc(c, XCC_E, read_tcp_call);
+        x_mov_ri(c, X_RAX, 28);
+        x_loc_store(c, X_RAX, 8);        /* peer capacity */
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_loc_load(c, X_RDX, 2);
+        x_loc_load(c, X_R8, 1);
+        x_mov_ri(c, X_R9, 0);
+        x_loc_load(c, X_RAX, 0);
+        x_lea_mem(c, X_RAX, X_RAX, 64);
+        x_store_mem(c, X_RAX, X_RSP, 32);
+        x_lea_mem(c, X_RAX, X_RSP, 128);
+        x_store_mem(c, X_RAX, X_RSP, 40);
+        x_call_iat(c, XIMP_RECVFROM);
+        x_jmp(c, read_call_done);
+        x_set_label(c, read_tcp_call);
         x_loc_load(c, X_RCX, 0);
         x_load_mem(c, X_RCX, X_RCX, 0);
         x_loc_load(c, X_RDX, 2);
         x_loc_load(c, X_R8, 1);
         x_mov_ri(c, X_R9, 0);
         x_call_iat(c, XIMP_RECV);
+        x_set_label(c, read_call_done);
         x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
         /* movsxd rax, eax */
         x_loc_store(c, X_RAX, 3);
@@ -54131,12 +55187,31 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RAX, 3);
     xn_cmp_imm(c, X_RAX, 0);
     size_t read_fail = x_new_label(c);
-    x_jcc(c, XCC_LE, read_fail);
+    x_jcc(c, XCC_L, read_fail);
+    size_t read_got = x_new_label(c);
+    x_jcc(c, XCC_NE, read_got);
+    x_loc_load(c, X_RAX, 7);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, read_fail);          /* TCP end of stream */
+    x_set_label(c, read_got);
     x_loc_load(c, X_RCX, 0);
     x_load_mem(c, X_RAX, X_RCX, 16);
     x_loc_load(c, X_RDX, 3);
     x_alu_rr(c, 0x01, X_RAX, X_RDX);
     x_store_mem(c, X_RAX, X_RCX, 16);
+    x_loc_load(c, X_RAX, 7);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    size_t read_no_peer = x_new_label(c);
+    x_jcc(c, XCC_E, read_no_peer);
+    x_loc_load(c, X_RCX, 0);
+    x_loc_load(c, X_RAX, 8);
+    x_store_mem(c, X_RAX, X_RCX, 96);    /* peer length */
+    x_mov_ri(c, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RCX, 104);   /* has peer */
+    x_load_mem(c, X_RAX, X_RCX, 112);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RCX, 112);   /* datagrams */
+    x_set_label(c, read_no_peer);
     /* codepoint count: non-continuation bytes */
     x_loc_zero(c, 4);
     x_loc_zero(c, 5);
@@ -54183,19 +55258,41 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RDX, 0);
     x_io_epilogue(c);
 
-    /* write(rcx connection, rdx string) -> rax written, rdx ok.
-       The string is not freed here; the instruction drops it.
-       A write past the byte cap writes nothing. Partial sends
-       loop until done, timeout, or error. */
+    /* write(rcx socket, rdx string, r8 mode 0 TCP 1 UDP) ->
+       rax written, rdx ok. The string is not freed here; the
+       instruction drops it. A write past the byte cap writes
+       nothing. TCP partial sends loop until done, timeout, or
+       error. UDP sends one datagram, all or nothing: at most
+       16384 bytes, and a bound socket replies to the last
+       sender, connecting to that peer first. A mode and kind
+       mismatch answers 0 and false. */
     x_set_label(c, net[NET_WRITE]);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
     x_loc_store(c, X_RDX, 1);
+    x_loc_store(c, X_R8, 4);             /* mode */
     x_loc_zero(c, 2);                    /* sent */
     size_t write_zero = x_new_label(c);
+    size_t write_udp = x_new_label(c);
     x_load_mem(c, X_RAX, X_RCX, 0);
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_L, write_zero);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 48);     /* kind */
+    x_loc_load(c, X_RDX, 4);
+    x_alu_rr(c, 0x85, X_RDX, X_RDX);
+    size_t write_udp_kind = x_new_label(c);
+    size_t write_kind_ok = x_new_label(c);
+    x_jcc(c, XCC_NE, write_udp_kind);
+    xn_cmp_imm(c, X_RAX, 0);
+    x_jcc(c, XCC_NE, write_zero);
+    x_jmp(c, write_kind_ok);
+    x_set_label(c, write_udp_kind);
+    xn_cmp_imm(c, X_RAX, 2);
+    x_jcc(c, XCC_E, write_kind_ok);
+    xn_cmp_imm(c, X_RAX, 3);
+    x_jcc(c, XCC_NE, write_zero);
+    x_set_label(c, write_kind_ok);
     x_loc_load(c, X_RCX, 0);
     x_load_mem(c, X_RAX, X_RCX, 32);     /* bytes out */
     x_mov_ri(c, X_RDX, MAX_NET_BYTES);
@@ -54204,6 +55301,9 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_load_mem(c, X_RAX, X_RCX, 0);      /* string length */
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_A, write_zero);
+    x_loc_load(c, X_RAX, 4);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_NE, write_udp);
     size_t write_loop = x_new_label(c);
     size_t write_done = x_new_label(c);
     size_t write_fail = x_new_label(c);
@@ -54277,6 +55377,91 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RAX, 2);
     x_mov_ri(c, X_RDX, 0);
     x_io_epilogue(c);
+    /* one datagram, all or nothing */
+    x_set_label(c, write_udp);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RAX, X_RCX, 0);      /* string length */
+    xn_cmp_imm(c, X_RAX, MAX_NET_DATAGRAM);
+    x_jcc(c, XCC_A, write_zero);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 112);    /* datagrams */
+    xn_cmp_imm(c, X_RAX, MAX_NET_DATAGRAMS);
+    x_jcc(c, XCC_AE, write_zero);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 48);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t write_udp_send = x_new_label(c);
+    x_jcc(c, XCC_NE, write_udp_send);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 104);    /* has peer */
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, write_zero);
+    /* connect the bound socket to its sender first, so the
+       reply is a plain send, like the interpreter */
+    if (g_x64_linux) {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDI, X_RCX, 0);
+        x_lea_mem(c, X_RSI, X_RCX, 64);
+        x_load_mem(c, X_RDX, X_RCX, 96);
+        x_syscall(c, 42);                /* connect */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, write_zero);
+    } else {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 0);
+        x_lea_mem(c, X_RDX, X_RCX, 64);
+        x_load_mem(c, X_R8, X_RCX, 96);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call_iat(c, XIMP_CONNECT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, write_zero);
+    }
+    x_set_label(c, write_udp_send);
+    if (g_x64_linux) {
+        size_t write_udp_retry = x_new_label(c);
+        x_set_label(c, write_udp_retry);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDI, X_RCX, 0);
+        x_loc_load(c, X_RCX, 1);
+        x_lea_mem(c, X_RSI, X_RCX, 32);
+        x_load_mem(c, X_RDX, X_RCX, 0);
+        x_mov_ri(c, X_R10, 0x4000);      /* MSG_NOSIGNAL */
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        x_syscall(c, 44);                /* sendto */
+        xn_cmp_imm(c, X_RAX, -4);
+        x_jcc(c, XCC_E, write_udp_retry);
+        x_loc_store(c, X_RAX, 3);
+    } else {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_loc_load(c, X_RDX, 1);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_loc_load(c, X_RCX, 1);
+        x_load_mem(c, X_R8, X_RCX, 0);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 0);
+        x_mov_ri(c, X_R9, 0);
+        x_call_iat(c, XIMP_SEND);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        x_loc_store(c, X_RAX, 3);
+    }
+    x_loc_load(c, X_RAX, 3);
+    x_loc_load(c, X_RCX, 1);
+    x_load_mem(c, X_RDX, X_RCX, 0);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_NE, write_zero);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_RAX, X_RCX, 32);     /* bytes out */
+    x_loc_load(c, X_RDX, 3);
+    x_alu_rr(c, 0x01, X_RAX, X_RDX);
+    x_store_mem(c, X_RAX, X_RCX, 32);
+    x_load_mem(c, X_RAX, X_RCX, 112);
+    x_alu_ri(c, 0, X_RAX, 1);
+    x_store_mem(c, X_RAX, X_RCX, 112);   /* datagrams */
+    x_loc_load(c, X_RAX, 3);
+    x_mov_ri(c, X_RDX, 1);
+    x_io_epilogue(c);
     x_set_label(c, write_zero);
     x_mov_ri(c, X_RAX, 0);
     x_mov_ri(c, X_RDX, 0);
@@ -54295,10 +55480,14 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_L, close_free);
     x_call(c, net[NET_LOCK]);
     x_loc_load(c, X_RCX, 0);
-    x_load_mem(c, X_RAX, X_RCX, 24);
-    xn_cmp_imm(c, X_RAX, T_LISTENER);
+    x_load_mem(c, X_RAX, X_RCX, 48);     /* kind */
     size_t close_conn = x_new_label(c);
+    xn_cmp_imm(c, X_RAX, 1);
+    size_t close_bind = x_new_label(c);
+    x_jcc(c, XCC_E, close_bind);
+    xn_cmp_imm(c, X_RAX, 2);
     x_jcc(c, XCC_NE, close_conn);
+    x_set_label(c, close_bind);
     /* remove the ephemeral registry entry, if any */
     x_loc_zero(c, 2);
     size_t close_eph_loop = x_new_label(c);
@@ -54319,6 +55508,21 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_load_mem(c, X_R8, X_RCX, 8);       /* bound port */
     x_shl_imm(c, X_R8, 32);
     x_alu_rr(c, 0x09, X_RDX, X_R8);
+    x_load_mem(c, X_R8, X_RCX, 48);
+    xn_cmp_imm(c, X_R8, 2);
+    size_t close_eph_tcp = x_new_label(c);
+    x_jcc(c, XCC_NE, close_eph_tcp);
+    x_mov_ri(c, X_R8, 1ULL << 48);
+    x_alu_rr(c, 0x09, X_RDX, X_R8);
+    x_set_label(c, close_eph_tcp);
+    x_loc_load(c, X_RCX, 0);
+    x_load_mem(c, X_R8, X_RCX, 56);
+    xn_cmp_imm(c, X_R8, 2);
+    size_t close_eph_v4 = x_new_label(c);
+    x_jcc(c, XCC_NE, close_eph_v4);
+    x_mov_ri(c, X_R8, 1ULL << 49);
+    x_alu_rr(c, 0x09, X_RDX, X_R8);
+    x_set_label(c, close_eph_v4);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     size_t close_eph_next = x_new_label(c);
     x_jcc(c, XCC_NE, close_eph_next);
@@ -56302,8 +57506,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_call(&c, conc[CONC_YIELD]);
                     break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
+                case OP_UDP_BIND: case OP_UDP_CONNECT:
                     x_mov_ri(&c, X_RCX,
-                             in->op == OP_NET_LISTEN ? 1 : 0);
+                             in->op == OP_NET_LISTEN ? 1 :
+                             in->op == OP_UDP_BIND ? 2 :
+                             in->op == OP_UDP_CONNECT ? 3 : 0);
                     x_load_at(&c, X_RDX, 2);
                     x_load_at(&c, X_R8, 1);
                     x_call(&c, net[NET_OPEN]);
@@ -56322,16 +57529,20 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_push_val(&c, X_RAX);
                     x_push_val(&c, X_RDX);
                     break;
-                case OP_NET_READ:
+                case OP_NET_READ: case OP_UDP_RECV:
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
+                    x_mov_ri(&c, X_R8,
+                             in->op == OP_UDP_RECV ? 1 : 0);
                     x_call(&c, net[NET_READ]);
                     x_store_at(&c, X_RAX, 1);
                     x_push_val(&c, X_RDX);
                     break;
-                case OP_NET_WRITE:
+                case OP_NET_WRITE: case OP_UDP_SEND:
                     x_load_at(&c, X_RCX, 2);
                     x_load_at(&c, X_RDX, 1);
+                    x_mov_ri(&c, X_R8,
+                             in->op == OP_UDP_SEND ? 1 : 0);
                     x_call(&c, net[NET_WRITE]);
                     x_push(&c, X_RAX);
                     x_push(&c, X_RDX);
@@ -56348,7 +57559,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_call(&c, net[NET_CLOSE]);
                     x_store_top(&c, X_RAX);
                     break;
-                case OP_NET_LISTENER_PORT:
+                case OP_NET_LISTENER_PORT: case OP_UDP_PORT:
                     x_top_val(&c, X_RAX);
                     x_load_mem(&c, X_RDX, X_RAX, 0);
                     x_alu_ri(&c, 7, X_RDX, 0);
@@ -56665,7 +57876,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         "WSAStartup", "socket", "connect", "bind", "listen",
         "accept", "closesocket", "recv", "send", "setsockopt",
         "getsockopt", "getsockname", "ioctlsocket", "select",
-        "WSAGetLastError",
+        "WSAGetLastError", "recvfrom", "sendto",
         "GetCommandLineA"
     };
     static const char *const imp_dll_names[8] = {
@@ -56899,18 +58110,23 @@ static int emit_bin_x64(Program *prog, const char *out_path,
 }
 
 
-/* Locked network runtime for ARM64, iteration 30. Plain TCP
-   only, through raw socket syscalls on Linux and macOS, so a
-   network program needs no dyld binding for this. Grants come
-   from the command line flags --allow-effects, --allow-net
-   tcp:HOST:PORT, and --allow-listen tcp:HOST:PORT, parsed
-   strictly at entry; a bad grant writes one line to standard
-   error and exits 2 before the entry function runs. No grant
-   means no network. Native connect and listen accept IP
-   literals only, because a static binary has no resolver; a
-   hostname grant parses and matches by name, then the open
-   refuses. Helpers take x0 to x2, return x0 with a second
-   result in x1, clobber x0 to x15, preserve x19 to x22. */
+/* Locked network runtime for ARM64, iterations 30 and 35.
+   TCP and UDP, IPv4 and IPv6, through raw socket syscalls
+   on Linux and macOS, so a network program needs no dyld
+   binding for this. Grants come from the command line flags
+   --allow-effects, --allow-net PROTO:HOST:PORT, and
+   --allow-listen PROTO:HOST:PORT with PROTO tcp or udp and
+   an IPv6 host bracketed, tcp:[::1]:PORT, parsed strictly
+   at entry; a bad grant writes one line to standard error
+   and exits 2 before the entry function runs. No grant
+   means no network. Native opens accept IP literals only,
+   because a static binary has no resolver; a hostname grant
+   parses and matches by name, then the open refuses. Native
+   IPv6 text forms are ::, ::1, and a full eight hex groups,
+   and grant and program text must match after lowercasing,
+   brackets aside. Helpers take x0 to x2, return x0 with a
+   second result in x1, clobber x0 to x15, preserve x19 to
+   x22. */
 #define BN_LD(r, i) bin_ldr_off(c, r, 31, (i) * 8)
 #define BN_ST(r, i) bin_str_off(c, r, 31, (i) * 8)
 #define BN_ZERO(i) do { bin_movz(c, 9, 0, 0); BN_ST(9, i); } while (0)
@@ -56950,6 +58166,34 @@ static void bn_tok_eq(BinCode *c, const char *lit, size_t yes) {
     bin_set_label(c, no);
 }
 
+/* x9 holds one byte; turn it into its hex value 0 to 15, or
+   jump to bad when it is not a hex digit. */
+static void bn_hex_digit(BinCode *c, size_t bad) {
+    size_t digit = bin_new_label(c);
+    size_t upper = bin_new_label(c);
+    size_t done = bin_new_label(c);
+    bn_cmp_imm(c, 9, '0');
+    bin_bcond(c, CC_LO, bad);
+    bn_cmp_imm(c, 9, '9');
+    bin_bcond(c, CC_LS, digit);
+    bn_cmp_imm(c, 9, 'a');
+    bin_bcond(c, CC_LO, upper);
+    bn_cmp_imm(c, 9, 'f');
+    bin_bcond(c, CC_HI, bad);
+    bin_sub_imm(c, 9, 9, 'a' - 10);
+    bin_b(c, done);
+    bin_set_label(c, upper);
+    bn_cmp_imm(c, 9, 'A');
+    bin_bcond(c, CC_LO, bad);
+    bn_cmp_imm(c, 9, 'F');
+    bin_bcond(c, CC_HI, bad);
+    bin_sub_imm(c, 9, 9, 'A' - 10);
+    bin_b(c, done);
+    bin_set_label(c, digit);
+    bin_sub_imm(c, 9, 9, '0');
+    bin_set_label(c, done);
+}
+
 static void bin_emit_network(BinCode *c, bool macos,
                              const size_t *heap, size_t *net) {
     size_t lbl_parse_dec = bin_new_label(c);
@@ -56982,23 +58226,27 @@ static void bin_emit_network(BinCode *c, bool macos,
     bin_str_off(c, 31, 10, 0);
     bin_ret(c);
 
-    /* dummy(x0 kind 0 connection, 1 listener) -> object */
+    /* dummy(x0 kind 0 to 3) -> object. Only kind 1, the TCP
+       listener, carries the listener type. */
     bin_set_label(c, net[NET_DUMMY]);
     bn_pro(c, 128);
     BN_ST(0, 0);
-    bin_movz(c, 0, 64, 0);
+    bin_movz(c, 0, 128, 0);
     bin_bl(c, heap[HEAP_ALLOC]);
     BN_ST(0, 1);
-    bin_movz(c, 1, 64, 0);
+    bin_movz(c, 1, 128, 0);
     bin_bl(c, heap[HEAP_MEMSET0]);
     BN_LD(0, 1);
     bin_word(c, 0x92800000u | 9u);       /* mov x9, -1 */
     bin_str_off(c, 9, 0, 0);
+    BN_LD(9, 0);
+    bin_str_off(c, 9, 0, 48);            /* kind */
     {
         size_t conn = bin_new_label(c);
         size_t done = bin_new_label(c);
         BN_LD(9, 0);
-        bin_cbz(c, 9, conn);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_NE, conn);
         bin_movz(c, 9, T_LISTENER, 0);
         bin_b(c, done);
         bin_set_label(c, conn);
@@ -57055,7 +58303,11 @@ static void bin_emit_network(BinCode *c, bool macos,
     }
 
     /* host_check(x0 ptr, x1 len, x2 lower in place) ->
-       x0 ok, x1 packed address, x2 is IP literal */
+       x0 ok, x1 packed low-32 address, x2 family code
+       (0 hostname, 1 IPv4, 2 IPv6). A colon means IPv6, and
+       native supports only ::, ::1, and a full eight hex
+       groups; other compressed forms refuse here, where the
+       interpreter canonicalizes every form. */
     bin_set_label(c, lbl_host_check);
     bn_pro(c, 256);
     BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
@@ -57069,6 +58321,154 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_cbz(c, 9, bad);
         bn_cmp_imm(c, 9, 253);
         bin_bcond(c, CC_HI, bad);
+        /* a colon anywhere means the IPv6 path */
+        BN_ZERO(3);
+        {
+            size_t scan = bin_new_label(c);
+            size_t found = bin_new_label(c);
+            size_t none = bin_new_label(c);
+            size_t ok6 = bin_new_label(c);
+            bin_set_label(c, scan);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, none);
+            BN_LD(9, 0);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_EQ, found);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            bin_b(c, scan);
+            bin_set_label(c, none);
+            BN_ZERO(3);
+            bin_b(c, loop);
+            bin_set_label(c, found);
+            /* lower in place when asked */
+            BN_LD(9, 2);
+            size_t parse6 = bin_new_label(c);
+            bin_cbz(c, 9, parse6);
+            BN_ZERO(3);
+            size_t lower6 = bin_new_label(c);
+            bin_set_label(c, lower6);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, parse6);
+            BN_LD(9, 0);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, 'A');
+            size_t lower_next = bin_new_label(c);
+            bin_bcond(c, CC_LO, lower_next);
+            bn_cmp_imm(c, 9, 'Z');
+            bin_bcond(c, CC_HI, lower_next);
+            bin_add_imm(c, 9, 9, 32);
+            BN_LD(10, 0); BN_LD(11, 3);
+            bin_strb_reg(c, 9, 10, 11);
+            bin_set_label(c, lower_next);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            bin_b(c, lower6);
+            bin_set_label(c, parse6);
+            /* exact :: and ::1 */
+            BN_LD(9, 1);
+            bn_cmp_imm(c, 9, 2);
+            size_t not_two = bin_new_label(c);
+            bin_bcond(c, CC_NE, not_two);
+            BN_LD(9, 0);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_NE, bad);
+            BN_LD(9, 0);
+            bin_ldrb_off(c, 9, 9, 1);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_NE, bad);
+            BN_ZERO(6);
+            bin_b(c, ok6);
+            bin_set_label(c, not_two);
+            BN_LD(9, 1);
+            bn_cmp_imm(c, 9, 3);
+            size_t groups6 = bin_new_label(c);
+            bin_bcond(c, CC_NE, groups6);
+            BN_LD(9, 0);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_NE, bad);
+            BN_LD(9, 0);
+            bin_ldrb_off(c, 9, 9, 1);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_NE, bad);
+            BN_LD(9, 0);
+            bin_ldrb_off(c, 9, 9, 2);
+            bn_cmp_imm(c, 9, '1');
+            bin_bcond(c, CC_NE, bad);
+            bin_movz(c, 9, 1, 0);
+            BN_ST(9, 6);
+            bin_b(c, ok6);
+            /* full eight hex groups, 1 to 4 digits each; the
+               packed word keeps the last two groups */
+            bin_set_label(c, groups6);
+            BN_ZERO(3); BN_ZERO(6); BN_ZERO(8);
+            size_t group6 = bin_new_label(c);
+            size_t digit6 = bin_new_label(c);
+            size_t group_done6 = bin_new_label(c);
+            bin_set_label(c, group6);
+            BN_ZERO(9); BN_ZERO(10);
+            bin_set_label(c, digit6);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, group_done6);
+            BN_LD(9, 0);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_EQ, group_done6);
+            bn_hex_digit(c, bad);
+            BN_LD(10, 10);
+            bin_add_imm(c, 10, 10, 1);
+            bn_cmp_imm(c, 10, 4);
+            bin_bcond(c, CC_HI, bad);
+            BN_ST(10, 10);
+            BN_LD(10, 9);
+            bin_lsl_imm(c, 10, 10, 4);
+            bin_orr_reg(c, 10, 10, 9);
+            BN_ST(10, 9);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            bin_b(c, digit6);
+            bin_set_label(c, group_done6);
+            BN_LD(9, 10);
+            bin_cbz(c, 9, bad);
+            BN_LD(9, 6);
+            bin_lsl_imm(c, 9, 9, 16);
+            BN_LD(10, 9);
+            bin_orr_reg(c, 9, 9, 10);
+            bin_and_mask(c, 9, 9, 32);
+            BN_ST(9, 6);
+            BN_LD(9, 8);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 8);
+            bn_cmp_imm(c, 9, 8);
+            size_t more6 = bin_new_label(c);
+            bin_bcond(c, CC_NE, more6);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_NE, bad);
+            bin_b(c, ok6);
+            bin_set_label(c, more6);
+            BN_LD(10, 3); BN_LD(11, 1);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, bad);
+            BN_LD(9, 3);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 3);
+            bin_b(c, group6);
+            bin_set_label(c, ok6);
+            BN_LD(1, 6);
+            bin_movz(c, 2, 2, 0);
+            bin_movz(c, 0, 1, 0);
+            bn_epi(c, 256);
+        }
         bin_set_label(c, loop);
         BN_LD(10, 3); BN_LD(11, 1);
         bin_cmp_reg(c, 10, 11);
@@ -57271,9 +58671,10 @@ static void bin_emit_network(BinCode *c, bool macos,
        arguments and stay visible to ARG_GET. */
     bin_set_label(c, net[NET_INIT]);
     bn_pro(c, 3200);
-    /* locals: 0 count, 1 i, 2 token ptr, 3 token len, 4 kind,
-       5 host ptr, 6 host len, 7 port, 8 ip, 9 is_ip,
-       10 colon index, 11 value, 12 scan i; pairs at sp+512 */
+    /* locals: 0 count, 1 i, 2 token ptr, 3 token len,
+       4 kind bits, 5 host ptr, 6 host len, 7 port,
+       8 packed address, 9 family code, 10 colon index,
+       11 value, 12 scan i; pairs at sp+512 */
     BN_ZERO(0);
     BN_STATE_LD(9, 40);                  /* argc */
     bn_cmp_imm(c, 9, 128);
@@ -57396,14 +58797,39 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_ST(0, 2); BN_ST(1, 3);
         bn_cmp_imm(c, 1, 9);
         bin_bcond(c, CC_LO, lbl_bad_grant);
+        /* PROTO:HOST:PORT exactly, PROTO tcp or udp; an IPv6
+           host is bracketed, tcp:[::1]:PORT, and the stored
+           host span sits inside the brackets */
         {
-            const char *prefix = "tcp:";
-            for (int i = 0; i < 4; i++) {
+            size_t prefix_tcp = bin_new_label(c);
+            size_t prefix_done = bin_new_label(c);
+            BN_LD(9, 2);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, 't');
+            bin_bcond(c, CC_EQ, prefix_tcp);
+            bn_cmp_imm(c, 9, 'u');
+            bin_bcond(c, CC_NE, lbl_bad_grant);
+            const char *udp_rest = "dp:";
+            for (int i = 0; i < 3; i++) {
                 BN_LD(9, 2);
-                bin_ldrb_off(c, 9, 9, i);
-                bn_cmp_imm(c, 9, prefix[i]);
+                bin_ldrb_off(c, 9, 9, i + 1);
+                bn_cmp_imm(c, 9, udp_rest[i]);
                 bin_bcond(c, CC_NE, lbl_bad_grant);
             }
+            BN_LD(9, 4);
+            bin_movz(c, 10, 4, 0);
+            bin_orr_reg(c, 9, 9, 10);    /* UDP grant bit */
+            BN_ST(9, 4);
+            bin_b(c, prefix_done);
+            bin_set_label(c, prefix_tcp);
+            const char *tcp_rest = "cp:";
+            for (int i = 0; i < 3; i++) {
+                BN_LD(9, 2);
+                bin_ldrb_off(c, 9, 9, i + 1);
+                bn_cmp_imm(c, 9, tcp_rest[i]);
+                bin_bcond(c, CC_NE, lbl_bad_grant);
+            }
+            bin_set_label(c, prefix_done);
         }
         bin_word(c, 0x92800000u | 9u);
         BN_ST(9, 10);
@@ -57436,6 +58862,29 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(9, 10);
         bin_sub_imm(c, 9, 9, 4);
         BN_ST(9, 6);
+        /* bracketed IPv6: store inside the brackets only */
+        {
+            size_t host_plain = bin_new_label(c);
+            BN_LD(9, 6);
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_LO, host_plain);
+            BN_LD(9, 5);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, '[');
+            bin_bcond(c, CC_NE, host_plain);
+            BN_LD(9, 5); BN_LD(10, 6);
+            bin_sub_imm(c, 10, 10, 1);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ']');
+            bin_bcond(c, CC_NE, host_plain);
+            BN_LD(9, 5);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 5);
+            BN_LD(9, 6);
+            bin_sub_imm(c, 9, 9, 2);
+            BN_ST(9, 6);
+            bin_set_label(c, host_plain);
+        }
         BN_LD(0, 2); BN_LD(9, 10);
         bin_add_reg(c, 0, 0, 9);
         bin_add_imm(c, 0, 0, 1);
@@ -57458,13 +58907,20 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_lsl_imm(c, 10, 9, 5);
         bin_add_imm(c, 9, 22, NG_GRANTS);
         bin_add_reg(c, 9, 9, 10);
-        BN_LD(10, 4);
-        BN_LD(11, 9);
-        size_t grant_ip = bin_new_label(c);
-        bin_cbnz(c, 11, grant_ip);
+        BN_LD(10, 4);                    /* kind bits */
+        BN_LD(11, 9);                    /* family code */
+        size_t grant_not_name = bin_new_label(c);
+        size_t grant_bits_done = bin_new_label(c);
+        bin_cbnz(c, 11, grant_not_name);
         bin_movz(c, 11, 2, 0);
-        bin_orr_reg(c, 10, 10, 11);
-        bin_set_label(c, grant_ip);
+        bin_orr_reg(c, 10, 10, 11);      /* hostname bit */
+        bin_b(c, grant_bits_done);
+        bin_set_label(c, grant_not_name);
+        bn_cmp_imm(c, 11, 2);
+        bin_bcond(c, CC_NE, grant_bits_done);
+        bin_movz(c, 11, 8, 0);
+        bin_orr_reg(c, 10, 10, 11);      /* IPv6 bit */
+        bin_set_label(c, grant_bits_done);
         bin_str_off(c, 10, 9, 0);
         BN_LD(10, 7);
         bin_str_off(c, 10, 9, 8);
@@ -57486,7 +58942,9 @@ static void bin_emit_network(BinCode *c, bool macos,
     }
     bn_epi(c, 3200);
 
-    /* release(x0 kind): one live slot back, under the lock */
+    /* release(x0 kind): one live slot back, under the lock.
+       Kinds 1 and 2 hold a listener slot, 0 and 3 a
+       connection slot. */
     bin_set_label(c, lbl_release);
     bn_pro(c, 128);
     BN_ST(0, 0);
@@ -57495,7 +58953,10 @@ static void bin_emit_network(BinCode *c, bool macos,
     {
         size_t listener = bin_new_label(c);
         size_t done = bin_new_label(c);
-        bin_cbnz(c, 9, listener);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_EQ, listener);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, listener);
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bin_sub_imm(c, 9, 9, 1);
         BN_STATE_ST(9, NG_LIVE_CONNS);
@@ -57619,8 +59080,12 @@ static void bin_emit_network(BinCode *c, bool macos,
     }
 
     /* match(x0 kind, x1 host string, x2 port) -> x0 granted,
-       x1 packed address, x2 is IP literal. Checked before any
-       socket exists. Exact host match, no wildcards. */
+       x1 packed low-32 address, x2 family code. Checked
+       before any socket exists. Exact host match after
+       lowercasing and bracket stripping, no wildcards, and
+       the grant protocol must equal the kind protocol. A port
+       0 connect grant matches only a live ephemeral listener
+       or UDP bind of the same protocol and family. */
     bin_set_label(c, net[NET_MATCH]);
     bn_pro(c, 256);
     BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
@@ -57638,13 +59103,40 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_GT, no);
         BN_LD(9, 0);
         size_t port_ok = bin_new_label(c);
-        bin_cbnz(c, 9, port_ok);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_EQ, port_ok);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, port_ok);
         BN_LD(9, 2);
         bin_cbz(c, 9, no);
         bin_set_label(c, port_ok);
+        /* host span, brackets stripped: locals 9 ptr, 10 len */
         BN_LD(9, 1);
-        bin_ldr_off(c, 1, 9, 0);
-        bin_add_imm(c, 0, 9, 32);
+        bin_ldr_off(c, 10, 9, 0);
+        bin_add_imm(c, 9, 9, 32);
+        BN_ST(9, 9); BN_ST(10, 10);
+        {
+            size_t plain = bin_new_label(c);
+            bn_cmp_imm(c, 10, 2);
+            bin_bcond(c, CC_LO, plain);
+            BN_LD(9, 9);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, '[');
+            bin_bcond(c, CC_NE, plain);
+            BN_LD(9, 9); BN_LD(10, 10);
+            bin_sub_imm(c, 10, 10, 1);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ']');
+            bin_bcond(c, CC_NE, plain);
+            BN_LD(9, 9);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 9);
+            BN_LD(9, 10);
+            bin_sub_imm(c, 9, 9, 2);
+            BN_ST(9, 10);
+            bin_set_label(c, plain);
+        }
+        BN_LD(0, 9); BN_LD(1, 10);
         bin_movz(c, 2, 0, 0);
         bin_bl(c, lbl_host_check);
         bin_cbz(c, 0, no);
@@ -57663,15 +59155,41 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_add_reg(c, 9, 9, 10);
         BN_ST(9, 6);
         bin_ldr_off(c, 9, 9, 0);
-        bin_and_mask(c, 9, 9, 1);
+        BN_ST(9, 11);                    /* grant kind bits */
+        bin_and_mask(c, 9, 9, 1);        /* listen bit */
         BN_LD(10, 0);
+        bn_cmp_imm(c, 10, 1);
+        size_t bind_kind = bin_new_label(c);
+        size_t listen_cmp = bin_new_label(c);
+        bin_bcond(c, CC_EQ, bind_kind);
+        bn_cmp_imm(c, 10, 2);
+        bin_bcond(c, CC_EQ, bind_kind);
+        bin_movz(c, 10, 0, 0);
+        bin_b(c, listen_cmp);
+        bin_set_label(c, bind_kind);
+        bin_movz(c, 10, 1, 0);
+        bin_set_label(c, listen_cmp);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_NE, next);
+        BN_LD(9, 11);
+        bin_lsr_imm(c, 9, 9, 2);
+        bin_and_mask(c, 9, 9, 1);        /* UDP bit */
+        BN_LD(10, 0);
+        bn_cmp_imm(c, 10, 2);
+        size_t udp_kind = bin_new_label(c);
+        size_t udp_cmp = bin_new_label(c);
+        bin_bcond(c, CC_HS, udp_kind);
+        bin_movz(c, 10, 0, 0);
+        bin_b(c, udp_cmp);
+        bin_set_label(c, udp_kind);
+        bin_movz(c, 10, 1, 0);
+        bin_set_label(c, udp_cmp);
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_NE, next);
         BN_LD(9, 6);
         bin_ldr_off(c, 9, 9, 16);
         bin_lsr_imm(c, 9, 9, 32);
-        BN_LD(10, 1);
-        bin_ldr_off(c, 10, 10, 0);
+        BN_LD(10, 10);
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_NE, next);
         BN_ZERO(7);
@@ -57679,11 +59197,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t bytes_done = bin_new_label(c);
         bin_set_label(c, bytes);
         BN_LD(10, 7);
-        BN_LD(9, 1);
-        bin_ldr_off(c, 11, 9, 0);
+        BN_LD(11, 10);
         bin_cmp_reg(c, 10, 11);
         bin_bcond(c, CC_HS, bytes_done);
-        bin_add_imm(c, 9, 9, 32);
+        BN_LD(9, 9);
         bin_ldrb_reg(c, 9, 9, 10);
         bn_cmp_imm(c, 9, 'A');
         size_t not_upper = bin_new_label(c);
@@ -57709,7 +59226,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_EQ, found);
         BN_LD(9, 0);
-        bin_cbnz(c, 9, next);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_EQ, next);       /* bind: exact only */
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, next);
         BN_LD(9, 6);
         bin_ldr_off(c, 9, 9, 8);
         bin_cbnz(c, 9, next);
@@ -57724,6 +59244,22 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(10, 2);
         bin_lsl_imm(c, 10, 10, 32);
         bin_orr_reg(c, 9, 9, 10);
+        BN_LD(10, 11);
+        bin_lsr_imm(c, 10, 10, 2);
+        bin_and_mask(c, 10, 10, 1);
+        size_t eph_tcp = bin_new_label(c);
+        bin_cbz(c, 10, eph_tcp);
+        bin_imm(c, 10, 1ULL << 48);
+        bin_orr_reg(c, 9, 9, 10);
+        bin_set_label(c, eph_tcp);
+        BN_LD(10, 11);
+        bin_lsr_imm(c, 10, 10, 3);
+        bin_and_mask(c, 10, 10, 1);
+        size_t eph_v4 = bin_new_label(c);
+        bin_cbz(c, 10, eph_v4);
+        bin_imm(c, 10, 1ULL << 49);
+        bin_orr_reg(c, 9, 9, 10);
+        bin_set_label(c, eph_v4);
         BN_ST(9, 8);
         BN_ZERO(7);
         size_t eph_loop = bin_new_label(c);
@@ -57748,15 +59284,25 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 9, 9, 16);
         bin_and_mask(c, 9, 9, 32);
         BN_ST(9, 3);
-        BN_LD(9, 6);
-        bin_ldr_off(c, 9, 9, 0);
+        BN_LD(9, 11);
+        bin_lsr_imm(c, 9, 9, 3);
+        bin_and_mask(c, 9, 9, 1);        /* IPv6 bit */
+        size_t not_v6 = bin_new_label(c);
+        size_t family_done = bin_new_label(c);
+        bin_cbz(c, 9, not_v6);
+        bin_movz(c, 9, 2, 0);
+        BN_ST(9, 4);
+        bin_b(c, family_done);
+        bin_set_label(c, not_v6);
+        BN_LD(9, 11);
         bin_lsr_imm(c, 9, 9, 1);
-        bin_and_mask(c, 9, 9, 1);
+        bin_and_mask(c, 9, 9, 1);        /* hostname bit */
         size_t hostname = bin_new_label(c);
         bin_cbnz(c, 9, hostname);
         bin_movz(c, 9, 1, 0);
         BN_ST(9, 4);
         bin_set_label(c, hostname);
+        bin_set_label(c, family_done);
         bin_bl(c, net[NET_UNLOCK]);
         bin_b(c, yes);
         bin_set_label(c, next);
@@ -57779,7 +59325,10 @@ static void bin_emit_network(BinCode *c, bool macos,
     }
 
     /* open(x0 kind, x1 host string, x2 port) -> object, ok.
-       Grant first, socket second, always. */
+       Grant first, socket second, always. Kinds 1 and 2 bind
+       (TCP also listens), kind 0 connects with a bounded
+       wait, kind 3 connects a datagram socket at once and
+       learns its bound port. */
     bin_set_label(c, net[NET_OPEN]);
     bn_pro(c, 320);
     BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
@@ -57792,12 +59341,53 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_cbz(c, 0, dummy);
         BN_ST(1, 3); BN_ST(2, 4);
         bin_cbz(c, 2, dummy);            /* no native resolver */
+        /* stripped host span in locals 10 and 11, for the
+           IPv6 address parse; addrlen in local 9 */
+        BN_LD(9, 1);
+        bin_ldr_off(c, 10, 9, 0);
+        bin_add_imm(c, 9, 9, 32);
+        BN_ST(9, 10); BN_ST(10, 11);
+        {
+            size_t plain = bin_new_label(c);
+            bn_cmp_imm(c, 10, 2);
+            bin_bcond(c, CC_LO, plain);
+            BN_LD(9, 10);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, '[');
+            bin_bcond(c, CC_NE, plain);
+            BN_LD(9, 10); BN_LD(10, 11);
+            bin_sub_imm(c, 10, 10, 1);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ']');
+            bin_bcond(c, CC_NE, plain);
+            BN_LD(9, 10);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 10);
+            BN_LD(9, 11);
+            bin_sub_imm(c, 9, 9, 2);
+            BN_ST(9, 11);
+            bin_set_label(c, plain);
+        }
+        BN_LD(9, 4);
+        bn_cmp_imm(c, 9, 2);
+        size_t len16 = bin_new_label(c);
+        size_t len_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, len16);
+        bin_movz(c, 9, 28, 0);
+        bin_b(c, len_done);
+        bin_set_label(c, len16);
+        bin_movz(c, 9, 16, 0);
+        bin_set_label(c, len_done);
+        BN_ST(9, 9);
         bin_bl(c, net[NET_LOCK]);
         BN_LD(9, 0);
         size_t reserve_listener = bin_new_label(c);
         size_t reserve_full = bin_new_label(c);
         size_t reserve_done = bin_new_label(c);
-        bin_cbnz(c, 9, reserve_listener);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_EQ, reserve_listener);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, reserve_listener);
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
         bin_bcond(c, CC_HS, reserve_full);
@@ -57824,15 +59414,53 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_b(c, dummy);
         bin_set_label(c, reserve_done);
         bin_bl(c, net[NET_UNLOCK]);
+        BN_LD(9, 4);
+        bn_cmp_imm(c, 9, 2);
+        size_t sock_v4 = bin_new_label(c);
+        size_t sock_fam_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, sock_v4);
+        bin_movz(c, 0, macos ? 30 : 10, 0);   /* AF_INET6 */
+        bin_b(c, sock_fam_done);
+        bin_set_label(c, sock_v4);
         bin_movz(c, 0, 2, 0);            /* AF_INET */
+        bin_set_label(c, sock_fam_done);
+        BN_LD(9, 0);
+        bn_cmp_imm(c, 9, 2);
+        size_t sock_stream = bin_new_label(c);
+        size_t sock_type_done = bin_new_label(c);
+        bin_bcond(c, CC_LO, sock_stream);
+        bin_movz(c, 1, 2, 0);            /* SOCK_DGRAM */
+        bin_b(c, sock_type_done);
+        bin_set_label(c, sock_stream);
         bin_movz(c, 1, 1, 0);            /* SOCK_STREAM */
+        bin_set_label(c, sock_type_done);
         bin_movz(c, 2, 0, 0);
         bin_syscall(c, macos, 198, 97);  /* socket */
         BN_ST(0, 5);
         bin_syscall_fail(c, macos, fail);
-        /* sockaddr at sp+192 */
+        /* sockaddr at sp+192: sockaddr_in, or sockaddr_in6
+           with flowinfo and scope zero. Scratch at sp+224,
+           past the 28-byte form. */
         bin_str_off(c, 31, 31, 192);
         bin_str_off(c, 31, 31, 200);
+        bin_str_off(c, 31, 31, 208);
+        bin_str_off(c, 31, 31, 216);
+        BN_LD(9, 4);
+        bn_cmp_imm(c, 9, 2);
+        size_t addr_v4 = bin_new_label(c);
+        size_t addr_fam_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, addr_v4);
+        if (macos) {
+            bin_movz(c, 9, 28, 0);
+            bin_strb_off(c, 9, 31, 192); /* sin6_len */
+            bin_movz(c, 9, 30, 0);
+            bin_strb_off(c, 9, 31, 193); /* sin6_family */
+        } else {
+            bin_movz(c, 9, 10, 0);
+            bin_strh_off(c, 9, 31, 192);
+        }
+        bin_b(c, addr_fam_done);
+        bin_set_label(c, addr_v4);
         if (macos) {
             bin_movz(c, 9, 16, 0);
             bin_strb_off(c, 9, 31, 192); /* sin_len */
@@ -57842,6 +59470,7 @@ static void bin_emit_network(BinCode *c, bool macos,
             bin_movz(c, 9, 2, 0);
             bin_strh_off(c, 9, 31, 192);
         }
+        bin_set_label(c, addr_fam_done);
         BN_LD(9, 2);                     /* port, network order */
         bin_and_mask(c, 10, 9, 8);
         bin_lsl_imm(c, 10, 10, 8);
@@ -57861,38 +59490,119 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_strb_off(c, 10, 31, 198);
         bin_and_mask(c, 10, 9, 8);
         bin_strb_off(c, 10, 31, 199);
+        BN_LD(9, 4);
+        bn_cmp_imm(c, 9, 2);
+        size_t addr_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, addr_done);
+        /* IPv6 address at sp+200: the host text was already
+           validated in match, in one of the native forms */
+        bin_str_off(c, 31, 31, 196);
+        bin_str_off(c, 31, 31, 204);
+        bin_str_off(c, 31, 31, 212);
+        BN_LD(9, 11);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, addr_done);  /* :: is all zero */
+        bn_cmp_imm(c, 9, 3);
+        size_t addr6_groups = bin_new_label(c);
+        bin_bcond(c, CC_NE, addr6_groups);
+        bin_movz(c, 9, 1, 0);
+        bin_strb_off(c, 9, 31, 215);     /* ::1 */
+        bin_b(c, addr_done);
+        bin_set_label(c, addr6_groups);
+        BN_ZERO(12); BN_ZERO(13);
+        {
+            size_t group6 = bin_new_label(c);
+            size_t digit6 = bin_new_label(c);
+            size_t group_done6 = bin_new_label(c);
+            bin_set_label(c, group6);
+            BN_ZERO(14);
+            bin_set_label(c, digit6);
+            BN_LD(10, 12); BN_LD(11, 11);
+            bin_cmp_reg(c, 10, 11);
+            bin_bcond(c, CC_HS, group_done6);
+            BN_LD(9, 10);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ':');
+            bin_bcond(c, CC_EQ, group_done6);
+            bn_hex_digit(c, fail_sock);
+            BN_LD(10, 14);
+            bin_lsl_imm(c, 10, 10, 4);
+            bin_orr_reg(c, 10, 10, 9);
+            BN_ST(10, 14);
+            BN_LD(9, 12);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 12);
+            bin_b(c, digit6);
+            bin_set_label(c, group_done6);
+            BN_LD(9, 14);
+            bin_lsr_imm(c, 9, 9, 8);
+            bin_and_mask(c, 9, 9, 8);
+            bin_add_imm(c, 10, 31, 200);
+            BN_LD(11, 13);
+            bin_lsl_imm(c, 11, 11, 1);
+            bin_strb_reg(c, 9, 10, 11);
+            BN_LD(9, 14);
+            bin_and_mask(c, 9, 9, 8);
+            bin_add_imm(c, 10, 31, 200);
+            BN_LD(11, 13);
+            bin_lsl_imm(c, 11, 11, 1);
+            bin_add_imm(c, 11, 11, 1);
+            bin_strb_reg(c, 9, 10, 11);
+            BN_LD(9, 13);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 13);
+            bn_cmp_imm(c, 9, 8);
+            bin_bcond(c, CC_EQ, addr_done);
+            BN_LD(9, 12);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 12);
+            bin_b(c, group6);
+        }
+        bin_set_label(c, addr_done);
         BN_LD(9, 0);
         size_t connect_path = bin_new_label(c);
-        bin_cbz(c, 9, connect_path);
-        /* listen path */
+        size_t udp_connect_path = bin_new_label(c);
+        bn_cmp_imm(c, 9, 1);
+        size_t bind_path = bin_new_label(c);
+        bin_bcond(c, CC_EQ, bind_path);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, bind_path);
+        bin_b(c, connect_path);
+        bin_set_label(c, bind_path);
+        /* bind path: TCP listens after bind, UDP does not */
         bin_movz(c, 9, 1, 0);
-        bin_str_off(c, 9, 31, 208);
+        bin_str_off(c, 9, 31, 224);
         BN_LD(0, 5);
         bin_movz(c, 1, 1, 0);
         bin_movz(c, 2, macos ? 4 : 2, 0);   /* SO_REUSEADDR */
-        bin_add_imm(c, 3, 31, 208);
+        bin_add_imm(c, 3, 31, 224);
         bin_movz(c, 4, 4, 0);
         bin_syscall(c, macos, 208, 105);
         BN_LD(0, 5);
         bin_add_imm(c, 1, 31, 192);
-        bin_movz(c, 2, 16, 0);
+        BN_LD(2, 9);
         bin_syscall(c, macos, 200, 104); /* bind */
         bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(9, 0);
+        bn_cmp_imm(c, 9, 1);
+        size_t bind_no_listen = bin_new_label(c);
+        bin_bcond(c, CC_NE, bind_no_listen);
         BN_LD(0, 5);
         bin_movz(c, 1, 16, 0);
         bin_syscall(c, macos, 201, 106); /* listen */
         bin_syscall_fail(c, macos, fail_sock);
+        bin_set_label(c, bind_no_listen);
         BN_LD(0, 5);
         bin_bl(c, lbl_timeouts);
         bin_cbz(c, 0, fail_sock);
         BN_LD(9, 2);
         BN_ST(9, 6);
         bin_cbnz(c, 9, make);
-        bin_movz(c, 9, 16, 0);
-        bin_str_off(c, 9, 31, 208);
+        BN_LD(9, 9);
+        bin_str_off(c, 9, 31, 224);
         BN_LD(0, 5);
         bin_add_imm(c, 1, 31, 192);
-        bin_add_imm(c, 2, 31, 208);
+        bin_add_imm(c, 2, 31, 224);
         bin_syscall(c, macos, 204, 32);  /* getsockname */
         bin_syscall_fail(c, macos, fail_sock);
         bin_ldrb_off(c, 9, 31, 194);
@@ -57912,6 +59622,20 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(11, 6);
         bin_lsl_imm(c, 11, 11, 32);
         bin_orr_reg(c, 10, 10, 11);
+        BN_LD(11, 0);
+        bn_cmp_imm(c, 11, 2);
+        size_t eph_tcp = bin_new_label(c);
+        bin_bcond(c, CC_NE, eph_tcp);
+        bin_imm(c, 11, 1ULL << 48);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_set_label(c, eph_tcp);
+        BN_LD(11, 4);
+        bn_cmp_imm(c, 11, 2);
+        size_t eph_v4 = bin_new_label(c);
+        bin_bcond(c, CC_NE, eph_v4);
+        bin_imm(c, 11, 1ULL << 49);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_set_label(c, eph_v4);
         bin_str_off(c, 10, 9, 0);
         BN_STATE_LD(9, NG_EPH_COUNT);
         bin_add_imm(c, 9, 9, 1);
@@ -57919,8 +59643,12 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_set_label(c, eph_full);
         bin_bl(c, net[NET_UNLOCK]);
         bin_b(c, make);
-        /* connect path: nonblocking, bounded wait */
+        /* connect path: TCP nonblocking with a bounded wait;
+           UDP plain connect below */
         bin_set_label(c, connect_path);
+        BN_LD(9, 0);
+        bn_cmp_imm(c, 9, 3);
+        bin_bcond(c, CC_EQ, udp_connect_path);
         BN_LD(0, 5);
         bin_movz(c, 1, 3, 0);            /* F_GETFL */
         bin_movz(c, 2, 0, 0);
@@ -57936,7 +59664,7 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_syscall_fail(c, macos, fail_sock);
         BN_LD(0, 5);
         bin_add_imm(c, 1, 31, 192);
-        bin_movz(c, 2, 16, 0);
+        BN_LD(2, 9);
         bin_syscall(c, macos, 203, 98);  /* connect */
         {
             size_t done = bin_new_label(c);
@@ -57958,17 +59686,17 @@ static void bin_emit_network(BinCode *c, bool macos,
             bin_movz(c, 1, 1, 0);
             bin_bl(c, lbl_wait);
             bin_cbz(c, 0, fail_sock);
-            bin_str_off(c, 31, 31, 208);
+            bin_str_off(c, 31, 31, 224);
             bin_movz(c, 9, 4, 0);
-            bin_str_off(c, 9, 31, 216);
+            bin_str_off(c, 9, 31, 232);
             BN_LD(0, 5);
             bin_movz(c, 1, 1, 0);
             bin_movz(c, 2, macos ? 0x1007 : 4, 0);
-            bin_add_imm(c, 3, 31, 208);
-            bin_add_imm(c, 4, 31, 216);
+            bin_add_imm(c, 3, 31, 224);
+            bin_add_imm(c, 4, 31, 232);
             bin_syscall(c, macos, 209, 118);
             bin_syscall_fail(c, macos, fail_sock);
-            bin_ldr_w_off(c, 9, 31, 208);
+            bin_ldr_w_off(c, 9, 31, 224);
             bin_cbnz(c, 9, fail_sock);
             bin_set_label(c, done);
         }
@@ -57982,11 +59710,41 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_cbz(c, 0, fail_sock);
         BN_LD(9, 2);
         BN_ST(9, 6);
+        bin_b(c, make);
+        /* UDP connect: plain connect, timeouts, then the
+           bound port, best effort like the interpreter */
+        bin_set_label(c, udp_connect_path);
+        BN_LD(0, 5);
+        bin_add_imm(c, 1, 31, 192);
+        BN_LD(2, 9);
+        bin_syscall(c, macos, 203, 98);  /* connect */
+        bin_syscall_fail(c, macos, fail_sock);
+        BN_LD(0, 5);
+        bin_bl(c, lbl_timeouts);
+        bin_cbz(c, 0, fail_sock);
+        BN_LD(9, 2);
+        BN_ST(9, 6);
+        BN_LD(9, 9);
+        bin_str_off(c, 9, 31, 224);
+        BN_LD(0, 5);
+        bin_add_imm(c, 1, 31, 192);
+        bin_add_imm(c, 2, 31, 224);
+        bin_syscall(c, macos, 204, 32);  /* getsockname */
+        {
+            size_t name_done = bin_new_label(c);
+            bin_syscall_fail(c, macos, name_done);
+            bin_ldrb_off(c, 9, 31, 194);
+            bin_lsl_imm(c, 9, 9, 8);
+            bin_ldrb_off(c, 10, 31, 195);
+            bin_orr_reg(c, 9, 9, 10);
+            BN_ST(9, 6);
+            bin_set_label(c, name_done);
+        }
         bin_set_label(c, make);
-        bin_movz(c, 0, 64, 0);
+        bin_movz(c, 0, 128, 0);
         bin_bl(c, heap[HEAP_ALLOC]);
         BN_ST(0, 8);
-        bin_movz(c, 1, 64, 0);
+        bin_movz(c, 1, 128, 0);
         bin_bl(c, heap[HEAP_MEMSET0]);
         BN_LD(0, 8);
         BN_LD(9, 5);
@@ -57994,9 +59752,11 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(9, 6);
         bin_str_off(c, 9, 0, 8);
         BN_LD(9, 0);
+        bin_str_off(c, 9, 0, 48);        /* kind */
         size_t make_conn = bin_new_label(c);
         size_t make_done = bin_new_label(c);
-        bin_cbz(c, 9, make_conn);
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_NE, make_conn);
         bin_movz(c, 9, T_LISTENER, 0);
         bin_b(c, make_done);
         bin_set_label(c, make_conn);
@@ -58005,6 +59765,8 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_str_off(c, 9, 0, 24);
         BN_LD(9, 3);
         bin_str_off(c, 9, 0, 40);
+        BN_LD(9, 4);
+        bin_str_off(c, 9, 0, 56);        /* family code */
         bin_movz(c, 1, 1, 0);
         bn_epi(c, 320);
         bin_set_label(c, fail_sock);
@@ -58031,6 +59793,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 9, 0, 0);
         bin_cmp_imm0(c, 9);
         bin_bcond(c, CC_LT, dummy);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 48);        /* kind */
+        bn_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_NE, dummy);
         bin_bl(c, net[NET_LOCK]);
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
@@ -58066,16 +59832,21 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_syscall_fail(c, macos, fail);
         bin_bl(c, lbl_timeouts);
         bin_cbz(c, 0, fail_sock);
-        bin_movz(c, 0, 64, 0);
+        bin_movz(c, 0, 128, 0);
         bin_bl(c, heap[HEAP_ALLOC]);
         BN_ST(0, 2);
-        bin_movz(c, 1, 64, 0);
+        bin_movz(c, 1, 128, 0);
         bin_bl(c, heap[HEAP_MEMSET0]);
         BN_LD(0, 2);
         BN_LD(9, 1);
         bin_str_off(c, 9, 0, 0);
         bin_movz(c, 9, T_CONNECTION, 0);
         bin_str_off(c, 9, 0, 24);
+        bin_str_off(c, 31, 0, 48);       /* kind */
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 56);        /* listener family */
+        BN_LD(0, 2);
+        bin_str_off(c, 9, 0, 56);
         bin_movz(c, 1, 1, 0);
         bn_epi(c, 256);
         bin_set_label(c, fail_sock);
@@ -58091,16 +59862,40 @@ static void bin_emit_network(BinCode *c, bool macos,
         bn_epi(c, 256);
     }
 
-    /* read(x0 connection, x1 max) -> string, ok */
+    /* read(x0 socket, x1 max, x2 mode 0 TCP 1 UDP) ->
+       string, ok. An empty UDP datagram is ok true; UDP
+       captures the sender as the reply peer. A mode and kind
+       mismatch answers empty and false. */
     bin_set_label(c, net[NET_READ]);
     bn_pro(c, 256);
-    BN_ST(0, 0); BN_ST(1, 1);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 7);
     {
         size_t empty = bin_new_label(c);
         size_t fail = bin_new_label(c);
         bin_ldr_off(c, 9, 0, 0);
         bin_cmp_imm0(c, 9);
         bin_bcond(c, CC_LT, empty);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 48);        /* kind */
+        BN_LD(10, 7);
+        size_t udp_kind = bin_new_label(c);
+        size_t kind_ok = bin_new_label(c);
+        bin_cbnz(c, 10, udp_kind);
+        bn_cmp_imm(c, 9, 0);
+        bin_bcond(c, CC_NE, empty);
+        bin_b(c, kind_ok);
+        bin_set_label(c, udp_kind);
+        bn_cmp_imm(c, 9, 2);
+        size_t cap = bin_new_label(c);
+        bin_bcond(c, CC_EQ, cap);
+        bn_cmp_imm(c, 9, 3);
+        bin_bcond(c, CC_NE, empty);
+        bin_set_label(c, cap);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 112);       /* datagrams */
+        bn_cmp_imm(c, 9, MAX_NET_DATAGRAMS);
+        bin_bcond(c, CC_HS, empty);
+        bin_set_label(c, kind_ok);
         BN_LD(9, 1);
         bn_cmp_imm(c, 9, 1);
         bin_bcond(c, CC_LT, empty);
@@ -58128,18 +59923,46 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(1, 2);
         BN_LD(2, 1);
         bin_movz(c, 3, 0, 0);
+        BN_LD(9, 7);
+        size_t tcp_args = bin_new_label(c);
+        size_t args_done = bin_new_label(c);
+        bin_cbz(c, 9, tcp_args);
+        bin_movz(c, 9, 28, 0);
+        BN_ST(9, 8);                     /* peer capacity */
+        BN_LD(4, 0);
+        bin_add_imm(c, 4, 4, 64);        /* peer sockaddr */
+        bin_add_imm(c, 5, 31, 64);       /* local 8 */
+        bin_b(c, args_done);
+        bin_set_label(c, tcp_args);
         bin_movz(c, 4, 0, 0);
         bin_movz(c, 5, 0, 0);
+        bin_set_label(c, args_done);
         bin_syscall(c, macos, 207, 29);  /* recvfrom */
         bin_syscall_eintr(c, macos, retry);
         BN_ST(0, 3);
         bin_syscall_fail(c, macos, fail);
-        bin_cbz(c, 0, fail);
+        size_t got = bin_new_label(c);
+        bin_cbnz(c, 0, got);
+        BN_LD(9, 7);
+        bin_cbz(c, 9, fail);             /* TCP end of stream */
+        bin_set_label(c, got);
         BN_LD(9, 0);
         bin_ldr_off(c, 10, 9, 16);
         BN_LD(11, 3);
         bin_add_reg(c, 10, 10, 11);
         bin_str_off(c, 10, 9, 16);
+        BN_LD(9, 7);
+        size_t no_peer = bin_new_label(c);
+        bin_cbz(c, 9, no_peer);
+        BN_LD(9, 0);
+        BN_LD(10, 8);
+        bin_str_off(c, 10, 9, 96);       /* peer length */
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, 104);      /* has peer */
+        bin_ldr_off(c, 10, 9, 112);
+        bin_add_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 9, 112);      /* datagrams */
+        bin_set_label(c, no_peer);
         BN_ZERO(4); BN_ZERO(5);
         size_t cp_loop = bin_new_label(c);
         size_t cp_done = bin_new_label(c);
@@ -58182,19 +60005,38 @@ static void bin_emit_network(BinCode *c, bool macos,
         bn_epi(c, 256);
     }
 
-    /* write(x0 connection, x1 string) -> written, ok. The
-       string is not freed here; the instruction drops it. */
+    /* write(x0 socket, x1 string, x2 mode 0 TCP 1 UDP) ->
+       written, ok. The string is not freed here; the
+       instruction drops it. UDP sends one datagram, all or
+       nothing, at most 16384 bytes; a bound socket replies
+       to the last sender, connecting to that peer first. */
     bin_set_label(c, net[NET_WRITE]);
     bn_pro(c, 256);
-    BN_ST(0, 0); BN_ST(1, 1); BN_ZERO(2);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 4); BN_ZERO(2);
     {
         size_t zero = bin_new_label(c);
         size_t loop = bin_new_label(c);
         size_t done = bin_new_label(c);
         size_t fail = bin_new_label(c);
+        size_t udp = bin_new_label(c);
         bin_ldr_off(c, 9, 0, 0);
         bin_cmp_imm0(c, 9);
         bin_bcond(c, CC_LT, zero);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 48);        /* kind */
+        BN_LD(10, 4);
+        size_t udp_kind = bin_new_label(c);
+        size_t kind_ok = bin_new_label(c);
+        bin_cbnz(c, 10, udp_kind);
+        bn_cmp_imm(c, 9, 0);
+        bin_bcond(c, CC_NE, zero);
+        bin_b(c, kind_ok);
+        bin_set_label(c, udp_kind);
+        bn_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_EQ, kind_ok);
+        bn_cmp_imm(c, 9, 3);
+        bin_bcond(c, CC_NE, zero);
+        bin_set_label(c, kind_ok);
         BN_LD(9, 0);
         bin_ldr_off(c, 9, 9, 32);
         bin_imm(c, 10, MAX_NET_BYTES);
@@ -58203,6 +60045,8 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 9, 9, 0);
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_HI, zero);
+        BN_LD(9, 4);
+        bin_cbnz(c, 9, udp);
         bin_set_label(c, loop);
         BN_LD(9, 2);
         BN_LD(10, 1);
@@ -58251,6 +60095,64 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(0, 2);
         bin_movz(c, 1, 0, 0);
         bn_epi(c, 256);
+        /* one datagram, all or nothing */
+        bin_set_label(c, udp);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 9, 9, 0);
+        bn_cmp_imm(c, 9, MAX_NET_DATAGRAM);
+        bin_bcond(c, CC_HI, zero);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 112);       /* datagrams */
+        bn_cmp_imm(c, 9, MAX_NET_DATAGRAMS);
+        bin_bcond(c, CC_HS, zero);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 48);
+        bn_cmp_imm(c, 9, 2);
+        size_t udp_send = bin_new_label(c);
+        bin_bcond(c, CC_NE, udp_send);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 104);       /* has peer */
+        bin_cbz(c, 9, zero);
+        /* connect the bound socket to its sender first */
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        bin_add_imm(c, 1, 9, 64);
+        bin_ldr_off(c, 2, 9, 96);
+        bin_syscall(c, macos, 203, 98);  /* connect */
+        bin_syscall_fail(c, macos, zero);
+        bin_set_label(c, udp_send);
+        {
+            size_t udp_retry = bin_new_label(c);
+            bin_set_label(c, udp_retry);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 0, 9, 0);
+            BN_LD(9, 1);
+            bin_add_imm(c, 1, 9, 32);
+            bin_ldr_off(c, 2, 9, 0);
+            bin_movz(c, 3, macos ? 0 : 0x4000, 0);
+            bin_movz(c, 4, 0, 0);
+            bin_movz(c, 5, 0, 0);
+            bin_syscall(c, macos, 206, 133); /* sendto */
+            bin_syscall_eintr(c, macos, udp_retry);
+            BN_ST(0, 3);
+            bin_syscall_fail(c, macos, zero);
+        }
+        BN_LD(9, 3);
+        BN_LD(10, 1);
+        bin_ldr_off(c, 10, 10, 0);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_NE, zero);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 32);       /* bytes out */
+        BN_LD(11, 3);
+        bin_add_reg(c, 10, 10, 11);
+        bin_str_off(c, 10, 9, 32);
+        bin_ldr_off(c, 10, 9, 112);
+        bin_add_imm(c, 10, 10, 1);
+        bin_str_off(c, 10, 9, 112);      /* datagrams */
+        BN_LD(0, 3);
+        bin_movz(c, 1, 1, 0);
+        bn_epi(c, 256);
         bin_set_label(c, zero);
         bin_movz(c, 0, 0, 0);
         bin_movz(c, 1, 0, 0);
@@ -58270,10 +60172,14 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_LT, free_it);
         bin_bl(c, net[NET_LOCK]);
         BN_LD(9, 0);
-        bin_ldr_off(c, 9, 9, 24);
-        bn_cmp_imm(c, 9, T_LISTENER);
+        bin_ldr_off(c, 9, 9, 48);        /* kind */
         size_t conn = bin_new_label(c);
+        bn_cmp_imm(c, 9, 1);
+        size_t bind = bin_new_label(c);
+        bin_bcond(c, CC_EQ, bind);
+        bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_NE, conn);
+        bin_set_label(c, bind);
         BN_ZERO(2);
         size_t eph_loop = bin_new_label(c);
         size_t eph_done = bin_new_label(c);
@@ -58293,6 +60199,22 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 11, 11, 8);
         bin_lsl_imm(c, 11, 11, 32);
         bin_orr_reg(c, 10, 10, 11);
+        BN_LD(11, 0);
+        bin_ldr_off(c, 11, 11, 48);
+        bn_cmp_imm(c, 11, 2);
+        size_t eph_tcp = bin_new_label(c);
+        bin_bcond(c, CC_NE, eph_tcp);
+        bin_imm(c, 11, 1ULL << 48);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_set_label(c, eph_tcp);
+        BN_LD(11, 0);
+        bin_ldr_off(c, 11, 11, 56);
+        bn_cmp_imm(c, 11, 2);
+        size_t eph_v4 = bin_new_label(c);
+        bin_bcond(c, CC_NE, eph_v4);
+        bin_imm(c, 11, 1ULL << 49);
+        bin_orr_reg(c, 10, 10, 11);
+        bin_set_label(c, eph_v4);
         bin_cmp_reg(c, 9, 10);
         size_t eph_next = bin_new_label(c);
         bin_bcond(c, CC_NE, eph_next);
@@ -60431,8 +62353,11 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_bl(&c, conc[CONC_YIELD]);
                     break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
+                case OP_UDP_BIND: case OP_UDP_CONNECT:
                     bin_movz(&c, 0,
-                             in->op == OP_NET_LISTEN ? 1 : 0, 0);
+                             in->op == OP_NET_LISTEN ? 1 :
+                             in->op == OP_UDP_BIND ? 2 :
+                             in->op == OP_UDP_CONNECT ? 3 : 0, 0);
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 1, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -60457,22 +62382,26 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_str_stack(&c, 1, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
-                case OP_NET_READ:
+                case OP_NET_READ: case OP_UDP_RECV:
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 1, 19, 9);
+                    bin_movz(&c, 2,
+                             in->op == OP_UDP_RECV ? 1 : 0, 0);
                     bin_bl(&c, net[NET_READ]);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     bin_str_stack(&c, 1, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
                     break;
-                case OP_NET_WRITE:
+                case OP_NET_WRITE: case OP_UDP_SEND:
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 1, 19, 9);
+                    bin_movz(&c, 2,
+                             in->op == OP_UDP_SEND ? 1 : 0, 0);
                     bin_bl(&c, net[NET_WRITE]);
                     bin_stp_pre(&c, 0, 1);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -60492,7 +62421,7 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 0, 19, 9);
                     break;
-                case OP_NET_LISTENER_PORT: {
+                case OP_NET_LISTENER_PORT: case OP_UDP_PORT: {
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 9);
                     bin_ldr_off(&c, 1, 0, 0);
@@ -63027,8 +64956,8 @@ static void usage(void) {
            "                  is always verified\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
-           "                  [--allow-net tcp:HOST:PORT]...\n"
-           "                  [--allow-listen tcp:HOST:PORT]...\n"
+           "                  [--allow-net tcp|udp:HOST:PORT]...\n"
+           "                  [--allow-listen tcp|udp:HOST:PORT]...\n"
            "                  <file> [-- args...]\n"
            "  machina prop    [--seed N] [--count N]\n"
            "                  [--function ID]\n"
@@ -63063,8 +64992,10 @@ static void usage(void) {
            "explicit --allow-effects grant. File effects are confined\n"
            "to --allow-dir, default the current directory.\n"
            "Network needs effect 64 granted and one exact grant\n"
-           "per destination: --allow-net tcp:HOST:PORT to connect,\n"
-           "--allow-listen tcp:HOST:PORT to listen. Plain TCP only.\n"
+           "per destination: --allow-net tcp|udp:HOST:PORT to\n"
+           "connect, IPv6 bracketed tcp:[::1]:PORT,\n"
+           "--allow-listen tcp|udp:HOST:PORT to listen or bind.\n"
+           "Plain TCP and UDP, no TLS yet.\n"
            "No grant means no network.\n");
 }
 
@@ -63197,7 +65128,7 @@ int main(int argc, char **argv) {
             printf("  effects          PASS  within default grant\n");
         }
         if (declared & E_NETWORK) {
-            printf("  network          NOTE  plain TCP only to a "
+            printf("  network          NOTE  plain TCP and UDP to a "
                    "host and port\n"
                    "                   the runner grants with "
                    "--allow-net or\n"
@@ -63238,12 +65169,11 @@ int main(int argc, char **argv) {
             if (prog_uses_audio(&prog)) {
                 printf("  audio            NOTE  macOS AudioQueue, "
                        "Windows waveOut,\n"
-                       "                   Linux OSS /dev/dsp only; "
-                       "ALSA is not\n"
-                       "                   spoken yet, so a Linux "
-                       "machine with\n"
-                       "                   only ALSA gets a dummy "
-                       "device\n");
+                       "                   native Linux OSS only;\n"
+                       "                   the interpreter speaks\n"
+                       "                   ALSA through dlopen, native\n"
+                       "                   Linux does not yet\n"
+                       "");
             }
         } else {
             printf("  native parity    NOTE  interpreter only, "

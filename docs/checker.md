@@ -69,7 +69,7 @@ are the checking mechanisms Machina adopts next. See
 ## Error codes
 
 Parse and form errors are E0xx, checker errors E1xx and E2xx, module
-link errors E310-E329, concurrency errors E330-E339, network errors E340-E345, data errors E346-E363, runtime errors R0xx. The message always names the function, instruction index, and
+link errors E310-E329, concurrency errors E330-E339, network errors E340-E345, data errors E346-E363, UDP errors E364-E367, runtime errors R0xx. The message always names the function, instruction index, and
 opcode when it can.
 
 | Code | Meaning |

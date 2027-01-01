@@ -83,7 +83,7 @@ program and the checker refuses to run it until an agent seals it again.
 
 ## Locked network
 
-Network is plain TCP only, and locked. A program declares
+Network is plain TCP and UDP, and locked. A program declares
 network effect 64, and the runner grants each exact destination:
 
 ```sh
@@ -193,11 +193,10 @@ X11 over raw syscalls and stays static, and the Windows
 binary imports user32 and gdi32 only for window programs.
 Audio plays too: one linear device, queued PCM samples and
 generated sine tones with a fade in and out, through
-AudioQueue on macOS, the OSS device /dev/dsp on Linux when
-present, and waveOut on Windows, in the interpreter and in
-native binaries on all four targets. ALSA is not spoken
-yet, so a Linux machine with only ALSA gets a dummy device;
-verify names that limit. The audio example revs like an
+AudioQueue on macOS, ALSA or the OSS device /dev/dsp on
+Linux, and waveOut on Windows, in the interpreter and in
+native binaries on all four targets. Native Linux binaries
+are OSS only; verify names that limit. The audio example revs like an
 engine, tones sweeping up, and prints true when a device
 opened. The race
 example draws a road and a car and saves race.ppm.

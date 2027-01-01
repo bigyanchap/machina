@@ -6,7 +6,7 @@ agent or a human can learn all of Machina from this file alone.
 This manual covers everything built through iteration 34. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-229 opcodes.
+234 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -554,7 +554,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 229 opcodes. Stack effect is written as `before -> after`,
+All 234 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -893,7 +893,7 @@ chapter 12.
 | 939 | THREAD_SLEEP_MS | `int ->` | Sleep the current thread, clamped to 0 to 60000 milliseconds. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 | 940 | THREAD_YIELD | | Offer the processor to other threads. | concurrency 256 | emit-bin all 4; emit-asm E300 |
 
-#### Locked network: plain TCP only
+#### Locked network: plain TCP and UDP
 
 | Opcode | Name | Operands / stack | Meaning | Effect | Native |
 |---|---|---|---|---|---|
@@ -905,6 +905,11 @@ chapter 12.
 | 955 | NET_CLOSE_CONN | `connection -> bool` | Close, consuming the connection exactly once. Closing a dummy succeeds. | network 64 | emit-bin all 4; emit-asm E300 |
 | 956 | NET_CLOSE_LISTENER | `listener -> bool` | Close, consuming the listener exactly once. Closing a dummy succeeds. | network 64 | emit-bin all 4; emit-asm E300 |
 | 957 | NET_LISTENER_PORT | `listener -> listener int` | Bound port of the listener. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
+| 958 | UDP_BIND | `string int -> connection bool` | Bind a UDP socket on the host and port, only under a `--allow-listen udp:HOST:PORT` grant and effect 64. Port 0 is ephemeral under a port 0 grant; read it with UDP_PORT. Refused answers a dummy and ok false, no socket, no datagram. | network 64 | emit-bin all 4; emit-asm E300 |
+| 959 | UDP_CONNECT | `string int -> connection bool` | Connect a UDP socket to one peer, only under a `--allow-net udp:HOST:PORT` grant and effect 64. A port 0 grant reaches only a live UDP bind from this same run. | network 64 | emit-bin all 4; emit-asm E300 |
+| 960 | UDP_SEND | `connection string -> connection int bool` | Send one datagram, at most 16384 bytes; larger writes nothing and answers 0 and ok false. Borrows the socket, consumes the string. A bound socket replies to the last sender and connects to it; with no sender yet it answers ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
+| 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1601,9 +1606,10 @@ mirror it step for step and read the same table bytes.
 Platforms: macOS AudioQueue through dlopen of the fixed
 AudioToolbox path. Windows waveOut, winmm imports only for audio
 programs. Linux OSS device /dev/dsp only, over raw syscalls in
-native code, ELF staying static. ALSA is not spoken yet: a Linux
-machine with only ALSA gets a dummy and ok false, and verify
-names that limit. Proof state: no sound device on the build
+native code, ELF staying static. The interpreter speaks
+ALSA through dlopen of libasound, no link dependency, with
+OSS as fallback; native Linux binaries are OSS only, and
+verify names that limit. Proof state: no sound device on the build
 machine, so the dummy path is proved here. The Mac hearing
 verdict waits on the maintainer MacBook, volume low first.
 
@@ -1979,7 +1985,7 @@ exact, verified by running.
 | squares.machina | Loop with locals, stranger-agent program | `./machina run examples/squares.machina` | `385` |
 | race.machina | Framebuffer drawing, sleek supercar on a sunset highway, PPM save | `./machina run --allow-effects 49 examples/race.machina` | `true`, and race.ppm, a 960 by 540 picture, in the current folder |
 | window.machina | Animated window, steering, keys | `./machina run --allow-effects 33 examples/window.machina` | With a display: `true` and an animated sunset highway with a lime supercar; arrows or A and D steer, ESC or close quits. Headless: `false`, clean exit |
-| audio.machina | Engine rev tones and PCM write | `./machina run --allow-effects 129 examples/audio.machina` | With a device: `true` and you hear tones sweeping 70 to 420 hertz. Headless or ALSA-only Linux: `false`, clean exit. Volume low first |
+| audio.machina | Engine rev tones and PCM write | `./machina run --allow-effects 129 examples/audio.machina` | With a device: `true` and you hear tones sweeping 70 to 420 hertz. Headless Linux: `false`, clean exit. Volume low first |
 | power.machina | String power, sets, math | `./machina run examples/power.machina` | Lines: `machina numbers`, `MACHINA`, `6`, `machina`, `true`, `42`, `true`, `2.5`, `3.14159265358979`, `ababab`, `1 two 1`, `0.841470984807897`, `1.4142135623731`, `1024`, `true`, `true`, `false`, `true`, `3`, `true`, `true`, `2` |
 | stats.machina | Statistics: mean, median, stddev, mode, percentile, correlation, regression, int sum and mean | `./machina run examples/stats.machina` | Lines: `mean 5`, `median 4.5`, `stddev 2`, `mode 4`, `percentile75 5.5`, `correlation 1`, `intercept 0`, `slope 2`, `int sum 14`, `int mean 2.8` |
 | calculus.machina | Calculus: derivative, integral, gradient, root, minimize | `./machina run examples/calculus.machina` | Lines: `derivative sin at 1 0.540302305863103`, `integral sin 0 to pi 2.00000000000108`, `gradient x 5.99999999994575`, `gradient y 7.99999999989508`, `root sin 3.14159265358979`, `minimum 2` |
@@ -1987,6 +1993,7 @@ exact, verified by running.
 
 | threads.machina | Producer thread sends squares 1 to 10 through a bounded channel, entry sums them | `./machina run --allow-effects 257 examples/threads.machina` | `385` |
 | server.machina | Locked plain TCP loopback server and client in one program, tiny HTTP response written by hand | `./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina` | `HTTP/1.0 200 OK`, `Content-Type: text/plain`, blank line, `Hello from Machina server` |
+| udp.machina | Locked UDP loopback echo in one program, bind and connect under exact grants | `./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina` | `ping from Machina`, `pong from Machina`; without grants two blank lines |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
 | data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
@@ -2453,7 +2460,7 @@ channel end. Handles and ends cannot be record fields.
 
 
 
-## 25. Locked network: plain TCP servers and clients
+## 25. Locked network: plain TCP and UDP, servers and clients
 
 Iteration 30 adds network, locked. Never a general unrestricted
 socket. The program declares network effect 64. The runner grants
@@ -2466,22 +2473,43 @@ Grant syntax, exact:
 ```sh
 --allow-net tcp:HOST:PORT
 --allow-listen tcp:HOST:PORT
+--allow-net udp:HOST:PORT
+--allow-listen udp:HOST:PORT
+--allow-net tcp:[::1]:PORT
+--allow-listen udp:[::1]:PORT
 ```
 
 Both grants are required together: effect 64 in
 `--allow-effects`, and one exact destination grant per connect
 or listen destination. Multiple grants are allowed, at most 16.
-Parsing is strict: the protocol word is `tcp`, the host is a
-hostname or a strict IPv4 literal, the port is decimal with no
+Parsing is strict: the protocol word is `tcp` or `udp`, the host
+is a hostname, a strict IPv4 literal, or a bracketed IPv6
+literal, the port is decimal with no
 leading zeros, 0 to 65535. No wildcards. Host matching is exact
 after ASCII lowercasing. An invalid grant is a runner error
 before the program starts, exit 2. A listen grant never allows
 connecting, and a connect grant never allows listening.
 
-Plain TCP only. No TLS claim; TLS is later. No UDP this
-iteration. IPv4 only. HTTP is program level, built from strings
-and JSON already in the language; there is no HTTP stack. The
-server example writes a tiny HTTP response by hand.
+Plain TCP and UDP. No TLS claim; TLS is later. IPv4 and IPv6
+both work: grants bracket IPv6 literals, `tcp:[::1]:PORT`, and
+in a program the host string may be `::1` or `[::1]`, both
+canonicalized to one host. Native binaries accept the IPv6
+forms `::`, `::1`, and the full eight-group form. HTTP is
+program level, built from strings and JSON already in the
+language; there is no HTTP stack. The server example writes a
+tiny HTTP response by hand.
+
+UDP, iteration 35: UDP_BIND (958) binds under a listen grant,
+UDP_CONNECT (959) connects to one peer under a net grant,
+UDP_SEND (960) and UDP_RECV (961) move one datagram each,
+UDP_PORT (962) reads the bound port. UDP sockets reuse the
+connection type and close with NET_CLOSE_CONN (955). A bound
+socket replies to the last sender it received from; replying
+connects it to that sender, so later datagrams come only from
+that peer. One datagram is at most 16384 bytes; a larger send
+writes nothing. At most 100000 datagrams per socket. A TCP
+grant never allows UDP and a UDP grant never allows TCP. An
+ungranted UDP destination sends no datagram.
 
 The runtime checks the grant before DNS and before any socket.
 An ungranted destination answers ok false, with no connection
@@ -2511,7 +2539,8 @@ dummy handle and ok false; the dummy must still be closed once,
 and closing it succeeds. Operations on a dummy answer ok false.
 
 Limits, enforced in the interpreter and in native binaries:
-at most 64 live connections, 16 live listeners, 1024 total
+at most 64 live connections, 16 live listeners and UDP binds,
+1024 total
 connections per run counting connect and accept, 16 grants,
 read chunk 1 to 65536 bytes, 16 MiB in and 16 MiB out per
 connection. Connect, accept, read, and write each time out

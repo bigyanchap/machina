@@ -174,7 +174,7 @@ def main():
                 and "unknown value" not in got.stdout):
             explain_ok += 1
     check("explain all examples",
-          explain_ok == len(example_files) == 24,
+          explain_ok == len(example_files) == 25,
           f"{explain_ok}/{len(example_files)} explained")
 
     with tempfile.TemporaryDirectory() as td:
@@ -2775,7 +2775,7 @@ def main():
             aud_program(open_ok + [[620, 1], [105], [105],
                                    [505]],
                         shapes=((1, (12,)),)), "E228")
-        # Demo: verify parity plus the honest Linux OSS note,
+        # Demo: verify parity plus the honest ALSA note,
         # explain in words, headless false on Linux, emit-asm
         # refuses by name.
         aud_demo = ROOT / "examples" / "audio.machina"
@@ -2783,8 +2783,8 @@ def main():
         check("verify audio native parity and OSS note",
               got.returncode == 0 and "verify: PASS" in got.stdout
               and "native parity    PASS" in got.stdout
-              and "Linux OSS /dev/dsp only" in got.stdout
-              and "ALSA is not" in got.stdout,
+              and "native Linux OSS only" in got.stdout
+              and "ALSA through dlopen" in got.stdout,
               got.stdout + got.stderr)
         got = run(["explain", str(aud_demo)])
         check("explain audio in words",
@@ -5567,7 +5567,7 @@ def main():
               "pthread symbols missing")
 
 
-        # Locked network (iteration 30): plain TCP only, and only
+        # Locked network (iterations 30 and 35): TCP and UDP, only
         # to a host and port the runner granted exactly.
         def ps(text):
             raw = text.encode()
@@ -5608,11 +5608,12 @@ def main():
               and "verify: PASS" in got.stdout, got.stdout)
         got = run(["explain", str(server_path)])
         check("server explain grant in words",
-              "plain TCP only" in got.stdout
+              "plain TCP and UDP" in got.stdout
               and "runner granted" in got.stdout
               and "listen plain TCP" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
-        for bad in ("bogus", "udp:127.0.0.1:80",
+        for bad in ("bogus", "udp:127.0.0.1", "tcp:[::1]",
+                    "udp:[::1]x:0", "udp:*:80",
                     "tcp:127.0.0.1:08080", "tcp:*:80",
                     "tcp:127.0.0.1", "tcp:999.1.1.1:80",
                     "tcp:127.0.0.1:65536",
@@ -5865,6 +5866,155 @@ def main():
               got.returncode == 0
               and b"ws2_32.dll" not in hello_win.read_bytes(),
               got.stderr)
+
+        # UDP and IPv6 (iteration 35): same locked grant rule,
+        # protocol is part of the grant.
+        udp_path = ROOT / "examples" / "udp.machina"
+        udp_grants = ["--allow-effects", "65",
+                      "--allow-listen", "udp:127.0.0.1:0",
+                      "--allow-net", "udp:127.0.0.1:0"]
+        udp_want = "ping from Machina\npong from Machina\n"
+        got = run(["run"] + udp_grants + [str(udp_path)])
+        check("udp example granted",
+              got.returncode == 0 and got.stdout == udp_want,
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["run", "--allow-effects", "65",
+                   str(udp_path)])
+        check("udp example no grant sends nothing",
+              got.returncode == 0 and got.stdout == "\n\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = run(["run", "--allow-effects", "65",
+                   "--allow-listen", "tcp:127.0.0.1:0",
+                   "--allow-net", "tcp:127.0.0.1:0",
+                   str(udp_path)])
+        check("tcp grant does not allow udp",
+              got.stdout == "\n\n", f"{got.stdout!r}")
+        got = run(["explain", str(udp_path)])
+        check("udp explain in words",
+              "bind UDP" in got.stdout
+              and "datagram" in got.stdout
+              and "unknown value" not in got.stdout, got.stdout)
+
+        def udp_echo_program(host):
+            body = [
+                ps(host), push_int(0), [958], [402, 4], [402, 0],
+                [401, 0], [962], [402, 3], [402, 0],
+                ps(host), [401, 3], [959], [402, 4], [402, 1],
+                [401, 1], ps("ping"), [960], [402, 4], [105],
+                [402, 1],
+                [401, 0], push_int(64), [961], [402, 4], [402, 5],
+                [402, 0],
+                [401, 0], [401, 5], [960], [402, 4], [105],
+                [402, 0],
+                [401, 1], push_int(64), [961], [402, 4], [402, 5],
+                [402, 1],
+                [401, 5], [704], [105], [705],
+                [401, 1], [955], [105],
+                [401, 0], [955], [105],
+                [505]]
+            return program(body, locals_=6, effects=65)
+
+        # IPv6 loopback echo, bracketed grants, bare host.
+        import socket as _socket
+        have_v6 = True
+        try:
+            _probe = _socket.socket(_socket.AF_INET6,
+                                    _socket.SOCK_DGRAM)
+            _probe.bind(("::1", 0))
+            _probe.close()
+        except OSError:
+            have_v6 = False
+        if have_v6:
+            _, got = seal_net(
+                "udp6-echo", udp_echo_program("::1"),
+                ["--allow-effects", "65",
+                 "--allow-listen", "udp:[::1]:0",
+                 "--allow-net", "udp:[::1]:0"])
+            check("udp ipv6 loopback echo",
+                  got is not None and got.stdout == "ping\n",
+                  f"{got.stdout if got else None!r} "
+                  f"{got.stderr if got else ''!r}")
+            _, got = seal_net(
+                "tcp6-echo", echo_program("::1"),
+                ["--allow-effects", "65",
+                 "--allow-listen", "tcp:[::1]:0",
+                 "--allow-net", "tcp:[::1]:0"])
+            check("tcp ipv6 loopback echo",
+                  got is not None and got.stdout == "ping\n",
+                  f"{got.stdout if got else None!r}")
+
+        # Oversize datagram and receive timeout are values.
+        over_body = [
+            ps("127.0.0.1"), push_int(0), [958], [402, 4],
+            [402, 0], [401, 0], [962], [402, 3], [402, 0],
+            ps("127.0.0.1"), [401, 3], [959], [402, 4], [402, 1],
+            ps("x"), push_int(16385), [660], [402, 5], [105],
+            [401, 1], [401, 5], [960], [703], [705], [105],
+            [402, 1],
+            [401, 0], push_int(64), [961], [703], [705],
+            [105], [402, 0],
+            [401, 1], [955], [105],
+            [401, 0], [955], [105], [505]]
+        _, got = seal_net("udp-oversize-timeout",
+                          program(over_body, locals_=6,
+                                  effects=65),
+                          udp_grants)
+        check("udp oversize sends nothing, recv times out",
+              got is not None
+              and got.stdout == "false\nfalse\n",
+              f"{got.stdout if got else None!r}")
+
+        # Checker: UDP operand types and effect.
+        expect_seal_reject(
+            tmp, "udp bind needs string host",
+            program([push_int(1), push_int(0), [958], [105],
+                     [955], [105], [505]], effects=65), "E364")
+        expect_seal_reject(
+            tmp, "udp send needs string",
+            program([ps("127.0.0.1"), push_int(9), [959], [105],
+                     push_int(1), [960], [105], [105],
+                     [955], [105], [505]], effects=65), "E365")
+        expect_seal_reject(
+            tmp, "udp needs declared effect",
+            program([ps("127.0.0.1"), push_int(9), [959], [105],
+                     [955], [105], [505]], effects=1), "E120")
+
+        # Native parity: all four targets emit, linux-x64 runs
+        # granted and ungranted, bad grant exits 2.
+        for target in ("linux-x64", "linux-arm64",
+                       "macos-arm64", "windows-x64"):
+            out = tmp / f"udp-{target}"
+            got = run(["emit-bin", "--target", target,
+                       str(udp_path), str(out)])
+            check(f"udp emit-bin {target}",
+                  got.returncode == 0 and out.exists(),
+                  got.stderr)
+        native_udp = tmp / "udp-linux-x64"
+        got = subprocess.run([str(native_udp)] + udp_grants,
+                             capture_output=True, text=True,
+                             timeout=30)
+        check("udp native granted",
+              got.returncode == 0 and got.stdout == udp_want,
+              f"{got.stdout!r} {got.stderr!r}")
+        got = subprocess.run([str(native_udp),
+                              "--allow-effects", "65"],
+                             capture_output=True, text=True,
+                             timeout=30)
+        check("udp native no grant sends nothing",
+              got.returncode == 0 and got.stdout == "\n\n",
+              f"{got.stdout!r} {got.stderr!r}")
+        got = subprocess.run([str(native_udp), "--allow-net",
+                              "udp:[::1]x:0"],
+                             capture_output=True, text=True,
+                             timeout=30)
+        check("udp native bad grant exits 2",
+              got.returncode == 2
+              and "bad network grant" in got.stderr,
+              f"rc={got.returncode} {got.stderr!r}")
+        check("udp windows recvfrom import",
+              b"recvfrom" in
+              (tmp / "udp-windows-x64").read_bytes(),
+              "recvfrom import missing")
 
         # Feature-split native runtime (iteration 31): programs
         # carry only the helpers they use. Scalar fib has no heap

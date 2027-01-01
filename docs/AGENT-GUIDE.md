@@ -143,13 +143,16 @@ use. The checker enforces both.
 
 ## Locked network
 
-Plain TCP only, locked. Never a general unrestricted socket.
+Plain TCP and UDP, locked. Never a general unrestricted socket.
 Declare network effect `64`, and the runner must also grant
 each exact destination:
 
 ```sh
 --allow-net tcp:HOST:PORT
 --allow-listen tcp:HOST:PORT
+--allow-net udp:HOST:PORT
+--allow-listen udp:HOST:PORT
+--allow-net tcp:[::1]:PORT
 ```
 
 Both are required: effect 64 in `--allow-effects`, plus one
@@ -166,7 +169,19 @@ NET_ACCEPT `listener -> listener connection bool`, `953`
 NET_READ `connection int -> connection string bool`, `954`
 NET_WRITE `connection string -> connection int bool`, `955`
 NET_CLOSE_CONN, `956` NET_CLOSE_LISTENER, `957`
-NET_LISTENER_PORT `listener -> listener int`. Listener is type
+NET_LISTENER_PORT `listener -> listener int`, `958` UDP_BIND
+and `959` UDP_CONNECT `string int -> connection bool`, `960`
+UDP_SEND `connection string -> connection int bool`, `961`
+UDP_RECV `connection int -> connection string bool`, `962`
+UDP_PORT `connection -> connection int`. UDP sockets reuse the
+connection type and close with 955. UDP_BIND needs a listen
+grant, UDP_CONNECT a net grant, protocol must match: a TCP
+grant never allows UDP. A bound socket replies to the last
+sender it received from; replying connects it to that sender.
+One datagram at most 16384 bytes, at most 100000 datagrams
+per socket. IPv6 literals are bracketed in grants,
+`tcp:[::1]:PORT`; in a program the host may be `::1` or
+`[::1]`. Listener is type
 14, connection is type 15. Both linear, close exactly once,
 drop closes, never clone, never send across threads.
 
@@ -177,13 +192,14 @@ grant on the same host. Limits: 64 live connections, 16 live
 listeners, 1024 total connections per run, read chunk 1 to
 65536, 16 MiB in and out per connection, 5 second timeouts on
 connect, accept, read, and write. End of stream and errors are
-ok false values. No TLS, no UDP, IPv4 only. Native binaries
+ok false values. No TLS yet. Native binaries
 parse the same grant flags from their command line and do not
 resolve hostnames; use IP literals natively. HTTP is program
 level from strings and JSON; see `examples/server.machina`:
 
 ```sh
 ./machina run --allow-effects 65 --allow-listen tcp:127.0.0.1:0 --allow-net tcp:127.0.0.1:0 examples/server.machina
+./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina
 ```
 
 ## Worked example
@@ -455,9 +471,11 @@ that returns an int exit code.
   fixed system path. An audio-using Linux binary (ARM64 or
   x86-64) opens
   the OSS device /dev/dsp with raw syscalls and stays a
-  static ELF; ALSA is not spoken yet, so a Linux machine
-  with only ALSA gets a dummy device, and verify names that
-  limit. An audio-using windows-x64 binary imports winmm as
+  static ELF. The interpreter speaks ALSA through dlopen of
+  libasound with no link dependency, falling back to OSS;
+  native Linux binaries are OSS only, so an ALSA-only
+  machine gets a dummy from a native binary, and verify
+  names that limit. An audio-using windows-x64 binary imports winmm as
   named above. emit-asm refuses audio opcodes by name
   (E300). A program without window or audio opcodes keeps
   the exact old layout and import surface on every target. Native files are confined to the current directory
@@ -695,10 +713,9 @@ that returns an int exit code.
 - Audio: AUDIO_OPEN (920) takes a sample rate and a channel
   count, rate 8000 to 192000, channels 1 or 2, one device at
   a time. It returns a linear audio device and an ok bool.
-  The interpreter plays through AudioQueue on macOS, the OSS
-  device /dev/dsp on Linux when present, and waveOut on
-  Windows. ALSA is not spoken yet: a Linux machine with only
-  ALSA gets a dummy device and ok false. Close the dummy
+  The interpreter plays through AudioQueue on macOS, ALSA
+  through dlopen on Linux with OSS /dev/dsp as fallback, and
+  waveOut on Windows. Native Linux binaries are OSS only. Close the dummy
   too, exactly once. AUDIO_WRITE (921) borrows the device
   and an int array, queues whole frames of signed 16-bit
   samples interleaved by channel, clamps each sample, never
@@ -734,9 +751,8 @@ that returns an int exit code.
   prints `false`, or prints `true` and stays silent, copy
   the exact output and any error message. That message is
   the verdict this iteration is waiting for. On Linux the
-  same command plays only when an OSS device /dev/dsp
-  exists; with no sound device, or only ALSA, it prints
-  `false` and exits cleanly. On Windows, build the
+  same command plays through ALSA or an OSS device; with no
+  sound device it prints `false` and exits cleanly. On Windows, build the
   interpreter with a Windows C compiler and link user32,
   gdi32, and winmm, then run
   `machina run --allow-effects 129 examples/audio.machina`.

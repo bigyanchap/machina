@@ -188,10 +188,11 @@ source is a security bug, not a cosmetic bug.
   signed zero. Each owned string result counts exactly one
   allocation against the budget. No new effect is granted by
   string, set, or math operations.
-- **Network is locked, plain TCP only.** Never a general
+- **Network is locked, plain TCP and UDP.** Never a general
   unrestricted socket. The program declares effect 64 and the
   runner grants each exact destination, `--allow-net
-  tcp:HOST:PORT` or `--allow-listen tcp:HOST:PORT`, at most 16,
+  tcp:HOST:PORT`, `udp:HOST:PORT`, or bracketed IPv6
+  `tcp:[::1]:PORT`, at most 16,
   strict parsing, no wildcards, exact host match after ASCII
   lowercasing. Both grants are required; no destination grant
   means no network. The grant is checked before DNS and before
@@ -201,8 +202,10 @@ source is a security bug, not a cosmetic bug.
   address, with no second lookup. DNS rebinding stays a runner
   trust decision: a granted name may resolve to a private
   address, and granting a local network destination is the
-  runner choice. There is no TLS and no UDP; plain TCP bytes
-  are visible on the wire. Redirects are the program problem:
+  runner choice. There is no TLS yet; plain TCP and UDP bytes
+  are visible on the wire. A TCP grant never allows UDP and
+  a UDP grant never allows TCP. An ungranted UDP destination
+  sends no datagram. Redirects are the program problem:
   following one to a new host needs a grant for that host too,
   and the program cannot widen its own grant. Limits: 64 live
   connections, 16 live listeners, 1024 total connections per
@@ -384,10 +387,11 @@ source is a security bug, not a cosmetic bug.
   fixed system path and checks every resolved symbol; a
   missing symbol means a dummy. AudioToolbox code runs in
   the interpreter process, the same trust as AppKit. On
-  Linux the interpreter opens the OSS device /dev/dsp
-  directly; ALSA is not spoken yet, so a machine with only
-  ALSA gets a dummy, and no other device path is ever
-  opened. On Windows the interpreter calls waveOut from
+  Linux the interpreter loads libasound with dlopen for ALSA
+  and falls back to the OSS device /dev/dsp; ALSA config
+  noise is silenced so a dummy answer stays clean, and no
+  other device path is ever opened. Native Linux binaries
+  are OSS only. On Windows the interpreter calls waveOut from
   winmm; the build needs winmm with user32 and gdi32. A
   native macos-arm64 audio binary binds exactly _dlopen and
   _dlsym, the same binding as a window program, and loads
