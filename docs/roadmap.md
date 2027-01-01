@@ -294,9 +294,17 @@ iteration 28. Concurrency landed in iteration 29.
    grant word tls:, mandatory chain, expiry, and hostname
    verification, runner-only --tls-ca, no insecure bypass.
    Iteration 40 adds the macOS interpreter client through
-   SecureTransport dlopen, unproved until a real Mac verdict.
-   Windows interpreter TLS and native TLS are later steps,
-   refusing honestly until built. Program signing landed in iteration 37:
+   SecureTransport dlopen, proved on the maintainer MacBook
+   on 2027-01-01: ungranted blank, self-signed rejected,
+   `--tls-ca` accepted, pong received. Iteration 41 adds
+   the Windows interpreter client through Schannel
+   (secur32.dll) and the certificate chain API
+   (crypt32.dll), loaded at run time, manual credential
+   validation, SSL chain policy naming the granted host.
+   It is built and stub-compiled on Linux only, no mingw
+   cross compiler was present on the build host, and it is
+   unproved until a real Windows verdict. Native TLS is a
+   later step, refusing honestly until built. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

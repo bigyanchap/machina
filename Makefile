@@ -10,7 +10,12 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -ffp-contract=off
 # needs no X library. On Windows, build with a Windows C compiler
 # and link user32, gdi32, and winmm instead, for example with mingw:
 #   make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
-# The Windows interpreter build is not verified yet.
+# Windows TLS (iteration 41) loads secur32.dll and
+# crypt32.dll at run time, so no extra link flags.
+# The Windows interpreter build is not verified yet: no
+# mingw cross compiler was present on the Linux build
+# host, the Schannel branch is stub-compiled only, and
+# Windows TLS is unproved until a real Windows verdict.
 DL_LIBS ?= -ldl
 
 # Plain build output for humans: Building, then Done. The
@@ -66,6 +71,8 @@ small: src/machina.c
 # Local TLS test server for examples/tls.machina. It makes a
 # fresh localhost test certificate with the CA marks macOS
 # requires, listens on port 18443, and answers on its own.
+# On Windows this target needs Python and OpenSSL on PATH;
+# without make, run: python tests\tls-test-server.py
 # No human typing at the server: a TLS read waits at most
 # 5 seconds, so a typed reply arrives after the timeout.
 tls-test-server: machina

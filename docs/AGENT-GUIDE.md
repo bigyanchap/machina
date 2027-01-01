@@ -265,13 +265,47 @@ ALPN `http/1.1`, TLS 1.3 preferred, TLS 1.2 floor. Runner-only
 server; the program cannot set, read, or widen it. Read,
 write, and close reuse 953, 954, 955. Linux interpreter TLS
 through OpenSSL dlopen, macOS through SecureTransport dlopen
-(unproved until a real Mac verdict); Windows interpreter ok
-false for now; native emit refuses TLS_CONNECT E300 named.
+(proved on a real Mac on 2027-01-01: ungranted blank,
+self-signed rejected, `--tls-ca` accepted, pong received),
+Windows through Schannel in secur32.dll plus crypt32.dll
+loaded at run time, manual credential validation with the
+SSL chain policy naming the granted host. Windows TLS is
+built and stub-compiled on Linux, unproved until a real
+Windows verdict; native emit refuses TLS_CONNECT E300 named.
 See `examples/tls.machina`. Hand test: `make
 tls-test-server` in one terminal, then the client command it
 prints in a second terminal; the server answers on its own
 because a TLS read waits at most 5 seconds and a typed reply
 is too slow. Delete the test certificate and key after.
+Windows hand test, exact steps. If a step is done, you can
+skip it. One idea per step:
+
+1. Install Python and OpenSSL on Windows. Put both on PATH.
+   The test server needs them: `make tls-test-server` runs
+   Python, and Python runs `openssl` to make the test
+   certificate. If `make` is not on the Windows machine, run
+   the server script with Python directly in step 3.
+2. Build the tool with a Windows C compiler, for example
+   mingw-w64: `make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"`.
+   No secur32 or crypt32 link flag is needed: Schannel and
+   the certificate chain API load at run time.
+3. In terminal 1, in the machina folder, start the server:
+   `make tls-test-server`, or `python tests\tls-test-server.py`.
+   It makes `tls-test-cert.pem` and `tls-test-key.pem` and
+   listens on localhost port 18443.
+4. In terminal 2, in the same folder, run with no grant:
+   `.\machina.exe run --allow-effects 65 examples\tls.machina`.
+   Expect one blank line. Nothing was sent.
+5. Run granted, with no CA:
+   `.\machina.exe run --allow-effects 65 --allow-net tls:localhost:18443 examples\tls.machina`.
+   Expect one blank line, and a `tls:` refusal on stderr.
+   The self-signed certificate is rejected.
+6. Run granted, with the test CA:
+   `.\machina.exe run --allow-effects 65 --allow-net tls:localhost:18443 --tls-ca tls-test-cert.pem examples\tls.machina`.
+   Expect: `pong from Machina`.
+7. Stop the server in terminal 1 with Ctrl+C.
+8. Delete the test files: `del tls-test-cert.pem tls-test-key.pem`.
+   Never commit them.
 Native binaries
 parse the same grant flags from their command line and do not
 resolve hostnames; use IP literals natively. HTTP is program

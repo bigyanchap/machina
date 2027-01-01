@@ -6049,7 +6049,9 @@ def main():
         # Mac TLS structure (iteration 40): SecureTransport
         # branch compiles on Linux under the stub define, both
         # cipher suite widths, and names every symbol it loads.
-        # Real proof waits for Bigyan Mac verdict.
+        # Proved on the maintainer MacBook 2027-01-01:
+        # ungranted blank, self-signed rejected, CA accepted,
+        # pong received.
         mac_source = (ROOT / "src" / "machina.c").read_text()
         mac_symbols = [
             "SSLCreateContext", "SSLSetIOFuncs",
@@ -6105,6 +6107,70 @@ def main():
                 capture_output=True, text=True, timeout=120)
             check(f"tls mac stub compiles cipher{label}",
                   got.returncode == 0, got.stderr[-500:])
+        # Windows TLS structure (iteration 41): Schannel
+        # branch compiles on Linux under the stub define and
+        # names every symbol it loads from secur32.dll and
+        # crypt32.dll. No mingw cross compiler on the build
+        # host, so no cross-compile proof; unproved until a
+        # real Windows verdict, stated in verify output.
+        win_symbols = [
+            "secur32.dll", "crypt32.dll",
+            "AcquireCredentialsHandleA",
+            "InitializeSecurityContextA",
+            "QueryContextAttributesA", "EncryptMessage",
+            "DecryptMessage", "ApplyControlToken",
+            "DeleteSecurityContext", "FreeCredentialsHandle",
+            "FreeContextBuffer", "CertGetCertificateChain",
+            "CertVerifyCertificateChainPolicy",
+            "CertFreeCertificateChain", "CertOpenStore",
+            "CertCloseStore",
+            "CertAddCertificateContextToStore",
+            "CertCreateCertificateContext",
+            "CertFreeCertificateContext",
+            "CryptStringToBinaryA", "LoadLibraryA",
+            "GetProcAddress"]
+        check("tls windows symbols named",
+              all(name in mac_source for name in win_symbols)
+              and "Schannel" in mac_source
+              and "win_tls_verify_peer" in mac_source
+              and "win_tls_handshake_loop" in mac_source
+              and "MACHINA_TLS_WIN_STUB" in mac_source,
+              "windows tls symbol missing from source")
+        check("tls windows manual validation flags",
+              "SCH_CRED_MANUAL_CRED_VALIDATION" in mac_source
+              and "SCH_USE_STRONG_CRYPTO" in mac_source
+              and "SP_PROT_TLS1_2" in mac_source
+              and "SP_PROT_TLS1_3" in mac_source
+              and "CERT_CHAIN_POLICY_SSL" in mac_source
+              and "SECPKG_ATTR_REMOTE_CERT_CONTEXT"
+                  in mac_source
+              and "SECPKG_ATTR_STREAM_SIZES" in mac_source
+              and "SECBUFFER_APPLICATION_PROTOCOLS"
+                  in mac_source
+              and "SECBUFFER_EXTRA" in mac_source
+              and "SCHANNEL_SHUTDOWN" in mac_source
+              and "root_is_anchor" in mac_source
+              and "SECURITY_FLAG_IGNORE_UNKNOWN_CA"
+                  in mac_source
+              and "CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL"
+                  in mac_source
+              and "never plain" in mac_source,
+              "windows tls manual validation flag missing")
+        got = subprocess.run(
+            ["cc", "-std=c11", "-fsyntax-only", "-Wall",
+             "-Wextra", "-Werror=incompatible-pointer-types",
+             "-DMACHINA_TLS_WIN_STUB",
+             str(ROOT / "src" / "machina.c")],
+            capture_output=True, text=True, timeout=120)
+        check("tls windows stub compiles",
+              got.returncode == 0, got.stderr[-500:])
+        got = run(["verify", str(tls_path)])
+        check("tls verify mac proved windows unproved",
+              "proved on a real Mac" in got.stdout
+              and "Schannel" in got.stdout
+              and "unproved until a" in got.stdout
+              and "real Windows verdict" in got.stdout,
+              got.stdout)
         for target in ("linux-x64", "linux-arm64",
                        "macos-arm64", "windows-x64"):
             out = tmp / f"tls-{target}"

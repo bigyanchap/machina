@@ -845,10 +845,13 @@ verification are mandatory, no insecure bypass, SNI and ALPN
 may add one extra CA with `--tls-ca FILE`; the program cannot
 set or widen it. Linux interpreter TLS runs through OpenSSL
 loaded at run time, macOS through SecureTransport loaded at
-run time and unproved until a real Mac verdict; Windows
-interpreter answers ok false for now, and native emit refuses
-TLS_CONNECT by name
-with E300. Read, write, and close reuse 953, 954, and 955.
+run time and proved on a real Mac on 2027-01-01 (ungranted
+blank, self-signed rejected, `--tls-ca` accepted, pong
+received), Windows through Schannel and the certificate
+chain API loaded at run time from secur32.dll and
+crypt32.dll, built and stub-compiled on Linux and unproved
+until a real Windows verdict. Native emit refuses
+TLS_CONNECT by name with E300. Read, write, and close reuse 953, 954, and 955.
 Native binaries parse the same grant flags and do
 not resolve hostnames; use IP literals natively. A server
 serves one connection at a time in an accept loop, or passes

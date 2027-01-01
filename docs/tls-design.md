@@ -6,9 +6,14 @@ opcode 963 TLS_CONNECT, grant word tls:, mandatory chain,
 expiry, and hostname verification, runner-only --tls-ca, no
 insecure bypass. Iteration 40 adds the macOS interpreter
 client through SecureTransport and SecTrust evaluation loaded
-at run time, stub-compiled on Linux and unproved until a real
-Mac verdict. Windows interpreter TLS, native TLS, and the TLS
-server phase are later steps. Plain TCP and
+at run time, proved on the maintainer MacBook on 2027-01-01:
+ungranted blank, self-signed rejected, `--tls-ca` accepted,
+pong received. Iteration 41 adds the Windows interpreter
+client through Schannel (secur32.dll) and the certificate
+chain API (crypt32.dll), loaded at run time, built and
+stub-compiled on Linux only and unproved until a real
+Windows verdict. Native TLS and the TLS server phase are
+later steps. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully
@@ -319,6 +324,61 @@ Strikeable defaults Bigyan can change before implementation:
 - Native TLS after interpreter TLS, platform by platform,
   ok false where absent, never plain fallback.
 
+## Windows implementation notes, iteration 41
+
+Schannel through SSPI in secur32.dll, certificate chain
+through crypt32.dll, both loaded at run time with
+LoadLibrary and GetProcAddress, every symbol checked, no
+link dependency, fail closed and never plain. The grant
+check is unchanged and runs before DNS and socket. The
+credential is SCHANNEL_CRED with only SP_PROT_TLS1_2 and
+SP_PROT_TLS1_3 enabled, so TLS 1.2 is the floor,
+SCH_USE_STRONG_CRYPTO, no default client credentials, and
+SCH_CRED_MANUAL_CRED_VALIDATION: Schannel never decides
+trust. The handshake is the InitializeSecurityContext loop
+with token and extra buffers inside one 5 second deadline;
+the target name is the granted host for names, which sends
+SNI, and NULL for IP literals, which sends none. ALPN
+http/1.1 rides the first call as a
+SECBUFFER_APPLICATION_PROTOCOLS buffer. After the
+handshake, before one program byte, the peer certificate
+from QueryContextAttributes must pass
+CertGetCertificateChain and
+CertVerifyCertificateChainPolicy under
+CERT_CHAIN_POLICY_SSL naming the granted host, IP literal
+included, dwError zero. The runner `--tls-ca` anchor, PEM
+decoded with CryptStringToBinaryA or one DER certificate,
+joins an extra memory store for chain building. The policy
+ignores an unknown CA only when the chain top is byte for
+byte that anchor, because a private root is not in the
+Windows root store; hostname, expiry, and usage checks
+still run, and no other ignore flag is ever set. Chain
+building is cache-only for URL retrieval, so no AIA or
+revocation fetch breaks the grant rule; revocation is the
+chain policy default on local data. Read and write use
+DecryptMessage and EncryptMessage with the context stream
+sizes; decrypted leftover and SECBUFFER_EXTRA ciphertext
+are buffered per connection, partial records receive more,
+and a renegotiation request re-runs the handshake loop and
+re-verifies the peer. A client certificate request fails
+closed. Close applies the Schannel shutdown token best
+effort inside one second, then deletes the context and
+frees the credential; the linear connection closes once.
+The branch stub-compiles on Linux under
+MACHINA_TLS_WIN_STUB and never runs there. No mingw cross
+compiler was present on the build host, so the whole tool
+was not cross-compiled; Windows TLS is unproved until the
+hand test in the manual passes on a real Windows machine:
+ungranted blank, granted without CA rejected, granted with
+`--tls-ca` pong, test pem files deleted after. Two honest
+limits: the SCHANNEL_CRED credential form may negotiate
+TLS 1.2 rather than TLS 1.3 on some Windows versions, the
+floor holds either way; and suite selection is the Schannel
+strong-crypto set, not the explicit authenticated
+encryption with forward secrecy list Linux and macOS
+enforce, because Schannel offers no per-connection suite
+list through this credential form.
+
 ## Feasibility probe, done 2027-01-01
 
 Probe code was temporary and private, not committed. Machine:
@@ -365,10 +425,14 @@ them early.
    self-signed tests: reject without CA, accept with
    `--tls-ca`, reject wrong hostname, reject expired,
    ungranted sends nothing.
-3. Mac interpreter client, iteration 40 built, proved on
-   the maintainer MacBook before any claim.
-4. Windows interpreter client, proved when a Windows
-   machine is available, stated unverified until then.
+3. Mac interpreter client, iteration 40 built and proved
+   on the maintainer MacBook on 2027-01-01.
+4. Windows interpreter client, iteration 41 built through
+   Schannel with manual credential validation and the SSL
+   chain policy naming the granted host. Stub-compiled on
+   Linux only, no mingw cross compiler was present on the
+   build host. Proved when a Windows machine is available,
+   stated unverified until then.
 5. Native TLS platform by platform, verify NOTE honesty.
 6. Server phase design, separate document, separate order.
 

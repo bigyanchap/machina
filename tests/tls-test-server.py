@@ -3,6 +3,9 @@
 
 Run with: make tls-test-server
 
+On Windows that needs Python and OpenSSL on PATH; without
+make, run: python tests\\tls-test-server.py
+
 It makes a fresh self-signed test certificate for localhost,
 with the CA marks macOS requires before it will accept the
 certificate as a --tls-ca anchor, then listens on localhost
@@ -79,9 +82,14 @@ def main():
     print(f"TLS test server listening on localhost port {PORT}.")
     print("In another terminal, in this same folder, run:")
     print()
-    print("  ./machina run --allow-effects 65 "
-          "--allow-net tls:localhost:18443 "
-          f"--tls-ca {CERT} examples/tls.machina")
+    if sys.platform.startswith("win"):
+        print("  .\\machina.exe run --allow-effects 65 "
+              "--allow-net tls:localhost:18443 "
+              f"--tls-ca {CERT} examples\\tls.machina")
+    else:
+        print("  ./machina run --allow-effects 65 "
+              "--allow-net tls:localhost:18443 "
+              f"--tls-ca {CERT} examples/tls.machina")
     print()
     print("Expect: pong from Machina")
     print("Without --tls-ca, Machina must reject the "

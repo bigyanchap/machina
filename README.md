@@ -94,9 +94,13 @@ No grant means no network. There is no general unrestricted
 socket and no wildcard grant. TLS connects only under a
 `tls:` grant, with certificate chain, expiry, and hostname
 verification mandatory and no insecure bypass; the Linux
-interpreter uses OpenSSL and the macOS interpreter uses
-SecureTransport, both loaded at run time, and
-`examples/tls.machina` is the client demo. The example serves a
+interpreter uses OpenSSL, the macOS interpreter uses
+SecureTransport (proved on a real Mac on 2027-01-01:
+ungranted blank, self-signed rejected, `--tls-ca` accepted,
+pong received), and the Windows interpreter uses Schannel,
+all loaded at run time. Windows TLS is built and
+stub-compiled on Linux, unproved until a real Windows
+verdict. `examples/tls.machina` is the client demo. The example serves a
 tiny HTTP response to itself on loopback and prints it.
 
 ## Signed programs

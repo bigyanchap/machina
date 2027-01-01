@@ -217,12 +217,34 @@ source is a security bug, not a cosmetic bug.
   OpenSSL loaded at run time and fails closed when the
   library or a symbol is missing. macOS interpreter TLS
   uses SecureTransport and SecTrust evaluation through dlopen,
-  unproved until a real Mac verdict. Windows interpreter TLS
-  is not built yet and answers ok false,
-  never plain fallback; native emit refuses TLS_CONNECT by
-  name. Revocation is whatever the operating system stack
-  does; Machina adds no side channel that breaks the grant
-  rule. A TCP grant never allows UDP or TLS, a UDP grant
+  proved on the maintainer MacBook on 2027-01-01: ungranted
+  blank, self-signed rejected, `--tls-ca` accepted, pong
+  received. Windows interpreter TLS, iteration 41, uses
+  Schannel through secur32.dll and the certificate chain API
+  through crypt32.dll, both loaded at run time with every
+  symbol checked, no link dependency. The credential uses
+  manual credential validation, so Schannel never decides
+  trust: after the handshake and before one program byte,
+  the peer certificate must pass CertGetCertificateChain and
+  CertVerifyCertificateChainPolicy under the SSL policy
+  naming the granted host, IP literal included, with dwError
+  zero. The runner `--tls-ca` anchor joins an extra store
+  for chain building; the policy ignores an unknown CA only
+  when the chain top is byte for byte that anchor, and
+  hostname, expiry, and usage checks still run. TLS 1.2 is
+  the floor by the enabled protocol set, strong crypto is
+  required, SNI carries the granted hostname, ALPN offers
+  http/1.1 only, and a client certificate request fails
+  closed. Windows TLS is built and stub-compiled on Linux
+  only, no mingw cross compiler was present on the build
+  host, and it is unproved until a real Windows verdict;
+  a missing library or symbol answers ok false, never plain
+  fallback. Native emit refuses TLS_CONNECT by name.
+  Revocation is whatever the operating system stack does;
+  Machina adds no side channel that breaks the grant rule.
+  On Windows chain building is cache-only for URL
+  retrieval, so no AIA or revocation fetch leaves the
+  machine to a host nobody granted. A TCP grant never allows UDP or TLS, a UDP grant
   never allows TCP or TLS, and a TLS grant never allows
   plain TCP. An ungranted UDP destination
   sends no datagram. Redirects are the program problem:

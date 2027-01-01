@@ -3,7 +3,7 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 40. It is
+This manual covers everything built through iteration 41. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
 235 opcodes.
@@ -916,7 +916,7 @@ chapter 12.
 | 960 | UDP_SEND | `connection string -> connection int bool` | Send one datagram, at most 16384 bytes; larger writes nothing and answers 0 and ok false. Borrows the socket, consumes the string. A bound socket replies to the last sender and connects to it; with no sender yet it answers ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
-| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL and macOS interpreter through SecureTransport, both loaded at run time; macOS unproved until a real Mac verdict, Windows interpreter answers ok false for now. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows built and stub-compiled on Linux, unproved until a real Windows verdict. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1945,7 +1945,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 787 tests at iteration 40, including a
+Make test is the suite, 791 tests at iteration 41, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2678,15 +2678,17 @@ writes nothing. At most 100000 datagrams per socket. A TCP
 grant never allows UDP and a UDP grant never allows TCP. An
 ungranted UDP destination sends no datagram.
 
-TLS client, iterations 39 and 40, Route A from docs/tls-design.md:
+TLS client, iterations 39, 40, and 41, Route A from docs/tls-design.md:
 TLS_CONNECT (963) connects encrypted TLS only under a
 `--allow-net tls:HOST:PORT` grant. A `tcp:` grant never allows
 TLS and a `tls:` grant never allows plain TCP. The operating
 system TLS stack does the work, loaded at run time: Linux uses
-OpenSSL `libssl.so.3` through dlopen and macOS uses
+OpenSSL `libssl.so.3` through dlopen, macOS uses
 SecureTransport and CoreFoundation from their fixed framework
-paths through dlopen, no link dependency, and a missing library
-or symbol fails closed. On macOS the handshake breaks on server
+paths through dlopen, and Windows uses Schannel through
+secur32.dll plus the certificate chain API through
+crypt32.dll through LoadLibrary, no link dependency, and a
+missing library or symbol fails closed, never plain. On macOS the handshake breaks on server
 authentication and a fresh SecTrust object built from the peer
 certificates is evaluated with an SSL policy naming the granted
 host, system anchors, plus the runner CA anchor when given;
@@ -2695,8 +2697,35 @@ error detail on stderr for the runner.
 SecureTransport is deprecated by Apple in favor of Network
 framework but still ships and layers TLS on the granted socket;
 if Apple removes it, TLS_CONNECT answers ok false, never plain.
-The macOS branch is stub-compiled on Linux and unproved until a
-real Mac verdict. Certificate chain to a
+The macOS branch was stub-compiled on Linux, then proved on
+the maintainer MacBook on 2027-01-01: ungranted blank,
+self-signed rejected, `--tls-ca` accepted, pong received. On
+Windows the credential uses manual credential validation, so
+Schannel never decides trust: after the
+InitializeSecurityContext handshake loop and before one
+program byte, the peer certificate must pass
+CertGetCertificateChain and CertVerifyCertificateChainPolicy
+under the SSL policy naming the granted host, IP literal
+included, with dwError zero. The runner `--tls-ca` anchor
+joins an extra memory store for chain building; the policy
+ignores an unknown CA only when the chain top is byte for
+byte that anchor, and hostname, expiry, and usage checks
+still run. Only TLS 1.2 and TLS 1.3 are enabled, strong
+crypto is required, ALPN http/1.1 rides the first handshake
+call, read and write use DecryptMessage and EncryptMessage
+with the context stream sizes, decrypted leftover and extra
+ciphertext are buffered, a renegotiation re-verifies the
+peer, and a client certificate request fails closed. Chain
+building is cache-only for URL retrieval, so no AIA or
+revocation fetch breaks the grant rule. The Windows branch
+is built and stub-compiled on Linux only; no mingw cross
+compiler was present on the build host, the whole tool was
+not cross-compiled, and Windows TLS is unproved until a real
+Windows verdict. The SCHANNEL_CRED form may negotiate
+TLS 1.2 rather than TLS 1.3 on some Windows versions, the
+floor holds either way, and suite selection is the Schannel
+strong-crypto set rather than the explicit authenticated
+encryption list Linux and macOS enforce. Certificate chain to a
 trusted root, expiry, and hostname against the granted name
 are verified before one program byte is sent. SNI carries the
 granted hostname, IP literals send no SNI and need an IP
@@ -2715,8 +2744,7 @@ NET_CLOSE_CONN, with the same byte caps counted on plaintext
 and the handshake inside one 5 second deadline. Revocation
 checking is whatever the operating system stack does; Machina
 adds no revocation side channel that would break the grant
-rule. Windows interpreter TLS is not built yet and answers ok
-false, never plain fallback. Native emit refuses
+rule. Native emit refuses
 TLS_CONNECT by name with E300 for now; verify says so. TLS
 server is a later phase with its own design. To test the
 client by hand, run `make tls-test-server` in one terminal.
@@ -2729,6 +2757,36 @@ manual server such as `openssl s_server` is too slow and the
 read ends with a blank line at the deadline. Delete
 `tls-test-cert.pem` and `tls-test-key.pem` after the test;
 never commit them.
+
+Windows hand test, exact steps. If a step is done, you can
+skip it. One idea per step:
+
+1. Install Python and OpenSSL on Windows. Put both on PATH.
+   The test server needs them: `make tls-test-server` runs
+   Python, and Python runs `openssl` to make the test
+   certificate. If `make` is not on the Windows machine, run
+   the server script with Python directly in step 3.
+2. Build the tool with a Windows C compiler, for example
+   mingw-w64: `make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"`.
+   No secur32 or crypt32 link flag is needed: Schannel and
+   the certificate chain API load at run time.
+3. In terminal 1, in the machina folder, start the server:
+   `make tls-test-server`, or `python tests\tls-test-server.py`.
+   It makes `tls-test-cert.pem` and `tls-test-key.pem` and
+   listens on localhost port 18443.
+4. In terminal 2, in the same folder, run with no grant:
+   `.\machina.exe run --allow-effects 65 examples\tls.machina`.
+   Expect one blank line. Nothing was sent.
+5. Run granted, with no CA:
+   `.\machina.exe run --allow-effects 65 --allow-net tls:localhost:18443 examples\tls.machina`.
+   Expect one blank line, and a `tls:` refusal on stderr.
+   The self-signed certificate is rejected.
+6. Run granted, with the test CA:
+   `.\machina.exe run --allow-effects 65 --allow-net tls:localhost:18443 --tls-ca tls-test-cert.pem examples\tls.machina`.
+   Expect: `pong from Machina`.
+7. Stop the server in terminal 1 with Ctrl+C.
+8. Delete the test files: `del tls-test-cert.pem tls-test-key.pem`.
+   Never commit them.
 
 The runtime checks the grant before DNS and before any socket.
 An ungranted destination answers ok false, with no connection

@@ -5301,6 +5301,9 @@ typedef struct {
     bool has_peer;
     void *tls_ssl;              /* OpenSSL SSL, kind 4 only */
     void *tls_ctx;              /* OpenSSL SSL_CTX, kind 4 only */
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    void *win_tls;              /* Schannel state, kind 4 only */
+#endif
 } MNet;
 
 typedef struct {
@@ -7415,7 +7418,7 @@ static bool count_alloc(uint64_t bytes) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Locked network, iterations 30, 35, and 39. TCP, UDP, TLS.        */
+/* Locked network, iterations 30, 35, 39, 40, and 41. TCP, UDP, TLS. */
 /*                                                                    */
 /* The program declares effect 64, and the runner grants exact       */
 /* destinations with --allow-net PROTO:HOST:PORT (connect) and       */
@@ -7448,8 +7451,12 @@ static bool count_alloc(uint64_t bytes) {
 /* dummy handle and ok false, sends no program bytes, and names the   */
 /* reason on stderr for the runner. The program sees only ok false.  */
 /* macOS interpreter TLS through SecureTransport, iteration 40,  */
-/* unproved until Bigyan Mac verdict. Windows TLS not built yet.     */
-/* refuses TLS_CONNECT by name with E300 for now.                     */
+/* proved on the maintainer MacBook 2027-01-01: ungranted blank, */
+/* self-signed rejected, --tls-ca accepted, pong received.       */
+/* Windows interpreter TLS through Schannel, iteration 41,       */
+/* built and stub-compiled on Linux, unproved until a real       */
+/* Windows verdict. Native emit refuses TLS_CONNECT by name      */
+/* with E300 for now.                                            */
 /*                                                                    */
 /* A connect grant with port 0 allows connecting only to a listener  */
 /* or UDP bind this same run created under a port 0 listen grant     */
@@ -8456,11 +8463,1043 @@ static ssize_t mac_tls_write_conn(MNet *conn, const char *data,
 #endif /* __APPLE__ or stub */
 
 
+
+/* TLS client through Schannel loaded at run time, iteration
+   41, Windows interpreter. secur32.dll (SSPI) and crypt32.dll
+   (certificate chain) are loaded with LoadLibrary and every
+   symbol is resolved with GetProcAddress and checked; a
+   missing library or symbol fails closed with ok false,
+   never plain TCP fallback, and there is no link dependency
+   on either library. Built and stub-compiled on Linux only:
+   no mingw cross compiler was present on the build host, so
+   the Windows branch is unproved until a real Windows
+   verdict, the same honesty pattern as the Mac branch in
+   iteration 40. MACHINA_TLS_WIN_STUB compiles this branch on
+   Linux for syntax checking only; it never runs there,
+   because the loader answers NULL off Windows.
+
+   Verification is ours to drive and mandatory. The
+   credential is acquired with SCH_CRED_MANUAL_CRED_VALIDATION,
+   so Schannel itself never decides trust and never sends
+   program bytes on an unverified peer: after the handshake,
+   before one program byte is written, the peer certificate
+   is taken from the context and checked with
+   CertGetCertificateChain plus CertVerifyCertificateChainPolicy
+   under CERT_CHAIN_POLICY_SSL naming the granted host, IP
+   literal included, so chain, expiry, usage, and hostname
+   must all pass and dwError must be zero. The runner-only
+   --tls-ca anchor, when given, is added to an extra store
+   the chain builder may use; it replaces nothing. One
+   narrow rule: the SSL policy is told to ignore an unknown
+   CA only when the top certificate of the built chain is
+   byte for byte one of the runner-supplied anchors, because
+   a private root is by definition not in the Windows root
+   store. Hostname, expiry, and every other policy check
+   still run in that case, and a chain ending anywhere else
+   gets no ignore flag at all. There is no flag, environment
+   variable, or opcode that skips this. Chain building is
+   cache-only for URL retrieval, so no AIA or revocation
+   fetch leaves the machine to a host nobody granted;
+   revocation is the chain policy default on what is already
+   local, stated in the manual. */
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+#if defined(_WIN32)
+#define WIN_TLS_CALL WINAPI
+#else
+#define WIN_TLS_CALL
+#endif
+typedef int32_t WinSecStatus;
+typedef struct { uintptr_t dwLower; uintptr_t dwUpper; }
+    WinCredHandle;
+typedef WinCredHandle WinCtxtHandle;
+typedef struct {
+    uint32_t cbBuffer;
+    uint32_t BufferType;
+    void *pvBuffer;
+} WinSecBuffer;
+typedef struct {
+    uint32_t ulVersion;
+    uint32_t cBuffers;
+    WinSecBuffer *pBuffers;
+} WinSecBufferDesc;
+/* SCHANNEL_CRED, field for field. Fixed-width types keep the
+   layout identical in the Linux stub compile and on Windows,
+   where unsigned long is 32 bit even in a 64 bit process. */
+typedef struct {
+    uint32_t dwVersion;
+    uint32_t cCreds;
+    void **paCred;
+    void *hRootStore;
+    uint32_t cMappers;
+    void *aphMappers;
+    uint32_t cSupportedAlgs;
+    uint32_t *palgSupportedAlgs;
+    uint32_t grbitEnabledProtocols;
+    uint32_t dwMinimumCipherStrength;
+    uint32_t dwMaximumCipherStrength;
+    uint32_t dwSessionLifespan;
+    uint32_t dwFlags;
+    uint32_t dwCredFormat;
+} WinSchannelCred;
+typedef struct {
+    uint32_t cbHeader;
+    uint32_t cbTrailer;
+    uint32_t cbMaximumMessage;
+    uint32_t cBuffers;
+    uint32_t cbBlockSize;
+} WinStreamSizes;
+/* CERT_CONTEXT, CERT_CHAIN_CONTEXT and friends, only the
+   fields read here, layout exact. */
+typedef struct {
+    uint32_t dwCertEncodingType;
+    unsigned char *pbCertEncoded;
+    uint32_t cbCertEncoded;
+    void *pCertInfo;
+    void *hCertStore;
+} WinCertContext;
+typedef struct {
+    uint32_t dwErrorStatus;
+    uint32_t dwInfoStatus;
+} WinCertTrustStatus;
+typedef struct {
+    uint32_t cbSize;
+    const WinCertContext *pCertContext;
+    WinCertTrustStatus TrustStatus;
+    void *pRevocationInfo;
+    void *pIssuanceUsage;
+    void *pApplicationUsage;
+    const uint16_t *pwszExtendedErrorInfo;
+} WinCertChainElement;
+typedef struct {
+    uint32_t cbSize;
+    WinCertTrustStatus TrustStatus;
+    uint32_t cElement;
+    WinCertChainElement **rgpElement;
+    void *pTrustListInfo;
+    int32_t fHasRevocationFreshnessTime;
+    uint32_t dwRevocationFreshnessTime;
+} WinCertSimpleChain;
+typedef struct {
+    uint32_t cbSize;
+    WinCertTrustStatus TrustStatus;
+    uint32_t cChain;
+    WinCertSimpleChain **rgpChain;
+    uint32_t cLowerQualityChainContext;
+    void **rgpLowerQualityChainContext;
+    int32_t fHasRevocationFreshnessTime;
+    uint32_t dwRevocationFreshnessTime;
+} WinCertChainContext;
+typedef struct {
+    uint32_t cUsageIdentifier;
+    char **rgpszUsageIdentifier;
+} WinCertEnhkeyUsage;
+typedef struct {
+    uint32_t dwType;
+    WinCertEnhkeyUsage Usage;
+} WinCertUsageMatch;
+typedef struct {
+    uint32_t cbSize;
+    WinCertUsageMatch RequestedUsage;
+    uint32_t dwUrlRetrievalTimeout;
+    int32_t fCheckRevocationFreshnessTime;
+    uint32_t dwRevocationFreshnessTime;
+    void *pftCacheResync;
+    void *pStrongSignPara;
+    uint32_t dwStrongSignFlags;
+} WinCertChainPara;
+typedef struct {
+    uint32_t cbSize;
+    uint32_t dwFlags;
+    void *pvExtraPolicyPara;
+} WinCertChainPolicyPara;
+typedef struct {
+    uint32_t cbSize;
+    uint32_t dwError;
+    int32_t lChainIndex;
+    int32_t lElementIndex;
+    void *pvExtraPolicyStatus;
+} WinCertChainPolicyStatus;
+/* HTTPSPolicyCallbackData. pwszServerName is wide; the
+   granted host is normalized ASCII, widened by hand. */
+typedef struct {
+    uint32_t cbSize;
+    uint32_t dwAuthType;
+    uint32_t fdwChecks;
+    uint16_t *pwszServerName;
+} WinHttpsPolicyData;
+/* SEC_APPLICATION_PROTOCOLS offering ALPN http/1.1 only.
+   ProtocolList holds the length-prefixed wire form. Sizes
+   follow the SDK shape: ProtocolListsSize counts the list
+   struct with its padding, cbBuffer counts the whole. */
+typedef struct {
+    uint32_t ProtocolListsSize;
+    struct {
+        uint32_t ProtoNegoExt;
+        uint16_t ProtocolListSize;
+        unsigned char ProtocolList[9];
+    } ProtocolLists[1];
+} WinAlpnProtocols;
+
+typedef WinSecStatus (WIN_TLS_CALL *WinAcquireCredFn)(
+    char *, char *, uint32_t, void *, void *,
+    void *, void *, WinCredHandle *, int64_t *);
+typedef WinSecStatus (WIN_TLS_CALL *WinInitializeCtxFn)(
+    WinCredHandle *, WinCtxtHandle *, char *, uint32_t,
+    uint32_t, uint32_t, WinSecBufferDesc *, uint32_t,
+    WinCtxtHandle *, WinSecBufferDesc *, uint32_t *,
+    int64_t *);
+typedef WinSecStatus (WIN_TLS_CALL *WinQueryCtxFn)(
+    WinCtxtHandle *, uint32_t, void *);
+typedef WinSecStatus (WIN_TLS_CALL *WinEncryptFn)(
+    WinCtxtHandle *, uint32_t, WinSecBufferDesc *, uint32_t);
+typedef WinSecStatus (WIN_TLS_CALL *WinDecryptFn)(
+    WinCtxtHandle *, WinSecBufferDesc *, uint32_t, uint32_t *);
+typedef WinSecStatus (WIN_TLS_CALL *WinApplyTokenFn)(
+    WinCtxtHandle *, WinSecBufferDesc *);
+typedef WinSecStatus (WIN_TLS_CALL *WinDeleteCtxFn)(
+    WinCtxtHandle *);
+typedef WinSecStatus (WIN_TLS_CALL *WinFreeCredFn)(
+    WinCredHandle *);
+typedef WinSecStatus (WIN_TLS_CALL *WinFreeBufferFn)(void *);
+typedef int32_t (WIN_TLS_CALL *WinCertChainFn)(
+    void *, const WinCertContext *, void *, void *,
+    WinCertChainPara *, uint32_t, void *,
+    const WinCertChainContext **);
+typedef int32_t (WIN_TLS_CALL *WinCertPolicyFn)(
+    const char *, const WinCertChainContext *,
+    WinCertChainPolicyPara *, WinCertChainPolicyStatus *);
+typedef void (WIN_TLS_CALL *WinCertFreeChainFn)(
+    const WinCertChainContext *);
+typedef void *(WIN_TLS_CALL *WinCertOpenStoreFn)(
+    const char *, uint32_t, uintptr_t, uint32_t,
+    const void *);
+typedef int32_t (WIN_TLS_CALL *WinCertCloseStoreFn)(
+    void *, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinCertAddToStoreFn)(
+    void *, const WinCertContext *, uint32_t,
+    const WinCertContext **);
+typedef const WinCertContext *(WIN_TLS_CALL *WinCertCreateFn)(
+    uint32_t, const unsigned char *, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinCertFreeFn)(
+    const WinCertContext *);
+typedef int32_t (WIN_TLS_CALL *WinCryptStringFn)(
+    const char *, uint32_t, uint32_t, unsigned char *,
+    uint32_t *, uint32_t *, uint32_t *);
+static struct {
+    bool tried;
+    bool ok;
+    WinAcquireCredFn acquire_credentials;
+    WinInitializeCtxFn initialize_context;
+    WinQueryCtxFn query_context;
+    WinEncryptFn encrypt_message;
+    WinDecryptFn decrypt_message;
+    WinApplyTokenFn apply_control_token;
+    WinDeleteCtxFn delete_context;
+    WinFreeCredFn free_credentials;
+    WinFreeBufferFn free_context_buffer;
+    WinCertChainFn cert_get_chain;
+    WinCertPolicyFn cert_verify_policy;
+    WinCertFreeChainFn cert_free_chain;
+    WinCertOpenStoreFn cert_open_store;
+    WinCertCloseStoreFn cert_close_store;
+    WinCertAddToStoreFn cert_add_to_store;
+    WinCertCreateFn cert_create_context;
+    WinCertFreeFn cert_free_context;
+    WinCryptStringFn crypt_string_to_binary;
+} g_win_tls;
+
+/* Per-connection Schannel state, owned by the connection
+   through win_tls. enc holds ciphertext not yet decrypted:
+   a partial record, or SECBUFFER_EXTRA bytes past the last
+   handshake or record boundary. plain holds decrypted bytes
+   past the last read chunk. Both are capped and freed on
+   close, exactly once with the linear connection. */
+typedef struct {
+    int64_t fd;
+    char host[254];
+    bool is_ip;
+    WinCredHandle cred;
+    bool cred_valid;
+    WinCtxtHandle ctx;
+    bool ctx_valid;
+    WinStreamSizes sizes;
+    unsigned char *enc;
+    size_t enc_len;
+    size_t enc_cap;
+    unsigned char *plain;
+    size_t plain_len;
+    size_t plain_off;
+    void *ca_store;
+    const WinCertContext *anchors[64];
+    size_t anchor_count;
+} WinTlsConn;
+
+static void *win_tls_library(const char *name) {
+#ifdef _WIN32
+    return (void *)LoadLibraryA(name);
+#else
+    (void)name;
+    return NULL;
+#endif
+}
+static void *win_tls_symbol(void *lib, const char *name) {
+#ifdef _WIN32
+    return (void *)GetProcAddress((HMODULE)lib, name);
+#else
+    (void)lib; (void)name;
+    return NULL;
+#endif
+}
+
+static bool win_tls_load(void) {
+    host_lock();
+    if (g_win_tls.tried) {
+        bool ok = g_win_tls.ok;
+        host_unlock();
+        return ok;
+    }
+    g_win_tls.tried = true;
+    void *secur32 = win_tls_library("secur32.dll");
+    void *crypt32 = win_tls_library("crypt32.dll");
+    if (!secur32 || !crypt32) { host_unlock(); return false; }
+    g_win_tls.acquire_credentials = (WinAcquireCredFn)
+        win_tls_symbol(secur32, "AcquireCredentialsHandleA");
+    g_win_tls.initialize_context = (WinInitializeCtxFn)
+        win_tls_symbol(secur32, "InitializeSecurityContextA");
+    g_win_tls.query_context = (WinQueryCtxFn)
+        win_tls_symbol(secur32, "QueryContextAttributesA");
+    g_win_tls.encrypt_message = (WinEncryptFn)
+        win_tls_symbol(secur32, "EncryptMessage");
+    g_win_tls.decrypt_message = (WinDecryptFn)
+        win_tls_symbol(secur32, "DecryptMessage");
+    g_win_tls.apply_control_token = (WinApplyTokenFn)
+        win_tls_symbol(secur32, "ApplyControlToken");
+    g_win_tls.delete_context = (WinDeleteCtxFn)
+        win_tls_symbol(secur32, "DeleteSecurityContext");
+    g_win_tls.free_credentials = (WinFreeCredFn)
+        win_tls_symbol(secur32, "FreeCredentialsHandle");
+    g_win_tls.free_context_buffer = (WinFreeBufferFn)
+        win_tls_symbol(secur32, "FreeContextBuffer");
+    g_win_tls.cert_get_chain = (WinCertChainFn)
+        win_tls_symbol(crypt32, "CertGetCertificateChain");
+    g_win_tls.cert_verify_policy = (WinCertPolicyFn)
+        win_tls_symbol(crypt32,
+                       "CertVerifyCertificateChainPolicy");
+    g_win_tls.cert_free_chain = (WinCertFreeChainFn)
+        win_tls_symbol(crypt32, "CertFreeCertificateChain");
+    g_win_tls.cert_open_store = (WinCertOpenStoreFn)
+        win_tls_symbol(crypt32, "CertOpenStore");
+    g_win_tls.cert_close_store = (WinCertCloseStoreFn)
+        win_tls_symbol(crypt32, "CertCloseStore");
+    g_win_tls.cert_add_to_store = (WinCertAddToStoreFn)
+        win_tls_symbol(crypt32,
+                       "CertAddCertificateContextToStore");
+    g_win_tls.cert_create_context = (WinCertCreateFn)
+        win_tls_symbol(crypt32, "CertCreateCertificateContext");
+    g_win_tls.cert_free_context = (WinCertFreeFn)
+        win_tls_symbol(crypt32, "CertFreeCertificateContext");
+    g_win_tls.crypt_string_to_binary = (WinCryptStringFn)
+        win_tls_symbol(crypt32, "CryptStringToBinaryA");
+    g_win_tls.ok = g_win_tls.acquire_credentials &&
+        g_win_tls.initialize_context && g_win_tls.query_context &&
+        g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
+        g_win_tls.apply_control_token &&
+        g_win_tls.delete_context && g_win_tls.free_credentials &&
+        g_win_tls.free_context_buffer && g_win_tls.cert_get_chain &&
+        g_win_tls.cert_verify_policy && g_win_tls.cert_free_chain &&
+        g_win_tls.cert_open_store && g_win_tls.cert_close_store &&
+        g_win_tls.cert_add_to_store &&
+        g_win_tls.cert_create_context &&
+        g_win_tls.cert_free_context &&
+        g_win_tls.crypt_string_to_binary;
+    bool ok = g_win_tls.ok;
+    host_unlock();
+    return ok;
+}
+
+static int64_t win_tls_now_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+static int64_t win_tls_deadline(void) {
+    return win_tls_now_ms() + NET_TIMEOUT_MS;
+}
+/* One socket wait budget: the socket timeout is the time
+   left in the whole operation deadline, recomputed before
+   every recv and send, so a slow drip cannot stretch a
+   handshake, read, or write past 5 seconds in total. */
+static bool win_tls_set_wait(WinTlsConn *st,
+                             int64_t deadline_ms) {
+    int64_t left = deadline_ms - win_tls_now_ms();
+    if (left <= 0) return false;
+    if (left > NET_TIMEOUT_MS) left = NET_TIMEOUT_MS;
+#ifdef _WIN32
+    DWORD ms = (DWORD)left;
+    return setsockopt((NetSocket)st->fd, SOL_SOCKET,
+                      SO_RCVTIMEO, (const char *)&ms,
+                      sizeof(ms)) == 0 &&
+           setsockopt((NetSocket)st->fd, SOL_SOCKET,
+                      SO_SNDTIMEO, (const char *)&ms,
+                      sizeof(ms)) == 0;
+#else
+    struct timeval tv;
+    tv.tv_sec = (time_t)(left / 1000);
+    tv.tv_usec = (suseconds_t)((left % 1000) * 1000);
+    return setsockopt((NetSocket)st->fd, SOL_SOCKET,
+                      SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt((NetSocket)st->fd, SOL_SOCKET,
+                      SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+#endif
+}
+/* Receive once into the enc buffer. Returns bytes, 0 on a
+   clean close, -1 on timeout, error, or the buffer cap. */
+static int64_t win_tls_recv_more(WinTlsConn *st,
+                                 int64_t deadline_ms) {
+    if (st->enc_len >= 1048576) return -1;
+    if (st->enc_len + 16384 > st->enc_cap) {
+        size_t cap = st->enc_cap ? st->enc_cap * 2 : 32768;
+        while (cap < st->enc_len + 16384) cap *= 2;
+        unsigned char *grown = realloc(st->enc, cap);
+        if (!grown) return -1;
+        st->enc = grown;
+        st->enc_cap = cap;
+    }
+    if (!win_tls_set_wait(st, deadline_ms)) return -1;
+#ifdef _WIN32
+    int got = recv((NetSocket)st->fd,
+                   (char *)st->enc + st->enc_len, 16384, 0);
+    if (got < 0) return -1;
+#else
+    ssize_t got;
+    do {
+        got = recv((NetSocket)st->fd, st->enc + st->enc_len,
+                   16384, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) return -1;
+#endif
+    st->enc_len += (size_t)got;
+    return (int64_t)got;
+}
+static bool win_tls_send_all(WinTlsConn *st,
+                             const unsigned char *data,
+                             size_t len, int64_t deadline_ms) {
+    size_t sent = 0;
+    while (sent < len) {
+        if (!win_tls_set_wait(st, deadline_ms)) return false;
+#ifdef _WIN32
+        int n = send((NetSocket)st->fd,
+                     (const char *)data + sent,
+                     (int)(len - sent), 0);
+        if (n <= 0) return false;
+#else
+        ssize_t n;
+        do {
+            n = send((NetSocket)st->fd, data + sent,
+                     len - sent, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+#endif
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+/* Load the runner-only --tls-ca file into an extra memory
+   store plus the anchor list kept for the byte compare in
+   verification. PEM with one or more CERTIFICATE blocks,
+   decoded by CryptStringToBinaryA, or one DER certificate.
+   The program cannot set, read, or widen this file. */
+static bool win_tls_load_ca(WinTlsConn *st) {
+    FILE *file = fopen(g_tls_ca, "rb");
+    if (!file) return false;
+    size_t cap = 1048576, len = 0;
+    unsigned char *bytes = xmalloc(cap + 1);
+    len = fread(bytes, 1, cap + 1, file);
+    bool too_big = len > cap;
+    fclose(file);
+    if (too_big || len == 0) { free(bytes); return false; }
+    bytes[len] = '\0';
+    /* CERT_STORE_PROV_MEMORY is (LPCSTR)2. */
+    st->ca_store = g_win_tls.cert_open_store(
+        (const char *)(uintptr_t)2, 0, 0, 0, NULL);
+    if (!st->ca_store) { free(bytes); return false; }
+    const char *begin_marker = "-----BEGIN CERTIFICATE-----";
+    const char *end_marker = "-----END CERTIFICATE-----";
+    char *cursor = (char *)bytes;
+    bool saw_pem = false;
+    for (;;) {
+        char *begin = strstr(cursor, begin_marker);
+        if (!begin) break;
+        saw_pem = true;
+        char *end = strstr(begin, end_marker);
+        if (!end || st->anchor_count >= 64) goto fail;
+        end += strlen(end_marker);
+        uint32_t der_len = 0;
+        /* CRYPT_STRING_BASE64HEADER is 0: the block text
+           including its header and footer lines. */
+        if (!g_win_tls.crypt_string_to_binary(
+                begin, (uint32_t)(end - begin), 0, NULL,
+                &der_len, NULL, NULL) || der_len == 0)
+            goto fail;
+        unsigned char *der = xmalloc(der_len);
+        uint32_t der_cap = der_len;
+        bool decoded = g_win_tls.crypt_string_to_binary(
+            begin, (uint32_t)(end - begin), 0, der, &der_cap,
+            NULL, NULL) != 0;
+        const WinCertContext *cert = NULL;
+        if (decoded) {
+            /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING. */
+            cert = g_win_tls.cert_create_context(
+                0x00010001u, der, der_cap);
+        }
+        free(der);
+        if (!cert) goto fail;
+        /* CERT_STORE_ADD_ALWAYS is 4. The store takes its
+           own reference; ours stays for the byte compare. */
+        if (!g_win_tls.cert_add_to_store(st->ca_store, cert,
+                                         4, NULL)) {
+            g_win_tls.cert_free_context(cert);
+            goto fail;
+        }
+        st->anchors[st->anchor_count++] = cert;
+        cursor = end;
+    }
+    if (!saw_pem) {
+        const WinCertContext *cert =
+            g_win_tls.cert_create_context(
+                0x00010001u, bytes, (uint32_t)len);
+        if (!cert) goto fail;
+        if (!g_win_tls.cert_add_to_store(st->ca_store, cert,
+                                         4, NULL)) {
+            g_win_tls.cert_free_context(cert);
+            goto fail;
+        }
+        st->anchors[st->anchor_count++] = cert;
+    }
+    free(bytes);
+    return st->anchor_count > 0;
+fail:
+    free(bytes);
+    return false;
+}
+
+/* Mandatory manual verification, described at the top of
+   this branch. Runs after every handshake, first connect
+   and renegotiation alike, before program bytes move on
+   the new context. True only when the SSL chain policy
+   answers dwError zero for the granted host. */
+static bool win_tls_verify_peer(WinTlsConn *st) {
+    bool good = false;
+    const WinCertContext *peer = NULL;
+    const WinCertChainContext *chain = NULL;
+    /* SECPKG_ATTR_REMOTE_CERT_CONTEXT is 0x53. */
+    WinSecStatus status = g_win_tls.query_context(
+        &st->ctx, 0x53u, (void *)&peer);
+    if (status != 0 || !peer) {
+        fprintf(stderr, "tls: server sent no certificate for "
+                        "%s, connection refused\n", st->host);
+        goto done;
+    }
+    {
+        char *usage_ids[1] = { "1.3.6.1.5.5.7.3.1" };
+        WinCertChainPara para;
+        memset(&para, 0, sizeof(para));
+        para.cbSize = (uint32_t)sizeof(para);
+        /* USAGE_MATCH_TYPE_AND is 0, server authentication
+           usage 1.3.6.1.5.5.7.3.1. */
+        para.RequestedUsage.dwType = 0;
+        para.RequestedUsage.Usage.cUsageIdentifier = 1;
+        para.RequestedUsage.Usage.rgpszUsageIdentifier =
+            usage_ids;
+        /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL is 0x4: chain
+           building fetches nothing from the network, so no
+           AIA or revocation side channel breaks the grant
+           rule. No revocation check flags are set. */
+        if (!g_win_tls.cert_get_chain(
+                NULL, peer, NULL, st->ca_store, &para, 0x4u,
+                NULL, &chain) || !chain) {
+            fprintf(stderr, "tls: certificate chain failed "
+                            "for %s, connection refused\n",
+                    st->host);
+            goto done;
+        }
+    }
+    {
+        /* A revoked, badly signed, or explicitly distrusted
+           chain is refused outright, whatever the policy
+           call below would say. CERT_TRUST_IS_REVOKED 0x4,
+           CERT_TRUST_IS_NOT_SIGNATURE_VALID 0x8,
+           CERT_TRUST_HAS_EXPLICIT_DISTRUST 0x2000000. */
+        uint32_t hard = chain->TrustStatus.dwErrorStatus &
+            (0x4u | 0x8u | 0x2000000u);
+        if (hard != 0) {
+            fprintf(stderr, "tls: certificate verification "
+                            "failed for %s, connection "
+                            "refused\n", st->host);
+            goto done;
+        }
+        /* The one narrow ignore: unknown CA is ignored by
+           the policy only when the chain top is byte for
+           byte a runner-supplied --tls-ca anchor. */
+        bool root_is_anchor = false;
+        if (chain->cChain > 0 && chain->rgpChain[0] &&
+            chain->rgpChain[0]->cElement > 0) {
+            WinCertSimpleChain *simple = chain->rgpChain[0];
+            const WinCertContext *top =
+                simple->rgpElement[simple->cElement - 1]
+                    ->pCertContext;
+            for (size_t i = 0; top && i < st->anchor_count;
+                 i++) {
+                const WinCertContext *anchor = st->anchors[i];
+                if (top->cbCertEncoded ==
+                        anchor->cbCertEncoded &&
+                    memcmp(top->pbCertEncoded,
+                           anchor->pbCertEncoded,
+                           top->cbCertEncoded) == 0)
+                    root_is_anchor = true;
+            }
+        }
+        uint16_t wide_host[254];
+        size_t host_len = strlen(st->host);
+        for (size_t i = 0; i < host_len; i++)
+            wide_host[i] = (uint16_t)(unsigned char)st->host[i];
+        wide_host[host_len] = 0;
+        WinHttpsPolicyData https;
+        memset(&https, 0, sizeof(https));
+        https.cbSize = (uint32_t)sizeof(https);
+        /* AUTHTYPE_SERVER is 2. SECURITY_FLAG_IGNORE_UNKNOWN_CA
+           is 0x100, set only under the anchor rule above.
+           No ignore flag for name, date, or usage, ever. */
+        https.dwAuthType = 2;
+        https.fdwChecks = root_is_anchor ? 0x100u : 0;
+        https.pwszServerName = wide_host;
+        WinCertChainPolicyPara policy_para;
+        memset(&policy_para, 0, sizeof(policy_para));
+        policy_para.cbSize = (uint32_t)sizeof(policy_para);
+        policy_para.pvExtraPolicyPara = &https;
+        WinCertChainPolicyStatus policy_status;
+        memset(&policy_status, 0, sizeof(policy_status));
+        policy_status.cbSize =
+            (uint32_t)sizeof(policy_status);
+        /* CERT_CHAIN_POLICY_SSL is (LPCSTR)4. */
+        bool policy_ok = g_win_tls.cert_verify_policy(
+            (const char *)(uintptr_t)4, chain, &policy_para,
+            &policy_status) != 0;
+        good = policy_ok && policy_status.dwError == 0;
+        if (!good) {
+            fprintf(stderr, "tls: certificate verification "
+                            "failed for %s (0x%08lx), "
+                            "connection refused\n",
+                    st->host,
+                    (unsigned long)policy_status.dwError);
+        }
+    }
+done:
+    if (chain) g_win_tls.cert_free_chain(chain);
+    if (peer) g_win_tls.cert_free_context(peer);
+    return good;
+}
+
+/* The InitializeSecurityContext loop, first connect and
+   renegotiation. Input ciphertext lives in the enc buffer;
+   SECBUFFER_EXTRA bytes past the handshake stay there for
+   DecryptMessage, never dropped and never delivered before
+   verification. Output tokens are sent as they come. One
+   5 second deadline covers the whole loop. */
+static bool win_tls_handshake_loop(WinTlsConn *st,
+                                   bool first) {
+    int64_t deadline = win_tls_deadline();
+    WinAlpnProtocols alpn;
+    memset(&alpn, 0, sizeof(alpn));
+    alpn.ProtocolListsSize =
+        (uint32_t)sizeof(alpn.ProtocolLists);
+    /* SecApplicationProtocolNegotiationExt_ALPN is 2. */
+    alpn.ProtocolLists[0].ProtoNegoExt = 2;
+    alpn.ProtocolLists[0].ProtocolListSize = 9;
+    memcpy(alpn.ProtocolLists[0].ProtocolList,
+           "\x08http/1.1", 9);
+    bool need_input = !first && st->enc_len == 0;
+    for (int round = 0; round < 64; round++) {
+        if (win_tls_now_ms() >= deadline) {
+            fprintf(stderr, "tls: handshake with %s timed "
+                            "out, connection refused\n",
+                    st->host);
+            return false;
+        }
+        if (need_input) {
+            if (win_tls_recv_more(st, deadline) <= 0) {
+                fprintf(stderr, "tls: handshake with %s "
+                                "failed, connection "
+                                "refused\n", st->host);
+                return false;
+            }
+            need_input = false;
+        }
+        WinSecBuffer in_buffers[2];
+        WinSecBufferDesc in_desc;
+        in_desc.ulVersion = 0;
+        in_desc.cBuffers = 2;
+        in_desc.pBuffers = in_buffers;
+        if (first && round == 0) {
+            /* SECBUFFER_APPLICATION_PROTOCOLS is 18. ALPN
+               rides the first call, the one that makes the
+               ClientHello. SNI rides the target name. */
+            in_buffers[0].cbBuffer = (uint32_t)sizeof(alpn);
+            in_buffers[0].BufferType = 18;
+            in_buffers[0].pvBuffer = &alpn;
+        } else {
+            /* SECBUFFER_TOKEN is 2. */
+            in_buffers[0].cbBuffer = (uint32_t)st->enc_len;
+            in_buffers[0].BufferType = 2;
+            in_buffers[0].pvBuffer = st->enc;
+        }
+        /* SECBUFFER_EMPTY is 0; Schannel rewrites this slot
+           to SECBUFFER_EXTRA when input bytes remain. */
+        in_buffers[1].cbBuffer = 0;
+        in_buffers[1].BufferType = 0;
+        in_buffers[1].pvBuffer = NULL;
+        WinSecBuffer out_buffer;
+        out_buffer.cbBuffer = 0;
+        out_buffer.BufferType = 2;
+        out_buffer.pvBuffer = NULL;
+        WinSecBufferDesc out_desc;
+        out_desc.ulVersion = 0;
+        out_desc.cBuffers = 1;
+        out_desc.pBuffers = &out_buffer;
+        uint32_t ret_flags = 0;
+        int64_t expiry = 0;
+        /* Target name is the granted host for names, which
+           Schannel sends as SNI. IP literals pass NULL, no
+           SNI; the chain policy still names the IP, so the
+           certificate needs an IP subject alternative name.
+           ISC_REQ_SEQUENCE_DETECT 0x8, REPLAY_DETECT 0x4,
+           CONFIDENTIALITY 0x10, EXTENDED_ERROR 0x4000,
+           ALLOCATE_MEMORY 0x100, STREAM 0x8000,
+           MANUAL_CRED_VALIDATION 0x80000. Data representation
+           SECURITY_NATIVE_DREP is 0x10. */
+        WinSecStatus status = g_win_tls.initialize_context(
+            &st->cred, st->ctx_valid ? &st->ctx : NULL,
+            st->is_ip ? NULL : st->host,
+            0x8u | 0x4u | 0x10u | 0x4000u | 0x100u | 0x8000u |
+                0x80000u,
+            0, 0x10u, &in_desc, 0, &st->ctx, &out_desc,
+            &ret_flags, &expiry);
+        if (status == 0 || status == 0x90312 ||
+            status == (WinSecStatus)0x80090318u ||
+            status == 0x90320) {
+            st->ctx_valid = true;
+        }
+        bool sent = true;
+        if (out_buffer.cbBuffer > 0 && out_buffer.pvBuffer) {
+            sent = win_tls_send_all(
+                st, (const unsigned char *)out_buffer.pvBuffer,
+                out_buffer.cbBuffer, deadline);
+        }
+        if (out_buffer.pvBuffer)
+            g_win_tls.free_context_buffer(out_buffer.pvBuffer);
+        if (!sent) return false;
+        /* SECBUFFER_EXTRA is 5: the tail of the input the
+           handshake did not consume. Keep exactly those
+           bytes at the front of enc. On the ALPN first
+           call there is no input token, so no extra. */
+        size_t extra = 0;
+        if (!(first && round == 0) &&
+            in_buffers[1].BufferType == 5 &&
+            in_buffers[1].cbBuffer <= st->enc_len)
+            extra = in_buffers[1].cbBuffer;
+        if (status == 0) {
+            if (extra > 0 && extra < st->enc_len)
+                memmove(st->enc, st->enc + st->enc_len - extra,
+                        extra);
+            st->enc_len = extra;
+            return true;
+        }
+        if (status == 0x90312) {
+            /* SEC_I_CONTINUE_NEEDED. Consumed input is gone;
+               extra bytes are the next message already, so
+               only receive when none remain. */
+            if (extra > 0 && extra < st->enc_len)
+                memmove(st->enc, st->enc + st->enc_len - extra,
+                        extra);
+            st->enc_len = extra;
+            need_input = extra == 0;
+            continue;
+        }
+        if (status == (WinSecStatus)0x80090318u) {
+            /* SEC_E_INCOMPLETE_MESSAGE: keep every byte and
+               receive the rest of the record. */
+            need_input = true;
+            continue;
+        }
+        if (status == 0x90320) {
+            /* SEC_I_INCOMPLETE_CREDENTIALS: the server asks
+               for a client certificate. Machina has none to
+               give and invents none; fail closed. */
+            fprintf(stderr, "tls: server asked for a client "
+                            "certificate for %s, connection "
+                            "refused\n", st->host);
+            return false;
+        }
+        fprintf(stderr, "tls: handshake with %s failed "
+                        "(0x%08lx), connection refused\n",
+                st->host, (unsigned long)(uint32_t)status);
+        return false;
+    }
+    fprintf(stderr, "tls: handshake with %s failed, "
+                    "connection refused\n", st->host);
+    return false;
+}
+
+/* Free every Windows TLS resource exactly once. Shutdown
+   is best effort inside one second: ApplyControlToken with
+   SCHANNEL_SHUTDOWN, one InitializeSecurityContext round
+   to collect the close_notify token, send it, ignore every
+   failure. The socket close in net_destroy is the
+   guarantee, and the linear connection reaches here once. */
+static void win_tls_destroy_conn(MNet *net) {
+    WinTlsConn *st = (WinTlsConn *)net->win_tls;
+    if (!st) return;
+    net->win_tls = NULL;
+    if (g_win_tls.ok && st->ctx_valid) {
+        uint32_t shutdown_type = 1; /* SCHANNEL_SHUTDOWN */
+        WinSecBuffer token;
+        token.cbBuffer = (uint32_t)sizeof(shutdown_type);
+        token.BufferType = 2;
+        token.pvBuffer = &shutdown_type;
+        WinSecBufferDesc token_desc;
+        token_desc.ulVersion = 0;
+        token_desc.cBuffers = 1;
+        token_desc.pBuffers = &token;
+        if (g_win_tls.apply_control_token(&st->ctx,
+                                          &token_desc) == 0) {
+            WinSecBuffer out_buffer;
+            out_buffer.cbBuffer = 0;
+            out_buffer.BufferType = 2;
+            out_buffer.pvBuffer = NULL;
+            WinSecBufferDesc out_desc;
+            out_desc.ulVersion = 0;
+            out_desc.cBuffers = 1;
+            out_desc.pBuffers = &out_buffer;
+            uint32_t ret_flags = 0;
+            int64_t expiry = 0;
+            g_win_tls.initialize_context(
+                &st->cred, &st->ctx, NULL,
+                0x8u | 0x4u | 0x10u | 0x4000u | 0x100u |
+                    0x8000u | 0x80000u,
+                0, 0x10u, NULL, 0, &st->ctx, &out_desc,
+                &ret_flags, &expiry);
+            if (out_buffer.cbBuffer > 0 &&
+                out_buffer.pvBuffer && st->fd >= 0) {
+                int64_t deadline = win_tls_now_ms() + 1000;
+                win_tls_send_all(
+                    st,
+                    (const unsigned char *)out_buffer.pvBuffer,
+                    out_buffer.cbBuffer, deadline);
+            }
+            if (out_buffer.pvBuffer)
+                g_win_tls.free_context_buffer(
+                    out_buffer.pvBuffer);
+        }
+        g_win_tls.delete_context(&st->ctx);
+        st->ctx_valid = false;
+    }
+    if (g_win_tls.ok && st->cred_valid) {
+        g_win_tls.free_credentials(&st->cred);
+        st->cred_valid = false;
+    }
+    if (g_win_tls.ok) {
+        for (size_t i = 0; i < st->anchor_count; i++)
+            g_win_tls.cert_free_context(st->anchors[i]);
+        if (st->ca_store)
+            g_win_tls.cert_close_store(st->ca_store, 0);
+    }
+    free(st->enc);
+    free(st->plain);
+    free(st);
+}
+
+/* One TLS read inside one 5 second deadline, the same rule
+   as Linux and macOS. Decrypted leftover is served first;
+   then DecryptMessage works on the enc buffer, receiving
+   more whenever a record is partial. SECBUFFER_EXTRA bytes
+   stay encrypted for the next record. A renegotiation
+   request runs the handshake loop again and re-verifies
+   the peer before any further plaintext is delivered. */
+static ssize_t win_tls_read_conn(MNet *conn, char *buf,
+                                 int64_t max_bytes) {
+    WinTlsConn *st = (WinTlsConn *)conn->win_tls;
+    if (!g_win_tls.ok || !st || !st->ctx_valid) return -1;
+    if (st->plain_off < st->plain_len) {
+        size_t left = st->plain_len - st->plain_off;
+        size_t give = left < (size_t)max_bytes
+                          ? left : (size_t)max_bytes;
+        memcpy(buf, st->plain + st->plain_off, give);
+        st->plain_off += give;
+        if (st->plain_off >= st->plain_len)
+            st->plain_len = st->plain_off = 0;
+        return (ssize_t)give;
+    }
+    int64_t deadline = win_tls_deadline();
+    for (;;) {
+        if (win_tls_now_ms() >= deadline) return -1;
+        if (st->enc_len == 0) {
+            if (win_tls_recv_more(st, deadline) <= 0)
+                return -1;
+            continue;
+        }
+        WinSecBuffer buffers[4];
+        buffers[0].cbBuffer = (uint32_t)st->enc_len;
+        buffers[0].BufferType = 1; /* SECBUFFER_DATA */
+        buffers[0].pvBuffer = st->enc;
+        for (int i = 1; i < 4; i++) {
+            buffers[i].cbBuffer = 0;
+            buffers[i].BufferType = 0;
+            buffers[i].pvBuffer = NULL;
+        }
+        WinSecBufferDesc desc;
+        desc.ulVersion = 0;
+        desc.cBuffers = 4;
+        desc.pBuffers = buffers;
+        WinSecStatus status = g_win_tls.decrypt_message(
+            &st->ctx, &desc, 0, NULL);
+        if (status == (WinSecStatus)0x80090318u) {
+            /* Partial record: receive the rest. */
+            if (win_tls_recv_more(st, deadline) <= 0)
+                return -1;
+            continue;
+        }
+        if (status == 0x90321) {
+            /* SEC_I_RENEGOTIATE: post-handshake messages or
+               a renegotiation request. The extra bytes are
+               the next handshake token; run the loop, then
+               verify the peer again on the new context. */
+            size_t extra = 0;
+            for (int i = 0; i < 4; i++) {
+                if (buffers[i].BufferType == 5 &&
+                    buffers[i].cbBuffer <= st->enc_len)
+                    extra = buffers[i].cbBuffer;
+            }
+            if (extra > 0 && extra < st->enc_len)
+                memmove(st->enc, st->enc + st->enc_len - extra,
+                        extra);
+            st->enc_len = extra;
+            if (!win_tls_handshake_loop(st, false) ||
+                !win_tls_verify_peer(st))
+                return -1;
+            deadline = win_tls_deadline();
+            continue;
+        }
+        if (status != 0) return -1;
+        const unsigned char *data = NULL;
+        size_t data_len = 0;
+        size_t extra = 0;
+        for (int i = 0; i < 4; i++) {
+            if (buffers[i].BufferType == 1 && buffers[i].pvBuffer) {
+                data = (const unsigned char *)buffers[i].pvBuffer;
+                data_len = buffers[i].cbBuffer;
+            }
+            if (buffers[i].BufferType == 5 &&
+                buffers[i].cbBuffer <= st->enc_len)
+                extra = buffers[i].cbBuffer;
+        }
+        if (!data || data_len == 0) {
+            /* A record with no plaintext, such as a session
+               ticket the stack consumed: keep the extra
+               bytes and read on inside the same deadline. */
+            if (extra > 0 && extra < st->enc_len)
+                memmove(st->enc, st->enc + st->enc_len - extra,
+                        extra);
+            st->enc_len = extra;
+            if (extra == 0 &&
+                win_tls_recv_more(st, deadline) <= 0)
+                return -1;
+            continue;
+        }
+        /* Copy plaintext out before the extra tail moves:
+           both live in the enc buffer DecryptMessage just
+           rewrote in place. */
+        unsigned char *plain = xmalloc(data_len);
+        memcpy(plain, data, data_len);
+        if (extra > 0 && extra < st->enc_len)
+            memmove(st->enc, st->enc + st->enc_len - extra,
+                    extra);
+        st->enc_len = extra;
+        free(st->plain);
+        st->plain = plain;
+        st->plain_len = data_len;
+        st->plain_off = 0;
+        size_t give = data_len < (size_t)max_bytes
+                          ? data_len : (size_t)max_bytes;
+        memcpy(buf, st->plain, give);
+        st->plain_off = give;
+        if (st->plain_off >= st->plain_len)
+            st->plain_len = st->plain_off = 0;
+        return (ssize_t)give;
+    }
+}
+
+/* One TLS write chunk through EncryptMessage with the
+   stream sizes the context reported: header, data, and
+   trailer buffers over one allocation, sent whole inside
+   one 5 second deadline. Plaintext bytes are what the
+   caller counts against the caps. */
+static ssize_t win_tls_write_conn(MNet *conn,
+                                  const char *data,
+                                  size_t len) {
+    WinTlsConn *st = (WinTlsConn *)conn->win_tls;
+    if (!g_win_tls.ok || !st || !st->ctx_valid) return -1;
+    size_t chunk = len;
+    if (st->sizes.cbMaximumMessage > 0 &&
+        chunk > st->sizes.cbMaximumMessage)
+        chunk = st->sizes.cbMaximumMessage;
+    if (chunk > 16384) chunk = 16384;
+    size_t total = (size_t)st->sizes.cbHeader + chunk +
+                   (size_t)st->sizes.cbTrailer;
+    unsigned char *wire = xmalloc(total ? total : 1);
+    memcpy(wire + st->sizes.cbHeader, data, chunk);
+    WinSecBuffer buffers[4];
+    buffers[0].cbBuffer = st->sizes.cbHeader;
+    buffers[0].BufferType = 7; /* SECBUFFER_STREAM_HEADER */
+    buffers[0].pvBuffer = wire;
+    buffers[1].cbBuffer = (uint32_t)chunk;
+    buffers[1].BufferType = 1; /* SECBUFFER_DATA */
+    buffers[1].pvBuffer = wire + st->sizes.cbHeader;
+    buffers[2].cbBuffer = st->sizes.cbTrailer;
+    buffers[2].BufferType = 6; /* SECBUFFER_STREAM_TRAILER */
+    buffers[2].pvBuffer = wire + st->sizes.cbHeader + chunk;
+    buffers[3].cbBuffer = 0;
+    buffers[3].BufferType = 0; /* SECBUFFER_EMPTY */
+    buffers[3].pvBuffer = NULL;
+    WinSecBufferDesc desc;
+    desc.ulVersion = 0;
+    desc.cBuffers = 4;
+    desc.pBuffers = buffers;
+    WinSecStatus status = g_win_tls.encrypt_message(
+        &st->ctx, 0, &desc, 0);
+    if (status != 0) { free(wire); return -1; }
+    size_t wire_len = (size_t)buffers[0].cbBuffer +
+                      (size_t)buffers[1].cbBuffer +
+                      (size_t)buffers[2].cbBuffer;
+    bool sent = win_tls_send_all(st, wire, wire_len,
+                                 win_tls_deadline());
+    free(wire);
+    return sent ? (ssize_t)chunk : -1;
+}
+#endif /* _WIN32 or stub */
+
+
 /* Close the TLS side of a kind 4 connection, exactly once.
    Shutdown is best effort inside the socket timeouts; the
    socket close in net_destroy is the guarantee. */
 static void tls_destroy_conn(MNet *net) {
-#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    win_tls_destroy_conn(net);
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
     if (net->tls_ssl) {
         if (g_mac_tls.ok) {
             /* Best effort close notify inside one second; the
@@ -8683,7 +9722,85 @@ static bool tls_handshake(NetSocket sock, const char *host,
                           void **ctx_out) {
     *ssl_out = NULL;
     *ctx_out = NULL;
-#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    if (!win_tls_load()) {
+        fprintf(stderr, "tls: operating system TLS library "
+                        "unavailable, connection refused\n");
+        return false;
+    }
+    WinTlsConn *st = xcalloc(1, sizeof(WinTlsConn));
+    st->fd = (int64_t)sock;
+    st->is_ip = is_ip;
+    snprintf(st->host, sizeof(st->host), "%s", host);
+    bool good = false;
+    if (g_tls_ca && !win_tls_load_ca(st)) {
+        fprintf(stderr, "tls: cannot load --tls-ca file "
+                        "%s, connection refused\n", g_tls_ca);
+        goto win_done;
+    }
+    {
+        /* SCHANNEL_CRED_VERSION is 4. Protocols: only
+           SP_PROT_TLS1_2 (0xc00) and SP_PROT_TLS1_3
+           (0x3000), so TLS 1.2 is the floor by construction
+           and nothing older can be negotiated.
+           SCH_CRED_MANUAL_CRED_VALIDATION is 0x8: Schannel
+           never decides trust, win_tls_verify_peer does.
+           SCH_CRED_NO_DEFAULT_CREDS is 0x10: no client
+           certificate is offered from the user store.
+           SCH_USE_STRONG_CRYPTO is 0x400000: strong suites
+           only. No server-name-check disable flag, no
+           revocation flags, no insecure bypass anywhere. */
+        WinSchannelCred cred;
+        memset(&cred, 0, sizeof(cred));
+        cred.dwVersion = 4;
+        cred.grbitEnabledProtocols = 0x00000c00u | 0x00003000u;
+        cred.dwFlags = 0x8u | 0x10u | 0x400000u;
+        int64_t expiry = 0;
+        /* SECPKG_CRED_OUTBOUND is 2. The package name is
+           UNISP_NAME_A, the unified Schannel provider. */
+        WinSecStatus status = g_win_tls.acquire_credentials(
+            NULL, "Microsoft Unified Security Protocol "
+                  "Provider",
+            2, NULL, &cred, NULL, NULL, &st->cred, &expiry);
+        if (status != 0) {
+            fprintf(stderr, "tls: cannot acquire Schannel "
+                            "credentials for %s (0x%08lx), "
+                            "connection refused\n",
+                    host, (unsigned long)(uint32_t)status);
+            goto win_done;
+        }
+        st->cred_valid = true;
+    }
+    if (!win_tls_handshake_loop(st, true)) goto win_done;
+    /* Mandatory chain and hostname verification before one
+       program byte is sent. Any application bytes that
+       arrived with the handshake stay buffered in enc and
+       are dropped with the state on failure. */
+    if (!win_tls_verify_peer(st)) goto win_done;
+    /* SECPKG_ATTR_STREAM_SIZES is 4. EncryptMessage and
+       DecryptMessage framing comes from the context. */
+    if (g_win_tls.query_context(&st->ctx, 4u,
+                                &st->sizes) != 0 ||
+        st->sizes.cbMaximumMessage == 0) {
+        fprintf(stderr, "tls: cannot read Schannel stream "
+                        "sizes for %s, connection refused\n",
+                host);
+        goto win_done;
+    }
+    if (!net_set_timeouts(sock)) goto win_done;
+    /* The state rides ctx_out; net_open moves it to the
+       connection win_tls field. */
+    *ctx_out = st;
+    good = true;
+win_done:
+    if (!good) {
+        MNet shell;
+        memset(&shell, 0, sizeof(shell));
+        shell.win_tls = st;
+        win_tls_destroy_conn(&shell);
+    }
+    return good;
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
     if (!mac_tls_load()) {
         fprintf(stderr, "tls: operating system TLS library "
                         "unavailable, connection refused\n");
@@ -9091,6 +10208,12 @@ static Value net_open(int proto, bool is_listen,
     net->port = bound_port;
     net->tls_ssl = tls_ssl;
     net->tls_ctx = tls_ctx;
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    if (proto == 2) {
+        net->win_tls = tls_ctx;
+        net->tls_ctx = NULL;
+    }
+#endif
     snprintf(net->host, sizeof(net->host), "%s", host);
     if (is_listen && port == 0) {
         host_lock();
@@ -9153,7 +10276,9 @@ static MString *net_read(MNet *conn, int64_t max_bytes,
            record larger than the chunk is delivered in pieces
            by OpenSSL, never buffered whole past the cap. */
         got = -1;
-#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+        got = win_tls_read_conn(conn, buf, max_bytes);
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
         got = mac_tls_read_conn(conn, buf, max_bytes);
 #elif defined(__linux__)
         if (g_tls.ok && conn->tls_ssl) {
@@ -9207,7 +10332,10 @@ static int64_t net_write(MNet *conn, MString *data,
             /* TLS write: plaintext bytes counted, same caps,
                all or ok false, partial progress reported. */
             n = -1;
-#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+            n = win_tls_write_conn(conn, data->bytes + sent,
+                                   data->byte_len - sent);
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
             {
                 size_t chunk = data->byte_len - sent;
                 if (chunk > 16384) chunk = 16384;
@@ -68143,8 +69271,9 @@ static void usage(void) {
            "names one extra runner-trusted CA for a private\n"
            "server; the program cannot set or widen it. Linux\n"
            "interpreter TLS through OpenSSL, macOS through\n"
-           "SecureTransport; Windows and native TLS are not\n"
-           "built yet and refuse, never plain\n"
+           "SecureTransport (proved on a real Mac), Windows\n"
+           "through Schannel (built, unproved until a real\n"
+           "Windows verdict); native TLS refuses, never plain\n"
            "fallback. No grant means no network.\n"
            "Signing: the seal proves untouched, a signature proves\n"
            "untouched and author. --require-signature KEY, a public\n"
@@ -68409,9 +69538,11 @@ int main(int argc, char **argv) {
                        "host, no insecure\n"
                        "                   bypass; Linux interpreter "
                        "through OpenSSL,\n"
-                       "                   macOS through SecureTransport,\n"
-                       "                   Windows interpreter TLS "
-                       "not built yet, native "
+                       "                   macOS through SecureTransport "
+                       "(proved on a real Mac),\n"
+                       "                   Windows through Schannel "
+                       "(built, unproved until a\n"
+                       "                   real Windows verdict), native "
                        "emit refuses TLS_CONNECT\n"
                        "                   by name for now\n");
             }
