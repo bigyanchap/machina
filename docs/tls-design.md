@@ -4,8 +4,11 @@ Status: design approved by Bigyan, Route A. Iteration 39
 built the Linux interpreter TLS client from this design:
 opcode 963 TLS_CONNECT, grant word tls:, mandatory chain,
 expiry, and hostname verification, runner-only --tls-ca, no
-insecure bypass. macOS and Windows interpreter TLS, native
-TLS, and the TLS server phase are later steps. Plain TCP and
+insecure bypass. Iteration 40 adds the macOS interpreter
+client through SecureTransport and SecTrust evaluation loaded
+at run time, stub-compiled on Linux and unproved until a real
+Mac verdict. Windows interpreter TLS, native TLS, and the TLS
+server phase are later steps. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully
@@ -362,7 +365,8 @@ them early.
    self-signed tests: reject without CA, accept with
    `--tls-ca`, reject wrong hostname, reject expired,
    ungranted sends nothing.
-3. Mac interpreter client, proved on Bigyan MacBook.
+3. Mac interpreter client, iteration 40 built, proved on
+   the maintainer MacBook before any claim.
 4. Windows interpreter client, proved when a Windows
    machine is available, stated unverified until then.
 5. Native TLS platform by platform, verify NOTE honesty.

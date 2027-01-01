@@ -215,8 +215,10 @@ source is a security bug, not a cosmetic bug.
   server; the program cannot set, read, or widen it, and
   every other check still runs. Linux interpreter TLS uses
   OpenSSL loaded at run time and fails closed when the
-  library or a symbol is missing. macOS and Windows
-  interpreter TLS are not built yet and answer ok false,
+  library or a symbol is missing. macOS interpreter TLS
+  uses SecureTransport and SecTrust evaluation through dlopen,
+  unproved until a real Mac verdict. Windows interpreter TLS
+  is not built yet and answers ok false,
   never plain fallback; native emit refuses TLS_CONNECT by
   name. Revocation is whatever the operating system stack
   does; Machina adds no side channel that breaks the grant

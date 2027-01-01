@@ -6046,6 +6046,38 @@ def main():
               and "no insecure" in got.stdout
               and "TLS_CONNECT (963)" in got.stdout
               and "verify: PASS" in got.stdout, got.stdout)
+        # Mac TLS structure (iteration 40): SecureTransport
+        # branch compiles on Linux under the stub define, both
+        # cipher suite widths, and names every symbol it loads.
+        # Real proof waits for Bigyan Mac verdict.
+        mac_source = (ROOT / "src" / "machina.c").read_text()
+        mac_symbols = [
+            "SSLCreateContext", "SSLSetIOFuncs",
+            "SSLSetPeerDomainName", "SSLSetSessionOption",
+            "SSLSetProtocolVersionMin", "SSLSetALPNProtocols",
+            "SSLHandshake", "SSLCopyPeerTrust",
+            "SecPolicyCreateSSL", "SecTrustSetPolicies",
+            "SecTrustSetAnchorCertificates",
+            "SecTrustSetAnchorCertificatesOnly",
+            "SecTrustEvaluateWithError",
+            "SecCertificateCreateWithData",
+            "CFStringCreateWithCString", "CFDataCreate",
+            "CFArrayCreate", "kCFTypeArrayCallBacks"]
+        check("tls mac symbols named",
+              all(name in mac_source for name in mac_symbols)
+              and "SecureTransport" in mac_source
+              and "mac_tls_verify_peer" in mac_source,
+              "mac tls symbol missing from source")
+        for label, extra in (("32", []),
+                             ("16", ["-DMACHINA_TLS_MAC_CIPHER16"])):
+            got = subprocess.run(
+                ["cc", "-std=c11", "-fsyntax-only", "-Wall",
+                 "-Wextra", "-Werror=incompatible-pointer-types",
+                 "-DMACHINA_TLS_MAC_STUB"] + extra +
+                [str(ROOT / "src" / "machina.c")],
+                capture_output=True, text=True, timeout=120)
+            check(f"tls mac stub compiles cipher{label}",
+                  got.returncode == 0, got.stderr[-500:])
         for target in ("linux-x64", "linux-arm64",
                        "macos-arm64", "windows-x64"):
             out = tmp / f"tls-{target}"

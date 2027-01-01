@@ -844,8 +844,10 @@ verification are mandatory, no insecure bypass, SNI and ALPN
 `http/1.1`, TLS 1.3 preferred with a TLS 1.2 floor. The runner
 may add one extra CA with `--tls-ca FILE`; the program cannot
 set or widen it. Linux interpreter TLS runs through OpenSSL
-loaded at run time; macOS and Windows interpreter answer ok
-false for now, and native emit refuses TLS_CONNECT by name
+loaded at run time, macOS through SecureTransport loaded at
+run time and unproved until a real Mac verdict; Windows
+interpreter answers ok false for now, and native emit refuses
+TLS_CONNECT by name
 with E300. Read, write, and close reuse 953, 954, and 955.
 Native binaries parse the same grant flags and do
 not resolve hostnames; use IP literals natively. A server

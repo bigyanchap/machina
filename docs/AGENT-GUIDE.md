@@ -264,7 +264,8 @@ ALPN `http/1.1`, TLS 1.3 preferred, TLS 1.2 floor. Runner-only
 `--tls-ca FILE` adds one extra trusted CA for a private
 server; the program cannot set, read, or widen it. Read,
 write, and close reuse 953, 954, 955. Linux interpreter TLS
-through OpenSSL dlopen; macOS and Windows interpreter ok
+through OpenSSL dlopen, macOS through SecureTransport dlopen
+(unproved until a real Mac verdict); Windows interpreter ok
 false for now; native emit refuses TLS_CONNECT E300 named.
 See `examples/tls.machina`. Native binaries
 parse the same grant flags from their command line and do not
