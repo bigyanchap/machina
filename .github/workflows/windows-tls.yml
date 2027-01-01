@@ -1,0 +1,95 @@
+name: Windows TLS
+
+# Real Windows proof for the Schannel TLS client (iteration 41).
+# The check script is portable; it also runs on Linux and macOS
+# against make tls-test-server for a local logic check.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tls-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-tls:
+    name: Windows TLS client
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-openssl
+
+      - name: Build machina
+        run: |
+          make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32"
+          ls -l machina.exe machina 2>/dev/null || true
+
+      - name: Run hello
+        run: |
+          BIN=./machina.exe
+          [ -f "$BIN" ] || BIN=./machina
+          "$BIN" run examples/hello.machina | tee hello.log
+          grep -qx "Hello from Machina" hello.log
+
+      - name: Start TLS test server
+        run: |
+          make DL_LIBS="-luser32 -lgdi32 -lwinmm -lws2_32" \
+            tls-test-server > tls-server.log 2>&1 &
+          echo $! > tls-server.pid
+          sleep 2
+          cat tls-server.log
+
+      - name: Check TLS client
+        run: |
+          python tests/windows-tls-check.py \
+            --server-log tls-server.log \
+            --log-dir tls-check-logs
+
+      - name: Stop TLS test server
+        if: always()
+        run: |
+          kill "$(cat tls-server.pid)" 2>/dev/null || true
+          cat tls-server.log || true
+          rm -f tls-test-cert.pem tls-test-key.pem
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-tls-logs
+          path: |
+            hello.log
+            tls-server.log
+            tls-check-logs/
+          if-no-files-found: ignore
+
+  linux-guard:
+    name: Linux test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test
+        run: |
+          make
+          make test
