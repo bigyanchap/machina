@@ -6707,6 +6707,139 @@ def main():
               and "ignores fake flags" in got.stderr,
               got.stderr)
 
+        # Program signing (iteration 37): Ed25519 from RFC 8032.
+        # Seal is untouched, signature is untouched and author.
+        got = run(["selftest-ed25519"])
+        check("ed25519 RFC 8032 vectors exact",
+              got.returncode == 0 and "PASS" in got.stdout,
+              got.stdout + got.stderr)
+        sign_dir = tmp / "signing"
+        sign_dir.mkdir()
+        signed_prog = sign_dir / "hello.machina"
+        signed_prog.write_bytes(
+            (ROOT / "examples" / "hello.machina").read_bytes())
+        author_key = sign_dir / "author.key"
+        got = run(["keygen", str(author_key)])
+        pub_text = ""
+        if (sign_dir / "author.key.pub").exists():
+            pub_text = (sign_dir / "author.key.pub").read_text()
+        check("keygen writes key pair and fingerprint",
+              got.returncode == 0
+              and "fingerprint:" in got.stdout
+              and "seed" not in got.stdout
+              and pub_text.startswith("machina-public-key 1"),
+              got.stdout + got.stderr)
+        if os.name != "nt":
+            mode = author_key.stat().st_mode & 0o777
+            check("private key mode 0600", mode == 0o600, oct(mode))
+        got = run(["keygen", str(author_key)])
+        check("keygen refuses overwrite",
+              got.returncode != 0
+              and "never overwrites" in got.stderr, got.stderr)
+        other_key = sign_dir / "other.key"
+        run(["keygen", str(other_key)])
+        author_pub = str(sign_dir / "author.key.pub")
+        other_pub = str(sign_dir / "other.key.pub")
+        got = run(["run", "--require-signature", author_pub,
+                   str(signed_prog)])
+        check("unsigned program refused E369",
+              got.returncode != 0 and "E369" in got.stderr
+              and "Hello" not in got.stdout, got.stderr)
+        before = signed_prog.read_bytes()
+        got = run(["sign", str(signed_prog), str(author_key)])
+        sig_path = sign_dir / "hello.machina.sig"
+        check("sign writes sidecar, program bytes unchanged",
+              got.returncode == 0 and sig_path.exists()
+              and signed_prog.read_bytes() == before
+              and "signed by key fingerprint:" in got.stdout,
+              got.stdout + got.stderr)
+        sig_once = sig_path.read_bytes()
+        run(["sign", str(signed_prog), str(author_key)])
+        check("signing is deterministic",
+              sig_path.read_bytes() == sig_once)
+        got = run(["run", "--require-signature", author_pub,
+                   str(signed_prog)])
+        check("signed run with author key",
+              got.returncode == 0
+              and got.stdout == "Hello from Machina\n",
+              got.stdout + got.stderr)
+        pub_hex = [line.split(": ", 1)[1] for line in
+                   run(["keygen", str(sign_dir / "third.key")])
+                   .stdout.splitlines()
+                   if line.startswith("public key: ")][0]
+        got = run(["run", "--require-signature", pub_hex,
+                   str(signed_prog)])
+        check("wrong key hex refused E370",
+              got.returncode != 0 and "E370" in got.stderr
+              and "Hello" not in got.stdout, got.stderr)
+        got = run(["run", "--require-signature", other_pub,
+                   str(signed_prog)])
+        check("wrong key file refused E370",
+              got.returncode != 0 and "E370" in got.stderr,
+              got.stderr)
+        got = run(["verify", "--require-signature", author_pub,
+                   str(signed_prog)])
+        check("verify signature PASS with fingerprint",
+              got.returncode == 0
+              and "signature        PASS  signed by key"
+              in got.stdout, got.stdout)
+        got = run(["explain", str(signed_prog)])
+        check("explain names signer fingerprint",
+              got.returncode == 0
+              and "Signed by key fingerprint:" in got.stdout,
+              got.stdout[:400])
+        # Tamper the program one byte, then reseal: seal passes,
+        # signature must still refuse. This is the whole point.
+        tampered = sign_dir / "tampered.machina"
+        text = before.decode()
+        tampered.write_text(text.replace(" 72 ", " 73 ", 1))
+        run(["seal", str(tampered)])
+        shutil.copy(sig_path, sign_dir / "tampered.machina.sig")
+        got = run(["run", "--require-signature", author_pub,
+                   str(tampered)])
+        check("tampered and resealed program refused E370",
+              got.returncode != 0 and "E370" in got.stderr
+              and "Hello" not in got.stdout, got.stderr)
+        # Tamper the signature itself.
+        sig_text = sig_path.read_text()
+        head, _, tail = sig_text.rpartition(" ")
+        flipped = str((int(tail.strip()) + 1) % 10**19)
+        sig_path.write_text(head + " " + flipped + "\n")
+        got = run(["run", "--require-signature", author_pub,
+                   str(signed_prog)])
+        check("tampered signature refused E370",
+              got.returncode != 0 and "E370" in got.stderr,
+              got.stderr)
+        got = run(["explain", str(signed_prog)])
+        check("explain warns invalid signature",
+              got.returncode == 0
+              and "Signature: INVALID" in got.stdout,
+              got.stdout[:400])
+        sig_path.write_bytes(sig_once)
+        got = run(["sign", str(signed_prog), author_pub])
+        check("sign refuses a public key as private",
+              got.returncode != 0
+              and "not a Machina private key" in got.stderr,
+              got.stderr)
+        manifest = ROOT / "examples" / "modules" / "demo.manifest"
+        if manifest.exists():
+            got = run(["sign", str(manifest), str(author_key)])
+            check("sign refuses manifest, link first",
+                  got.returncode != 0
+                  and "link first" in got.stderr, got.stderr)
+        unsigned = sign_dir / "unsigned.machina"
+        unsigned.write_bytes(before)
+        got = run(["explain", str(unsigned)])
+        check("explain unsigned says seal is not author",
+              got.returncode == 0
+              and "Signature: none" in got.stdout,
+              got.stdout[:400])
+        got = run(["prop", "--require-signature", author_pub,
+                   str(unsigned)])
+        check("prop gate refuses unsigned",
+              got.returncode != 0 and "E369" in got.stderr,
+              got.stderr)
+
         # Differential fuzz subset (iteration 24): generated valid
         # programs, interpreter against linux-x64 native, plus
         # token, byte, and packed mutations. The big campaign is

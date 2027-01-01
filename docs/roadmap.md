@@ -285,7 +285,13 @@ iteration 28. Concurrency landed in iteration 29.
    words before running, and time, response size, and
    connection count have limits. A program without that grant
    cannot use the network at all. TLS is later, under the
-   same grant rule.
+   same grant rule. Program signing landed in iteration 37:
+   Ed25519 from RFC 8032 in the tool, private key mode 0600
+   and never overwritten, sidecar signature over the exact
+   program bytes, and a require-signature gate that refuses
+   unsigned, wrong-key, and tampered programs before anything
+   runs. Seal is untouched, signature is untouched and
+   author.
 4. **Native compilation, continued.** emit-bin writes Linux ARM64
    ELF (iteration 10), Mac Mach-O with ad-hoc signing
    (iteration 11), and Windows PE32+ (iteration 13) directly,

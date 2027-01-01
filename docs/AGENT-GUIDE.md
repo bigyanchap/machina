@@ -63,6 +63,33 @@ run: a property declaring file or network effects needs the
 same `--allow-effects` grant, never a wider one. See
 examples/property.machina.
 
+## Signing: untouched and author
+
+The seal proves untouched. A signature proves untouched and
+author. When a human will run a program you wrote, sign it and
+show the explain output, fingerprint included.
+
+```text
+./machina keygen author.key
+./machina sign program.machina author.key
+./machina run --require-signature author.key.pub program.machina
+./machina verify --require-signature author.key.pub program.machina
+```
+
+Keygen writes the private key mode 0600 and refuses to
+overwrite it. Never commit a private key, never print it,
+never put it in a program. The public key is
+`author.key.pub`; its fingerprint, printed by keygen, is the
+SHA-256 of the public key. Sign writes `program.machina.sig`
+and never changes the program. Link a manifest first, then
+sign the linked program, so every module is covered.
+`--require-signature` takes a public key file or 64 hex
+characters and refuses unsigned, wrong-key, and tampered
+programs before anything runs. Explain reports the signer
+fingerprint, an invalid sidecar in plain words, or no
+signature. A fingerprint only proves authorship if the runner
+got it through a channel they already trust.
+
 ## Fake services for tests
 
 Swap real services for deterministic ones in run and prop.

@@ -94,6 +94,24 @@ No grant means no network. There is no general unrestricted
 socket, no wildcard grant, and no TLS yet. The example serves a
 tiny HTTP response to itself on loopback and prints it.
 
+## Signed programs
+
+The seal proves a program is untouched. It does not prove who
+sealed it: anyone can change a program and reseal it. A signature
+proves untouched and author.
+
+```sh
+./machina keygen author.key
+./machina sign examples/hello.machina author.key
+./machina run --require-signature author.key.pub examples/hello.machina
+```
+
+Keygen makes an Ed25519 key pair. The private key stays secret,
+mode 0600, never overwritten. Sign writes a `.sig` sidecar and
+never changes the program. A run that requires a signature
+refuses unsigned, wrong-key, and tampered programs before
+anything runs. Explain names the signer by key fingerprint.
+
 ## Why numbers
 
 Human programming languages carry a century of human reading habits:

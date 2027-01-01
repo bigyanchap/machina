@@ -1139,6 +1139,13 @@ bytes.
 | E361 | SARRAY_LEN needs a string array. |
 | E362 | STRING_SPLIT needs string, delimiter string. |
 | E363 | STRING_JOIN needs string array, delimiter string. |
+| E364 | UDP_BIND and UDP_CONNECT need host string, port int. |
+| E365 | UDP_SEND needs a UDP socket and a string. |
+| E366 | UDP_RECV needs a UDP socket and an int count. |
+| E367 | UDP_PORT needs a UDP socket. |
+| E368 | --require-signature given a manifest; link first, sign the linked program. |
+| E369 | Program is not signed, and this run requires a signature. |
+| E370 | Signature, program, or key mismatch; refused before anything runs. |
 
 ### 10.2 Runtime errors
 
@@ -1795,12 +1802,83 @@ native parity readiness, one PASS or FAIL verdict. Stronger
 effects and platform limits, like Linux OSS-only audio, are named
 NOTEs beside the verdict. Ship only on PASS.
 
+### 16.1 Program signing: untouched and author
+
+The seal proves a program is untouched. It does not prove who
+sealed it: anyone can change a program and reseal it, and the
+seal check passes. A signature proves untouched and author. The
+author holds a private key and signs the program. Anyone holding
+the author's public key can check that this exact program came
+from that author, unchanged. An attacker without the private key
+cannot fake it.
+
+```sh
+machina keygen author.key
+machina sign hello.machina author.key
+machina run --require-signature author.key.pub hello.machina
+machina verify --require-signature author.key.pub hello.machina
+```
+
+Keygen makes an Ed25519 key pair, RFC 8032, implemented in the
+tool from the specification with no external crypto library. The
+private key file is written mode 0600 and keygen refuses to
+overwrite an existing key. The public key goes in
+`author.key.pub`. Keygen prints the public key and its
+fingerprint, the SHA-256 of the public key in hex. Share the
+public key and fingerprint. The fingerprint is how a runner
+knows the key is really the author's, so it must travel through
+a channel the runner already trusts. A fingerprint read from the
+same untrusted download as the program proves nothing.
+
+Sign checks the seal and the checker first, then signs the exact
+program file bytes under a domain separator, and writes the
+sidecar `hello.machina.sig`. The program bytes never change.
+Changing one byte, whitespace included, breaks the signature.
+Signing is deterministic: same key and program, same signature.
+Key and signature files are text with decimal numbers, the house
+style: a header line, then the bytes as little-endian 64-bit
+numbers. A manifest is not signed directly, because the modules
+would not be covered. Link first, then sign the linked program.
+
+`--require-signature KEY` takes a public key file or 64 hex
+characters. It gates run, prop, check, explain, verify, pack,
+unpack, emit-asm, and emit-bin. Unsigned is E369. Wrong key,
+tampered program, and tampered signature are E370. A manifest
+with the flag is E368. All refusals happen before anything runs.
+Without the flag, explain still reports signature state: signed
+by key fingerprint with the trust warning, INVALID in plain
+words when a sidecar does not check out, or none, with the
+reminder that the seal proves untouched, not author. Verify
+prints a signature PASS line with the fingerprint when a valid
+sidecar is present.
+
+Verification is strict: the cofactorless equation [S]B = R + [k]A,
+S below the group order so S + L malleability is refused,
+canonical point decoding only, and small-order public keys and
+R values refused. Signing uses the RFC deterministic nonce, so
+no random failure can repeat a nonce and leak the key. Scalar
+multiplication runs a fixed 256 doublings with masked selection,
+never a branch on a secret bit.
+
+Honest limits: this is a small auditable implementation, not a
+hardened one. Cache timing, power, and fault attacks are out of
+scope, and secret wiping is best effort. The private key file is
+the crown jewel: anyone who copies it is the author. Keygen
+refuses to run without operating system randomness, /dev/urandom
+on Linux and macOS, BCryptGenRandom loaded at run time on
+Windows. There is no weak fallback for a private key, and the
+Windows interpreter build is still unverified. Native binaries
+are not signed by this: emit-bin can be gated on a signed
+program, but the emitted binary carries no Machina signature.
+The Mac ad-hoc code signature is separate and proves no author.
+
 ## 17. Security model and honest limits
 
 - Seal is integrity, not authenticity. Anyone can reseal a
-  changed program. Signing for author authenticity is future
-  work. The Mac ad-hoc signature is not Developer ID or
-  notarization.
+  changed program. Signing, section 16.1, adds author
+  authenticity: Ed25519, sidecar signature, require-signature
+  gate before anything runs. The Mac ad-hoc signature is not
+  Developer ID or notarization.
 - The checker is the safety net for agent-written code: types,
   ownership, linear discipline, effects, contracts, and ranges
   are proved before running.
@@ -1859,7 +1937,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 742 tests at iteration 36, including a
+Make test is the suite, 761 tests at iteration 37, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan

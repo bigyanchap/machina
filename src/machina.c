@@ -19,6 +19,8 @@
  *   machina run     <file.machina>   check, then run
  *   machina explain [--raw] <file>   plain summary and pseudocode
  *   machina seal    <file.machina>   write the SHA-256 integrity seal
+ *   machina keygen  <key-file>       make an Ed25519 signing key pair
+ *   machina sign    <file> <key>     sign into <file>.sig
  *   machina pack    <in.machina> <out.machbin>   packed distribution form
  *   machina link    <file.manifest> <out.machina>  modules and packages
  *   machina version
@@ -1366,7 +1368,8 @@ static void free_tokens(Tokens *t) {
    a sealed program tamper-evident: nobody can change a number and
    keep the same seal. It is not a signature; anyone can reseal a
    changed program, so author authenticity needs signing, which is
-   roadmap work. Standard SHA-256, verified against test vectors in
+   iteration 37 at the end of this file. Standard SHA-256, verified
+   against test vectors in
    the test suite through seal and tamper cases. */
 
 typedef struct {
@@ -16971,6 +16974,15 @@ static bool *x_reachable_functions(Program *prog) {
     return reach;
 }
 
+/* Program signing, iteration 37, defined near the end of the
+   file: explain and verify report signature state. */
+typedef enum { SIG_ABSENT, SIG_INVALID, SIG_VALID } SigState;
+static SigState check_signature(const char *prog_path,
+                                const unsigned char *want_pub,
+                                unsigned char signer_pub[32]);
+static void key_fingerprint(const unsigned char pub[32], char out[65]);
+static const char *g_require_signature = NULL;
+
 static void explain_program(Program *prog, const char *path) {
     bool *reach = x_reachable_functions(prog);
     Function *entry = find_function(prog, prog->entry_id);
@@ -17021,6 +17033,28 @@ static void explain_program(Program *prog, const char *path) {
     printf("  File: %s\n", path);
     printf("  Seal: matches. Checker: passed. The numbers below are\n"
            "        the numbers that were checked.\n");
+    if (!has_suffix(path, ".manifest")) {
+        unsigned char signer[32];
+        SigState sig_state = check_signature(path, NULL, signer);
+        if (sig_state == SIG_VALID) {
+            char fingerprint[65];
+            key_fingerprint(signer, fingerprint);
+            printf("  Signed by key fingerprint: %s\n"
+                   "        Signature valid. Trust it only if "
+                   "that fingerprint\n"
+                   "        came from the author through a "
+                   "channel you trust.\n", fingerprint);
+        } else if (sig_state == SIG_INVALID) {
+            printf("  Signature: INVALID. A .sig file sits beside "
+                   "this\n"
+                   "        program but does not check out. Do "
+                   "not trust\n"
+                   "        this copy.\n");
+        } else {
+            printf("  Signature: none. The seal proves untouched, "
+                   "not author.\n");
+        }
+    }
     printf("  Starts in function %" PRIu64 ", the entry point. ",
            prog->entry_id);
     if (entry && entry->return_type == T_INT) {
@@ -65550,6 +65584,1127 @@ static int cmd_seal(const char *path) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Program signing, iteration 37.                                      */
+/*                                                                     */
+/* The seal proves a program is untouched. It does not prove who      */
+/* sealed it: anyone can change a program and reseal it. A signature  */
+/* proves untouched and author. The author holds a private key,       */
+/* signs the exact program file bytes, and anyone holding the         */
+/* author's public key can check the signature in the sidecar file    */
+/* <program>.sig. The program bytes never change.                      */
+/*                                                                     */
+/* Ed25519 from RFC 8032, implemented here from the specification,    */
+/* no external crypto library. SHA-512 below is the standard          */
+/* algorithm, checked against known digests in the selftest. The      */
+/* field is GF(2^255 - 19), points are extended twisted Edwards       */
+/* coordinates with a = -1. Verification is the cofactorless           */
+/* equation [S]B = R + [k]A with strict checks around it: S must be   */
+/* below the group order L (no malleable S + L), the public key and   */
+/* R must decode canonically (y below p, x exists, no negative        */
+/* zero), and neither may be a small-order point ([8]P is not the     */
+/* identity). Signing uses the RFC deterministic nonce, so the same   */
+/* key and program always produce the same signature and no random    */
+/* failure can leak the key through a repeated nonce.                 */
+/*                                                                     */
+/* Constant-time care: scalar multiplication runs a fixed 256         */
+/* doublings, always computes the addition, and selects the result    */
+/* with masks, never a branch on a secret bit. Field addition and    */
+/* subtraction select with masks. Honest limits: this is a small      */
+/* auditable implementation, not a hardened one. Cache timing,        */
+/* power, and fault attacks are out of scope, the compiler may not     */
+/* preserve every mask trick, and secret bytes are wiped on a best     */
+/* effort basis only. The private key file is the crown jewel:        */
+/* keygen writes it mode 0600, refuses to overwrite, and never        */
+/* prints it. Key generation refuses to run without operating         */
+/* system randomness; there is no weak fallback for a private key.    */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t state[8];
+    uint64_t bit_len_hi, bit_len_lo;
+    unsigned char block[128];
+    size_t block_len;
+} Sha512;
+
+static const uint64_t SHA512_K[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+#define ROTR64(x, n) (((x) >> (n)) | ((x) << (64 - (n))))
+
+static void sha512_block(Sha512 *s, const unsigned char *p) {
+    uint64_t w[80];
+    for (int i = 0; i < 16; i++) {
+        uint64_t v = 0;
+        for (int b = 0; b < 8; b++) v = (v << 8) | p[i * 8 + b];
+        w[i] = v;
+    }
+    for (int i = 16; i < 80; i++) {
+        uint64_t s0 = ROTR64(w[i - 15], 1) ^ ROTR64(w[i - 15], 8) ^
+                      (w[i - 15] >> 7);
+        uint64_t s1 = ROTR64(w[i - 2], 19) ^ ROTR64(w[i - 2], 61) ^
+                      (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint64_t a = s->state[0], b = s->state[1], c = s->state[2],
+             d = s->state[3], e = s->state[4], f = s->state[5],
+             g = s->state[6], h = s->state[7];
+    for (int i = 0; i < 80; i++) {
+        uint64_t s1 = ROTR64(e, 14) ^ ROTR64(e, 18) ^ ROTR64(e, 41);
+        uint64_t ch = (e & f) ^ (~e & g);
+        uint64_t t1 = h + s1 + ch + SHA512_K[i] + w[i];
+        uint64_t s0 = ROTR64(a, 28) ^ ROTR64(a, 34) ^ ROTR64(a, 39);
+        uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint64_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    s->state[0] += a; s->state[1] += b; s->state[2] += c; s->state[3] += d;
+    s->state[4] += e; s->state[5] += f; s->state[6] += g; s->state[7] += h;
+}
+
+static void sha512_init(Sha512 *s) {
+    static const uint64_t init[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+        0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+        0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    memcpy(s->state, init, sizeof(init));
+    s->bit_len_hi = 0;
+    s->bit_len_lo = 0;
+    s->block_len = 0;
+}
+
+static void sha512_update(Sha512 *s, const unsigned char *data,
+                          size_t len) {
+    uint64_t old = s->bit_len_lo;
+    s->bit_len_lo += (uint64_t)len * 8;
+    if (s->bit_len_lo < old) s->bit_len_hi++;
+    while (len > 0) {
+        size_t take = 128 - s->block_len;
+        if (take > len) take = len;
+        memcpy(s->block + s->block_len, data, take);
+        s->block_len += take;
+        data += take;
+        len -= take;
+        if (s->block_len == 128) {
+            sha512_block(s, s->block);
+            s->block_len = 0;
+        }
+    }
+}
+
+static void sha512_final(Sha512 *s, unsigned char out[64]) {
+    uint64_t hi = s->bit_len_hi, lo = s->bit_len_lo;
+    unsigned char pad = 0x80;
+    sha512_update(s, &pad, 1);
+    unsigned char zero = 0;
+    while (s->block_len != 112) sha512_update(s, &zero, 1);
+    unsigned char lenbuf[16];
+    for (int i = 0; i < 8; i++)
+        lenbuf[i] = (unsigned char)(hi >> (56 - i * 8));
+    for (int i = 0; i < 8; i++)
+        lenbuf[8 + i] = (unsigned char)(lo >> (56 - i * 8));
+    sha512_update(s, lenbuf, 16);
+    for (int i = 0; i < 8; i++)
+        for (int b = 0; b < 8; b++)
+            out[i * 8 + b] =
+                (unsigned char)(s->state[i] >> (56 - b * 8));
+}
+
+static void sha512_once(const unsigned char *data, size_t len,
+                        unsigned char out[64]) {
+    Sha512 s;
+    sha512_init(&s);
+    sha512_update(&s, data, len);
+    sha512_final(&s, out);
+}
+
+/* Field GF(p), p = 2^255 - 19. Four little-endian 64-bit limbs,
+   always fully reduced below p. Multiplication folds the 512-bit
+   product with 2^255 = 19 (mod p) twice, then one masked
+   conditional subtraction of p. */
+typedef struct { uint64_t v[4]; } Fe;
+
+static const Fe FE_P = {{ 0xffffffffffffffedULL, 0xffffffffffffffffULL,
+                          0xffffffffffffffffULL, 0x7fffffffffffffffULL }};
+static const Fe FE_ZERO = {{ 0, 0, 0, 0 }};
+static const Fe FE_ONE = {{ 1, 0, 0, 0 }};
+/* d = -121665 / 121666 mod p, and sqrt(-1) = 2^((p-1)/4) mod p. */
+static const Fe FE_D = {{ 0x75eb4dca135978a3ULL, 0x00700a4d4141d8abULL,
+                          0x8cc740797779e898ULL, 0x52036cee2b6ffe73ULL }};
+static const Fe FE_I = {{ 0xc4ee1b274a0ea0b0ULL, 0x2f431806ad2fe478ULL,
+                          0x2b4d00993dfbd7a7ULL, 0x2b8324804fc1df0bULL }};
+
+/* 1 if a >= b, else 0, over four limbs. */
+static uint64_t fe_ge(const uint64_t a[4], const uint64_t b[4]) {
+    unsigned __int128 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)a[i] - b[i] - borrow;
+        /* Underflow wraps: the high half becomes all ones. */
+        borrow = (int64_t)(cur >> 64) < 0 ? 1 : 0;
+    }
+    return borrow ^ 1;
+}
+
+static void fe_select(Fe *out, const Fe *a, const Fe *b,
+                      uint64_t take_a) {
+    uint64_t mask = 0 - take_a;
+    for (int i = 0; i < 4; i++)
+        out->v[i] = b->v[i] ^ (mask & (a->v[i] ^ b->v[i]));
+}
+
+static void fe_add(Fe *out, const Fe *a, const Fe *b) {
+    uint64_t sum[4];
+    unsigned __int128 carry = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)a->v[i] + b->v[i] +
+                                carry;
+        sum[i] = (uint64_t)cur;
+        carry = cur >> 64;
+    }
+    /* a, b < p so sum < 2p < 2^256: carry is 0 and one masked
+       subtraction of p finishes. */
+    uint64_t diff[4];
+    unsigned __int128 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)sum[i] -
+                                FE_P.v[i] - borrow;
+        diff[i] = (uint64_t)cur;
+        borrow = (int64_t)(cur >> 64) < 0 ? 1 : 0;
+    }
+    Fe sum_fe, diff_fe;
+    memcpy(sum_fe.v, sum, sizeof(sum));
+    memcpy(diff_fe.v, diff, sizeof(diff));
+    fe_select(out, &diff_fe, &sum_fe, borrow ^ 1);
+}
+
+static void fe_sub(Fe *out, const Fe *a, const Fe *b) {
+    uint64_t diff[4];
+    unsigned __int128 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)a->v[i] - b->v[i] -
+                                borrow;
+        diff[i] = (uint64_t)cur;
+        borrow = (int64_t)(cur >> 64) < 0 ? 1 : 0;
+    }
+    uint64_t fixed[4];
+    unsigned __int128 carry = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)diff[i] +
+                                FE_P.v[i] + carry;
+        fixed[i] = (uint64_t)cur;
+        carry = cur >> 64;
+    }
+    Fe diff_fe, fixed_fe;
+    memcpy(diff_fe.v, diff, sizeof(diff));
+    memcpy(fixed_fe.v, fixed, sizeof(fixed));
+    fe_select(out, &fixed_fe, &diff_fe, (uint64_t)borrow);
+}
+
+static void fe_neg(Fe *out, const Fe *a) { fe_sub(out, &FE_ZERO, a); }
+
+static void fe_mul(Fe *out, const Fe *a, const Fe *b) {
+    uint64_t prod[8] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 carry = 0;
+        for (int j = 0; j < 4; j++) {
+            unsigned __int128 cur = (unsigned __int128)a->v[i] *
+                                        b->v[j] +
+                                    prod[i + j] + carry;
+            prod[i + j] = (uint64_t)cur;
+            carry = cur >> 64;
+        }
+        prod[i + 4] = (uint64_t)carry;
+    }
+    /* Fold at 255 bits: value = lo + 19 * hi. */
+    uint64_t lo[4] = { prod[0], prod[1], prod[2],
+                       prod[3] & 0x7fffffffffffffffULL };
+    uint64_t hi[5];
+    hi[0] = (prod[3] >> 63) | (prod[4] << 1);
+    hi[1] = (prod[4] >> 63) | (prod[5] << 1);
+    hi[2] = (prod[5] >> 63) | (prod[6] << 1);
+    hi[3] = (prod[6] >> 63) | (prod[7] << 1);
+    hi[4] = prod[7] >> 63;
+    uint64_t t[5];
+    unsigned __int128 carry = 0;
+    for (int i = 0; i < 5; i++) {
+        unsigned __int128 cur = (unsigned __int128)hi[i] * 19 + carry +
+                                (i < 4 ? lo[i] : 0);
+        t[i] = (uint64_t)cur;
+        carry = cur >> 64;
+    }
+    /* Fold again: t < 2^262, so the second hi is tiny and one
+       masked subtraction of p finishes. */
+    uint64_t lo2[4] = { t[0], t[1], t[2],
+                        t[3] & 0x7fffffffffffffffULL };
+    uint64_t hi2 = (t[3] >> 63) | (t[4] << 1);
+    unsigned __int128 add = (unsigned __int128)hi2 * 19;
+    uint64_t res[4];
+    carry = add;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)lo2[i] + carry;
+        res[i] = (uint64_t)cur;
+        carry = cur >> 64;
+    }
+    uint64_t diff[4];
+    unsigned __int128 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 cur = (unsigned __int128)res[i] - FE_P.v[i] -
+                                borrow;
+        diff[i] = (uint64_t)cur;
+        borrow = (int64_t)(cur >> 64) < 0 ? 1 : 0;
+    }
+    Fe res_fe, diff_fe;
+    memcpy(res_fe.v, res, sizeof(res));
+    memcpy(diff_fe.v, diff, sizeof(diff));
+    fe_select(out, &diff_fe, &res_fe, borrow ^ 1);
+}
+
+static void fe_sq(Fe *out, const Fe *a) { fe_mul(out, a, a); }
+
+static bool fe_is_zero(const Fe *a) {
+    return (a->v[0] | a->v[1] | a->v[2] | a->v[3]) == 0;
+}
+
+static bool fe_equal(const Fe *a, const Fe *b) {
+    uint64_t acc = 0;
+    for (int i = 0; i < 4; i++) acc |= a->v[i] ^ b->v[i];
+    return acc == 0;
+}
+
+/* out = a^e for a public exponent given as four limbs. Fixed
+   256 iterations, masked select, no branch on the exponent. */
+static void fe_pow(Fe *out, const Fe *a, const uint64_t e[4]) {
+    Fe result = FE_ONE;
+    for (int i = 255; i >= 0; i--) {
+        fe_sq(&result, &result);
+        Fe times;
+        fe_mul(&times, &result, a);
+        uint64_t bit = (e[i / 64] >> (i % 64)) & 1;
+        fe_select(&result, &times, &result, bit);
+    }
+    *out = result;
+}
+
+static void fe_inv(Fe *out, const Fe *a) {
+    /* p - 2 */
+    static const uint64_t e[4] = { 0xffffffffffffffebULL,
+                                   0xffffffffffffffffULL,
+                                   0xffffffffffffffffULL,
+                                   0x7fffffffffffffffULL };
+    fe_pow(out, a, e);
+}
+
+static void fe_from_bytes(Fe *out, const unsigned char in[32]) {
+    for (int i = 0; i < 4; i++) {
+        uint64_t v = 0;
+        for (int b = 7; b >= 0; b--) v = (v << 8) | in[i * 8 + b];
+        out->v[i] = v;
+    }
+}
+
+static void fe_to_bytes(unsigned char out[32], const Fe *a) {
+    for (int i = 0; i < 4; i++)
+        for (int b = 0; b < 8; b++)
+            out[i * 8 + b] = (unsigned char)(a->v[i] >> (b * 8));
+}
+
+/* Extended twisted Edwards point, a = -1:
+   -x^2 + y^2 = 1 + d x^2 y^2, with x = X/Z, y = Y/Z, T = XY/Z. */
+typedef struct { Fe x, y, z, t; } EdPoint;
+
+static void ed_identity(EdPoint *p) {
+    p->x = FE_ZERO; p->y = FE_ONE; p->z = FE_ONE; p->t = FE_ZERO;
+}
+
+static void ed_add(EdPoint *out, const EdPoint *p, const EdPoint *q) {
+    Fe a, b, c, d, e, f, g, h, tmp1, tmp2;
+    fe_sub(&tmp1, &p->y, &p->x);
+    fe_sub(&tmp2, &q->y, &q->x);
+    fe_mul(&a, &tmp1, &tmp2);
+    fe_add(&tmp1, &p->y, &p->x);
+    fe_add(&tmp2, &q->y, &q->x);
+    fe_mul(&b, &tmp1, &tmp2);
+    fe_mul(&tmp1, &p->t, &q->t);
+    fe_mul(&tmp2, &tmp1, &FE_D);
+    fe_add(&c, &tmp2, &tmp2);
+    fe_mul(&tmp1, &p->z, &q->z);
+    fe_add(&d, &tmp1, &tmp1);
+    fe_sub(&e, &b, &a);
+    fe_sub(&f, &d, &c);
+    fe_add(&g, &d, &c);
+    fe_add(&h, &b, &a);
+    fe_mul(&out->x, &e, &f);
+    fe_mul(&out->y, &g, &h);
+    fe_mul(&out->t, &e, &h);
+    fe_mul(&out->z, &f, &g);
+}
+
+static void ed_double(EdPoint *out, const EdPoint *p) {
+    Fe a, b, c, d, e, f, g, h, tmp;
+    fe_sq(&a, &p->x);
+    fe_sq(&b, &p->y);
+    fe_sq(&tmp, &p->z);
+    fe_add(&c, &tmp, &tmp);
+    fe_neg(&d, &a);
+    fe_add(&tmp, &p->x, &p->y);
+    fe_sq(&e, &tmp);
+    fe_sub(&e, &e, &a);
+    fe_sub(&e, &e, &b);
+    fe_add(&g, &d, &b);
+    fe_sub(&f, &g, &c);
+    fe_sub(&h, &d, &b);
+    fe_mul(&out->x, &e, &f);
+    fe_mul(&out->y, &g, &h);
+    fe_mul(&out->t, &e, &h);
+    fe_mul(&out->z, &f, &g);
+}
+
+static void ed_select(EdPoint *out, const EdPoint *a, const EdPoint *b,
+                      uint64_t take_a) {
+    fe_select(&out->x, &a->x, &b->x, take_a);
+    fe_select(&out->y, &a->y, &b->y, take_a);
+    fe_select(&out->z, &a->z, &b->z, take_a);
+    fe_select(&out->t, &a->t, &b->t, take_a);
+}
+
+/* Fixed 256 doublings, the addition always computed, the choice
+   made with masks. The scalar may be secret. */
+static void ed_scalarmult(EdPoint *out, const EdPoint *p,
+                          const unsigned char scalar[32]) {
+    EdPoint result;
+    ed_identity(&result);
+    for (int i = 255; i >= 0; i--) {
+        ed_double(&result, &result);
+        EdPoint sum;
+        ed_add(&sum, &result, p);
+        uint64_t bit = (scalar[i / 8] >> (i % 8)) & 1;
+        ed_select(&result, &sum, &result, bit);
+    }
+    *out = result;
+}
+
+static void ed_encode(unsigned char out[32], const EdPoint *p) {
+    Fe zinv, x, y;
+    fe_inv(&zinv, &p->z);
+    fe_mul(&x, &p->x, &zinv);
+    fe_mul(&y, &p->y, &zinv);
+    fe_to_bytes(out, &y);
+    out[31] |= (unsigned char)((x.v[0] & 1) << 7);
+}
+
+/* Strict decode: canonical y below p, x must exist, negative zero
+   refused. Returns false on any non-canonical encoding. */
+static bool ed_decode(EdPoint *out, const unsigned char in[32]) {
+    unsigned char ybytes[32];
+    memcpy(ybytes, in, 32);
+    uint64_t sign = ybytes[31] >> 7;
+    ybytes[31] &= 0x7f;
+    Fe y;
+    fe_from_bytes(&y, ybytes);
+    if (fe_ge(y.v, FE_P.v)) return false;
+    /* x^2 = (y^2 - 1) / (d y^2 + 1) */
+    Fe yy, num, den, den_inv, xx;
+    fe_sq(&yy, &y);
+    fe_sub(&num, &yy, &FE_ONE);
+    fe_mul(&den, &FE_D, &yy);
+    fe_add(&den, &den, &FE_ONE);
+    fe_inv(&den_inv, &den);
+    fe_mul(&xx, &num, &den_inv);
+    /* x = xx^((p+3)/8); if x^2 = -xx, multiply by sqrt(-1). */
+    static const uint64_t e[4] = { 0xfffffffffffffffeULL,
+                                   0xffffffffffffffffULL,
+                                   0xffffffffffffffffULL,
+                                   0x0fffffffffffffffULL };
+    Fe x, xsq, neg_xx;
+    fe_pow(&x, &xx, e);
+    fe_sq(&xsq, &x);
+    if (!fe_equal(&xsq, &xx)) {
+        fe_neg(&neg_xx, &xx);
+        if (!fe_equal(&xsq, &neg_xx)) return false;
+        fe_mul(&x, &x, &FE_I);
+    }
+    if (fe_is_zero(&x) && sign) return false;
+    if ((x.v[0] & 1) != sign) fe_neg(&x, &x);
+    /* Belt and braces: the point must satisfy the curve equation
+       -x^2 + y^2 = 1 + d x^2 y^2 exactly. */
+    {
+        Fe xsq2, lhs, rhs, tmp;
+        fe_sq(&xsq2, &x);
+        fe_sub(&lhs, &yy, &xsq2);
+        fe_mul(&tmp, &xsq2, &yy);
+        fe_mul(&rhs, &FE_D, &tmp);
+        fe_add(&rhs, &rhs, &FE_ONE);
+        if (!fe_equal(&lhs, &rhs)) return false;
+    }
+    out->x = x;
+    out->y = y;
+    out->z = FE_ONE;
+    fe_mul(&out->t, &x, &y);
+    return true;
+}
+
+static bool ed_is_identity(const EdPoint *p) {
+    /* x = 0 and y = z, checked without inversion. */
+    Fe diff;
+    fe_sub(&diff, &p->y, &p->z);
+    return fe_is_zero(&p->x) && fe_is_zero(&diff);
+}
+
+static bool ed_is_small_order(const EdPoint *p) {
+    EdPoint q = *p;
+    ed_double(&q, &q);
+    ed_double(&q, &q);
+    ed_double(&q, &q);
+    return ed_is_identity(&q);
+}
+
+static void ed_base(EdPoint *out) {
+    /* By = 4/5, Bx even. Decoded from the canonical encoding so
+       there is one decode path, proved by the RFC vectors. */
+    static const unsigned char enc[32] = {
+        0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66
+    };
+    ed_decode(out, enc);
+}
+
+/* Group order L = 2^252 + 27742317777372353535851937790883648493. */
+static const uint64_t ED_L[4] = { 0x5812631a5cf5d3edULL,
+                                  0x14def9dea2f79cd6ULL,
+                                  0x0000000000000000ULL,
+                                  0x1000000000000000ULL };
+
+/* Reduce a 64-byte little-endian value modulo L, bit by bit.
+   Inputs here are hash outputs and one product of two scalars;
+   the simple loop is fast enough and easy to audit. */
+static void ed_reduce_mod_l(const unsigned char in[64],
+                            unsigned char out[32]) {
+    uint64_t rem[4] = { 0, 0, 0, 0 };
+    for (int i = 511; i >= 0; i--) {
+        uint64_t carry = (in[i / 8] >> (i % 8)) & 1;
+        for (int j = 0; j < 4; j++) {
+            uint64_t next = rem[j] >> 63;
+            rem[j] = (rem[j] << 1) | carry;
+            carry = next;
+        }
+        if (fe_ge(rem, ED_L)) {
+            unsigned __int128 borrow = 0;
+            for (int j = 0; j < 4; j++) {
+                unsigned __int128 cur = (unsigned __int128)rem[j] -
+                                        ED_L[j] - borrow;
+                rem[j] = (uint64_t)cur;
+                borrow = (int64_t)(cur >> 64) < 0 ? 1 : 0;
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        for (int b = 0; b < 8; b++)
+            out[i * 8 + b] = (unsigned char)(rem[i] >> (b * 8));
+}
+
+static void ed_mul_mod_l(const unsigned char a[32],
+                         const unsigned char b[32],
+                         unsigned char out[32]) {
+    unsigned char prod[64] = { 0 };
+    uint64_t av[4], bv[4], pv[8] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        uint64_t x = 0, y = 0;
+        for (int k = 7; k >= 0; k--) {
+            x = (x << 8) | a[i * 8 + k];
+            y = (y << 8) | b[i * 8 + k];
+        }
+        av[i] = x; bv[i] = y;
+    }
+    for (int i = 0; i < 4; i++) {
+        unsigned __int128 carry = 0;
+        for (int j = 0; j < 4; j++) {
+            unsigned __int128 cur = (unsigned __int128)av[i] * bv[j] +
+                                    pv[i + j] + carry;
+            pv[i + j] = (uint64_t)cur;
+            carry = cur >> 64;
+        }
+        pv[i + 4] = (uint64_t)carry;
+    }
+    for (int i = 0; i < 8; i++)
+        for (int k = 0; k < 8; k++)
+            prod[i * 8 + k] = (unsigned char)(pv[i] >> (k * 8));
+    ed_reduce_mod_l(prod, out);
+}
+
+static void ed_add_mod_l(const unsigned char a[32],
+                         const unsigned char b[32],
+                         unsigned char out[32]) {
+    unsigned char wide[64] = { 0 };
+    unsigned __int128 carry = 0;
+    for (int i = 0; i < 32; i++) {
+        unsigned __int128 cur = (unsigned __int128)a[i] + b[i] + carry;
+        wide[i] = (unsigned char)cur;
+        carry = cur >> 8;
+    }
+    wide[32] = (unsigned char)carry;
+    ed_reduce_mod_l(wide, out);
+}
+
+static void wipe(void *ptr, size_t len) {
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
+/* Clamped scalar and nonce prefix from the seed, per RFC 8032. */
+static void ed_expand_seed(const unsigned char seed[32],
+                           unsigned char scalar[32],
+                           unsigned char prefix[32],
+                           unsigned char pub[32]) {
+    unsigned char h[64];
+    sha512_once(seed, 32, h);
+    memcpy(scalar, h, 32);
+    scalar[0] &= 248;
+    scalar[31] &= 127;
+    scalar[31] |= 64;
+    memcpy(prefix, h + 32, 32);
+    EdPoint base, point;
+    ed_base(&base);
+    ed_scalarmult(&point, &base, scalar);
+    ed_encode(pub, &point);
+    wipe(h, sizeof(h));
+}
+
+static void ed_sign(const unsigned char seed[32],
+                    const unsigned char *msg, size_t msg_len,
+                    unsigned char pub[32], unsigned char sig[64]) {
+    unsigned char scalar[32], prefix[32];
+    ed_expand_seed(seed, scalar, prefix, pub);
+    Sha512 s;
+    unsigned char digest[64], r[32], k[32];
+    sha512_init(&s);
+    sha512_update(&s, prefix, 32);
+    sha512_update(&s, msg, msg_len);
+    sha512_final(&s, digest);
+    ed_reduce_mod_l(digest, r);
+    EdPoint base, rpoint;
+    ed_base(&base);
+    ed_scalarmult(&rpoint, &base, r);
+    ed_encode(sig, &rpoint);
+    sha512_init(&s);
+    sha512_update(&s, sig, 32);
+    sha512_update(&s, pub, 32);
+    sha512_update(&s, msg, msg_len);
+    sha512_final(&s, digest);
+    ed_reduce_mod_l(digest, k);
+    unsigned char ka[32], sum[32];
+    ed_mul_mod_l(k, scalar, ka);
+    ed_add_mod_l(r, ka, sum);
+    memcpy(sig + 32, sum, 32);
+    wipe(scalar, sizeof(scalar));
+    wipe(prefix, sizeof(prefix));
+    wipe(r, sizeof(r));
+    wipe(ka, sizeof(ka));
+}
+
+/* Strict verify: canonical decodes, no small-order A or R,
+   S below L, then the cofactorless equation [S]B = R + [k]A,
+   compared in encoded form. */
+static bool ed_verify(const unsigned char pub[32],
+                      const unsigned char sig[64],
+                      const unsigned char *msg, size_t msg_len) {
+    EdPoint a_point, r_point;
+    if (!ed_decode(&a_point, pub)) return false;
+    if (ed_is_small_order(&a_point)) return false;
+    if (!ed_decode(&r_point, sig)) return false;
+    if (ed_is_small_order(&r_point)) return false;
+    uint64_t s_limbs[4];
+    for (int i = 0; i < 4; i++) {
+        uint64_t v = 0;
+        for (int b = 7; b >= 0; b--) v = (v << 8) | sig[32 + i * 8 + b];
+        s_limbs[i] = v;
+    }
+    if (fe_ge(s_limbs, ED_L)) return false;
+    Sha512 s;
+    unsigned char digest[64], k[32];
+    sha512_init(&s);
+    sha512_update(&s, sig, 32);
+    sha512_update(&s, pub, 32);
+    sha512_update(&s, msg, msg_len);
+    sha512_final(&s, digest);
+    ed_reduce_mod_l(digest, k);
+    EdPoint base, left, ka, right;
+    ed_base(&base);
+    ed_scalarmult(&left, &base, sig + 32);
+    ed_scalarmult(&ka, &a_point, k);
+    ed_add(&right, &r_point, &ka);
+    unsigned char left_enc[32], right_enc[32];
+    ed_encode(left_enc, &left);
+    ed_encode(right_enc, &right);
+    uint64_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= left_enc[i] ^ right_enc[i];
+    return acc == 0;
+}
+
+/* The signed message: a domain separator, then the exact program
+   file bytes. A signature for a Machina program can never be
+   replayed as a signature for anything else, and changing one
+   byte of the program, whitespace included, breaks it. */
+static const char SIGN_DOMAIN[] = "machina-signature-v1";
+
+static size_t sign_message(const unsigned char *file_bytes,
+                           size_t file_len, unsigned char **out) {
+    size_t domain_len = sizeof(SIGN_DOMAIN); /* includes the NUL */
+    unsigned char *msg = xmalloc(domain_len + file_len);
+    memcpy(msg, SIGN_DOMAIN, domain_len);
+    memcpy(msg + domain_len, file_bytes, file_len);
+    *out = msg;
+    return domain_len + file_len;
+}
+
+static void key_fingerprint(const unsigned char pub[32],
+                            char out[65]) {
+    Sha256 s;
+    unsigned char digest[32];
+    sha256_init(&s);
+    sha256_update(&s, pub, 32);
+    sha256_final(&s, digest);
+    hex_encode(digest, 32, out);
+}
+
+/* Key and signature files are text with decimal numbers, in the
+   Machina house style: a header line naming the kind, then the
+   bytes as little-endian 64-bit numbers.
+     machina-private-key 1
+     seed N N N N
+     machina-public-key 1
+     public-key N N N N
+     machina-signature 1
+     public-key N N N N
+     signature N N N N N N N N
+   The parser is strict: exact header, exact counts, nothing else. */
+static bool parse_decimal_limbs(const char *text, const char *label,
+                                int count, unsigned char *out) {
+    size_t label_len = strlen(label);
+    if (strncmp(text, label, label_len) != 0) return false;
+    const char *p = text + label_len;
+    for (int i = 0; i < count; i++) {
+        if (*p != ' ') return false;
+        p++;
+        if (!isdigit((unsigned char)*p)) return false;
+        uint64_t v = 0;
+        while (isdigit((unsigned char)*p)) {
+            unsigned digit = (unsigned)(*p - '0');
+            if (v > (UINT64_MAX - digit) / 10) return false;
+            v = v * 10 + digit;
+            p++;
+        }
+        for (int b = 0; b < 8; b++)
+            out[i * 8 + b] = (unsigned char)(v >> (b * 8));
+    }
+    while (*p == '\n' || *p == '\r') p++;
+    return *p == '\0';
+}
+
+static bool parse_key_text(const char *text, const char *header,
+                           const char *label, int limbs,
+                           unsigned char *out) {
+    size_t header_len = strlen(header);
+    if (strncmp(text, header, header_len) != 0) return false;
+    const char *p = text + header_len;
+    if (*p == '\r') p++;
+    if (*p != '\n') return false;
+    return parse_decimal_limbs(p + 1, label, limbs, out);
+}
+
+static void format_limbs(char *buf, size_t cap, const char *label,
+                         const unsigned char *bytes, int limbs) {
+    int used = snprintf(buf, cap, "%s", label);
+    for (int i = 0; i < limbs && used > 0 && (size_t)used < cap; i++) {
+        uint64_t v = 0;
+        for (int b = 7; b >= 0; b--) v = (v << 8) | bytes[i * 8 + b];
+        used += snprintf(buf + used, cap - (size_t)used,
+                         " %" PRIu64, v);
+    }
+    if (used > 0 && (size_t)used < cap)
+        snprintf(buf + used, cap - (size_t)used, "\n");
+}
+
+/* Operating system randomness for key generation. No weak
+   fallback: a private key from time and pid would be a lie. */
+static bool os_random(unsigned char *out, size_t len) {
+#ifdef _WIN32
+    typedef long (WINAPI *BCryptGenRandomFn)(void *, unsigned char *,
+                                             unsigned long,
+                                             unsigned long);
+    HMODULE lib = LoadLibraryA("bcrypt.dll");
+    if (!lib) return false;
+    BCryptGenRandomFn fn = (BCryptGenRandomFn)(void *)
+        GetProcAddress(lib, "BCryptGenRandom");
+    bool ok = fn && fn(NULL, out, (unsigned long)len,
+                       0x00000002UL /* system preferred RNG */) == 0;
+    FreeLibrary(lib);
+    return ok;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, out + got, len - got);
+        if (r <= 0) { close(fd); return false; }
+        got += (size_t)r;
+    }
+    close(fd);
+    return true;
+#endif
+}
+
+static int cmd_keygen(const char *priv_path) {
+    char pub_path[1100];
+    if (snprintf(pub_path, sizeof(pub_path), "%s.pub", priv_path) >=
+        (int)sizeof(pub_path))
+        return fail("key path too long");
+    unsigned char seed[32], scalar[32], prefix[32], pub[32];
+    if (!os_random(seed, sizeof(seed)))
+        return fail("no operating system randomness available; "
+                    "refusing to make a weak private key");
+    ed_expand_seed(seed, scalar, prefix, pub);
+    wipe(scalar, sizeof(scalar));
+    wipe(prefix, sizeof(prefix));
+    char priv_text[512], pub_text[512], limbs[384];
+    format_limbs(limbs, sizeof(limbs), "seed", seed, 4);
+    snprintf(priv_text, sizeof(priv_text),
+             "machina-private-key 1\n%s", limbs);
+    wipe(seed, sizeof(seed));
+    format_limbs(limbs, sizeof(limbs), "public-key", pub, 4);
+    snprintf(pub_text, sizeof(pub_text),
+             "machina-public-key 1\n%s", limbs);
+    /* Private key first, exclusive create, mode 0600. Refusing to
+       overwrite protects an existing identity from one typo. */
+#ifndef _WIN32
+    int fd = open(priv_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        wipe(priv_text, sizeof(priv_text));
+        return fail("cannot create %s; it may already exist, and "
+                    "keygen never overwrites a private key",
+                    priv_path);
+    }
+    size_t priv_len = strlen(priv_text);
+    bool wrote = write(fd, priv_text, priv_len) == (ssize_t)priv_len;
+    close(fd);
+    wipe(priv_text, sizeof(priv_text));
+    if (!wrote) return fail("cannot write %s", priv_path);
+    int pfd = open(pub_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (pfd < 0)
+        return fail("private key written to %s, but %s already "
+                    "exists; refusing to overwrite it",
+                    priv_path, pub_path);
+    size_t pub_len = strlen(pub_text);
+    wrote = write(pfd, pub_text, pub_len) == (ssize_t)pub_len;
+    close(pfd);
+    if (!wrote) return fail("cannot write %s", pub_path);
+#else
+    FILE *f = fopen(priv_path, "wx");
+    if (!f) {
+        wipe(priv_text, sizeof(priv_text));
+        return fail("cannot create %s; it may already exist, and "
+                    "keygen never overwrites a private key",
+                    priv_path);
+    }
+    fputs(priv_text, f);
+    fclose(f);
+    wipe(priv_text, sizeof(priv_text));
+    FILE *pf = fopen(pub_path, "wx");
+    if (!pf)
+        return fail("private key written to %s, but %s already "
+                    "exists; refusing to overwrite it",
+                    priv_path, pub_path);
+    fputs(pub_text, pf);
+    fclose(pf);
+#endif
+    char fingerprint[65], pub_hex[65];
+    key_fingerprint(pub, fingerprint);
+    hex_encode(pub, 32, pub_hex);
+    printf("private key written to %s (mode 0600, keep it secret, "
+           "never commit it)\n", priv_path);
+    printf("public key written to %s\n", pub_path);
+    printf("public key: %s\n", pub_hex);
+    printf("fingerprint: %s\n", fingerprint);
+    printf("share the public key and fingerprint; the fingerprint "
+           "is how a runner knows the key is yours\n");
+    return 0;
+}
+
+/* A public key argument is either 64 hex characters or a path to
+   a public key file. */
+static bool parse_public_key_arg(const char *arg,
+                                 unsigned char pub[32]) {
+    if (strlen(arg) == 64 && hex_decode(arg, pub, 32)) return true;
+    size_t len;
+    char *text = read_file(arg, &len);
+    if (!text) return false;
+    bool ok = parse_key_text(text, "machina-public-key 1",
+                             "public-key", 4, pub);
+    if (!ok && len >= 64) {
+        /* A file holding just the hex, newline allowed. */
+        char hex[65];
+        memcpy(hex, text, 64);
+        hex[64] = '\0';
+        const char *rest = text + 64;
+        while (*rest == '\n' || *rest == '\r') rest++;
+        ok = *rest == '\0' && hex_decode(hex, pub, 32);
+    }
+    free(text);
+    if (!ok)
+        fail("cannot read a public key from %s; want a public key "
+             "file or 64 hex characters", arg);
+    return ok;
+}
+
+static int cmd_sign(const char *prog_path, const char *key_path) {
+    if (has_suffix(prog_path, ".manifest"))
+        return fail("sign the linked program, not the manifest: "
+                    "machina link first, then sign the .machina "
+                    "file, so every module is covered");
+    /* Never sign a program that does not seal, parse, and check. */
+    Tokens tokens;
+    Program prog;
+    if (load_program(prog_path, &tokens, &prog) != 0) return -1;
+    if (check_program(&prog, &tokens) != 0) {
+        free_program(&prog); free_tokens(&tokens);
+        return -1;
+    }
+    free_program(&prog); free_tokens(&tokens);
+    size_t key_len;
+    char *key_text = read_file(key_path, &key_len);
+    if (!key_text) return -1;
+    unsigned char seed[32];
+    bool key_ok = parse_key_text(key_text, "machina-private-key 1",
+                                 "seed", 4, seed);
+    wipe(key_text, key_len);
+    free(key_text);
+    if (!key_ok)
+        return fail("%s is not a Machina private key file", key_path);
+#ifndef _WIN32
+    struct stat st;
+    if (stat(key_path, &st) == 0 && (st.st_mode & 0077) != 0)
+        fprintf(stderr, "machina: warning: %s is readable by "
+                        "others; chmod 600 %s\n",
+                key_path, key_path);
+#endif
+    size_t file_len;
+    char *file_bytes = read_file(prog_path, &file_len);
+    if (!file_bytes) { wipe(seed, sizeof(seed)); return -1; }
+    unsigned char *msg;
+    size_t msg_len = sign_message((const unsigned char *)file_bytes,
+                                  file_len, &msg);
+    unsigned char pub[32], sig[64];
+    ed_sign(seed, msg, msg_len, pub, sig);
+    wipe(seed, sizeof(seed));
+    free(msg);
+    free(file_bytes);
+    char sig_path[1100];
+    if (snprintf(sig_path, sizeof(sig_path), "%s.sig", prog_path) >=
+        (int)sizeof(sig_path))
+        return fail("program path too long");
+    char pub_line[384], sig_line[640], text[1100];
+    format_limbs(pub_line, sizeof(pub_line), "public-key", pub, 4);
+    format_limbs(sig_line, sizeof(sig_line), "signature", sig, 8);
+    snprintf(text, sizeof(text), "machina-signature 1\n%s%s",
+             pub_line, sig_line);
+    FILE *f = fopen(sig_path, "wb");
+    if (!f) return fail("cannot write %s", sig_path);
+    fputs(text, f);
+    fclose(f);
+    char fingerprint[65];
+    key_fingerprint(pub, fingerprint);
+    printf("signed %s\n", prog_path);
+    printf("signature written to %s\n", sig_path);
+    printf("signed by key fingerprint: %s\n", fingerprint);
+    return 0;
+}
+
+
+/* Read and check the sidecar <program>.sig. When want_pub is not
+   NULL, the sidecar public key must equal it exactly: a valid
+   signature from the wrong key is still a refusal. */
+static SigState check_signature(const char *prog_path,
+                                const unsigned char *want_pub,
+                                unsigned char signer_pub[32]) {
+    char sig_path[1100];
+    if (snprintf(sig_path, sizeof(sig_path), "%s.sig", prog_path) >=
+        (int)sizeof(sig_path))
+        return SIG_INVALID;
+    FILE *probe = fopen(sig_path, "rb");
+    if (!probe) return SIG_ABSENT;
+    fclose(probe);
+    size_t sig_len;
+    char *sig_text = read_file(sig_path, &sig_len);
+    if (!sig_text) return SIG_INVALID;
+    unsigned char pub[32], sig[64];
+    bool ok = false;
+    const char *header = "machina-signature 1\n";
+    if (strncmp(sig_text, header, strlen(header)) == 0) {
+        const char *p = sig_text + strlen(header);
+        const char *nl = strchr(p, '\n');
+        if (nl) {
+            char line[512];
+            size_t line_len = (size_t)(nl - p) + 1;
+            if (line_len < sizeof(line)) {
+                memcpy(line, p, line_len);
+                line[line_len] = '\0';
+                ok = parse_decimal_limbs(line, "public-key", 4, pub) &&
+                     parse_decimal_limbs(nl + 1, "signature", 8, sig);
+            }
+        }
+    }
+    free(sig_text);
+    if (!ok) return SIG_INVALID;
+    if (signer_pub) memcpy(signer_pub, pub, 32);
+    if (want_pub) {
+        uint64_t acc = 0;
+        for (int i = 0; i < 32; i++) acc |= pub[i] ^ want_pub[i];
+        if (acc != 0) return SIG_INVALID;
+    }
+    size_t file_len;
+    char *file_bytes = read_file(prog_path, &file_len);
+    if (!file_bytes) return SIG_INVALID;
+    unsigned char *msg;
+    size_t msg_len = sign_message((const unsigned char *)file_bytes,
+                                  file_len, &msg);
+    bool valid = ed_verify(pub, sig, msg, msg_len);
+    free(msg);
+    free(file_bytes);
+    return valid ? SIG_VALID : SIG_INVALID;
+}
+
+/* The require-signature gate, run before run, prop, check,
+   explain, verify, pack, and emit. Unsigned, wrong key, tampered
+   program, and tampered signature are all refused here, before
+   anything executes. */
+static int require_signature_gate(const char *prog_path) {
+    if (!g_require_signature) return 0;
+    if (has_suffix(prog_path, ".manifest"))
+        return fail("E368: --require-signature works on a signed "
+                    ".machina program, not a manifest; link first, "
+                    "then sign the linked program");
+    unsigned char want_pub[32];
+    if (!parse_public_key_arg(g_require_signature, want_pub))
+        return -1;
+    unsigned char signer[32];
+    SigState state = check_signature(prog_path, want_pub, signer);
+    char fingerprint[65];
+    key_fingerprint(want_pub, fingerprint);
+    if (state == SIG_VALID) return 0;
+    if (state == SIG_ABSENT)
+        return fail("E369: %s is not signed; this run requires a "
+                    "signature from key %s",
+                    prog_path, fingerprint);
+    return fail("E370: signature check failed for %s; the program, "
+                "the signature, or the key does not match key %s; "
+                "refusing before anything runs",
+                prog_path, fingerprint);
+}
+
+/* Hidden test entry: RFC 8032 test vectors, exact, plus the
+   SHA-512 empty and abc digests. Not a user command. */
+static int selftest_ed25519(void) {
+    static const char *vectors[][4] = {
+        { "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+          "",
+          "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+          "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+          "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" },
+        { "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+          "72",
+          "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+          "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+          "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00" },
+        { "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+          "af82",
+          "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+          "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+          "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a" }
+    };
+    int failures = 0;
+    unsigned char digest[64];
+    char hex[129];
+    sha512_once((const unsigned char *)"", 0, digest);
+    hex_encode(digest, 64, hex);
+    if (strcmp(hex, "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4"
+                    "a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd"
+                    "47417a81a538327af927da3e") != 0) failures++;
+    sha512_once((const unsigned char *)"abc", 3, digest);
+    hex_encode(digest, 64, hex);
+    if (strcmp(hex, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9"
+                    "eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423"
+                    "643ce80e2a9ac94fa54ca49f") != 0) failures++;
+    for (size_t i = 0; i < 3; i++) {
+        unsigned char seed[32], msg[8], want_pub[32], want_sig[64];
+        unsigned char pub[32], sig[64];
+        hex_decode(vectors[i][0], seed, 32);
+        size_t msg_len = strlen(vectors[i][1]) / 2;
+        hex_decode(vectors[i][1], msg, msg_len);
+        hex_decode(vectors[i][2], want_pub, 32);
+        hex_decode(vectors[i][3], want_sig, 64);
+        ed_sign(seed, msg, msg_len, pub, sig);
+        if (memcmp(pub, want_pub, 32) != 0) failures++;
+        if (memcmp(sig, want_sig, 64) != 0) failures++;
+        if (!ed_verify(pub, sig, msg, msg_len)) failures++;
+        /* Tampered message, tampered S, malleable S + L, small
+           order public key: all refused. */
+        unsigned char bad_msg[8];
+        memcpy(bad_msg, msg, msg_len);
+        if (msg_len) bad_msg[0] ^= 1;
+        if (ed_verify(pub, sig, bad_msg, msg_len ? msg_len : 1))
+            failures++;
+        unsigned char bad_sig[64];
+        memcpy(bad_sig, sig, 64);
+        bad_sig[40] ^= 1;
+        if (ed_verify(pub, bad_sig, msg, msg_len)) failures++;
+        memcpy(bad_sig, sig, 64);
+        unsigned char l_bytes[32];
+        for (int j = 0; j < 4; j++)
+            for (int b = 0; b < 8; b++)
+                l_bytes[j * 8 + b] =
+                    (unsigned char)(ED_L[j] >> (b * 8));
+        unsigned int carry = 0;
+        for (int j = 0; j < 32; j++) {
+            unsigned int cur = bad_sig[32 + j] + l_bytes[j] + carry;
+            bad_sig[32 + j] = (unsigned char)cur;
+            carry = cur >> 8;
+        }
+        if (ed_verify(pub, bad_sig, msg, msg_len)) failures++;
+        unsigned char small_pub[32] = { 0 };
+        small_pub[0] = 1; /* identity encoding, small order */
+        if (ed_verify(small_pub, sig, msg, msg_len)) failures++;
+    }
+    printf("ed25519 check: SHA-512 digests, RFC 8032 vectors, "
+           "tamper and malleability refusals %s\n",
+           failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
+
+
 /* Hidden test entry: machina selftest-float-format compares the
    exact formatter against the C library %.15g over crafted edge
    values, exact rounding ties, powers, subnormals, arithmetic
@@ -65728,6 +66883,7 @@ static void usage(void) {
            "                  unchanged functions; the seal\n"
            "                  is always verified\n"
            "  machina run     [--max-steps N] [--max-allocs N] [--stats]\n"
+           "                  [--require-signature KEY]\n"
            "                  [--allow-effects MASK] [--allow-dir DIR]\n"
            "                  [--allow-net tcp|udp:HOST:PORT]...\n"
            "                  [--allow-listen tcp|udp:HOST:PORT]...\n"
@@ -65752,7 +66908,15 @@ static void usage(void) {
            "                  verify, explain, pack, and emit-bin\n"
            "                  also accept a .manifest directly\n"
            "  machina pack    <file.machina> <file.machbin>\n"
-           "  machina verify  <file.machina>  one gate, one verdict\n"
+           "  machina verify  [--require-signature KEY] <file>\n"
+           "                  one gate, one verdict\n"
+           "  machina keygen  <private-key-file>\n"
+           "                  make a signing key pair; private key\n"
+           "                  mode 0600, never overwritten, public\n"
+           "                  key in <private-key-file>.pub\n"
+           "  machina sign    <file.machina> <private-key-file>\n"
+           "                  sign the exact program bytes into\n"
+           "                  <file.machina>.sig; program unchanged\n"
            "  machina emit-asm [--target macos-arm64|linux-arm64]\n"
            "                   <file.machina> <file.s>  no C\n"
            "  machina emit-bin [--target linux-arm64|macos-arm64|\n"
@@ -65773,6 +66937,10 @@ static void usage(void) {
            "--allow-listen tcp|udp:HOST:PORT to listen or bind.\n"
            "Plain TCP and UDP, no TLS yet.\n"
            "No grant means no network.\n"
+           "Signing: the seal proves untouched, a signature proves\n"
+           "untouched and author. --require-signature KEY, a public\n"
+           "key file or 64 hex characters, refuses unsigned, wrong-\n"
+           "key, and tampered programs before anything runs.\n"
            "Fake services swap real ones for deterministic test\n"
            "ones in run and prop: in-memory files, fixed clock,\n"
            "seeded random, scripted stdin, fixed environment,\n"
@@ -65807,6 +66975,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "selftest-audio") == 0) {
         return selftest_audio();
+    }
+    if (strcmp(cmd, "selftest-ed25519") == 0) {
+        return selftest_ed25519();
     }
 
     uint64_t max_steps = DEFAULT_MAX_STEPS;
@@ -65883,6 +67054,9 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--fake-console") == 0) {
             g_fake_console_on = true;
+        } else if (strcmp(argv[i], "--require-signature") == 0
+                   && i + 1 < argc) {
+            g_require_signature = argv[++i];
         } else if (strcmp(argv[i], "--raw") == 0) {
             explain_raw = true;
         } else if (strcmp(argv[i], "--allow-effects") == 0 && i + 1 < argc) {
@@ -65910,6 +67084,29 @@ int main(int argc, char **argv) {
     if (path_count < 1) { usage(); return 2; }
     const char *path = paths[0];
 
+    if (g_require_signature &&
+        (strcmp(cmd, "keygen") == 0 || strcmp(cmd, "sign") == 0 ||
+         strcmp(cmd, "link") == 0 || strcmp(cmd, "seal") == 0)) {
+        fprintf(stderr, "machina: --require-signature does not "
+                        "apply to %s\n", cmd);
+        return 2;
+    }
+    if (strcmp(cmd, "keygen") == 0) {
+        if (path_count != 1) { usage(); return 2; }
+        if (cmd_keygen(path) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(cmd, "sign") == 0) {
+        if (path_count < 2) { usage(); return 2; }
+        if (cmd_sign(paths[0], paths[1]) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
+        return 0;
+    }
     if (strcmp(cmd, "link") == 0) {
         if (path_count < 2) { usage(); return 2; }
         if (cmd_link(paths[0], paths[1]) != 0) {
@@ -65931,6 +67128,12 @@ int main(int argc, char **argv) {
         Tokens tokens;
         Program prog;
         printf("machina verify %s\n", path);
+        if (g_require_signature &&
+            require_signature_gate(path) != 0) {
+            printf("  signature        FAIL  %s\n", g_error);
+            printf("verify: FAIL\n");
+            return 1;
+        }
         if (load_program(path, &tokens, &prog) != 0) {
             printf("  seal and format  FAIL  %s\n", g_error);
             printf("verify: FAIL\n");
@@ -65938,6 +67141,25 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("  seal and format  PASS\n");
+        if (!has_suffix(path, ".manifest")) {
+            unsigned char signer[32];
+            SigState sig_state = check_signature(path, NULL, signer);
+            if (sig_state == SIG_VALID) {
+                char fingerprint[65];
+                key_fingerprint(signer, fingerprint);
+                printf("  signature        PASS  signed by key %s\n",
+                       fingerprint);
+            } else if (sig_state == SIG_INVALID) {
+                printf("  signature        NOTE  a .sig file is "
+                       "present but\n"
+                       "                   does not check out; do "
+                       "not trust\n"
+                       "                   this copy\n");
+            } else if (g_require_signature) {
+                printf("  signature        PASS  required key "
+                       "matched\n");
+            }
+        }
         if (check_program(&prog, &tokens) != 0) {
             printf("  checker          FAIL  %s\n", g_error);
             printf("verify: FAIL\n");
@@ -66026,6 +67248,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "emit-bin") == 0) {
         if (path_count < 2) { usage(); return 2; }
+        if (require_signature_gate(paths[0]) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
         if (fake_any())
             fprintf(stderr, "machina: note: fake services are "
                             "an interpreter test feature; the "
@@ -66116,6 +67342,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "emit-asm") == 0) {
         if (path_count < 2) { usage(); return 2; }
+        if (require_signature_gate(paths[0]) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
         Tokens tokens;
         Program prog;
         if (load_program(paths[0], &tokens, &prog) != 0) {
@@ -66139,6 +67369,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "pack") == 0 || strcmp(cmd, "unpack") == 0) {
         if (path_count < 2) { usage(); return 2; }
+        if (require_signature_gate(paths[0]) != 0) {
+            fprintf(stderr, "machina: %s\n", g_error);
+            return 1;
+        }
         int rc = strcmp(cmd, "pack") == 0
                      ? cmd_pack(paths[0], paths[1])
                      : cmd_unpack(paths[0], paths[1]);
@@ -66149,6 +67383,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (require_signature_gate(path) != 0) {
+        fprintf(stderr, "machina: %s\n", g_error);
+        return 1;
+    }
     Tokens tokens;
     Program prog;
     if (load_program(path, &tokens, &prog) != 0) {

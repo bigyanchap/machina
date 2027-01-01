@@ -466,11 +466,27 @@ source is a security bug, not a cosmetic bug.
 
 Stated plainly, so nobody over-trusts it:
 
-- **The seal is not a signature.** Anyone can change a program and
-  reseal it. The seal proves the numbers that run are the numbers
-  that were checked; it does not prove who wrote them. Author
-  signing is roadmap work and will use a standard signature scheme,
-  not a home-made one.
+- **The seal is not a signature, and now there is a signature.**
+  Anyone can change a program and reseal it. The seal proves the
+  numbers that run are the numbers that were checked; it does not
+  prove who wrote them. Iteration 37 adds author signing:
+  Ed25519 from RFC 8032, implemented in the tool from the
+  specification, no external crypto library, RFC test vectors
+  exact in the suite. `machina keygen` writes the private key
+  mode 0600, refuses overwrite, and refuses to run without
+  operating system randomness. `machina sign` checks seal and
+  checker first, signs the exact program bytes under a domain
+  separator, and writes a `.sig` sidecar; the program never
+  changes. `--require-signature KEY` refuses unsigned (E369),
+  wrong-key, tampered-program, and tampered-signature (E370)
+  programs before anything runs. Verification is strict:
+  cofactorless equation, S below the group order, canonical
+  decoding, small-order keys and R refused. Honest limits: a
+  small auditable implementation, not hardened against cache
+  timing, power, or fault attacks; whoever copies the private
+  key file is the author; the fingerprint only means something
+  if it arrived through a trusted channel; emitted native
+  binaries carry no Machina signature.
 - **Ownership covers strings, arrays, builders, records, files,
   maps, float arrays, sets, listeners, and connections.** Record
   nesting is capped at depth 256 so drop and clone recursion
