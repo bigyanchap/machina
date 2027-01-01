@@ -615,11 +615,11 @@ static double machina_sqrt(double x) {
 #define M_PIO2_MID 0x1.0b4611a626331p-34
 #define M_PIO2_LO  0x1.1701b839a2520p-88
 #define M_INV_PIO2 0x1.45f306dc9c883p-1
-#define M_PI       0x1.921fb54442d18p+1
+#define MACHINA_PI 0x1.921fb54442d18p+1
 #define M_LN2_HI   0x1.62e42fef00000p-1
 #define M_LN2_LO   0x1.473de6af278edp-34
 #define M_INV_LN2  0x1.71547652b82fep+0
-#define M_SQRT2    0x1.6a09e667f3bcdp+0
+#define MACHINA_SQRT2 0x1.6a09e667f3bcdp+0
 
 static double machina_sin_poly(double r) {
     double z = r * r;
@@ -721,7 +721,7 @@ static double machina_log(double x) {
     e += (int64_t)((bits >> 52) & 0x7ff) - 1023;
     m = bits_double((bits & 0x800fffffffffffffULL) |
                     0x3ff0000000000000ULL);           /* [1, 2) */
-    if (m > M_SQRT2) {
+    if (m > MACHINA_SQRT2) {
         m = m * 0.5;
         e += 1;
     }
@@ -770,7 +770,7 @@ static double machina_atan2(double y, double x) {
     bool x_neg = (double_bits(x) >> 63) != 0;
     if (y == 0.0) {
         if (!x_neg) return y;
-        return y_neg ? -M_PI : M_PI;
+        return y_neg ? -MACHINA_PI : MACHINA_PI;
     }
     if (x == 0.0) {
         double half = M_PIO2_HI + M_PIO2_MID;
@@ -778,8 +778,8 @@ static double machina_atan2(double y, double x) {
     }
     if (math_is_inf(y)) {
         if (math_is_inf(x)) {
-            double quarter = M_PI * 0.25;
-            double a = x_neg ? M_PI - quarter : quarter;
+            double quarter = MACHINA_PI * 0.25;
+            double a = x_neg ? MACHINA_PI - quarter : quarter;
             return y_neg ? -a : a;
         }
         double half = M_PIO2_HI + M_PIO2_MID;
@@ -787,13 +787,13 @@ static double machina_atan2(double y, double x) {
     }
     if (math_is_inf(x)) {
         if (!x_neg) return y_neg ? -0.0 : 0.0;
-        return y_neg ? -M_PI : M_PI;
+        return y_neg ? -MACHINA_PI : MACHINA_PI;
     }
     double ratio = y / x;
     double a = machina_atan_abs(machina_abs_float(ratio));
     if (ratio < 0.0) a = -a;
     if (!x_neg) return a;
-    return y_neg ? a - M_PI : a + M_PI;
+    return y_neg ? a - MACHINA_PI : a + MACHINA_PI;
 }
 static bool math_is_odd_integer(double y) {
     if (math_is_nan(y) || math_is_inf(y)) return false;
@@ -1781,7 +1781,7 @@ static int next_token(Parser *p, uint64_t *out, const char *what) {
 static int parse_program(const Tokens *t, Program *prog) {
     memset(prog, 0, sizeof(*prog));
     Parser p = { t, 0 };
-    uint64_t v;
+    uint64_t v = 0;
 
     if (next_token(&p, &v, "format number 1001") != 0) return -1;
     if (v != MACHINA_FORMAT) {
@@ -1794,12 +1794,12 @@ static int parse_program(const Tokens *t, Program *prog) {
                     (uint64_t)MACHINA_VERSION);
     }
     if (next_token(&p, &prog->entry_id, "entry function id") != 0) return -1;
-    uint64_t func_count;
+    uint64_t func_count = 0;
     if (next_token(&p, &func_count, "function count") != 0) return -1;
     if (func_count == 0 || func_count > MAX_FUNCTIONS) {
         return fail("E013: function count %" PRIu64 " out of range", func_count);
     }
-    uint64_t shape_count;
+    uint64_t shape_count = 0;
     if (next_token(&p, &shape_count, "shape count") != 0) return -1;
     if (shape_count > MAX_SHAPES) {
         return fail("E028: shape count %" PRIu64 " out of range", shape_count);
@@ -1830,7 +1830,7 @@ static int parse_program(const Tokens *t, Program *prog) {
                 return fail("E030: duplicate shape id %" PRIu64, shape->id);
             }
         }
-        uint64_t fc;
+        uint64_t fc = 0;
         if (next_token(&p, &fc, "field count") != 0) return -1;
         if (fc == 0 || fc > MAX_FIELDS) {
             return fail("E031: shape %" PRIu64 " field count out of range",
@@ -11019,7 +11019,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 break;
             }
             case OP_PUSH_BOOL: VPUSH(value_bool(in->ops[0] != 0)); break;
-            case OP_PUSH_STRING:
+            case OP_PUSH_STRING: {
                 uint64_t byte_len = 0;
                 for (size_t si = 0; si < in->str_len; si++) {
                     uint64_t cp = in->str[si];
@@ -11033,6 +11033,7 @@ static int vm_call(Program *prog, Function *entry, Value *args,
                 }
                 VPUSH(value_string(in->str, in->str_len));
                 break;
+            }
             case OP_POP: value_drop(VPOP()); break;
             case OP_DUP: /* copy types only; checker enforces */
                 a = frame->stack[frame->depth - 1];
@@ -52193,7 +52194,7 @@ static void ce_emit_cli(Ce *e, const CeLabels *lb,
         struct { int slot; int pos; int width; } fields[7] = {
             {37,0,4},{38,5,2},{39,8,2},{40,11,2},{41,14,2},
             {42,17,2},{43,20,3} };
-        const char seps[24] = "    -  -  T  :  :  .   Z";
+        const char seps[25] = "    -  -  T  :  :  .   Z";
         for (int i = 0; i < 24; i++) {
             if (seps[i] == ' ') continue;
             CE_L(0, 12); CE_I(1, i); CE_I(3, seps[i]);
