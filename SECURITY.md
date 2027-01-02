@@ -263,14 +263,14 @@ source is a security bug, not a cosmetic bug.
   after import; encrypted private keys refuse. On
   Windows the chain lives in a memory certificate store
   and the key is an NCrypt import under a random name in
-  the machine key store, finalized, never exportable,
-  deleted on close, because Schannel in LSASS as SYSTEM
+  the machine key store, finalized, deleted on
+  close, because Schannel in LSASS as SYSTEM
   cannot use an ephemeral unnamed key or a user store
   key for server credentials. Administrator rights may
   be required to write the machine store; without them
   the import falls back to the user store, logged, and
   Schannel refusal stays honest. A crash can orphan the
-  named key. Key bytes wiped after
+  named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close. Key bytes wiped after
   import, mismatched pair refused by public half compare
   before Schannel runs; built and stub-compiled on Linux,
   unproved until the GitHub Actions Windows run. Native

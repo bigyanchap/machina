@@ -69,13 +69,13 @@ an NCrypt import under a random name in the machine
 key store (RSA or EC, PKCS#8, PKCS#1,
 or SEC1; encrypted keys refuse), joined to the leaf by
 CERT_NCRYPT_KEY_HANDLE_PROP_ID, mismatched pair refused
-by public half compare, finalized, never exportable,
-deleted on close, because Schannel in LSASS as SYSTEM
+by public half compare, finalized, deleted on
+close, because Schannel in LSASS as SYSTEM
 cannot use an ephemeral unnamed key or a user store
 key for server credentials. Administrator rights may
 be required to write the machine store; without them
 the import falls back to the user store, logged. A
-crash can orphan the named key; key bytes wiped
+crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close. Key bytes wiped
 after import. The check script
 gained server cases in the same CI step, so no workflow
 change is needed. Built and stub-compiled on Linux,

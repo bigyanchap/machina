@@ -122,12 +122,12 @@ Mac. The macOS server builds its identity in memory from
 the PEM files, no keychain; proved on a real Mac
 2027-01-02, all three test stages pass. The Windows
 server uses Schannel; the key sits temporarily in the
-machine key store under a random name, never
-exportable, deleted on close, because Schannel runs as
+machine key store under a random name, deleted
+on close, because Schannel runs as
 SYSTEM and cannot use an ephemeral key or a user store
 key for server credentials. Administrator rights may
-be required on Windows for the TLS server identity;
-built, unproved until the GitHub Actions Windows run.
+be required on Windows for the TLS server identity. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close.
+Built, unproved until the GitHub Actions Windows run.
 The plain
 example serves a tiny HTTP response to itself on loopback
 and prints it.

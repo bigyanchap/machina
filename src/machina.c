@@ -9529,6 +9529,41 @@ typedef struct {
     uint32_t dwFlags;
     uint32_t dwCredFormat;
 } WinSchannelCred;
+/* SCH_CREDENTIALS version 5 and TLS_PARAMETERS, field for
+   field. UNICODE_STRING is Length and MaximumLength in
+   bytes, then the wide buffer pointer; padding before the
+   pointer is the compiler layout on both Windows and the
+   Linux stub. CRYPT_DATA_BLOB is a byte count and pointer. */
+typedef struct {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint16_t *Buffer;
+} WinUnicodeString;
+typedef struct {
+    uint32_t cAlpnIds;
+    WinUnicodeString *rgstrAlpnIds;
+    uint32_t grbitDisabledProtocols;
+    uint32_t cDisabledCrypto;
+    void *pDisabledCrypto;
+    uint32_t dwFlags;
+} WinTlsParameters;
+typedef struct {
+    uint32_t dwVersion;
+    uint32_t dwCredFormat;
+    uint32_t cCreds;
+    void **paCred;
+    void *hRootStore;
+    uint32_t cMappers;
+    void *aphMappers;
+    uint32_t dwSessionLifespan;
+    uint32_t dwFlags;
+    uint32_t cTlsParameters;
+    WinTlsParameters *pTlsParameters;
+} WinSchCredentials;
+typedef struct {
+    uint32_t cbData;
+    unsigned char *pbData;
+} WinCryptDataBlob;
 typedef struct {
     uint32_t cbHeader;
     uint32_t cbTrailer;
@@ -9719,6 +9754,18 @@ typedef int32_t (WIN_TLS_CALL *WinNCryptDeleteKeyFn)(
 typedef int32_t (WIN_TLS_CALL *WinCryptAcquireCertKeyFn)(
     const WinCertContext *, uint32_t, void *, uintptr_t *,
     uint32_t *, int32_t *);
+/* PFX route, round 3: export the identity store to an
+   in-memory PFX blob and re-import it, so Schannel sees a
+   certificate and key association made by crypt32 itself.
+   CertEnumCertificatesInStore walks the imported store;
+   passing the previous context frees it. */
+typedef int32_t (WIN_TLS_CALL *WinPfxExportFn)(
+    void *, WinCryptDataBlob *, const uint16_t *, void *,
+    uint32_t);
+typedef void *(WIN_TLS_CALL *WinPfxImportFn)(
+    WinCryptDataBlob *, const uint16_t *, uint32_t);
+typedef const WinCertContext *(WIN_TLS_CALL *WinCertEnumFn)(
+    void *, const WinCertContext *);
 /* SecPkgContext_ConnectionInfo, layout exact. */
 typedef struct {
     uint32_t dwProtocol;
@@ -9761,6 +9808,9 @@ static struct {
     WinNCryptFinalizeKeyFn ncrypt_finalize_key;
     WinNCryptDeleteKeyFn ncrypt_delete_key;
     WinCryptAcquireCertKeyFn crypt_acquire_cert_key;
+    WinPfxExportFn pfx_export;
+    WinPfxImportFn pfx_import;
+    WinCertEnumFn cert_enum_store;
 } g_win_tls;
 
 /* Per-connection Schannel state, owned by the connection
@@ -9889,6 +9939,12 @@ static bool win_tls_load(void) {
     g_win_tls.crypt_acquire_cert_key =
         (WinCryptAcquireCertKeyFn)win_tls_symbol(
             crypt32, "CryptAcquireCertificatePrivateKey");
+    g_win_tls.pfx_export = (WinPfxExportFn)win_tls_symbol(
+        crypt32, "PFXExportCertStoreEx");
+    g_win_tls.pfx_import = (WinPfxImportFn)win_tls_symbol(
+        crypt32, "PFXImportCertStore");
+    g_win_tls.cert_enum_store = (WinCertEnumFn)win_tls_symbol(
+        crypt32, "CertEnumCertificatesInStore");
     g_win_tls.ok = g_win_tls.acquire_credentials &&
         g_win_tls.initialize_context && g_win_tls.query_context &&
         g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
@@ -9911,7 +9967,9 @@ static bool win_tls_load(void) {
         g_win_tls.ncrypt_free_object &&
         g_win_tls.ncrypt_finalize_key &&
         g_win_tls.ncrypt_delete_key &&
-        g_win_tls.crypt_acquire_cert_key;
+        g_win_tls.crypt_acquire_cert_key &&
+        g_win_tls.pfx_export && g_win_tls.pfx_import &&
+        g_win_tls.cert_enum_store;
     bool ok = g_win_tls.ok;
     host_unlock();
     return ok;
@@ -10630,7 +10688,9 @@ static ssize_t win_tls_write_conn(MNet *conn,
    CERT_NCRYPT_KEY_HANDLE_PROP_ID and the provider info
    property. Nothing is written to the Windows
    certificate store, the key bytes and the import blob
-   are wiped after import, export policy is 0, a crash
+   are wiped after import, export policy is 0 except
+   for one brief in-process PFX export if the round 3
+   credential ladder reaches that route, a crash
    can orphan the named key, and the program never sees
    either file. RSA and EC keys are
    accepted as PKCS#8, PKCS#1, or SEC1 PEM; encrypted keys
@@ -10652,6 +10712,17 @@ typedef struct {
     bool key_persisted;
     bool key_machine_store;
     uint16_t key_name[80];
+    /* Round 3 credential ladder: index of the form that
+       first acquired, found during identity build before
+       the context is shared, then reused per connection.
+       The PFX store and leaf stay alive here when a PFX
+       form won, because the credential may reference
+       them. pfx_key_persisted means the imported key is
+       in a key store and must be deleted on release. */
+    int acquire_form;
+    void *pfx_store;
+    const WinCertContext *pfx_leaf;
+    bool pfx_key_persisted;
 } WinTlsServerCtx;
 
 static void win_tls_server_ctx_release(void *ctx_ptr) {
@@ -10662,6 +10733,42 @@ static void win_tls_server_ctx_release(void *ctx_ptr) {
     host_unlock();
     if (refs > 0) return;
     if (g_win_tls.server_ok) {
+        if (ctx->pfx_leaf && ctx->pfx_key_persisted) {
+            /* Delete the PFX-imported persisted key. The
+               import asked for the CNG provider, so the
+               key spec should be CERT_NCRYPT_KEY_SPEC
+               0xffffffff and NCryptDeleteKey both removes
+               and frees it. Anything else is named and
+               may remain; that limit is in the docs. */
+            uintptr_t pfx_key = 0;
+            uint32_t pfx_spec = 0;
+            int32_t pfx_free = 0;
+            int32_t got = g_win_tls.crypt_acquire_cert_key(
+                ctx->pfx_leaf, 0x40000u | 0x4u, NULL,
+                &pfx_key, &pfx_spec, &pfx_free);
+            if (got && pfx_key &&
+                pfx_spec == 0xffffffffu) {
+                int32_t del =
+                    g_win_tls.ncrypt_delete_key(pfx_key, 0);
+                if (del != 0)
+                    fprintf(stderr, "tls: windows server "
+                                    "PFX key delete "
+                                    "failed (0x%08lx), "
+                                    "imported key may "
+                                    "remain\n",
+                            (unsigned long)(uint32_t)del);
+            } else
+                fprintf(stderr, "tls: windows server PFX "
+                                "key delete skipped, "
+                                "key spec 0x%08lx, "
+                                "imported key may "
+                                "remain\n",
+                        (unsigned long)pfx_spec);
+        }
+        if (ctx->pfx_leaf)
+            g_win_tls.cert_free_context(ctx->pfx_leaf);
+        if (ctx->pfx_store)
+            g_win_tls.cert_close_store(ctx->pfx_store, 0);
         if (ctx->key && ctx->key_persisted) {
             /* NCryptDeleteKey removes the named key from
                the machine or user key store it was
@@ -11190,69 +11297,372 @@ static bool win_tls_key_matches_cert(uintptr_t key, bool is_ec,
     return good;
 }
 
-/* Acquire one inbound Schannel credential from the
-   identity, with a logged fallback ladder. The TLS 1.2
-   floor holds in every form: SP_PROT_TLS1_2_SERVER 0x400
-   is always set, SP_PROT_TLS1_3_SERVER 0x1000 only in the
-   first form. SCH_USE_STRONG_CRYPTO 0x400000 and minimum
-   cipher strength 128 drop only in later forms, after the
-   earlier form named its failure status on stderr.
-   SCH_CRED_DISABLE_RECONNECTS 0x80 stays in every form so
-   no session is resumed. SECPKG_CRED_INBOUND is 1. No root
-   store: no client certificate is requested, so there is
-   no client chain to validate. The ladder exists because
-   the first CI run failed acquire with SEC_E_NO_CREDENTIALS
-   0x8009030e; each attempt now names itself so the next
-   run shows which form Schannel accepted. */
+/* One inbound acquire attempt, logged either way.
+   AcquireCredentialsHandleA argument order: principal
+   NULL, package UNISP_NAME_A, SECPKG_CRED_INBOUND 1,
+   logon id NULL, auth data (the credential struct),
+   get-key function and argument NULL, credential handle
+   out, expiry out. WinCredHandle is two pointer-sized
+   fields, dwLower and dwUpper. The paCred array and the
+   struct live on the caller stack for the whole call. */
+static bool win_tls_acquire_once(void *auth,
+                                 const char *label,
+                                 WinCredHandle *cred) {
+    int64_t expiry = 0;
+    WinSecStatus status = g_win_tls.acquire_credentials(
+        NULL, "Microsoft Unified Security Protocol Provider",
+        1, NULL, auth, NULL, NULL, cred, &expiry);
+    if (status == 0) {
+        fprintf(stderr, "tls: windows server Schannel "
+                        "credentials acquired (%s)\n",
+                label);
+        return true;
+    }
+    fprintf(stderr, "tls: windows server Schannel "
+                    "acquire form %s failed (0x%08lx)\n",
+            label, (unsigned long)(uint32_t)status);
+    return false;
+}
+
+/* SCH_CREDENTIALS version 5 for one certificate. With
+   parameters: TLS_PARAMETERS disables PCT1, SSL2, SSL3,
+   TLS1.0, and TLS1.1 on both sides (server and client
+   bits 0x1 through 0x200, mask 0x3ff), so TLS 1.2 is the
+   floor and TLS 1.3 (SP_PROT_TLS1_3_SERVER 0x1000) stays
+   allowed, and ALPN offers
+   http/1.1 as one UNICODE_STRING. Without parameters the
+   system protocol defaults apply, which on current
+   Windows are TLS 1.2 and 1.3 only; the negotiated
+   protocol is rechecked after the handshake either way,
+   so nothing below TLS 1.2 can ever serve. Flags:
+   SCH_USE_STRONG_CRYPTO 0x400000, and with parameters
+   also SCH_CRED_DISABLE_RECONNECTS 0x80. */
+static bool win_tls_acquire_v5(const WinCertContext *leaf,
+                               bool with_params,
+                               const char *label,
+                               WinCredHandle *cred) {
+    void *creds[1] = { (void *)leaf };
+    uint16_t alpn_wide[16];
+    WinUnicodeString alpn_id;
+    WinTlsParameters params;
+    WinSchCredentials schannel;
+    memset(&schannel, 0, sizeof(schannel));
+    schannel.dwVersion = 5;
+    schannel.cCreds = 1;
+    schannel.paCred = creds;
+    schannel.dwFlags = 0x400000u;
+    if (with_params) {
+        if (!win_widen("http/1.1", alpn_wide, 16))
+            return false;
+        alpn_id.Length = 16;
+        alpn_id.MaximumLength = 18;
+        alpn_id.Buffer = alpn_wide;
+        memset(&params, 0, sizeof(params));
+        params.cAlpnIds = 1;
+        params.rgstrAlpnIds = &alpn_id;
+        params.grbitDisabledProtocols = 0x3ffu;
+        schannel.dwFlags |= 0x80u;
+        schannel.cTlsParameters = 1;
+        schannel.pTlsParameters = &params;
+    }
+    return win_tls_acquire_once(&schannel, label, cred);
+}
+
+/* Legacy SCHANNEL_CRED version 4, plainest form: TLS 1.2
+   server only (SP_PROT_TLS1_2_SERVER 0x400), no flags, no
+   minimum strength. Rounds 1 to 3 showed the stronger
+   v4 forms refused; this one drops every optional field
+   that could be the reason. */
+static bool win_tls_acquire_v4(const WinCertContext *leaf,
+                               const char *label,
+                               WinCredHandle *cred) {
+    void *creds[1] = { (void *)leaf };
+    WinSchannelCred schannel;
+    memset(&schannel, 0, sizeof(schannel));
+    schannel.dwVersion = 4;
+    schannel.cCreds = 1;
+    schannel.paCred = creds;
+    schannel.grbitEnabledProtocols = 0x400u;
+    return win_tls_acquire_once(&schannel, label, cred);
+}
+
+/* Set the NCrypt export policy, persisted. Round 3 PFX
+   export needs the key exportable for one in-process
+   export under a random password; the policy goes back
+   to 0 right after the blob exists. Values:
+   NCRYPT_ALLOW_EXPORT_FLAG 0x1. */
+static bool win_tls_set_export_policy(WinTlsServerCtx *ctx,
+                                      uint32_t policy) {
+    uint16_t wide[32];
+    if (!win_widen("Export Policy", wide, 32)) return false;
+    int32_t status = g_win_tls.ncrypt_set_property(
+        ctx->key, wide, (unsigned char *)&policy,
+        sizeof(policy), 0x80000000u);
+    if (status != 0)
+        fprintf(stderr, "tls: windows server export "
+                        "policy %lu set failed "
+                        "(0x%08lx)\n",
+                (unsigned long)policy,
+                (unsigned long)(uint32_t)status);
+    return status == 0;
+}
+
+/* Export the identity store to a PFX blob in memory,
+   under a random 128 bit hex password. Flags:
+   EXPORT_PRIVATE_KEYS 0x4 and
+   REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY 0x2, so a key
+   that cannot export fails loudly instead of producing
+   a certificate-only blob. The export policy is raised
+   only for this export and restored to 0 before return,
+   win or lose. Caller wipes blob and password. */
+static bool win_tls_pfx_export(WinTlsServerCtx *ctx,
+                               unsigned char **blob_out,
+                               uint32_t *blob_len_out,
+                               uint16_t *password,
+                               size_t password_cap) {
+    unsigned char password_bytes[16];
+    char password_text[64];
+    static const char hex[] = "0123456789abcdef";
+    *blob_out = NULL;
+    *blob_len_out = 0;
+    if (!os_random(password_bytes, sizeof(password_bytes)))
+        return false;
+    for (int i = 0; i < 16; i++) {
+        password_text[i * 2] = hex[password_bytes[i] >> 4];
+        password_text[i * 2 + 1] =
+            hex[password_bytes[i] & 15];
+    }
+    password_text[32] = '\0';
+    memset(password_bytes, 0, sizeof(password_bytes));
+    bool good = win_widen(password_text, password,
+                          password_cap);
+    memset(password_text, 0, sizeof(password_text));
+    if (!good) return false;
+    if (!win_tls_set_export_policy(ctx, 0x1u)) return false;
+    WinCryptDataBlob blob;
+    blob.cbData = 0;
+    blob.pbData = NULL;
+    int32_t ok = g_win_tls.pfx_export(
+        ctx->store, &blob, password, NULL, 0x4u | 0x2u);
+    unsigned long error = 0;
+#ifdef _WIN32
+    if (!ok) error = (unsigned long)GetLastError();
+#endif
+    if (ok && blob.cbData > 0 && blob.cbData <= 4194304u) {
+        blob.pbData = xmalloc(blob.cbData);
+        uint32_t want = blob.cbData;
+        ok = g_win_tls.pfx_export(
+            ctx->store, &blob, password, NULL, 0x4u | 0x2u);
+#ifdef _WIN32
+        if (!ok) error = (unsigned long)GetLastError();
+#endif
+        if (ok && blob.cbData > 0 && blob.cbData <= want) {
+            *blob_out = blob.pbData;
+            *blob_len_out = blob.cbData;
+        } else {
+            memset(blob.pbData, 0, want);
+            free(blob.pbData);
+            ok = 0;
+        }
+    } else ok = 0;
+    win_tls_set_export_policy(ctx, 0);
+    if (!ok)
+        fprintf(stderr, "tls: windows server PFX export "
+                        "failed (GetLastError %lu)\n",
+                error);
+    else
+        fprintf(stderr, "tls: windows server PFX export "
+                        "ok, %lu bytes\n",
+                (unsigned long)*blob_len_out);
+    return ok != 0;
+}
+
+/* One PFX import variant. Import flags always carry
+   PKCS12_ALWAYS_CNG_KSP 0x200, so the key lands in the
+   CNG provider Schannel expects. The no-persist variant
+   adds PKCS12_NO_PERSIST_KEY 0x8000 and
+   CRYPT_MACHINE_KEYSET 0x20. The persisted variant adds
+   CRYPT_MACHINE_KEYSET only, and its key is deleted on
+   release or on cleanup here. CRYPT_EXPORTABLE is never
+   set, so the imported key is not exportable. The leaf
+   is found by exact encoded bytes, never by position.
+   On acquire success the store and leaf move into ctx;
+   on any failure both are freed here, and a persisted
+   imported key is deleted here. */
+static bool win_tls_acquire_pfx(WinTlsServerCtx *ctx,
+                                unsigned char *blob,
+                                uint32_t blob_len,
+                                const uint16_t *password,
+                                bool no_persist, bool use_v5,
+                                const char *label,
+                                WinCredHandle *cred) {
+    WinCryptDataBlob pfx;
+    pfx.cbData = blob_len;
+    pfx.pbData = blob;
+    uint32_t flags = 0x200u | 0x20u |
+                     (no_persist ? 0x8000u : 0);
+    void *store = g_win_tls.pfx_import(&pfx, password, flags);
+    if (!store) {
+        unsigned long error = 0;
+#ifdef _WIN32
+        error = (unsigned long)GetLastError();
+#endif
+        fprintf(stderr, "tls: windows server PFX import "
+                        "form %s failed (GetLastError "
+                        "%lu)\n",
+                label, error);
+        return false;
+    }
+    const WinCertContext *leaf = NULL;
+    const WinCertContext *at = NULL;
+    while ((at = g_win_tls.cert_enum_store(store, at)) !=
+           NULL) {
+        if (at->cbCertEncoded == ctx->leaf->cbCertEncoded &&
+            memcmp(at->pbCertEncoded,
+                   ctx->leaf->pbCertEncoded,
+                   at->cbCertEncoded) == 0) {
+            leaf = at;
+            break;
+        }
+    }
+    if (!leaf) {
+        fprintf(stderr, "tls: windows server PFX import "
+                        "form %s has no leaf "
+                        "certificate\n",
+                label);
+        g_win_tls.cert_close_store(store, 0);
+        return false;
+    }
+    fprintf(stderr, "tls: windows server PFX import form "
+                    "%s ok, leaf found\n",
+            label);
+    bool good = use_v5
+        ? win_tls_acquire_v5(leaf, true, label, cred)
+        : win_tls_acquire_v4(leaf, label, cred);
+    if (good) {
+        ctx->pfx_store = store;
+        ctx->pfx_leaf = leaf;
+        ctx->pfx_key_persisted = !no_persist;
+        return true;
+    }
+    if (!no_persist) {
+        uintptr_t pfx_key = 0;
+        uint32_t pfx_spec = 0;
+        int32_t pfx_free = 0;
+        int32_t got = g_win_tls.crypt_acquire_cert_key(
+            leaf, 0x40000u | 0x4u, NULL, &pfx_key,
+            &pfx_spec, &pfx_free);
+        if (got && pfx_key && pfx_spec == 0xffffffffu) {
+            int32_t del =
+                g_win_tls.ncrypt_delete_key(pfx_key, 0);
+            if (del != 0)
+                fprintf(stderr, "tls: windows server "
+                                "PFX cleanup key "
+                                "delete failed "
+                                "(0x%08lx), imported "
+                                "key may remain\n",
+                        (unsigned long)(uint32_t)del);
+        } else
+            fprintf(stderr, "tls: windows server PFX "
+                            "cleanup key delete "
+                            "skipped, key spec "
+                            "0x%08lx, imported key "
+                            "may remain\n",
+                    (unsigned long)pfx_spec);
+    }
+    g_win_tls.cert_free_context(leaf);
+    g_win_tls.cert_close_store(store, 0);
+    return false;
+}
+
+/* Acquire one inbound Schannel credential, round 3
+   ladder. CI rounds 1 to 3: association and machine
+   store access are fine, every SCHANNEL_CRED v4 form
+   with flags was refused SEC_E_UNKNOWN_CREDENTIALS
+   0x8009030d, while the outbound v4 client works. So one
+   run now tests, in order, each logged with status:
+   SCH_CREDENTIALS v5 with TLS parameters, v5 without
+   parameters, v4 plainest, then PFX re-import variants
+   (no-persist then persisted, v5 then v4 each). The
+   TLS 1.2 floor holds in every form and the negotiated
+   protocol is rechecked after the handshake. The first
+   success is cached in ctx during identity build,
+   before the context is shared, and reused per
+   connection. No root store: no client certificate is
+   requested. */
 static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
                                    WinCredHandle *cred) {
-    static const struct {
-        uint32_t protocols;
-        uint32_t min_strength;
-        uint32_t flags;
-        const char *label;
-    } forms[] = {
-        { 0x400u | 0x1000u, 128, 0x400000u | 0x80u,
-          "tls1.2+tls1.3 min128 strong" },
-        { 0x400u, 128, 0x400000u | 0x80u,
-          "tls1.2 min128 strong" },
-        { 0x400u, 0, 0x400000u | 0x80u,
-          "tls1.2 strong" },
-        { 0x400u, 0, 0x80u, "tls1.2" },
+    static const char *labels[] = {
+        "v5 tls-params alpn strong",
+        "v5 no-params strong",
+        "v4 tls1.2 flags0",
+        "pfx no-persist v5 tls-params",
+        "pfx no-persist v4 tls1.2 flags0",
+        "pfx persisted v5 tls-params",
+        "pfx persisted v4 tls1.2 flags0",
     };
-    void *creds[1] = { (void *)ctx->leaf };
-    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]);
-         i++) {
-        WinSchannelCred schannel;
-        memset(&schannel, 0, sizeof(schannel));
-        schannel.dwVersion = 4;
-        schannel.cCreds = 1;
-        schannel.paCred = creds;
-        schannel.grbitEnabledProtocols = forms[i].protocols;
-        schannel.dwMinimumCipherStrength =
-            forms[i].min_strength;
-        schannel.dwFlags = forms[i].flags;
-        int64_t expiry = 0;
-        WinSecStatus status = g_win_tls.acquire_credentials(
-            NULL,
-            "Microsoft Unified Security Protocol Provider",
-            1, NULL, &schannel, NULL, NULL, cred, &expiry);
-        if (status == 0) {
-            fprintf(stderr, "tls: windows server Schannel "
-                            "credentials acquired (%s)\n",
-                    forms[i].label);
-            return true;
+    int first = ctx->acquire_form >= 0
+                    ? ctx->acquire_form : 0;
+    int last = ctx->acquire_form >= 0
+                   ? ctx->acquire_form + 1 : 7;
+    unsigned char *pfx_blob = NULL;
+    uint32_t pfx_len = 0;
+    uint16_t pfx_password[64];
+    bool pfx_tried = false;
+    bool pfx_ready = false;
+    for (int form = first; form < last; form++) {
+        bool good = false;
+        if (form == 0)
+            good = win_tls_acquire_v5(ctx->leaf, true,
+                                      labels[form], cred);
+        else if (form == 1)
+            good = win_tls_acquire_v5(ctx->leaf, false,
+                                      labels[form], cred);
+        else if (form == 2)
+            good = win_tls_acquire_v4(ctx->leaf,
+                                      labels[form], cred);
+        else {
+            if (!pfx_tried) {
+                pfx_tried = true;
+                pfx_ready = win_tls_pfx_export(
+                    ctx, &pfx_blob, &pfx_len, pfx_password,
+                    64);
+            }
+            if (pfx_ready)
+                good = win_tls_acquire_pfx(
+                    ctx, pfx_blob, pfx_len, pfx_password,
+                    form < 5, form == 3 || form == 5,
+                    labels[form], cred);
+            else
+                fprintf(stderr, "tls: windows server "
+                                "acquire form %s "
+                                "skipped, PFX export "
+                                "failed\n",
+                        labels[form]);
         }
-        fprintf(stderr, "tls: windows server Schannel "
-                        "acquire form %s failed "
-                        "(0x%08lx)\n",
-                forms[i].label,
-                (unsigned long)(uint32_t)status);
+        if (good) {
+            ctx->acquire_form = form;
+            break;
+        }
+        if (form == last - 1) {
+            if (pfx_blob) {
+                memset(pfx_blob, 0, pfx_len);
+                free(pfx_blob);
+            }
+            memset(pfx_password, 0, sizeof(pfx_password));
+            fprintf(stderr, "tls: windows server cannot "
+                            "acquire Schannel "
+                            "credentials, refusing to "
+                            "listen\n");
+            return false;
+        }
     }
-    fprintf(stderr, "tls: windows server cannot acquire "
-                    "Schannel credentials, refusing to "
-                    "listen\n");
-    return false;
+    if (pfx_blob) {
+        memset(pfx_blob, 0, pfx_len);
+        free(pfx_blob);
+    }
+    memset(pfx_password, 0, sizeof(pfx_password));
+    return true;
 }
 
 /* Diagnostic only, before the throwaway acquire: can
@@ -11321,6 +11731,7 @@ static void *win_tls_server_ctx_new(void) {
         win_tls_read_file(g_tls_key, &key_len);
     WinTlsServerCtx *ctx = xcalloc(1, sizeof(WinTlsServerCtx));
     ctx->refs = 1;
+    ctx->acquire_form = -1;
     bool good = cert_bytes && key_bytes;
     if (!good)
         fprintf(stderr, "tls: windows server cannot read "

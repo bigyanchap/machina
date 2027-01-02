@@ -6614,10 +6614,7 @@ def main():
               and "key_persisted" in mac_source
               and "CERT_KEY_PROV_INFO_PROP_ID" in mac_source
               and "credentials acquired" in mac_source
-              and "acquire form" in mac_source
-              and "tls1.2+tls1.3 min128 strong"
-                  in mac_source
-              and "0x400u | 0x1000u" in mac_source,
+              and "acquire form" in mac_source,
               "windows named key or ladder guard missing")
         # Windows server CI round 2, 2027-01-02: named
         # user store key still fails every acquire form,
@@ -6643,6 +6640,31 @@ def main():
               and "private key association" in mac_source
               and "administrator" in mac_source,
               "windows machine key store guard missing")
+        # Windows server CI round 3, 2027-01-02: machine
+        # store and association ok, every v4 form still
+        # SEC_E_UNKNOWN_CREDENTIALS. Guards: v5 with TLS
+        # parameters disabling below TLS 1.2, v5 plain, v4
+        # flags 0, PFX re-import no-persist then persisted,
+        # winning form cached, blob and password wiped.
+        check("tls windows server credential forms",
+              "SCH_CREDENTIALS version 5" in mac_source
+              and "WinTlsParameters" in mac_source
+              and "grbitDisabledProtocols = 0x3ffu"
+                  in mac_source
+              and "v5 tls-params alpn strong" in mac_source
+              and "v5 no-params strong" in mac_source
+              and "v4 tls1.2 flags0" in mac_source
+              and "PFXExportCertStoreEx" in mac_source
+              and "PFXImportCertStore" in mac_source
+              and "PKCS12_NO_PERSIST_KEY" in mac_source
+              and "PKCS12_ALWAYS_CNG_KSP" in mac_source
+              and "pfx no-persist v5" in mac_source
+              and "pfx persisted v4" in mac_source
+              and "acquire_form" in mac_source
+              and "memset(pfx_blob, 0, pfx_len)"
+                  in mac_source
+              and "memset(pfx_password, 0" in mac_source,
+              "windows credential form guard missing")
         win_check = (ROOT / "tests" /
                      "windows-tls-check.py").read_text()
         check("tls windows check covers server",
