@@ -46,7 +46,18 @@ sets key size and can-sign on key import, logs cipher
 fallbacks, and treats a server ALPN refusal as logged
 and non-fatal. Mac server proof is pending the rerun of
 make tls-server-test, whose output now prints server
-stderr on failure. The
+stderr on failure. Round 2 on the maintainer MacBook
+failed earlier still: curl exit 7, connection refused,
+both server streams empty, so a listen stage failed
+silently before accept. The listen path now logs every
+stage on stderr: grant match, identity load, resolve
+candidates with family, socket, bind with errno, listen,
+and the bound family and port; an ungranted listen names
+its refusal too. The example and test now use 127.0.0.1
+instead of localhost, because localhost can resolve to
+IPv6 first on macOS while another tool tries IPv4, and
+the test waits for the listening line and retries curl
+for up to 5 seconds. The
 Windows TLS server is not built yet and refuses, never
 plain. Native TLS is a later
 step. Plain TCP and

@@ -1952,7 +1952,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 814 tests at iteration 43, including a
+Make test is the suite, 815 tests at iteration 43, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2164,7 +2164,7 @@ exact, verified by running.
 | udp.machina | Locked UDP loopback echo in one program, bind and connect under exact grants | `./machina run --allow-effects 65 --allow-listen udp:127.0.0.1:0 --allow-net udp:127.0.0.1:0 examples/udp.machina` | `ping from Machina`, `pong from Machina`; without grants two blank lines |
 | property.machina | Five property functions, ids 8001 to 8005, int, string, array, float, bool | `./machina prop examples/property.machina` | Five PASS lines, 100 cases each, seed 1; plain run prints `run: machina prop examples/property.machina` |
 | tls.machina | Encrypted TLS client to localhost port 18443, certificate must name localhost | `./machina run --allow-effects 65 --allow-net tls:localhost:18443 examples/tls.machina`, plus `--tls-ca FILE` for a private or self-signed test server | The echoed `ping from Machina` from a TLS echo server; without the grant, or with an unverified certificate, one blank line and no program bytes sent |
-| tls-server.machina | Encrypted TLS server on localhost port 18444, one HTTPS request, tiny HTTP response | `make tls-server-test` proves it end to end; by hand `./machina run --allow-effects 65 --allow-listen tls:localhost:18444 --tls-cert FILE --tls-key FILE examples/tls-server.machina` then `curl --cacert FILE https://localhost:18444/` | The request line printed, `pong from Machina` fetched by curl; without the grant one blank line and nothing listening; plain TCP refused |
+| tls-server.machina | Encrypted TLS server on 127.0.0.1 port 18444, one HTTPS request, tiny HTTP response | `make tls-server-test` proves it end to end; by hand `./machina run --allow-effects 65 --allow-listen tls:127.0.0.1:18444 --tls-cert FILE --tls-key FILE examples/tls-server.machina` then `curl --cacert FILE https://127.0.0.1:18444/` | The request line printed, `pong from Machina` fetched by curl; without the grant one blank line and nothing listening; plain TCP refused |
 | fake-services.machina | Fake file system, clock, random, stdin, and env in one deterministic run | `./machina run --allow-effects 31 --fake-file 'seed.txt=hello seed\nsecond line\n' --fake-clock 1000 --fake-random 42 --fake-stdin 'typed line\n' --fake-env MACHINA_FAKE=fake-env-value examples/fake-services.machina` | `hello seed`, `written in memory`, `out.txt`, `seed.txt`, `1000`, `1001`, `674`, `typed line`, `fake-env-value`; no real file created |
 | data.machina | Split CSV-like text, join it back, string map lookup, result ok and error paths | `./machina run examples/data.machina` | `3`, `apple`, `apple,banana,cherry`, `truegreen`, `true42`, `falsenot found`, `7` |
 | modules/demo.manifest | Three modules, one local package, imported shape, function number 5 defined in all three modules | `./machina run examples/modules/demo.manifest` | `Hello from a package`, `81`, `42` on three lines |
@@ -2763,7 +2763,7 @@ rule. Native emit refuses
 TLS_CONNECT by name with E300 for now; verify says so. TLS
 server is a later phase with its own design. To test the
 client by hand, run `make tls-test-server` in one terminal.
-It makes a fresh localhost test certificate with the CA marks
+It makes a fresh 127.0.0.1 test certificate with the CA marks
 macOS requires, listens on port 18443, prints the exact client
 command for a second terminal, and answers `pong from
 Machina` on its own. It must answer on its own: a TLS read

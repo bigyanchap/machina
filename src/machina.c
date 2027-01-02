@@ -11013,6 +11013,24 @@ static void tls_server_ctx_free(void *ctx) {
 #endif
 }
 
+/* Runner stderr for a TLS listen, round 2 of the Mac server
+   test 2027-01-01: curl got connection refused and both
+   server streams were empty, so a listen stage failed
+   silently. Every stage now names itself: grant, identity,
+   resolve, socket, bind with errno, listen, and the bound
+   family and port. The program still sees only ok false. */
+static int net_last_error(void) {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+static const char *net_family_name(int family) {
+    return family == AF_INET6 ? "IPv6"
+         : family == AF_INET ? "IPv4" : "unknown family";
+}
+
 /* Open TCP connect or listen, UDP connect or bind. The host
    string is consumed by the caller either way. Refusal answers
    a dummy handle and ok false, before DNS and before socket. */
@@ -11036,9 +11054,14 @@ static Value net_open(int proto, bool is_listen,
                            host, &is_ip, &ip, &family, ip6);
     if (!shape || port < 0 || port > 65535 ||
         (!is_listen && port == 0)) {
+        if (is_listen)
+            fprintf(stderr, "net: listen refused, bad host "
+                            "or port %" PRId64 "\n", port);
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
     }
+    bool tls_listen = is_listen &&
+        (proto == 2 || net_granted(2, true, host, port));
     if (proto == 0 && is_listen) {
         /* NET_LISTEN under an exact tls listen grant makes a
            TLS listener, iteration 42. Both tcp and tls
@@ -11059,6 +11082,12 @@ static Value net_open(int proto, bool is_listen,
         if (tls_grant) {
             proto = 2;
             kind = 5;
+            fprintf(stderr, "tls: listen grant matched "
+                            "tls:%s:%" PRId64 "\n", host, port);
+        } else if (!tcp_grant) {
+            fprintf(stderr, "net: no listen grant for %s "
+                            "port %" PRId64 ", refusing "
+                            "before any socket\n", host, port);
         }
     }
     void *server_ctx = NULL;
@@ -11067,9 +11096,14 @@ static Value net_open(int proto, bool is_listen,
            use. Then runner files and platform, all before
            the socket exists. */
         if (!net_granted(proto, is_listen, host, port)) {
+            fprintf(stderr, "tls: no tls listen grant for "
+                            "%s port %" PRId64 ", refusing "
+                            "before any socket\n", host, port);
             Value y = { type, { .net = net_dummy(kind) } };
             return y;
         }
+        fprintf(stderr, "tls: loading server identity from "
+                        "--tls-cert and --tls-key\n");
         if (!g_tls_cert || !g_tls_key) {
             fprintf(stderr, "tls: TLS listener needs runner "
                             "--tls-cert FILE and --tls-key "
@@ -11103,8 +11137,16 @@ static Value net_open(int proto, bool is_listen,
         return y;
 #endif
     }
+    if (tls_listen && server_ctx)
+        fprintf(stderr, "tls: server identity loaded\n");
     if (!net_granted(proto, is_listen, host, port) ||
         !net_platform_init() || !net_reserve(is_listen)) {
+        if (is_listen && net_granted(proto, is_listen, host,
+                                     port))
+            fprintf(stderr, "net: listen refused for %s port "
+                            "%" PRId64 " at platform or "
+                            "listener limit stage\n",
+                    host, port);
         tls_server_ctx_free(server_ctx);
         Value y = { type, { .net = net_dummy(kind) } };
         return y;
@@ -11119,6 +11161,12 @@ static Value net_open(int proto, bool is_listen,
             s = socket(family, proto == 1 ? SOCK_DGRAM
                                           : SOCK_STREAM, 0);
             bool good = s != NET_INVALID_SOCKET;
+            if (!good)
+                fprintf(stderr, "net: listen socket failed "
+                                "for %s port %" PRId64
+                                " (%s, error %d)\n", host,
+                        port, net_family_name(family),
+                        net_last_error());
             if (good) {
                 int one = 1;
                 setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
@@ -11128,10 +11176,32 @@ static Value net_open(int proto, bool is_listen,
                            &one,
 #endif
                            sizeof(one));
-                good = bind(s, (struct sockaddr *)&addr,
-                            addr_len) == 0 &&
-                       (proto == 1 || listen(s, 16) == 0) &&
-                       net_set_timeouts(s);
+                if (bind(s, (struct sockaddr *)&addr,
+                         addr_len) != 0) {
+                    fprintf(stderr, "net: listen bind failed "
+                                    "for %s port %" PRId64
+                                    " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(family),
+                            net_last_error());
+                    good = false;
+                } else if (proto != 1 && listen(s, 16) != 0) {
+                    fprintf(stderr, "net: listen failed for "
+                                    "%s port %" PRId64
+                                    " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(family),
+                            net_last_error());
+                    good = false;
+                } else if (!net_set_timeouts(s)) {
+                    fprintf(stderr, "net: listen timeouts "
+                                    "failed for %s port %"
+                                    PRId64 " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(family),
+                            net_last_error());
+                    good = false;
+                }
             }
             if (!good) {
                 if (s != NET_INVALID_SOCKET) net_close_socket(s);
@@ -11148,8 +11218,21 @@ static Value net_open(int proto, bool is_listen,
         hints.ai_socktype = proto == 1 ? SOCK_DGRAM
                                        : SOCK_STREAM;
         struct addrinfo *result = NULL;
-        if (getaddrinfo(host, NULL, &hints, &result) != 0) {
+        int resolve_rc =
+            getaddrinfo(host, NULL, &hints, &result);
+        if (resolve_rc != 0) {
+            if (is_listen)
+                fprintf(stderr, "net: listen resolve failed "
+                                "for %s port %" PRId64
+                                " (getaddrinfo error %d)\n",
+                        host, port, resolve_rc);
             result = NULL;
+        } else if (is_listen) {
+            for (struct addrinfo *at = result; at;
+                 at = at->ai_next)
+                fprintf(stderr, "net: listen resolve %s "
+                                "gave %s candidate\n", host,
+                        net_family_name(at->ai_family));
         }
         for (struct addrinfo *at = result; at && s == NET_INVALID_SOCKET;
              at = at->ai_next) {
@@ -11166,7 +11249,15 @@ static Value net_open(int proto, bool is_listen,
             if (is_listen) {
                 NetSocket cand = socket(at->ai_family,
                     proto == 1 ? SOCK_DGRAM : SOCK_STREAM, 0);
-                if (cand == NET_INVALID_SOCKET) continue;
+                if (cand == NET_INVALID_SOCKET) {
+                    fprintf(stderr, "net: listen socket "
+                                    "failed for %s port %"
+                                    PRId64 " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(at->ai_family),
+                            net_last_error());
+                    continue;
+                }
                 int one = 1;
                 setsockopt(cand, SOL_SOCKET, SO_REUSEADDR,
 #ifdef _WIN32
@@ -11175,10 +11266,35 @@ static Value net_open(int proto, bool is_listen,
                            &one,
 #endif
                            sizeof(one));
+                bool cand_good = true;
                 if (bind(cand, (struct sockaddr *)&addr,
-                         (int)at->ai_addrlen) == 0 &&
-                    (proto == 1 || listen(cand, 16) == 0) &&
-                    net_set_timeouts(cand)) {
+                         (int)at->ai_addrlen) != 0) {
+                    fprintf(stderr, "net: listen bind failed "
+                                    "for %s port %" PRId64
+                                    " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(at->ai_family),
+                            net_last_error());
+                    cand_good = false;
+                } else if (proto != 1 &&
+                           listen(cand, 16) != 0) {
+                    fprintf(stderr, "net: listen failed for "
+                                    "%s port %" PRId64
+                                    " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(at->ai_family),
+                            net_last_error());
+                    cand_good = false;
+                } else if (!net_set_timeouts(cand)) {
+                    fprintf(stderr, "net: listen timeouts "
+                                    "failed for %s port %"
+                                    PRId64 " (%s, error %d)\n",
+                            host, port,
+                            net_family_name(at->ai_family),
+                            net_last_error());
+                    cand_good = false;
+                }
+                if (cand_good) {
                     s = cand;
                 } else {
                     net_close_socket(cand);
@@ -11192,6 +11308,10 @@ static Value net_open(int proto, bool is_listen,
         if (result) freeaddrinfo(result);
     }
     if (s == NET_INVALID_SOCKET) {
+        if (is_listen)
+            fprintf(stderr, "net: listen failed for %s port "
+                            "%" PRId64 ", no candidate "
+                            "bound\n", host, port);
         net_release(is_listen);
         tls_server_ctx_free(server_ctx);
         Value y = { type, { .net = net_dummy(kind) } };
@@ -11216,6 +11336,12 @@ static Value net_open(int proto, bool is_listen,
         if (getsockname(s, (struct sockaddr *)&bound,
                         &bound_len) == 0)
             bound_port = net_sockaddr_port(&bound);
+        if (is_listen && proto != 1)
+            fprintf(stderr, "%s: listening on %s port %"
+                            PRId64 " (%s)\n",
+                    proto == 2 ? "tls" : "net", host,
+                    bound_port,
+                    net_family_name(bound.ss_family));
     }
     MNet *net = xcalloc(1, sizeof(MNet));
     net->kind = kind;

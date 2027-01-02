@@ -6418,7 +6418,8 @@ def main():
         got = run(["run", "--allow-effects", "65",
                    str(tls_server_path)])
         check("tls server ungranted blank",
-              got.returncode == 0 and got.stdout == "\n",
+              got.returncode == 0 and got.stdout == "\n"
+              and "no listen grant" in got.stderr,
               f"{got.stdout!r} {got.stderr!r}")
         got = run(["explain", str(tls_server_path)])
         check("tls server explain in words",
@@ -6519,6 +6520,28 @@ def main():
               "Server stderr:" in tls_server_test
               and '"-sS"' in tls_server_test,
               "tls-server-test hides server stderr")
+        # Mac server round 2, 2027-01-01: curl exit 7
+        # connection refused, both streams empty, a listen
+        # stage failed silently. Guards: listen stage
+        # logging in source, 127.0.0.1 deterministic test,
+        # wait for listening line, curl retry, server poll.
+        check("tls listen stage logging named",
+              all(name in mac_source for name in (
+                  "listen grant matched",
+                  "loading server identity",
+                  "server identity loaded",
+                  "listen resolve",
+                  "listen socket failed",
+                  "listen bind failed",
+                  "listening on",
+                  "no listen grant",
+                  "net_family_name",
+                  "net_last_error"))
+              and "127.0.0.1" in tls_server_test
+              and "IP:127.0.0.1" in tls_server_test
+              and "wait_listening" in tls_server_test
+              and "server poll" in tls_server_test,
+              "listen stage logging guard missing")
 
         def tls_server_program(port):
             body = [

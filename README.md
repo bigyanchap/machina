@@ -112,7 +112,7 @@ check on a Windows runner on every push. `examples/tls.machina` is the client de
 
 TLS server, iteration 42 Linux, iteration 43 macOS:
 `examples/tls-server.machina` listens encrypted under an
-exact `--allow-listen tls:localhost:18444` grant with
+exact `--allow-listen tls:127.0.0.1:18444` grant with
 runner `--tls-cert FILE --tls-key FILE`, and answers one
 HTTPS request. The private key never enters the program.
 Plain TCP to the TLS port is refused, never read. Prove

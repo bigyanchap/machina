@@ -886,9 +886,9 @@ Mac run of `make tls-server-test`. The Windows TLS
 server is not built yet: a tls listen grant there
 refuses and never listens plain. Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
-localhost port 18444 and answers one HTTPS request with a
+127.0.0.1 port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,
-`make tls-server-test`: fresh localhost test certificate,
+`make tls-server-test`: fresh 127.0.0.1 test certificate,
 curl fetch trusting it, plain TCP refused, ungranted
 blank. Delete the test certificate and key after.
 
