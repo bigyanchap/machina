@@ -8206,11 +8206,14 @@ done:
 
 /* Validate the runner TLS server files at startup. Linux
    builds a throwaway context and macOS a throwaway
-   SecIdentity, so a bad certificate, bad key, or mismatched
-   pair exits 2 before anything runs. Windows has no TLS
-   server yet and only file presence is checked. */
+   SecIdentity, and Windows a throwaway Schannel identity,
+   so a bad certificate, bad key, or mismatched pair exits
+   2 before anything runs on all three. */
 #if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
 static bool mac_tls_server_files_valid(void);
+#endif
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+static bool win_tls_server_files_valid(void);
 #endif
 static bool tls_server_files_valid(void) {
 #if defined(__linux__)
@@ -8223,6 +8226,11 @@ static bool tls_server_files_valid(void) {
        bad certificate, bad key, or mismatched pair exits 2
        before anything runs, the same as Linux. */
     return mac_tls_server_files_valid();
+#elif defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    /* Iteration 44: build the Schannel identity in memory
+       so a bad certificate, bad key, or mismatched pair
+       exits 2 before anything runs, the same as Linux. */
+    return win_tls_server_files_valid();
 #else
     return true;
 #endif
@@ -9452,11 +9460,9 @@ static ssize_t mac_tls_write_conn(MNet *conn, const char *data,
    symbol is resolved with GetProcAddress and checked; a
    missing library or symbol fails closed with ok false,
    never plain TCP fallback, and there is no link dependency
-   on either library. Built and stub-compiled on Linux only:
-   no mingw cross compiler was present on the build host, so
-   the Windows branch is unproved until a real Windows
-   verdict, the same honesty pattern as the Mac branch in
-   iteration 40. MACHINA_TLS_WIN_STUB compiles this branch on
+   on either library. Proved on a real Windows runner in
+   GitHub Actions 2027-01-01. MACHINA_TLS_WIN_STUB compiles
+   this branch on
    Linux for syntax checking only; it never runs there,
    because the loader answers NULL off Windows.
 
@@ -9667,9 +9673,45 @@ typedef int32_t (WIN_TLS_CALL *WinCertFreeFn)(
 typedef int32_t (WIN_TLS_CALL *WinCryptStringFn)(
     const char *, uint32_t, uint32_t, unsigned char *,
     uint32_t *, uint32_t *, uint32_t *);
+/* Server side, iteration 44. AcceptSecurityContext mirrors
+   InitializeSecurityContext. The NCrypt calls take wide
+   strings, widened by hand from fixed ASCII names, so no
+   wide literal or header is needed. NCRYPT handles are
+   pointer sized; status is 32 bit. */
+typedef WinSecStatus (WIN_TLS_CALL *WinAcceptCtxFn)(
+    WinCredHandle *, WinCtxtHandle *, WinSecBufferDesc *,
+    uint32_t, uint32_t, WinCtxtHandle *, WinSecBufferDesc *,
+    uint32_t *, int64_t *);
+typedef int32_t (WIN_TLS_CALL *WinCertSetPropertyFn)(
+    const WinCertContext *, uint32_t, uint32_t,
+    const void *);
+typedef int32_t (WIN_TLS_CALL *WinNCryptOpenProviderFn)(
+    uintptr_t *, const uint16_t *, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptImportKeyFn)(
+    uintptr_t, uintptr_t, const uint16_t *, void *,
+    uintptr_t *, unsigned char *, uint32_t, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptExportKeyFn)(
+    uintptr_t, uintptr_t, const uint16_t *, void *,
+    unsigned char *, uint32_t, uint32_t *, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptSetPropertyFn)(
+    uintptr_t, const uint16_t *, unsigned char *, uint32_t,
+    uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptFreeObjectFn)(
+    uintptr_t);
+/* SecPkgContext_ConnectionInfo, layout exact. */
+typedef struct {
+    uint32_t dwProtocol;
+    uint32_t aiCipher;
+    uint32_t dwCipherStrength;
+    uint32_t aiHash;
+    uint32_t dwHashStrength;
+    uint32_t aiExch;
+    uint32_t dwExchStrength;
+} WinConnectionInfo;
 static struct {
     bool tried;
     bool ok;
+    bool server_ok;
     WinAcquireCredFn acquire_credentials;
     WinInitializeCtxFn initialize_context;
     WinQueryCtxFn query_context;
@@ -9688,6 +9730,13 @@ static struct {
     WinCertCreateFn cert_create_context;
     WinCertFreeFn cert_free_context;
     WinCryptStringFn crypt_string_to_binary;
+    WinAcceptCtxFn accept_context;
+    WinCertSetPropertyFn cert_set_property;
+    WinNCryptOpenProviderFn ncrypt_open_provider;
+    WinNCryptImportKeyFn ncrypt_import_key;
+    WinNCryptExportKeyFn ncrypt_export_key;
+    WinNCryptSetPropertyFn ncrypt_set_property;
+    WinNCryptFreeObjectFn ncrypt_free_object;
 } g_win_tls;
 
 /* Per-connection Schannel state, owned by the connection
@@ -9714,6 +9763,8 @@ typedef struct {
     void *ca_store;
     const WinCertContext *anchors[64];
     size_t anchor_count;
+    bool server;       /* accepted side, iteration 44 */
+    void *server_ctx;  /* refcounted identity, server only */
 } WinTlsConn;
 
 static void *win_tls_library(const char *name) {
@@ -9743,6 +9794,7 @@ static bool win_tls_load(void) {
     g_win_tls.tried = true;
     void *secur32 = win_tls_library("secur32.dll");
     void *crypt32 = win_tls_library("crypt32.dll");
+    void *ncrypt = win_tls_library("ncrypt.dll");
     if (!secur32 || !crypt32) { host_unlock(); return false; }
     g_win_tls.acquire_credentials = (WinAcquireCredFn)
         win_tls_symbol(secur32, "AcquireCredentialsHandleA");
@@ -9782,6 +9834,28 @@ static bool win_tls_load(void) {
         win_tls_symbol(crypt32, "CertFreeCertificateContext");
     g_win_tls.crypt_string_to_binary = (WinCryptStringFn)
         win_tls_symbol(crypt32, "CryptStringToBinaryA");
+    /* Server symbols, iteration 44. Every one is checked
+       into server_ok below; a missing library or symbol
+       refuses the TLS listener, never a plain fallback,
+       and never breaks the client route. */
+    g_win_tls.accept_context = (WinAcceptCtxFn)
+        win_tls_symbol(secur32, "AcceptSecurityContext");
+    g_win_tls.cert_set_property = (WinCertSetPropertyFn)
+        win_tls_symbol(crypt32,
+                       "CertSetCertificateContextProperty");
+    g_win_tls.ncrypt_open_provider =
+        (WinNCryptOpenProviderFn)win_tls_symbol(
+            ncrypt, "NCryptOpenStorageProvider");
+    g_win_tls.ncrypt_import_key = (WinNCryptImportKeyFn)
+        win_tls_symbol(ncrypt, "NCryptImportKey");
+    g_win_tls.ncrypt_export_key = (WinNCryptExportKeyFn)
+        win_tls_symbol(ncrypt, "NCryptExportKey");
+    g_win_tls.ncrypt_set_property =
+        (WinNCryptSetPropertyFn)win_tls_symbol(
+            ncrypt, "NCryptSetProperty");
+    g_win_tls.ncrypt_free_object =
+        (WinNCryptFreeObjectFn)win_tls_symbol(
+            ncrypt, "NCryptFreeObject");
     g_win_tls.ok = g_win_tls.acquire_credentials &&
         g_win_tls.initialize_context && g_win_tls.query_context &&
         g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
@@ -9794,6 +9868,14 @@ static bool win_tls_load(void) {
         g_win_tls.cert_create_context &&
         g_win_tls.cert_free_context &&
         g_win_tls.crypt_string_to_binary;
+    g_win_tls.server_ok = g_win_tls.ok && ncrypt &&
+        g_win_tls.accept_context &&
+        g_win_tls.cert_set_property &&
+        g_win_tls.ncrypt_open_provider &&
+        g_win_tls.ncrypt_import_key &&
+        g_win_tls.ncrypt_export_key &&
+        g_win_tls.ncrypt_set_property &&
+        g_win_tls.ncrypt_free_object;
     bool ok = g_win_tls.ok;
     host_unlock();
     return ok;
@@ -10237,6 +10319,9 @@ static bool win_tls_handshake_loop(WinTlsConn *st,
     return false;
 }
 
+static bool win_tls_accept_loop(WinTlsConn *st, bool first);
+static void win_tls_server_ctx_release(void *ctx_ptr);
+
 /* Free every Windows TLS resource exactly once. Shutdown
    is best effort inside one second: ApplyControlToken with
    SCHANNEL_SHUTDOWN, one InitializeSecurityContext round
@@ -10269,12 +10354,24 @@ static void win_tls_destroy_conn(MNet *net) {
             out_desc.pBuffers = &out_buffer;
             uint32_t ret_flags = 0;
             int64_t expiry = 0;
-            g_win_tls.initialize_context(
-                &st->cred, &st->ctx, NULL,
-                0x8u | 0x4u | 0x10u | 0x4000u | 0x100u |
-                    0x8000u | 0x80000u,
-                0, 0x10u, NULL, 0, &st->ctx, &out_desc,
-                &ret_flags, &expiry);
+            if (st->server) {
+                /* Server close_notify comes from one
+                   AcceptSecurityContext round. */
+                if (g_win_tls.server_ok)
+                    g_win_tls.accept_context(
+                        &st->cred, &st->ctx, NULL,
+                        0x8u | 0x4u | 0x10u | 0x4000u |
+                            0x100u | 0x8000u,
+                        0x10u, &st->ctx, &out_desc,
+                        &ret_flags, &expiry);
+            } else {
+                g_win_tls.initialize_context(
+                    &st->cred, &st->ctx, NULL,
+                    0x8u | 0x4u | 0x10u | 0x4000u | 0x100u |
+                        0x8000u | 0x80000u,
+                    0, 0x10u, NULL, 0, &st->ctx, &out_desc,
+                    &ret_flags, &expiry);
+            }
             if (out_buffer.cbBuffer > 0 &&
                 out_buffer.pvBuffer && st->fd >= 0) {
                 int64_t deadline = win_tls_now_ms() + 1000;
@@ -10299,6 +10396,10 @@ static void win_tls_destroy_conn(MNet *net) {
             g_win_tls.cert_free_context(st->anchors[i]);
         if (st->ca_store)
             g_win_tls.cert_close_store(st->ca_store, 0);
+    }
+    if (st->server_ctx) {
+        win_tls_server_ctx_release(st->server_ctx);
+        st->server_ctx = NULL;
     }
     free(st->enc);
     free(st->plain);
@@ -10370,8 +10471,11 @@ static ssize_t win_tls_read_conn(MNet *conn, char *buf,
                 memmove(st->enc, st->enc + st->enc_len - extra,
                         extra);
             st->enc_len = extra;
-            if (!win_tls_handshake_loop(st, false) ||
-                !win_tls_verify_peer(st))
+            if (st->server) {
+                if (!win_tls_accept_loop(st, false))
+                    return -1;
+            } else if (!win_tls_handshake_loop(st, false) ||
+                       !win_tls_verify_peer(st))
                 return -1;
             deadline = win_tls_deadline();
             continue;
@@ -10472,6 +10576,963 @@ static ssize_t win_tls_write_conn(MNet *conn,
     free(wire);
     return sent ? (ssize_t)chunk : -1;
 }
+
+/* TLS server through Schannel, iteration 44, Windows
+   interpreter. The identity is built in memory from the
+   runner-only PEM certificate chain and private key: the
+   chain goes into a memory certificate store, the key is
+   imported as an ephemeral NCrypt key with no name and no
+   persisted store entry, and the two are joined on the
+   leaf certificate context through
+   CERT_NCRYPT_KEY_HANDLE_PROP_ID. Nothing is written to
+   the Windows certificate store or key storage, the key
+   bytes and the import blob are wiped after import, and
+   the program never sees either file. RSA and EC keys are
+   accepted as PKCS#8, PKCS#1, or SEC1 PEM; encrypted keys
+   refuse. A mismatched pair refuses at startup validation,
+   before anything runs, by comparing the imported key
+   public half with the leaf certificate public key.
+   No client certificate is requested, SNI is ignored (one
+   certificate, version 1), ALPN offers http/1.1 only, and
+   plain TCP to the TLS port fails the handshake with no
+   plaintext read or sent. Every symbol is resolved and
+   checked into server_ok; a missing library or symbol
+   refuses the listener, never a plain fallback. */
+typedef struct {
+    int refs;
+    void *store;
+    const WinCertContext *leaf;
+    uintptr_t provider;
+    uintptr_t key;
+} WinTlsServerCtx;
+
+static void win_tls_server_ctx_release(void *ctx_ptr) {
+    WinTlsServerCtx *ctx = (WinTlsServerCtx *)ctx_ptr;
+    if (!ctx) return;
+    host_lock();
+    int refs = --ctx->refs;
+    host_unlock();
+    if (refs > 0) return;
+    if (g_win_tls.server_ok) {
+        if (ctx->key) g_win_tls.ncrypt_free_object(ctx->key);
+        if (ctx->provider)
+            g_win_tls.ncrypt_free_object(ctx->provider);
+        if (ctx->leaf)
+            g_win_tls.cert_free_context(ctx->leaf);
+        if (ctx->store)
+            g_win_tls.cert_close_store(ctx->store, 0);
+    }
+    free(ctx);
+}
+static void win_tls_server_ctx_retain(WinTlsServerCtx *ctx) {
+    host_lock();
+    ctx->refs++;
+    host_unlock();
+}
+
+/* Fixed ASCII name to the wide form NCrypt takes. */
+static bool win_widen(const char *text, uint16_t *out,
+                      size_t cap) {
+    size_t len = strlen(text);
+    if (len + 1 > cap) return false;
+    for (size_t i = 0; i < len; i++)
+        out[i] = (uint16_t)(unsigned char)text[i];
+    out[len] = 0;
+    return true;
+}
+static unsigned char *win_tls_read_file(const char *path,
+                                        size_t *len_out) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    size_t cap = 1048576;
+    unsigned char *bytes = xmalloc(cap + 1);
+    size_t len = fread(bytes, 1, cap + 1, file);
+    fclose(file);
+    if (len == 0 || len > cap) { free(bytes); return NULL; }
+    bytes[len] = '\0';
+    *len_out = len;
+    return bytes;
+}
+/* Decode the first PEM block with this label through
+   CryptStringToBinaryA, the same decoder the client CA
+   loader uses. Returns DER bytes the caller wipes. */
+static unsigned char *win_tls_pem_decode(
+        const unsigned char *pem, const char *label,
+        size_t *len_out) {
+    char begin_marker[64], end_marker[64];
+    snprintf(begin_marker, sizeof(begin_marker),
+             "-----BEGIN %s-----", label);
+    snprintf(end_marker, sizeof(end_marker),
+             "-----END %s-----", label);
+    const char *begin = strstr((const char *)pem,
+                               begin_marker);
+    if (!begin) return NULL;
+    const char *end = strstr(begin, end_marker);
+    if (!end) return NULL;
+    end += strlen(end_marker);
+    uint32_t der_len = 0;
+    if (!g_win_tls.crypt_string_to_binary(
+            begin, (uint32_t)(end - begin), 0, NULL,
+            &der_len, NULL, NULL) || der_len == 0)
+        return NULL;
+    unsigned char *der = xmalloc(der_len);
+    uint32_t der_cap = der_len;
+    if (!g_win_tls.crypt_string_to_binary(
+            begin, (uint32_t)(end - begin), 0, der, &der_cap,
+            NULL, NULL)) {
+        memset(der, 0, der_len);
+        free(der);
+        return NULL;
+    }
+    *len_out = der_cap;
+    return der;
+}
+/* One DER TLV at *at, the same walker shape as the Mac
+   identity code. Only short and long form lengths. */
+static bool win_der_tlv(const unsigned char **at,
+                        const unsigned char *end, int *tag,
+                        const unsigned char **content,
+                        size_t *content_len) {
+    if (end - *at < 2) return false;
+    *tag = (*at)[0];
+    size_t len = (*at)[1];
+    const unsigned char *p = *at + 2;
+    if (len & 0x80) {
+        size_t n = len & 0x7f;
+        if (n == 0 || n > 3 || (size_t)(end - p) < n)
+            return false;
+        len = 0;
+        for (size_t i = 0; i < n; i++)
+            len = (len << 8) | p[i];
+        p += n;
+    }
+    if ((size_t)(end - p) < len) return false;
+    *content = p;
+    *content_len = len;
+    *at = p + len;
+    return true;
+}
+/* Copy a DER integer into a fixed width big-endian field,
+   stripping the sign zero and left padding. */
+static bool win_der_int_field(const unsigned char *bytes,
+                              size_t len, unsigned char *out,
+                              size_t width) {
+    while (len > 1 && bytes[0] == 0) { bytes++; len--; }
+    if (len == 0 || len > width) return false;
+    memset(out, 0, width);
+    memcpy(out + width - len, bytes, len);
+    return true;
+}
+static void win_put_u32le(unsigned char *out, uint32_t v) {
+    out[0] = (unsigned char)v;
+    out[1] = (unsigned char)(v >> 8);
+    out[2] = (unsigned char)(v >> 16);
+    out[3] = (unsigned char)(v >> 24);
+}
+static uint32_t win_get_u32le(const unsigned char *in) {
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) |
+           ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
+/* PKCS#1 RSAPrivateKey DER to the BCRYPT_RSAKEY_BLOB form
+   NCryptImportKey takes under RSAPRIVATEBLOB: header with
+   magic RSA2, then exponent, modulus, prime1, prime2,
+   exponent1, exponent2, coefficient, private exponent,
+   each big-endian at its fixed width. Multi-prime keys
+   refuse. The caller wipes the blob after import. */
+static unsigned char *win_rsa_blob(const unsigned char *der,
+                                   size_t der_len,
+                                   size_t *blob_len) {
+    const unsigned char *at = der, *end = der + der_len;
+    int tag; const unsigned char *body; size_t body_len;
+    if (!win_der_tlv(&at, end, &tag, &body, &body_len) ||
+        tag != 0x30)
+        return NULL;
+    at = body; end = body + body_len;
+    const unsigned char *part[9];
+    size_t part_len[9];
+    for (int i = 0; i < 9; i++) {
+        if (!win_der_tlv(&at, end, &tag, &part[i],
+                         &part_len[i]) || tag != 0x02)
+            return NULL;
+    }
+    if (part_len[0] != 1 || part[0][0] != 0) return NULL;
+    const unsigned char *modulus = part[1];
+    size_t modulus_len = part_len[1];
+    while (modulus_len > 1 && modulus[0] == 0) {
+        modulus++; modulus_len--;
+    }
+    if (modulus_len < 128 || modulus_len > 1024) return NULL;
+    int bits = (int)modulus_len * 8;
+    unsigned char top = modulus[0];
+    while (!(top & 0x80)) { bits--; top <<= 1; }
+    size_t mod_width = (size_t)(bits + 7) / 8;
+    size_t prime_width = (mod_width + 1) / 2;
+    const unsigned char *exp = part[2];
+    size_t exp_len = part_len[2];
+    while (exp_len > 1 && exp[0] == 0) { exp++; exp_len--; }
+    if (exp_len == 0 || exp_len > 8) return NULL;
+    size_t total = 24 + exp_len + mod_width +
+                   prime_width * 5 + mod_width;
+    unsigned char *blob = xcalloc(1, total);
+    unsigned char *w = blob;
+    /* BCRYPT_RSAPRIVATE_MAGIC is RSA2, 0x32415352. */
+    win_put_u32le(w, 0x32415352u);
+    win_put_u32le(w + 4, (uint32_t)bits);
+    win_put_u32le(w + 8, (uint32_t)exp_len);
+    win_put_u32le(w + 12, (uint32_t)mod_width);
+    win_put_u32le(w + 16, (uint32_t)prime_width);
+    win_put_u32le(w + 20, (uint32_t)prime_width);
+    w += 24;
+    bool good = win_der_int_field(exp, exp_len, w, exp_len);
+    w += exp_len;
+    /* Field order after the header: exponent, modulus,
+       prime1, prime2, exponent1, exponent2, coefficient,
+       private exponent. PKCS#1 order is version, modulus,
+       exponent, private exponent, prime1, prime2,
+       exponent1, exponent2, coefficient. */
+    static const int order[7] = { 1, 4, 5, 6, 7, 8, 3 };
+    for (int i = 0; good && i < 7; i++) {
+        size_t width = (i == 0 || i == 6) ? mod_width
+                                          : prime_width;
+        good = win_der_int_field(part[order[i]],
+                                 part_len[order[i]], w, width);
+        w += width;
+    }
+    if (!good) {
+        memset(blob, 0, total);
+        free(blob);
+        return NULL;
+    }
+    *blob_len = total;
+    return blob;
+}
+
+/* Curve table: coordinate width and the BCRYPT ECDSA
+   private magic for P-256, P-384, and P-521. */
+static bool win_ec_curve(size_t coord, uint32_t *magic) {
+    /* BCRYPT_ECDSA_PRIVATE_P256_MAGIC 0x32534345,
+       P384 0x34534345, P521 0x36534345. */
+    if (coord == 32) { *magic = 0x32534345u; return true; }
+    if (coord == 48) { *magic = 0x34534345u; return true; }
+    if (coord == 66) { *magic = 0x36534345u; return true; }
+    return false;
+}
+/* SEC1 ECPrivateKey DER to BCRYPT_ECCKEY_BLOB under
+   ECCPRIVATEBLOB: header, X, Y, private scalar. The
+   public point comes from the [1] field; without it the
+   key refuses, the same rule as macOS. When the PKCS#8
+   wrapper named a curve coordinate width, it must match
+   the point. */
+static unsigned char *win_ec_blob(const unsigned char *der,
+                                  size_t der_len,
+                                  size_t want_coord,
+                                  size_t *blob_len) {
+    const unsigned char *at = der, *end = der + der_len;
+    int tag; const unsigned char *body; size_t body_len;
+    if (!win_der_tlv(&at, end, &tag, &body, &body_len) ||
+        tag != 0x30)
+        return NULL;
+    at = body; end = body + body_len;
+    const unsigned char *priv = NULL, *pub = NULL;
+    size_t priv_len = 0, pub_len = 0;
+    while (at < end) {
+        const unsigned char *content; size_t len;
+        if (!win_der_tlv(&at, end, &tag, &content, &len))
+            return NULL;
+        if (tag == 0x04 && !priv) {
+            priv = content; priv_len = len;
+        } else if (tag == 0xa1) {
+            const unsigned char *inner = content;
+            const unsigned char *inner_end = content + len;
+            const unsigned char *bits; size_t bits_len;
+            if (!win_der_tlv(&inner, inner_end, &tag, &bits,
+                             &bits_len) || tag != 0x03 ||
+                bits_len < 2 || bits[0] != 0)
+                return NULL;
+            pub = bits + 1; pub_len = bits_len - 1;
+        }
+    }
+    if (!priv || !pub || pub_len < 3 || pub[0] != 0x04 ||
+        ((pub_len - 1) % 2) != 0)
+        return NULL;
+    size_t coord = (pub_len - 1) / 2;
+    uint32_t magic = 0;
+    if (!win_ec_curve(coord, &magic)) return NULL;
+    if (want_coord != 0 && want_coord != coord) return NULL;
+    if (priv_len == 0 || priv_len > coord) return NULL;
+    size_t total = 8 + coord * 3;
+    unsigned char *blob = xcalloc(1, total);
+    win_put_u32le(blob, magic);
+    win_put_u32le(blob + 4, (uint32_t)coord);
+    memcpy(blob + 8, pub + 1, coord * 2);
+    if (!win_der_int_field(priv, priv_len,
+                           blob + 8 + coord * 2, coord)) {
+        memset(blob, 0, total);
+        free(blob);
+        return NULL;
+    }
+    *blob_len = total;
+    return blob;
+}
+
+/* Runner private key PEM to an NCrypt import blob plus
+   the blob type name. PKCS#8, PKCS#1, and SEC1 accepted;
+   encrypted keys refuse by name. */
+static unsigned char *win_tls_key_blob(
+        const unsigned char *pem, size_t *blob_len,
+        bool *is_ec) {
+    if (strstr((const char *)pem,
+               "-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+        fprintf(stderr, "tls: windows server private key "
+                        "is encrypted, refusing\n");
+        return NULL;
+    }
+    size_t der_len = 0;
+    unsigned char *der = win_tls_pem_decode(
+        pem, "RSA PRIVATE KEY", &der_len);
+    if (der) {
+        unsigned char *blob = win_rsa_blob(der, der_len,
+                                           blob_len);
+        memset(der, 0, der_len);
+        free(der);
+        *is_ec = false;
+        return blob;
+    }
+    der = win_tls_pem_decode(pem, "EC PRIVATE KEY",
+                             &der_len);
+    if (der) {
+        unsigned char *blob = win_ec_blob(der, der_len, 0,
+                                          blob_len);
+        memset(der, 0, der_len);
+        free(der);
+        *is_ec = true;
+        return blob;
+    }
+    der = win_tls_pem_decode(pem, "PRIVATE KEY", &der_len);
+    if (!der) return NULL;
+    /* PKCS#8: SEQUENCE { version, SEQUENCE { OID, params },
+       OCTET STRING inner key }. */
+    const unsigned char *at = der, *end = der + der_len;
+    int tag; const unsigned char *seq; size_t seq_len;
+    bool good = win_der_tlv(&at, end, &tag, &seq, &seq_len) &&
+                tag == 0x30;
+    const unsigned char *inner = NULL;
+    size_t inner_len = 0;
+    bool ec = false;
+    size_t want_coord = 0;
+    if (good) {
+        at = seq; end = seq + seq_len;
+        const unsigned char *part; size_t part_len;
+        good = win_der_tlv(&at, end, &tag, &part, &part_len) &&
+               tag == 0x02;
+        if (good)
+            good = win_der_tlv(&at, end, &tag, &part,
+                               &part_len) && tag == 0x30;
+        if (good) {
+            const unsigned char *alg = part;
+            const unsigned char *alg_end = part + part_len;
+            const unsigned char *oid; size_t oid_len;
+            good = win_der_tlv(&alg, alg_end, &tag, &oid,
+                               &oid_len) && tag == 0x06;
+            static const unsigned char rsa_oid[] = {
+                0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
+                0x01, 0x01, 0x01 };
+            static const unsigned char ec_oid[] = {
+                0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+            if (good && oid_len == sizeof(rsa_oid) &&
+                memcmp(oid, rsa_oid, oid_len) == 0)
+                ec = false;
+            else if (good && oid_len == sizeof(ec_oid) &&
+                     memcmp(oid, ec_oid, oid_len) == 0) {
+                ec = true;
+                /* Curve OID in the parameters names the
+                   coordinate width: P-256, P-384, P-521. */
+                static const unsigned char p256[] = {
+                    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
+                    0x01, 0x07 };
+                static const unsigned char p384[] = {
+                    0x2b, 0x81, 0x04, 0x00, 0x22 };
+                static const unsigned char p521[] = {
+                    0x2b, 0x81, 0x04, 0x00, 0x23 };
+                const unsigned char *curve; size_t curve_len;
+                if (win_der_tlv(&alg, alg_end, &tag, &curve,
+                                &curve_len) && tag == 0x06) {
+                    if (curve_len == sizeof(p256) &&
+                        memcmp(curve, p256, curve_len) == 0)
+                        want_coord = 32;
+                    else if (curve_len == sizeof(p384) &&
+                             memcmp(curve, p384,
+                                    curve_len) == 0)
+                        want_coord = 48;
+                    else if (curve_len == sizeof(p521) &&
+                             memcmp(curve, p521,
+                                    curve_len) == 0)
+                        want_coord = 66;
+                    else good = false;
+                } else good = false;
+            } else good = false;
+        }
+        if (good)
+            good = win_der_tlv(&at, end, &tag, &inner,
+                               &inner_len) && tag == 0x04;
+    }
+    unsigned char *blob = NULL;
+    if (good && !ec)
+        blob = win_rsa_blob(inner, inner_len, blob_len);
+    else if (good)
+        blob = win_ec_blob(inner, inner_len, want_coord,
+                           blob_len);
+    memset(der, 0, der_len);
+    free(der);
+    *is_ec = ec;
+    return blob;
+}
+
+/* Compare the imported key public half, exported back
+   from NCrypt, with the leaf certificate public key.
+   This is the mismatch refusal: Schannel is never asked
+   to discover a wrong pair mid-handshake. */
+static bool win_tls_key_matches_cert(uintptr_t key, bool is_ec,
+                                     const WinCertContext *leaf) {
+    uint16_t wide[64];
+    if (!win_widen(is_ec ? "ECCPUBLICBLOB" : "RSAPUBLICBLOB",
+                   wide, 64))
+        return false;
+    uint32_t exported_len = 0;
+    if (g_win_tls.ncrypt_export_key(key, 0, wide, NULL, NULL,
+                                    0, &exported_len,
+                                    0) != 0 ||
+        exported_len == 0 || exported_len > 65536)
+        return false;
+    unsigned char *exported = xmalloc(exported_len);
+    uint32_t got_len = 0;
+    bool good = g_win_tls.ncrypt_export_key(
+                    key, 0, wide, NULL, exported,
+                    exported_len, &got_len, 0) == 0 &&
+                got_len == exported_len;
+    /* Certificate subjectPublicKeyInfo: walk Certificate,
+       TBSCertificate, skip version, serial, algorithm,
+       issuer, validity, subject, then the SPKI sequence
+       holds algorithm and the public key bit string. */
+    const unsigned char *bits = NULL;
+    size_t bits_len = 0;
+    if (good) {
+        const unsigned char *at = leaf->pbCertEncoded;
+        const unsigned char *end = at + leaf->cbCertEncoded;
+        int tag; const unsigned char *seq; size_t seq_len;
+        good = win_der_tlv(&at, end, &tag, &seq, &seq_len) &&
+               tag == 0x30;
+        if (good) {
+            at = seq; end = seq + seq_len;
+            good = win_der_tlv(&at, end, &tag, &seq,
+                               &seq_len) && tag == 0x30;
+        }
+        if (good) {
+            at = seq; end = seq + seq_len;
+            const unsigned char *part; size_t part_len;
+            if (!win_der_tlv(&at, end, &tag, &part,
+                             &part_len))
+                good = false;
+            else if (tag == 0xa0) {
+                /* Explicit version present: six fields
+                   follow before the SPKI. */
+                for (int i = 0; good && i < 5; i++)
+                    good = win_der_tlv(&at, end, &tag, &part,
+                                       &part_len);
+            } else {
+                for (int i = 0; good && i < 4; i++)
+                    good = win_der_tlv(&at, end, &tag, &part,
+                                       &part_len);
+            }
+            if (good)
+                good = win_der_tlv(&at, end, &tag, &seq,
+                                   &seq_len) && tag == 0x30;
+            if (good) {
+                at = seq; end = seq + seq_len;
+                good = win_der_tlv(&at, end, &tag, &part,
+                                   &part_len) && tag == 0x30;
+                if (good)
+                    good = win_der_tlv(&at, end, &tag, &bits,
+                                       &bits_len) &&
+                           tag == 0x03 && bits_len >= 2 &&
+                           bits[0] == 0;
+                if (good) { bits++; bits_len--; }
+            }
+        }
+    }
+    if (good && !is_ec) {
+        /* Exported RSA public blob: header, exponent,
+           modulus. Certificate bit string: SEQUENCE of
+           modulus and exponent integers. */
+        if (exported_len < 24) good = false;
+        uint32_t exp_len = good ? win_get_u32le(exported + 8)
+                                : 0;
+        uint32_t mod_len = good ? win_get_u32le(exported + 12)
+                                : 0;
+        if (good && 24 + (size_t)exp_len + mod_len !=
+                        exported_len)
+            good = false;
+        const unsigned char *at = bits;
+        const unsigned char *end = bits + bits_len;
+        int tag; const unsigned char *seq; size_t seq_len;
+        if (good)
+            good = win_der_tlv(&at, end, &tag, &seq,
+                               &seq_len) && tag == 0x30;
+        const unsigned char *modulus = NULL, *exp = NULL;
+        size_t modulus_len = 0, cert_exp_len = 0;
+        if (good) {
+            at = seq; end = seq + seq_len;
+            good = win_der_tlv(&at, end, &tag, &modulus,
+                               &modulus_len) && tag == 0x02 &&
+                   win_der_tlv(&at, end, &tag, &exp,
+                               &cert_exp_len) && tag == 0x02;
+        }
+        if (good) {
+            while (modulus_len > 1 && modulus[0] == 0) {
+                modulus++; modulus_len--;
+            }
+            while (cert_exp_len > 1 && exp[0] == 0) {
+                exp++; cert_exp_len--;
+            }
+            const unsigned char *blob_exp = exported + 24;
+            const unsigned char *blob_mod =
+                exported + 24 + exp_len;
+            while (exp_len > 1 && blob_exp[0] == 0) {
+                blob_exp++; exp_len--;
+            }
+            while (mod_len > 1 && blob_mod[0] == 0) {
+                blob_mod++; mod_len--;
+            }
+            good = modulus_len == mod_len &&
+                   memcmp(modulus, blob_mod, mod_len) == 0 &&
+                   cert_exp_len == exp_len &&
+                   memcmp(exp, blob_exp, exp_len) == 0;
+        }
+    } else if (good && is_ec) {
+        /* Exported EC public blob: header, X, Y. The
+           certificate bit string is the uncompressed
+           point 0x04, X, Y. */
+        if (exported_len < 8) good = false;
+        uint32_t coord = good ? win_get_u32le(exported + 4)
+                              : 0;
+        good = good && coord > 0 &&
+               8 + (size_t)coord * 2 == exported_len &&
+               bits_len == 1 + (size_t)coord * 2 &&
+               bits[0] == 0x04 &&
+               memcmp(bits + 1, exported + 8,
+                      (size_t)coord * 2) == 0;
+    }
+    free(exported);
+    return good;
+}
+
+/* Acquire one inbound Schannel credential from the
+   identity. TLS 1.2 floor by construction:
+   SP_PROT_TLS1_2_SERVER 0x400 and SP_PROT_TLS1_3_SERVER
+   0x1000 only. SCH_USE_STRONG_CRYPTO 0x400000,
+   SCH_CRED_DISABLE_RECONNECTS 0x80 so no session is
+   resumed, minimum cipher strength 128. SECPKG_CRED_INBOUND
+   is 1. No root store: no client certificate is
+   requested, so there is no client chain to validate. */
+static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
+                                   WinCredHandle *cred) {
+    void *creds[1] = { (void *)ctx->leaf };
+    WinSchannelCred schannel;
+    memset(&schannel, 0, sizeof(schannel));
+    schannel.dwVersion = 4;
+    schannel.cCreds = 1;
+    schannel.paCred = creds;
+    schannel.grbitEnabledProtocols = 0x400u | 0x1000u;
+    schannel.dwMinimumCipherStrength = 128;
+    schannel.dwFlags = 0x400000u | 0x80u;
+    int64_t expiry = 0;
+    WinSecStatus status = g_win_tls.acquire_credentials(
+        NULL, "Microsoft Unified Security Protocol Provider",
+        1, NULL, &schannel, NULL, NULL, cred, &expiry);
+    if (status != 0) {
+        fprintf(stderr, "tls: windows server cannot acquire "
+                        "Schannel credentials (0x%08lx), "
+                        "refusing to listen\n",
+                (unsigned long)(uint32_t)status);
+        return false;
+    }
+    return true;
+}
+
+/* Build the server identity from the runner files, or
+   NULL with the stage named on stderr. Also acquires one
+   throwaway inbound credential, so a Schannel refusal is
+   a startup exit 2, not a first-connection surprise. */
+static void *win_tls_server_ctx_new(void) {
+    if (!g_tls_cert || !g_tls_key) return NULL;
+    if (!win_tls_load() || !g_win_tls.server_ok) {
+        fprintf(stderr, "tls: windows server Schannel or "
+                        "NCrypt unavailable, refusing to "
+                        "listen plain\n");
+        return NULL;
+    }
+    size_t cert_len = 0, key_len = 0;
+    unsigned char *cert_bytes =
+        win_tls_read_file(g_tls_cert, &cert_len);
+    unsigned char *key_bytes =
+        win_tls_read_file(g_tls_key, &key_len);
+    WinTlsServerCtx *ctx = xcalloc(1, sizeof(WinTlsServerCtx));
+    ctx->refs = 1;
+    bool good = cert_bytes && key_bytes;
+    if (!good)
+        fprintf(stderr, "tls: windows server cannot read "
+                        "--tls-cert or --tls-key file\n");
+    if (good) {
+        /* CERT_STORE_PROV_MEMORY is (LPCSTR)2. The chain
+           lives in this memory store only, so Schannel can
+           send intermediates and nothing persists. */
+        ctx->store = g_win_tls.cert_open_store(
+            (const char *)(uintptr_t)2, 0, 0, 0, NULL);
+        good = ctx->store != NULL;
+        if (!good)
+            fprintf(stderr, "tls: windows server cannot open "
+                            "memory certificate store\n");
+    }
+    size_t cert_count = 0;
+    if (good) {
+        const char *begin_marker =
+            "-----BEGIN CERTIFICATE-----";
+        const char *end_marker = "-----END CERTIFICATE-----";
+        char *cursor = (char *)cert_bytes;
+        bool saw_pem = false;
+        for (;;) {
+            char *begin = strstr(cursor, begin_marker);
+            if (!begin) break;
+            saw_pem = true;
+            char *end = strstr(begin, end_marker);
+            if (!end || cert_count >= 64) { good = false; break; }
+            end += strlen(end_marker);
+            uint32_t der_len = 0;
+            if (!g_win_tls.crypt_string_to_binary(
+                    begin, (uint32_t)(end - begin), 0, NULL,
+                    &der_len, NULL, NULL) || der_len == 0) {
+                good = false;
+                break;
+            }
+            unsigned char *der = xmalloc(der_len);
+            uint32_t der_cap = der_len;
+            const WinCertContext *cert = NULL;
+            if (g_win_tls.crypt_string_to_binary(
+                    begin, (uint32_t)(end - begin), 0, der,
+                    &der_cap, NULL, NULL))
+                cert = g_win_tls.cert_create_context(
+                    0x00010001u, der, der_cap);
+            free(der);
+            if (!cert) { good = false; break; }
+            const WinCertContext *stored = NULL;
+            /* CERT_STORE_ADD_ALWAYS is 4. The first
+               certificate is the leaf; the rest are chain. */
+            bool added = g_win_tls.cert_add_to_store(
+                ctx->store, cert, 4, &stored) != 0 && stored;
+            g_win_tls.cert_free_context(cert);
+            if (!added) { good = false; break; }
+            if (cert_count == 0) ctx->leaf = stored;
+            else g_win_tls.cert_free_context(stored);
+            cert_count++;
+            cursor = end;
+        }
+        if (good && !saw_pem) {
+            const WinCertContext *cert =
+                g_win_tls.cert_create_context(
+                    0x00010001u, cert_bytes,
+                    (uint32_t)cert_len);
+            const WinCertContext *stored = NULL;
+            bool added = cert &&
+                g_win_tls.cert_add_to_store(
+                    ctx->store, cert, 4, &stored) != 0 &&
+                stored;
+            if (cert) g_win_tls.cert_free_context(cert);
+            if (!added) good = false;
+            else {
+                ctx->leaf = stored;
+                cert_count = 1;
+            }
+        }
+        if (!good || cert_count == 0) {
+            fprintf(stderr, "tls: windows server certificate "
+                            "import failed, bad "
+                            "certificate data\n");
+            good = false;
+        }
+    }
+    if (good) {
+        size_t blob_len = 0;
+        bool is_ec = false;
+        unsigned char *blob =
+            win_tls_key_blob(key_bytes, &blob_len, &is_ec);
+        if (!blob) {
+            fprintf(stderr, "tls: windows server private key "
+                            "unwrap failed, want "
+                            "unencrypted RSA or EC PEM\n");
+            good = false;
+        } else {
+            uint16_t wide[128];
+            /* MS_KEY_STORAGE_PROVIDER. The imported key has
+               no name and is never finalized, so it is
+               ephemeral: no key storage entry is created. */
+            good = win_widen(
+                "Microsoft Software Key Storage Provider",
+                wide, 128) &&
+                g_win_tls.ncrypt_open_provider(
+                    &ctx->provider, wide, 0) == 0 &&
+                ctx->provider != 0;
+            if (!good)
+                fprintf(stderr, "tls: windows server cannot "
+                                "open NCrypt key storage "
+                                "provider\n");
+            if (good) {
+                good = win_widen(is_ec ? "ECCPRIVATEBLOB"
+                                       : "RSAPRIVATEBLOB",
+                                 wide, 128) &&
+                    g_win_tls.ncrypt_import_key(
+                        ctx->provider, 0, wide, NULL,
+                        &ctx->key, blob, (uint32_t)blob_len,
+                        0) == 0 && ctx->key != 0;
+                if (!good)
+                    fprintf(stderr, "tls: windows server "
+                                    "NCryptImportKey failed "
+                                    "for %s key\n",
+                            is_ec ? "EC" : "RSA");
+            }
+            memset(blob, 0, blob_len);
+            free(blob);
+            if (good && !win_tls_key_matches_cert(
+                            ctx->key, is_ec, ctx->leaf)) {
+                fprintf(stderr, "tls: windows server private "
+                                "key does not match leaf "
+                                "certificate\n");
+                good = false;
+            }
+            if (good) {
+                /* Sign and decrypt only, and no export of
+                   the private half after this point. A
+                   refusal here is logged, not fatal: the
+                   key already lives only in this process. */
+                uint32_t usage = 0x1u | 0x2u;
+                if (win_widen("Key Usage", wide, 128) &&
+                    g_win_tls.ncrypt_set_property(
+                        ctx->key, wide,
+                        (unsigned char *)&usage,
+                        sizeof(usage), 0) != 0)
+                    fprintf(stderr, "tls: windows server key "
+                                    "usage property refused, "
+                                    "continuing\n");
+                uint32_t export_policy = 0;
+                if (win_widen("Export Policy", wide, 128) &&
+                    g_win_tls.ncrypt_set_property(
+                        ctx->key, wide,
+                        (unsigned char *)&export_policy,
+                        sizeof(export_policy), 0) != 0)
+                    fprintf(stderr, "tls: windows server key "
+                                    "export policy refused, "
+                                    "continuing\n");
+            }
+        }
+    }
+    if (good) {
+        /* Join key to leaf. CERT_NCRYPT_KEY_HANDLE_PROP_ID
+           is 78, CERT_KEY_SPEC_PROP_ID is 6 with
+           CERT_NCRYPT_KEY_SPEC 0xffffffff. The context
+           holds the handle value; this identity keeps the
+           key alive by reference count. */
+        uint32_t key_spec = 0xffffffffu;
+        good = g_win_tls.cert_set_property(
+                   ctx->leaf, 78, 0,
+                   (const void *)(uintptr_t)ctx->key) != 0 &&
+               g_win_tls.cert_set_property(
+                   ctx->leaf, 6, 0, &key_spec) != 0;
+        if (!good)
+            fprintf(stderr, "tls: windows server cannot "
+                            "attach private key to "
+                            "certificate\n");
+    }
+    if (good) {
+        WinCredHandle cred;
+        if (win_tls_server_acquire(ctx, &cred))
+            g_win_tls.free_credentials(&cred);
+        else good = false;
+    }
+    if (cert_bytes) free(cert_bytes);
+    if (key_bytes) {
+        memset(key_bytes, 0, key_len);
+        free(key_bytes);
+    }
+    if (!good) {
+        win_tls_server_ctx_release(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+static bool win_tls_server_files_valid(void) {
+    void *ctx = win_tls_server_ctx_new();
+    if (!ctx) return false;
+    win_tls_server_ctx_release(ctx);
+    return true;
+}
+
+/* The AcceptSecurityContext loop, first accept and
+   renegotiation. Same enc buffering and SECBUFFER_EXTRA
+   rule as the client loop, one 5 second deadline, ALPN
+   http/1.1 offered on the first call only. Plain TCP, a
+   bad ClientHello, or a client that walks away fails
+   here with the status named; no plaintext moves. */
+static bool win_tls_accept_loop(WinTlsConn *st, bool first) {
+    int64_t deadline = win_tls_deadline();
+    WinAlpnProtocols alpn;
+    memset(&alpn, 0, sizeof(alpn));
+    alpn.ProtocolListsSize =
+        (uint32_t)sizeof(alpn.ProtocolLists);
+    alpn.ProtocolLists[0].ProtoNegoExt = 2;
+    alpn.ProtocolLists[0].ProtocolListSize = 9;
+    memcpy(alpn.ProtocolLists[0].ProtocolList,
+           "\x08http/1.1", 9);
+    bool need_input = st->enc_len == 0;
+    bool done = false;
+    for (int round = 0; round < 64; round++) {
+        if (win_tls_now_ms() >= deadline) {
+            fprintf(stderr, "tls: windows server handshake "
+                            "timed out after %d ms, "
+                            "connection refused\n",
+                    NET_TIMEOUT_MS);
+            return false;
+        }
+        if (need_input) {
+            if (win_tls_recv_more(st, deadline) <= 0) {
+                fprintf(stderr, "tls: windows server "
+                                "handshake failed, "
+                                "connection refused\n");
+                return false;
+            }
+            need_input = false;
+        }
+        WinSecBuffer in_buffers[3];
+        WinSecBufferDesc in_desc;
+        in_desc.ulVersion = 0;
+        in_desc.pBuffers = in_buffers;
+        /* SECBUFFER_TOKEN is 2, SECBUFFER_EMPTY is 0 and
+           Schannel rewrites that slot to SECBUFFER_EXTRA
+           when input bytes remain. ALPN rides the first
+           call as SECBUFFER_APPLICATION_PROTOCOLS, 18. */
+        in_buffers[0].cbBuffer = (uint32_t)st->enc_len;
+        in_buffers[0].BufferType = 2;
+        in_buffers[0].pvBuffer = st->enc;
+        int extra_index = 1;
+        if (first && round == 0) {
+            in_buffers[1].cbBuffer = (uint32_t)sizeof(alpn);
+            in_buffers[1].BufferType = 18;
+            in_buffers[1].pvBuffer = &alpn;
+            extra_index = 2;
+        }
+        in_buffers[extra_index].cbBuffer = 0;
+        in_buffers[extra_index].BufferType = 0;
+        in_buffers[extra_index].pvBuffer = NULL;
+        in_desc.cBuffers = (uint32_t)extra_index + 1;
+        WinSecBuffer out_buffer;
+        out_buffer.cbBuffer = 0;
+        out_buffer.BufferType = 2;
+        out_buffer.pvBuffer = NULL;
+        WinSecBufferDesc out_desc;
+        out_desc.ulVersion = 0;
+        out_desc.cBuffers = 1;
+        out_desc.pBuffers = &out_buffer;
+        uint32_t ret_flags = 0;
+        int64_t expiry = 0;
+        /* ASC_REQ_SEQUENCE_DETECT 0x8, REPLAY_DETECT 0x4,
+           CONFIDENTIALITY 0x10, EXTENDED_ERROR 0x4000,
+           ALLOCATE_MEMORY 0x100, STREAM 0x8000. No mutual
+           authentication flag, so no client certificate is
+           requested. Data representation is 0x10. */
+        WinSecStatus status = g_win_tls.accept_context(
+            &st->cred, st->ctx_valid ? &st->ctx : NULL,
+            &in_desc,
+            0x8u | 0x4u | 0x10u | 0x4000u | 0x100u | 0x8000u,
+            0x10u, &st->ctx, &out_desc, &ret_flags, &expiry);
+        if (status == 0 || status == 0x90312 ||
+            status == (WinSecStatus)0x80090318u)
+            st->ctx_valid = true;
+        bool sent = true;
+        if (out_buffer.cbBuffer > 0 && out_buffer.pvBuffer)
+            sent = win_tls_send_all(
+                st, (const unsigned char *)out_buffer.pvBuffer,
+                out_buffer.cbBuffer, deadline);
+        if (out_buffer.pvBuffer)
+            g_win_tls.free_context_buffer(out_buffer.pvBuffer);
+        if (!sent) return false;
+        size_t extra = 0;
+        if (in_buffers[extra_index].BufferType == 5 &&
+            in_buffers[extra_index].cbBuffer <= st->enc_len)
+            extra = in_buffers[extra_index].cbBuffer;
+        if (status == 0 || status == 0x90312) {
+            if (extra > 0 && extra < st->enc_len)
+                memmove(st->enc, st->enc + st->enc_len - extra,
+                        extra);
+            st->enc_len = extra;
+            if (status == 0) { done = true; break; }
+            /* SEC_I_CONTINUE_NEEDED: receive only when no
+               extra bytes already hold the next message. */
+            need_input = extra == 0;
+            continue;
+        }
+        if (status == (WinSecStatus)0x80090318u) {
+            /* SEC_E_INCOMPLETE_MESSAGE: keep every byte. */
+            need_input = true;
+            continue;
+        }
+        fprintf(stderr, "tls: windows server handshake "
+                        "failed (0x%08lx), connection "
+                        "refused\n",
+                (unsigned long)(uint32_t)status);
+        return false;
+    }
+    if (!done) {
+        fprintf(stderr, "tls: windows server handshake "
+                        "failed, connection refused\n");
+        return false;
+    }
+    if (!first) return true;
+    /* Stream sizes for EncryptMessage framing, then the
+       negotiated protocol rechecked against the floor:
+       SP_PROT_TLS1_2_SERVER 0x400 or TLS1_3_SERVER 0x1000,
+       nothing else passes. SECPKG_ATTR_STREAM_SIZES is 4,
+       SECPKG_ATTR_CONNECTION_INFO is 0x5a. */
+    if (g_win_tls.query_context(&st->ctx, 4u, &st->sizes) != 0 ||
+        st->sizes.cbMaximumMessage == 0) {
+        fprintf(stderr, "tls: windows server cannot read "
+                        "Schannel stream sizes, connection "
+                        "refused\n");
+        return false;
+    }
+    WinConnectionInfo info;
+    memset(&info, 0, sizeof(info));
+    /* Schannel reports the server protocol value or the
+       combined client plus server value depending on
+       version; accept exactly the TLS 1.2 and TLS 1.3
+       forms, nothing older. */
+    if (g_win_tls.query_context(&st->ctx, 0x5au, &info) != 0 ||
+        (info.dwProtocol != 0x400u &&
+         info.dwProtocol != 0xc00u &&
+         info.dwProtocol != 0x1000u &&
+         info.dwProtocol != 0x3000u)) {
+        fprintf(stderr, "tls: windows server negotiated "
+                        "protocol check failed (0x%lx), "
+                        "connection refused\n",
+                (unsigned long)info.dwProtocol);
+        return false;
+    }
+    fprintf(stderr, "tls: windows server handshake ok, "
+                    "protocol %s, cipher 0x%lx, %lu bit\n",
+            (info.dwProtocol == 0x1000u ||
+             info.dwProtocol == 0x3000u) ? "TLS1.3" : "TLS1.2",
+            (unsigned long)info.aiCipher,
+            (unsigned long)info.dwCipherStrength);
+    return true;
+}
 #endif /* _WIN32 or stub */
 
 
@@ -10536,6 +11597,8 @@ static bool net_destroy(MNet *net) {
         if (g_tls.ok) g_tls.ctx_free(net->tls_ctx);
 #elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
         if (g_mac_tls.ok) g_mac_tls.cf_release(net->tls_ctx);
+#elif defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+        win_tls_server_ctx_release(net->tls_ctx);
 #endif
         net->tls_ctx = NULL;
     }
@@ -11028,6 +12091,8 @@ static void tls_server_ctx_free(void *ctx) {
     if (g_tls.ok) g_tls.ctx_free(ctx);
 #elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
     if (g_mac_tls.ok) g_mac_tls.cf_release(ctx);
+#elif defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    win_tls_server_ctx_release(ctx);
 #else
     (void)ctx;
 #endif
@@ -11143,6 +12208,17 @@ static Value net_open(int proto, bool is_listen,
         /* Iteration 43: SecIdentity array from the runner
            PEM files, built before the socket exists. */
         server_ctx = mac_tls_server_certificates();
+        if (!server_ctx) {
+            fprintf(stderr, "tls: cannot load --tls-cert or "
+                            "--tls-key, refusing to listen\n");
+            Value y = { type, { .net = net_dummy(kind) } };
+            return y;
+        }
+#elif defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+        /* Iteration 44: Schannel identity in memory from
+           the runner PEM files, built before the socket
+           exists. Stage failures already named themselves. */
+        server_ctx = win_tls_server_ctx_new();
         if (!server_ctx) {
             fprintf(stderr, "tls: cannot load --tls-cert or "
                             "--tls-key, refusing to listen\n");
@@ -11425,11 +12501,12 @@ static Value net_accept(MNet *listener, bool *ok_out) {
    5 second deadline before the program sees a connection.
    Plain TCP to a TLS port fails the handshake and answers a
    dummy with ok false; no plaintext is read or sent. A
-   plain listener, a dummy, or Windows also answers ok
-   false, never a plain accept. Linux through OpenSSL,
-   macOS through SecureTransport, iteration 43. The accepted
-   connection reuses NET_READ, NET_WRITE, and
-   NET_CLOSE_CONN with the same byte limits. */
+   plain listener or a dummy also answers ok false, never a
+   plain accept. Linux through OpenSSL, macOS through
+   SecureTransport iteration 43, Windows through Schannel
+   iteration 44. The accepted connection reuses NET_READ,
+   NET_WRITE, and NET_CLOSE_CONN with the same byte
+   limits. */
 static Value net_accept_tls(MNet *listener, bool *ok_out) {
     *ok_out = false;
     if (listener->fd < 0 || listener->kind != 5 ||
@@ -11437,7 +12514,67 @@ static Value net_accept_tls(MNet *listener, bool *ok_out) {
         Value y = { T_CONNECTION, { .net = net_dummy(4) } };
         return y;
     }
-#if defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
+#if defined(_WIN32) || defined(MACHINA_TLS_WIN_STUB)
+    if (!net_wait((NetSocket)listener->fd, false)) {
+        fprintf(stderr, "tls: windows server accept timed "
+                        "out waiting for a connection\n");
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    NetSocket s = accept((NetSocket)listener->fd, NULL, NULL);
+    WinTlsConn *st = NULL;
+    bool good = s != NET_INVALID_SOCKET && g_win_tls.server_ok &&
+                listener->tls_ctx;
+    if (!good) {
+        fprintf(stderr, "tls: windows server accept failed "
+                        "before setup, socket %s, library "
+                        "%s, identity %s\n",
+                s == NET_INVALID_SOCKET ? "invalid" : "ok",
+                g_win_tls.server_ok ? "ok" : "unavailable",
+                listener->tls_ctx ? "ok" : "missing");
+    }
+    if (good) {
+        st = xcalloc(1, sizeof(WinTlsConn));
+        st->fd = (int64_t)s;
+        st->server = true;
+        st->server_ctx = listener->tls_ctx;
+        win_tls_server_ctx_retain(
+            (WinTlsServerCtx *)st->server_ctx);
+        snprintf(st->host, sizeof(st->host), "%s",
+                 listener->host);
+        /* One inbound credential per accepted connection,
+           from the refcounted identity, so closing the
+           listener first cannot pull the certificate or
+           key from under a live connection. */
+        good = win_tls_server_acquire(
+            (WinTlsServerCtx *)st->server_ctx, &st->cred);
+        if (good) st->cred_valid = true;
+    }
+    if (good && !win_tls_accept_loop(st, true)) good = false;
+    if (good && !net_set_timeouts(s)) good = false;
+    if (!good) {
+        if (st) {
+            MNet shell;
+            memset(&shell, 0, sizeof(shell));
+            shell.win_tls = st;
+            win_tls_destroy_conn(&shell);
+        }
+        if (s != NET_INVALID_SOCKET) net_close_socket(s);
+        net_release(false);
+        Value y = { T_CONNECTION, { .net = net_dummy(4) } };
+        return y;
+    }
+    MNet *net = xcalloc(1, sizeof(MNet));
+    net->kind = 4;
+    net->fd = (int64_t)s;
+    net->win_tls = st;
+    snprintf(net->host, sizeof(net->host), "%s",
+             listener->host);
+    *ok_out = true;
+    Value y = { T_CONNECTION, { .net = net } };
+    return y;
+#elif defined(__APPLE__) || defined(MACHINA_TLS_MAC_STUB)
     if (!net_wait((NetSocket)listener->fd, false)) {
         fprintf(stderr, "tls: mac server accept timed out "
                         "waiting for a connection\n");
@@ -70693,18 +71830,19 @@ static void usage(void) {
            "per destination: --allow-net tcp|udp|tls:HOST:PORT\n"
            "to connect, IPv6 bracketed tcp:[::1]:PORT,\n"
            "--allow-listen tcp|udp|tls:HOST:PORT to listen,\n"
-           "bind, or serve TLS. TLS server (Linux and macOS\n"
+           "bind, or serve TLS. TLS server (Linux, macOS, Windows\n"
            "interpreter) needs runner --tls-cert FILE and\n"
            "--tls-key FILE; the key never enters the program.\n"
-           "Windows TLS server not built yet, never plain.\n"
+           "Windows TLS server through Schannel, built,\n"
+           "unproved until a GitHub Actions Windows run.\n"
            "TLS is encrypted, certificate chain, expiry, and\n"
            "hostname checked, no insecure bypass. --tls-ca FILE\n"
            "names one extra runner-trusted CA for a private\n"
            "server; the program cannot set or widen it. Linux\n"
            "interpreter TLS through OpenSSL, macOS through\n"
            "SecureTransport (proved on a real Mac), Windows\n"
-           "through Schannel (built, unproved until a real\n"
-           "Windows verdict); native TLS refuses, never plain\n"
+           "through Schannel (proved in GitHub Actions);\n"
+           "native TLS refuses, never plain\n"
            "fallback. No grant means no network.\n"
            "Signing: the seal proves untouched, a signature proves\n"
            "untouched and author. --require-signature KEY, a public\n"
@@ -71002,11 +72140,12 @@ int main(int argc, char **argv) {
                        "server, runner\n"
                        "                   --tls-cert and "
                        "--tls-key, key never in\n"
-                       "                   the program; Linux "
-                       "and macOS interpreter,\n"
-                       "                   Windows server not "
-                       "built yet,\n"
-                       "                   native emit refuses "
+                       "                   the program; Linux,\n"
+                       "                   macOS, and Windows\n"
+                       "                   interpreter (Windows\n"
+                       "                   built, unproved until\n"
+                       "                   a CI run), native emit\n"
+                       "                   refuses "
                        "TLS_ACCEPT (964)\n"
                        "                   by name for now\n");
             }
@@ -71020,9 +72159,9 @@ int main(int argc, char **argv) {
                        "                   macOS through SecureTransport "
                        "(proved on a real Mac),\n"
                        "                   Windows through Schannel "
-                       "(built, unproved until a\n"
-                       "                   real Windows verdict), native "
-                       "emit refuses TLS_CONNECT\n"
+                       "(proved in GitHub\n"
+                       "                   Actions), native emit "
+                       "refuses TLS_CONNECT\n"
                        "                   by name for now\n");
             }
         }

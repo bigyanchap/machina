@@ -5,10 +5,10 @@
 The manual, book, and dictionary of Machina. One file. A stranger
 agent or a human can learn all of Machina from this file alone.
 
-This manual covers everything built through iteration 42. It is
+This manual covers everything built through iteration 44. It is
 updated every iteration. Its opcode dictionary is checked against
 the opcode table in the source, so no opcode is missing. There are
-235 opcodes.
+236 opcodes.
 
 Shorter companion documents still exist: the dictionary in
 [language.md](language.md), the workflow in
@@ -562,7 +562,7 @@ traps R004 instead of crashing the machine stack.
 
 ## 8. Complete opcode dictionary
 
-All 235 opcodes. Stack effect is written as `before -> after`,
+All 236 opcodes. Stack effect is written as `before -> after`,
 top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
@@ -920,7 +920,7 @@ chapter 12.
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
 | 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. | network 64 | emit-bin E300 named; emit-asm E300 |
-| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain; Windows server not built yet, refuse, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain and on Windows as an ephemeral NCrypt import with nothing persisted; Windows server built iteration 44, unproved until the GitHub Actions Windows run, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1952,7 +1952,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 816 tests at iteration 43, including a
+Make test is the suite, 819 tests at iteration 44, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2760,8 +2760,27 @@ and the handshake inside one 5 second deadline. Revocation
 checking is whatever the operating system stack does; Machina
 adds no revocation side channel that would break the grant
 rule. Native emit refuses
-TLS_CONNECT by name with E300 for now; verify says so. TLS
-server is a later phase with its own design. To test the
+TLS_CONNECT by name with E300 for now; verify says so.
+TLS server, iterations 42, 43, and 44: NET_LISTEN under
+an exact tls listen grant makes a TLS listener and
+TLS_ACCEPT (964) completes the server handshake inside
+5 seconds before the program sees a connection. Runner
+--tls-cert and --tls-key together supply the identity;
+bad or mismatched files exit 2 before anything runs and
+the key never enters the program. TLS 1.2 floor, ALPN
+http/1.1, SNI ignored with one certificate, no client
+certificate requested, plain TCP refused with no
+plaintext. Linux through OpenSSL, macOS through
+SecureTransport with a SecIdentity built in memory, no
+keychain, proved on a real Mac 2027-01-02, and Windows
+through Schannel AcceptSecurityContext with the chain in
+a memory certificate store and the key as an ephemeral
+NCrypt import, nothing persisted, mismatched pair
+refused by public half compare; Windows server built,
+unproved until the GitHub Actions Windows run of the
+extended check script, server cases included, no
+workflow change needed. Prove it with
+make tls-server-test on Linux or Mac. To test the
 client by hand, run `make tls-test-server` in one terminal.
 It makes a fresh 127.0.0.1 test certificate with the CA marks
 macOS requires, listens on port 18443, prints the exact client

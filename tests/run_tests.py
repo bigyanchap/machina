@@ -6211,11 +6211,11 @@ def main():
                   not in mac_source,
               "windows portability guard missing")
         got = run(["verify", str(tls_path)])
-        check("tls verify mac proved windows unproved",
+        check("tls verify mac and windows proved",
               "proved on a real Mac" in got.stdout
               and "Schannel" in got.stdout
-              and "unproved until a" in got.stdout
-              and "real Windows verdict" in got.stdout,
+              and "proved in GitHub" in got.stdout
+              and "Actions" in got.stdout,
               got.stdout)
         for target in ("linux-x64", "linux-arm64",
                        "macos-arm64", "windows-x64"):
@@ -6558,6 +6558,52 @@ def main():
               and 'dlsym(cf, "kCFTypeArrayCallBacks")'
                   in mac_source,
               "CF constant loaded without dereference")
+        # Windows server, iteration 44: Schannel accept
+        # loop, ephemeral NCrypt identity in memory, no
+        # persisted store entry, mismatch refused by
+        # public half compare before Schannel runs.
+        # Unproved until the GitHub Actions Windows run;
+        # the stub compile above covers syntax only.
+        check("tls windows server symbols named",
+              all(name in mac_source for name in (
+                  "ncrypt.dll", "AcceptSecurityContext",
+                  "CertSetCertificateContextProperty",
+                  "NCryptOpenStorageProvider",
+                  "NCryptImportKey", "NCryptExportKey",
+                  "NCryptSetProperty", "NCryptFreeObject",
+                  "Microsoft Software Key Storage Provider",
+                  "RSAPRIVATEBLOB", "ECCPRIVATEBLOB",
+                  "RSAPUBLICBLOB", "ECCPUBLICBLOB",
+                  "win_tls_server_ctx_new",
+                  "win_tls_accept_loop",
+                  "win_tls_key_matches_cert"))
+              and "server_ok" in mac_source,
+              "windows server symbol missing from source")
+        check("tls windows server guards named",
+              "CERT_NCRYPT_KEY_HANDLE_PROP_ID" in mac_source
+              and "SECPKG_CRED_INBOUND" in mac_source
+              and "SP_PROT_TLS1_2_SERVER" in mac_source
+              and "SP_PROT_TLS1_3_SERVER" in mac_source
+              and "SCH_CRED_DISABLE_RECONNECTS" in mac_source
+              and "SECPKG_ATTR_CONNECTION_INFO" in mac_source
+              and "no client certificate is" in mac_source
+              and "ephemeral" in mac_source
+              and "does not match leaf" in mac_source
+              and "windows server handshake ok" in mac_source
+              and "windows server handshake" in mac_source
+              and "memset(blob, 0, blob_len)" in mac_source
+              and "memset(key_bytes, 0, key_len)"
+                  in mac_source,
+              "windows server guard missing")
+        win_check = (ROOT / "tests" /
+                     "windows-tls-check.py").read_text()
+        check("tls windows check covers server",
+              "server-encrypted" in win_check
+              and "server-plain" in win_check
+              and "server-ungranted" in win_check
+              and "pong from Machina" in win_check
+              and "No workflow change is needed" in win_check,
+              "windows check script misses server cases")
 
         def tls_server_program(port):
             body = [

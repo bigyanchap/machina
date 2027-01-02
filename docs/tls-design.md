@@ -19,7 +19,8 @@ the Windows check to a Windows runner with MSYS2 UCRT64
 and `mingw32-make CC=gcc` (the mingw make package
 installs `mingw32-make.exe`, not `make.exe`) on every push. Iteration 42
 builds the TLS server phase, Linux interpreter first,
-and iteration 43 adds the macOS server:
+iteration 43 adds the macOS server, and iteration 44
+adds the Windows server:
 NET_LISTEN under an exact tls listen grant makes a TLS
 listener, opcode 964 is TLS_ACCEPT (the optional
 TLS_NEGOTIATED idea is cut), runner --tls-cert and
@@ -46,7 +47,11 @@ sets key size and can-sign on key import, logs cipher
 fallbacks, and treats a server ALPN refusal as logged
 and non-fatal. Mac server proof is pending the rerun of
 make tls-server-test, whose output now prints server
-stderr on failure. Round 2 on the maintainer MacBook
+stderr on failure. Mac server was proved on the
+maintainer MacBook 2027-01-02 after the round 3 fix:
+CoreFoundation constants loaded by dlsym needed
+dereference, and passing the variable address crashed
+with SIGBUS before any log. Round 2 on the maintainer MacBook
 failed earlier still: curl exit 7, connection refused,
 both server streams empty, so a listen stage failed
 silently before accept. The listen path now logs every
@@ -57,9 +62,18 @@ its refusal too. The example and test now use 127.0.0.1
 instead of localhost, because localhost can resolve to
 IPv6 first on macOS while another tool tries IPv4, and
 the test waits for the listening line and retries curl
-for up to 5 seconds. The
-Windows TLS server is not built yet and refuses, never
-plain. Native TLS is a later
+for up to 5 seconds. Iteration 44 builds the Windows
+server through Schannel AcceptSecurityContext, identity
+in memory: chain in a memory certificate store, key as
+an ephemeral NCrypt import (RSA or EC, PKCS#8, PKCS#1,
+or SEC1; encrypted keys refuse), joined to the leaf by
+CERT_NCRYPT_KEY_HANDLE_PROP_ID, mismatched pair refused
+by public half compare, nothing persisted to the Windows
+store, key bytes wiped after import. The check script
+gained server cases in the same CI step, so no workflow
+change is needed. Built and stub-compiled on Linux,
+unproved until the GitHub Actions Windows run. Native
+TLS is a later
 step. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 

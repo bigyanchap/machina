@@ -110,7 +110,8 @@ rules; those are fixed. A GitHub Actions workflow,
 `.github/workflows/windows-tls.yml`, runs the Windows TLS
 check on a Windows runner on every push. `examples/tls.machina` is the client demo.
 
-TLS server, iteration 42 Linux, iteration 43 macOS:
+TLS server, iteration 42 Linux, iteration 43 macOS,
+iteration 44 Windows:
 `examples/tls-server.machina` listens encrypted under an
 exact `--allow-listen tls:127.0.0.1:18444` grant with
 runner `--tls-cert FILE --tls-key FILE`, and answers one
@@ -119,8 +120,11 @@ Plain TCP to the TLS port is refused, never read. Prove
 it with `make tls-server-test`, one command on Linux or
 Mac. The macOS server builds its identity in memory from
 the PEM files, no keychain; proved on a real Mac
-2027-01-02, all three test stages pass. The Windows TLS server is not built yet and
-refuses, never plain. The plain
+2027-01-02, all three test stages pass. The Windows
+server uses Schannel with an ephemeral NCrypt key import
+in memory, nothing persisted to the Windows store;
+built, unproved until the GitHub Actions Windows run.
+The plain
 example serves a tiny HTTP response to itself on loopback
 and prints it.
 

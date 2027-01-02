@@ -278,7 +278,8 @@ commit f020b6ec; the first Windows CI compile found real
 portability errors, now fixed, and the rerun went green,
 Linux guard job green in the same run.
 Native emit refuses TLS_CONNECT E300 named.
-TLS server, iteration 42 Linux, iteration 43 macOS:
+TLS server, iteration 42 Linux, iteration 43 macOS,
+iteration 44 Windows:
 NET_LISTEN (951) under an exact `--allow-listen
 tls:HOST:PORT` grant makes a TLS listener, and TLS_ACCEPT
 (964) `listener -> listener connection bool` accepts one
@@ -308,9 +309,8 @@ memory from the PEM certificate and RSA or EC private
 key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
 Mac server proved on a real Mac 2027-01-02:
-`make tls-server-test` passes all three stages. The Windows TLS
-server is not built yet: a tls listen grant there
-refuses and never listens plain. Native emit refuses TLS_ACCEPT by
+`make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an ephemeral NCrypt import with no name and no persisted store entry, key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Built and stub-compiled on Linux, unproved until the GitHub Actions Windows run of the extended check script, which now also runs the server cases: encrypted pong, plain refused, ungranted blank.
+Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
 127.0.0.1 port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,
@@ -321,8 +321,11 @@ blank. Delete the test certificate and key after.
 CI proof is `.github/workflows/windows-tls.yml`, which builds with
 MSYS2 UCRT64 on a Windows runner, builds with
 `mingw32-make CC=gcc`, and runs
-`tests/windows-tls-check.py`: ungranted blank, no-CA
-rejected, with-CA pong. The check script is portable and
+`tests/windows-tls-check.py`: client ungranted blank,
+no-CA rejected, with-CA pong, then server encrypted
+pong, plain refused, ungranted blank. No workflow change
+was needed for the server cases; the same step runs the
+extended script. The check script is portable and
 runs on Linux and macOS against `make tls-test-server`.
 See `examples/tls.machina`. Hand test: `make
 tls-test-server` in one terminal, then the client command it

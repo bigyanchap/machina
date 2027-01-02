@@ -235,12 +235,12 @@ source is a security bug, not a cosmetic bug.
   the floor by the enabled protocol set, strong crypto is
   required, SNI carries the granted hostname, ALPN offers
   http/1.1 only, and a client certificate request fails
-  closed. Windows TLS is built and stub-compiled on Linux
-  only, no mingw cross compiler was present on the build
-  host, and it is unproved until a real Windows verdict;
-  a missing library or symbol answers ok false, never plain
-  fallback. Native emit refuses TLS_CONNECT by name.
-  TLS server, iteration 42 Linux, iteration 43 macOS:
+  closed. Windows TLS client is proved on a GitHub
+  Actions Windows runner; a missing library or symbol
+  answers ok false, never plain fallback. Native emit
+  refuses TLS_CONNECT by name.
+  TLS server, iteration 42 Linux, iteration 43 macOS,
+  iteration 44 Windows:
   NET_LISTEN under an exact tls listen grant makes a TLS
   listener, TLS_ACCEPT (964) completes the handshake
   before the program sees a connection, and the runner
@@ -260,9 +260,14 @@ source is a security bug, not a cosmetic bug.
   and the bind address are the access control. On macOS
   the identity is built in memory from the PEM files by
   SecIdentityCreate, no keychain, and key bytes are wiped
-  after import; encrypted private keys refuse. The
-  Windows TLS server is not built yet and refuses, never
-  plain. Native emit refuses TLS_ACCEPT by name.
+  after import; encrypted private keys refuse. On
+  Windows the chain lives in a memory certificate store
+  and the key is an ephemeral NCrypt import with no name
+  and no persisted store entry, key bytes wiped after
+  import, mismatched pair refused by public half compare
+  before Schannel runs; built and stub-compiled on Linux,
+  unproved until the GitHub Actions Windows run. Native
+  emit refuses TLS_ACCEPT by name.
   Revocation is whatever the operating system stack does;
   Machina adds no side channel that breaks the grant rule.
   On Windows chain building is cache-only for URL

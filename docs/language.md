@@ -849,10 +849,11 @@ run time and proved on a real Mac on 2027-01-01 (ungranted
 blank, self-signed rejected, `--tls-ca` accepted, pong
 received), Windows through Schannel and the certificate
 chain API loaded at run time from secur32.dll and
-crypt32.dll, built and stub-compiled on Linux and unproved
-until a real Windows verdict. Native emit refuses
+crypt32.dll, proved on a GitHub Actions Windows
+runner. Native emit refuses
 TLS_CONNECT by name with E300. Read, write, and close reuse 953, 954, and 955.
-TLS server, iteration 42 Linux, iteration 43 macOS:
+TLS server, iteration 42 Linux, iteration 43 macOS,
+iteration 44 Windows:
 NET_LISTEN (951) under an exact `--allow-listen
 tls:HOST:PORT` grant makes a TLS listener, and TLS_ACCEPT
 (964) `listener -> listener connection bool` accepts one
@@ -882,9 +883,8 @@ memory from the PEM certificate and RSA or EC private
 key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
 Mac server proved on a real Mac 2027-01-02:
-`make tls-server-test` passes all three stages. The Windows TLS
-server is not built yet: a tls listen grant there
-refuses and never listens plain. Native emit refuses TLS_ACCEPT by
+`make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an ephemeral NCrypt import with no name and no persisted store entry, key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Built and stub-compiled on Linux, unproved until the GitHub Actions Windows run of the extended check script, which now also runs the server cases: encrypted pong, plain refused, ungranted blank.
+Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
 127.0.0.1 port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,
