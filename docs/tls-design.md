@@ -1,6 +1,6 @@
 # Machina TLS design
 
-Iteration 39
+Status: design approved by Bigyan, Route A. Iteration 39
 built the Linux interpreter TLS client from this design:
 opcode 963 TLS_CONNECT, grant word tls:, mandatory chain,
 expiry, and hostname verification, runner-only --tls-ca, no
@@ -75,7 +75,7 @@ cannot use an ephemeral unnamed key or a user store
 key for server credentials. Administrator rights may
 be required to write the machine store; without them
 the import falls back to the user store, logged. A
-crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close. Key bytes wiped
+crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Key bytes wiped
 after import. The check script
 gained server cases in the same CI step, so no workflow
 change is needed. Built and stub-compiled on Linux,

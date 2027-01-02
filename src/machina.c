@@ -9766,6 +9766,27 @@ typedef void *(WIN_TLS_CALL *WinPfxImportFn)(
     WinCryptDataBlob *, const uint16_t *, uint32_t);
 typedef const WinCertContext *(WIN_TLS_CALL *WinCertEnumFn)(
     void *, const WinCertContext *);
+/* Round 4: NCryptGetProperty for key diagnostics, and the
+   legacy CryptoAPI route from advapi32, the classic
+   Schannel server sample shape. HCRYPTPROV and HCRYPTKEY
+   are pointer-sized handles. CertDuplicateCertificate-
+   Context gives the CAPI route its own leaf context, so
+   attaching the legacy provider never disturbs the
+   NCrypt association on the original. */
+typedef int32_t (WIN_TLS_CALL *WinNCryptGetPropertyFn)(
+    uintptr_t, const uint16_t *, unsigned char *, uint32_t,
+    uint32_t *, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinCryptAcquireContextFn)(
+    uintptr_t *, const char *, const char *, uint32_t,
+    uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinCryptImportKeyFn)(
+    uintptr_t, const unsigned char *, uint32_t, uintptr_t,
+    uint32_t, uintptr_t *);
+typedef int32_t (WIN_TLS_CALL *WinCryptDestroyKeyFn)(uintptr_t);
+typedef int32_t (WIN_TLS_CALL *WinCryptReleaseContextFn)(
+    uintptr_t, uint32_t);
+typedef const WinCertContext *(WIN_TLS_CALL *WinCertDupFn)(
+    const WinCertContext *);
 /* SecPkgContext_ConnectionInfo, layout exact. */
 typedef struct {
     uint32_t dwProtocol;
@@ -9811,6 +9832,12 @@ static struct {
     WinPfxExportFn pfx_export;
     WinPfxImportFn pfx_import;
     WinCertEnumFn cert_enum_store;
+    WinNCryptGetPropertyFn ncrypt_get_property;
+    WinCryptAcquireContextFn crypt_acquire_context;
+    WinCryptImportKeyFn crypt_import_key;
+    WinCryptDestroyKeyFn crypt_destroy_key;
+    WinCryptReleaseContextFn crypt_release_context;
+    WinCertDupFn cert_dup_context;
 } g_win_tls;
 
 /* Per-connection Schannel state, owned by the connection
@@ -9869,6 +9896,7 @@ static bool win_tls_load(void) {
     void *secur32 = win_tls_library("secur32.dll");
     void *crypt32 = win_tls_library("crypt32.dll");
     void *ncrypt = win_tls_library("ncrypt.dll");
+    void *advapi32 = win_tls_library("advapi32.dll");
     if (!secur32 || !crypt32) { host_unlock(); return false; }
     g_win_tls.acquire_credentials = (WinAcquireCredFn)
         win_tls_symbol(secur32, "AcquireCredentialsHandleA");
@@ -9945,6 +9973,22 @@ static bool win_tls_load(void) {
         crypt32, "PFXImportCertStore");
     g_win_tls.cert_enum_store = (WinCertEnumFn)win_tls_symbol(
         crypt32, "CertEnumCertificatesInStore");
+    g_win_tls.ncrypt_get_property =
+        (WinNCryptGetPropertyFn)win_tls_symbol(
+            ncrypt, "NCryptGetProperty");
+    g_win_tls.crypt_acquire_context =
+        (WinCryptAcquireContextFn)win_tls_symbol(
+            advapi32, "CryptAcquireContextA");
+    g_win_tls.crypt_import_key = (WinCryptImportKeyFn)
+        win_tls_symbol(advapi32, "CryptImportKey");
+    g_win_tls.crypt_destroy_key = (WinCryptDestroyKeyFn)
+        win_tls_symbol(advapi32, "CryptDestroyKey");
+    g_win_tls.crypt_release_context =
+        (WinCryptReleaseContextFn)win_tls_symbol(
+            advapi32, "CryptReleaseContext");
+    g_win_tls.cert_dup_context = (WinCertDupFn)
+        win_tls_symbol(crypt32,
+                       "CertDuplicateCertificateContext");
     g_win_tls.ok = g_win_tls.acquire_credentials &&
         g_win_tls.initialize_context && g_win_tls.query_context &&
         g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
@@ -9969,7 +10013,13 @@ static bool win_tls_load(void) {
         g_win_tls.ncrypt_delete_key &&
         g_win_tls.crypt_acquire_cert_key &&
         g_win_tls.pfx_export && g_win_tls.pfx_import &&
-        g_win_tls.cert_enum_store;
+        g_win_tls.cert_enum_store && advapi32 &&
+        g_win_tls.ncrypt_get_property &&
+        g_win_tls.crypt_acquire_context &&
+        g_win_tls.crypt_import_key &&
+        g_win_tls.crypt_destroy_key &&
+        g_win_tls.crypt_release_context &&
+        g_win_tls.cert_dup_context;
     bool ok = g_win_tls.ok;
     host_unlock();
     return ok;
@@ -10688,9 +10738,9 @@ static ssize_t win_tls_write_conn(MNet *conn,
    CERT_NCRYPT_KEY_HANDLE_PROP_ID and the provider info
    property. Nothing is written to the Windows
    certificate store, the key bytes and the import blob
-   are wiped after import, export policy is 0 except
-   for one brief in-process PFX export if the round 3
-   credential ladder reaches that route, a crash
+   are wiped after import, allow-export is set before
+   finalize so the PFX route can run (round 4), the
+   direct key is deleted if PFX or CryptoAPI wins, a crash
    can orphan the named key, and the program never sees
    either file. RSA and EC keys are
    accepted as PKCS#8, PKCS#1, or SEC1 PEM; encrypted keys
@@ -10723,7 +10773,83 @@ typedef struct {
     void *pfx_store;
     const WinCertContext *pfx_leaf;
     bool pfx_key_persisted;
+    /* Round 4: the RSA import blob is kept, wiped on
+       release, so the legacy CryptoAPI route can build a
+       CAPI PRIVATEKEYBLOB from the same components if the
+       ladder reaches it. EC keys have no CAPI route and
+       keep no blob. The CAPI container, provider, key,
+       and duplicated leaf stay alive here when a CAPI
+       form won; the container is deleted on release. */
+    bool is_ec;
+    unsigned char *rsa_blob;
+    size_t rsa_blob_len;
+    uintptr_t capi_provider;
+    uintptr_t capi_key;
+    const WinCertContext *capi_leaf;
+    char capi_container[80];
+    bool capi_ready;
 } WinTlsServerCtx;
+
+/* Tear down the legacy CryptoAPI identity, if built:
+   destroy the key, release the provider, then delete the
+   named machine container. CRYPT_DELETEKEYSET is 0x10
+   and CRYPT_MACHINE_KEYSET is 0x20; PROV_RSA_FULL is 1.
+   Deleting with a NULL provider name matches the
+   container whichever provider created it. */
+static void win_tls_capi_cleanup(WinTlsServerCtx *ctx) {
+    if (ctx->capi_key) {
+        g_win_tls.crypt_destroy_key(ctx->capi_key);
+        ctx->capi_key = 0;
+    }
+    if (ctx->capi_provider) {
+        g_win_tls.crypt_release_context(
+            ctx->capi_provider, 0);
+        ctx->capi_provider = 0;
+    }
+    if (ctx->capi_container[0]) {
+        uintptr_t gone = 0;
+        if (!g_win_tls.crypt_acquire_context(
+                &gone, ctx->capi_container, NULL, 1,
+                0x10u | 0x20u))
+            fprintf(stderr, "tls: windows server CAPI "
+                            "container delete failed, "
+                            "named container may "
+                            "remain\n");
+        ctx->capi_container[0] = '\0';
+    }
+    if (ctx->capi_leaf) {
+        g_win_tls.cert_free_context(ctx->capi_leaf);
+        ctx->capi_leaf = NULL;
+    }
+    ctx->capi_ready = false;
+}
+
+/* Delete the direct NCrypt key once another route (PFX
+   or CAPI) has won the ladder. Round 4 sets allow-export
+   before finalize so PFX export can run; the direct key
+   must not stay exportable in the store after another
+   identity takes over. */
+static void win_tls_delete_direct_key(WinTlsServerCtx *ctx,
+                                      const char *route) {
+    if (!ctx->key) return;
+    if (ctx->key_persisted) {
+        int32_t del = g_win_tls.ncrypt_delete_key(
+            ctx->key, 0);
+        if (del != 0)
+            fprintf(stderr, "tls: windows server direct "
+                            "key delete after %s win "
+                            "failed (0x%08lx), named key "
+                            "may remain\n",
+                    route, (unsigned long)(uint32_t)del);
+        else
+            fprintf(stderr, "tls: windows server direct "
+                            "key deleted after %s win\n",
+                    route);
+    } else
+        g_win_tls.ncrypt_free_object(ctx->key);
+    ctx->key = 0;
+    ctx->key_persisted = false;
+}
 
 static void win_tls_server_ctx_release(void *ctx_ptr) {
     WinTlsServerCtx *ctx = (WinTlsServerCtx *)ctx_ptr;
@@ -10733,6 +10859,7 @@ static void win_tls_server_ctx_release(void *ctx_ptr) {
     host_unlock();
     if (refs > 0) return;
     if (g_win_tls.server_ok) {
+        win_tls_capi_cleanup(ctx);
         if (ctx->pfx_leaf && ctx->pfx_key_persisted) {
             /* Delete the PFX-imported persisted key. The
                import asked for the CNG provider, so the
@@ -10791,6 +10918,10 @@ static void win_tls_server_ctx_release(void *ctx_ptr) {
             g_win_tls.cert_free_context(ctx->leaf);
         if (ctx->store)
             g_win_tls.cert_close_store(ctx->store, 0);
+    }
+    if (ctx->rsa_blob) {
+        memset(ctx->rsa_blob, 0, ctx->rsa_blob_len);
+        free(ctx->rsa_blob);
     }
     free(ctx);
 }
@@ -11412,9 +11543,12 @@ static bool win_tls_set_export_policy(WinTlsServerCtx *ctx,
    EXPORT_PRIVATE_KEYS 0x4 and
    REPORT_NOT_ABLE_TO_EXPORT_PRIVATE_KEY 0x2, so a key
    that cannot export fails loudly instead of producing
-   a certificate-only blob. The export policy is raised
-   only for this export and restored to 0 before return,
-   win or lose. Caller wipes blob and password. */
+   a certificate-only blob. Allow-export was set before
+   finalize at import (round 4); after the export a
+   restore to 0 is attempted and logged if refused,
+   which finalized keys do with NTE_BAD_KEY_STATE. The
+   direct key is deleted if a PFX form wins. Caller
+   wipes blob and password. */
 static bool win_tls_pfx_export(WinTlsServerCtx *ctx,
                                unsigned char **blob_out,
                                uint32_t *blob_len_out,
@@ -11438,7 +11572,6 @@ static bool win_tls_pfx_export(WinTlsServerCtx *ctx,
                           password_cap);
     memset(password_text, 0, sizeof(password_text));
     if (!good) return false;
-    if (!win_tls_set_export_policy(ctx, 0x1u)) return false;
     WinCryptDataBlob blob;
     blob.cbData = 0;
     blob.pbData = NULL;
@@ -11536,6 +11669,35 @@ static bool win_tls_acquire_pfx(WinTlsServerCtx *ctx,
     fprintf(stderr, "tls: windows server PFX import form "
                     "%s ok, leaf found\n",
             label);
+    {
+        /* The imported key must not stay exportable:
+           CRYPT_EXPORTABLE was never set on import, and
+           export policy 0 is set here on the imported
+           key itself, persisted for the persisted
+           variant. A refusal is logged, not fatal. */
+        uintptr_t imp_key = 0;
+        uint32_t imp_spec = 0;
+        int32_t imp_free = 0;
+        int32_t got = g_win_tls.crypt_acquire_cert_key(
+            leaf, 0x40000u | 0x4u, NULL, &imp_key,
+            &imp_spec, &imp_free);
+        if (got && imp_key && imp_spec == 0xffffffffu) {
+            uint16_t wide[32];
+            uint32_t policy = 0;
+            if (win_widen("Export Policy", wide, 32) &&
+                g_win_tls.ncrypt_set_property(
+                    imp_key, wide,
+                    (unsigned char *)&policy,
+                    sizeof(policy),
+                    no_persist ? 0 : 0x80000000u) != 0)
+                fprintf(stderr, "tls: windows server "
+                                "PFX imported key export "
+                                "policy 0 set refused, "
+                                "continuing\n");
+            if (imp_free)
+                g_win_tls.ncrypt_free_object(imp_key);
+        }
+    }
     bool good = use_v5
         ? win_tls_acquire_v5(leaf, true, label, cred)
         : win_tls_acquire_v4(leaf, label, cred);
@@ -11575,6 +11737,198 @@ static bool win_tls_acquire_pfx(WinTlsServerCtx *ctx,
     return false;
 }
 
+
+/* Legacy CryptoAPI route, round 4: the classic Schannel
+   server sample shape. A named machine key container is
+   created with CryptAcquireContextA, the RSA key is
+   imported as a CAPI PRIVATEKEYBLOB, and the provider
+   handle plus AT_KEYEXCHANGE spec are attached to a
+   duplicated leaf context. RSA only; EC keeps the CNG
+   routes. Constants, verified: PROV_RSA_FULL 1,
+   CRYPT_NEWKEYSET 0x8, CRYPT_DELETEKEYSET 0x10,
+   CRYPT_MACHINE_KEYSET 0x20, AT_KEYEXCHANGE 1,
+   CERT_KEY_PROV_HANDLE_PROP_ID 1,
+   CERT_KEY_PROV_INFO_PROP_ID 2, CERT_KEY_SPEC_PROP_ID 6,
+   CALG_RSA_KEYX 0xa400. The enhanced provider name is
+   MS_ENHANCED_PROV_A; a NULL provider name is the
+   fallback. The container name carries 128 bits of OS
+   randomness and is deleted on cleanup or release. */
+static bool win_tls_capi_build(WinTlsServerCtx *ctx) {
+    if (ctx->capi_ready) return true;
+    if (ctx->is_ec || !ctx->rsa_blob) {
+        fprintf(stderr, "tls: windows server CAPI route "
+                        "skipped, RSA key only\\n");
+        return false;
+    }
+    const unsigned char *blob = ctx->rsa_blob;
+    size_t blob_len = ctx->rsa_blob_len;
+    if (blob_len < 24) return false;
+    uint32_t bits = win_get_u32le(blob + 4);
+    uint32_t exp_len = win_get_u32le(blob + 8);
+    uint32_t mod_len = win_get_u32le(blob + 12);
+    uint32_t prime_len = win_get_u32le(blob + 16);
+    if (exp_len == 0 || exp_len > 4 || mod_len == 0 ||
+        prime_len == 0 ||
+        24 + (size_t)exp_len + mod_len * 2 +
+                prime_len * 5 != blob_len) {
+        fprintf(stderr, "tls: windows server CAPI blob "
+                        "shape refused\\n");
+        return false;
+    }
+    /* CAPI PRIVATEKEYBLOB: BLOBHEADER (bType 7
+       PRIVATEKEYBLOB, bVersion 2, reserved 0, aiKeyAlg
+       CALG_RSA_KEYX 0xa400), then RSAPUBKEY (magic RSA2
+       0x32415352, bitlen, pubexp as a little-endian
+       32 bit value), then modulus, prime1, prime2,
+       exponent1, exponent2, coefficient, and private
+       exponent, each little-endian at fixed width. The
+       NCrypt blob fields are big-endian in the order
+       exponent, modulus, prime1, prime2, exponent1,
+       exponent2, coefficient, private exponent, so each
+       field is reversed into place. */
+    size_t capi_len = 8 + 12 + mod_len * 2 + prime_len * 5;
+    unsigned char *capi = xcalloc(1, capi_len);
+    capi[0] = 7;
+    capi[1] = 2;
+    win_put_u32le(capi + 4, 0xa400u);
+    win_put_u32le(capi + 8, 0x32415352u);
+    win_put_u32le(capi + 12, bits);
+    uint32_t pubexp = 0;
+    for (uint32_t i = 0; i < exp_len; i++)
+        pubexp = (pubexp << 8) | blob[24 + i];
+    win_put_u32le(capi + 16, pubexp);
+    const unsigned char *field = blob + 24 + exp_len;
+    unsigned char *out = capi + 20;
+    static const int widths[7] = { 0, 1, 1, 1, 1, 1, 0 };
+    for (int i = 0; i < 7; i++) {
+        size_t width = widths[i] ? prime_len : mod_len;
+        for (size_t j = 0; j < width; j++)
+            out[j] = field[width - 1 - j];
+        field += width;
+        out += width;
+    }
+    unsigned char name_bytes[16];
+    static const char hex[] = "0123456789abcdef";
+    bool good = os_random(name_bytes, sizeof(name_bytes));
+    if (good) {
+        memcpy(ctx->capi_container, "machina-tls-capi-",
+               17);
+        for (int i = 0; i < 16; i++) {
+            ctx->capi_container[17 + i * 2] =
+                hex[name_bytes[i] >> 4];
+            ctx->capi_container[18 + i * 2] =
+                hex[name_bytes[i] & 15];
+        }
+        ctx->capi_container[49] = '\0';
+    }
+    memset(name_bytes, 0, sizeof(name_bytes));
+    if (good) {
+        good = g_win_tls.crypt_acquire_context(
+                   &ctx->capi_provider,
+                   ctx->capi_container,
+                   "Microsoft Enhanced Cryptographic "
+                   "Provider v1.0",
+                   1, 0x8u | 0x20u) != 0 &&
+               ctx->capi_provider != 0;
+        if (!good) {
+            unsigned long error = 0;
+#ifdef _WIN32
+            error = (unsigned long)GetLastError();
+#endif
+            fprintf(stderr, "tls: windows server CAPI "
+                            "machine container create "
+                            "failed (GetLastError %lu), "
+                            "trying default provider\\n",
+                    error);
+            ctx->capi_provider = 0;
+            good = g_win_tls.crypt_acquire_context(
+                       &ctx->capi_provider,
+                       ctx->capi_container, NULL, 1,
+                       0x8u | 0x20u) != 0 &&
+                   ctx->capi_provider != 0;
+        }
+    }
+    if (good) {
+        good = g_win_tls.crypt_import_key(
+                   ctx->capi_provider, capi,
+                   (uint32_t)capi_len, 0, 0,
+                   &ctx->capi_key) != 0 &&
+               ctx->capi_key != 0;
+        if (!good) {
+            unsigned long error = 0;
+#ifdef _WIN32
+            error = (unsigned long)GetLastError();
+#endif
+            fprintf(stderr, "tls: windows server CAPI "
+                            "CryptImportKey failed "
+                            "(GetLastError %lu)\\n",
+                    error);
+        }
+    }
+    memset(capi, 0, capi_len);
+    free(capi);
+    if (good) {
+        ctx->capi_leaf = g_win_tls.cert_dup_context(
+            ctx->leaf);
+        good = ctx->capi_leaf != NULL;
+    }
+    if (good) {
+        uint32_t key_spec = 1;
+        good = g_win_tls.cert_set_property(
+                   ctx->capi_leaf, 1, 0,
+                   (const void *)(uintptr_t)
+                       ctx->capi_provider) != 0 &&
+               g_win_tls.cert_set_property(
+                   ctx->capi_leaf, 6, 0, &key_spec) != 0;
+        if (!good)
+            fprintf(stderr, "tls: windows server CAPI "
+                            "attach provider to "
+                            "certificate failed\\n");
+    }
+    if (good) {
+        /* Provider info too, so Schannel in LSASS can
+           find the machine container by name: container,
+           provider, provider type 1, flags
+           CRYPT_MACHINE_KEYSET 0x20, no parameters, key
+           spec AT_KEYEXCHANGE 1. Refusal logged, not
+           fatal. */
+        uint16_t container_wide[80];
+        uint16_t provider_wide[128];
+        struct {
+            uint16_t *container;
+            uint16_t *provider;
+            uint32_t prov_type;
+            uint32_t flags;
+            uint32_t param_count;
+            void *params;
+            uint32_t key_spec;
+        } prov_info;
+        memset(&prov_info, 0, sizeof(prov_info));
+        prov_info.container = container_wide;
+        prov_info.provider = provider_wide;
+        prov_info.prov_type = 1;
+        prov_info.flags = 0x20u;
+        prov_info.key_spec = 1;
+        if (!win_widen(ctx->capi_container,
+                       container_wide, 80) ||
+            !win_widen("Microsoft Enhanced Cryptographic "
+                       "Provider v1.0",
+                       provider_wide, 128) ||
+            g_win_tls.cert_set_property(
+                ctx->capi_leaf, 2, 0, &prov_info) == 0)
+            fprintf(stderr, "tls: windows server CAPI "
+                            "provider info property "
+                            "refused, continuing\\n");
+        fprintf(stderr, "tls: windows server CAPI "
+                        "identity built, machine "
+                        "container\\n");
+        ctx->capi_ready = true;
+        return true;
+    }
+    win_tls_capi_cleanup(ctx);
+    return false;
+}
+
 /* Acquire one inbound Schannel credential, round 3
    ladder. CI rounds 1 to 3: association and machine
    store access are fine, every SCHANNEL_CRED v4 form
@@ -11600,11 +11954,13 @@ static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
         "pfx no-persist v4 tls1.2 flags0",
         "pfx persisted v5 tls-params",
         "pfx persisted v4 tls1.2 flags0",
+        "capi v4 tls1.2 flags0",
+        "capi v5 tls-params",
     };
     int first = ctx->acquire_form >= 0
                     ? ctx->acquire_form : 0;
     int last = ctx->acquire_form >= 0
-                   ? ctx->acquire_form + 1 : 7;
+                   ? ctx->acquire_form + 1 : 9;
     unsigned char *pfx_blob = NULL;
     uint32_t pfx_len = 0;
     uint16_t pfx_password[64];
@@ -11621,7 +11977,34 @@ static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
         else if (form == 2)
             good = win_tls_acquire_v4(ctx->leaf,
                                       labels[form], cred);
-        else {
+        else if (form >= 7) {
+            if (win_tls_capi_build(ctx))
+                good = form == 7
+                    ? win_tls_acquire_v4(ctx->capi_leaf,
+                                         labels[form],
+                                         cred)
+                    : win_tls_acquire_v5(ctx->capi_leaf,
+                                         true,
+                                         labels[form],
+                                         cred);
+            else
+                fprintf(stderr, "tls: windows server "
+                                "acquire form %s "
+                                "skipped, CAPI identity "
+                                "build failed\n",
+                        labels[form]);
+        } else if (ctx->acquire_form >= 0 &&
+                   ctx->pfx_leaf) {
+            /* Cached PFX form, per connection: the direct
+               key was deleted after the first win, so
+               re-export is impossible and unneeded. The
+               retained PFX leaf acquires directly. */
+            good = (form == 3 || form == 5)
+                ? win_tls_acquire_v5(ctx->pfx_leaf, true,
+                                     labels[form], cred)
+                : win_tls_acquire_v4(ctx->pfx_leaf,
+                                     labels[form], cred);
+        } else {
             if (!pfx_tried) {
                 pfx_tried = true;
                 pfx_ready = win_tls_pfx_export(
@@ -11642,6 +12025,11 @@ static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
         }
         if (good) {
             ctx->acquire_form = form;
+            if (form >= 3)
+                win_tls_delete_direct_key(
+                    ctx, form >= 7 ? "CAPI" : "PFX");
+            if (form < 7)
+                win_tls_capi_cleanup(ctx);
             break;
         }
         if (form == last - 1) {
@@ -11681,6 +12069,62 @@ static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
    only-NCrypt flag can return. */
 static void win_tls_server_key_diagnostic(
     WinTlsServerCtx *ctx) {
+    {
+        /* Round 4 diagnostics, logged once: certificate
+           extension presence by OID bytes (keyUsage
+           2.5.29.15 is 55 1d 0f, extendedKeyUsage
+           2.5.29.37 is 55 1d 25) and the NCrypt key
+           algorithm and length, so a CI log separates
+           certificate shape from key shape. */
+        static const unsigned char ku_oid[] =
+            { 0x55, 0x1d, 0x0f };
+        static const unsigned char eku_oid[] =
+            { 0x55, 0x1d, 0x25 };
+        const unsigned char *der = ctx->leaf->pbCertEncoded;
+        size_t der_len = ctx->leaf->cbCertEncoded;
+        bool has_ku = false, has_eku = false;
+        for (size_t i = 0; i + 3 <= der_len; i++) {
+            if (memcmp(der + i, ku_oid, 3) == 0)
+                has_ku = true;
+            if (memcmp(der + i, eku_oid, 3) == 0)
+                has_eku = true;
+        }
+        uint16_t wide[32];
+        uint16_t alg_wide[64];
+        uint32_t alg_len = 0;
+        char alg_text[64];
+        alg_text[0] = '\0';
+        if (ctx->key && win_widen("Algorithm Name", wide,
+                                  32) &&
+            g_win_tls.ncrypt_get_property(
+                ctx->key, wide,
+                (unsigned char *)alg_wide,
+                sizeof(alg_wide), &alg_len, 0) == 0) {
+            size_t chars = alg_len / 2;
+            if (chars > 63) chars = 63;
+            for (size_t i = 0; i < chars; i++)
+                alg_text[i] = alg_wide[i] < 128
+                                  ? (char)alg_wide[i]
+                                  : '?';
+            alg_text[chars] = '\0';
+        }
+        uint32_t key_bits = 0, bits_len = 0;
+        if (ctx->key && win_widen("Length", wide, 32))
+            g_win_tls.ncrypt_get_property(
+                ctx->key, wide,
+                (unsigned char *)&key_bits,
+                sizeof(key_bits), &bits_len, 0);
+        fprintf(stderr, "tls: windows server identity "
+                        "diagnostic: keyUsage %s, "
+                        "extendedKeyUsage %s, key "
+                        "algorithm %s, key length %lu "
+                        "bits, %s key\n",
+                has_ku ? "present" : "absent",
+                has_eku ? "present" : "absent",
+                alg_text[0] ? alg_text : "unknown",
+                (unsigned long)key_bits,
+                ctx->is_ec ? "EC" : "RSA");
+    }
     uintptr_t key = 0;
     uint32_t key_spec = 0;
     int32_t caller_free = 0;
@@ -11957,14 +12401,30 @@ static void *win_tls_server_ctx_new(void) {
                                 (uint32_t)import_status);
                 else ctx->key_persisted = true;
             }
-            memset(blob, 0, blob_len);
-            free(blob);
+            if (good && !is_ec) {
+                /* Keep the RSA blob for the round 4 CAPI
+                   route; wiped on release. EC blob wiped
+                   now, CAPI has no EC form here. */
+                ctx->rsa_blob = blob;
+                ctx->rsa_blob_len = blob_len;
+            } else {
+                memset(blob, 0, blob_len);
+                free(blob);
+            }
+            ctx->is_ec = is_ec;
             if (good) {
-                /* Sign and decrypt only, and no export of
-                   the private half. Set before finalize
-                   with NCRYPT_PERSIST_FLAG 0x80000000 so
-                   the stored key carries them. A refusal
-                   is logged, not fatal. */
+                /* Sign and decrypt only. Export policy is
+                   allow-export, set before finalize with
+                   NCRYPT_PERSIST_FLAG 0x80000000: round 4
+                   CI showed setting it after finalize
+                   fails NTE_BAD_KEY_STATE 0x8009000b, so
+                   the PFX route never ran. The direct key
+                   is deleted if PFX or CAPI wins, and the
+                   PFX-imported key is set non-exportable
+                   after import. If a direct form wins, the
+                   named key stays exportable in its store
+                   until deleted on close; docs say so. A
+                   refusal is logged, not fatal. */
                 uint32_t usage = 0x1u | 0x2u;
                 if (win_widen("Key Usage", wide, 128) &&
                     g_win_tls.ncrypt_set_property(
@@ -11975,7 +12435,7 @@ static void *win_tls_server_ctx_new(void) {
                     fprintf(stderr, "tls: windows server key "
                                     "usage property refused, "
                                     "continuing\n");
-                uint32_t export_policy = 0;
+                uint32_t export_policy = 0x1u;
                 if (win_widen("Export Policy", wide, 128) &&
                     g_win_tls.ncrypt_set_property(
                         ctx->key, wide,

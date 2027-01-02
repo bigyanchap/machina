@@ -6665,6 +6665,33 @@ def main():
                   in mac_source
               and "memset(pfx_password, 0" in mac_source,
               "windows credential form guard missing")
+        # Windows server CI round 4, 2027-01-02: v5 and v4
+        # all SEC_E_UNKNOWN_CREDENTIALS, PFX never ran
+        # because export policy set after finalize failed
+        # NTE_BAD_KEY_STATE. Guards: allow-export before
+        # finalize, PFX imported key non-exportable,
+        # direct key deleted on PFX or CAPI win, legacy
+        # CryptoAPI machine container route, identity
+        # diagnostic, test cert keyEncipherment.
+        check("tls windows server round 4 routes",
+              "CryptAcquireContextA" in mac_source
+              and "CryptImportKey" in mac_source
+              and "PRIVATEKEYBLOB" in mac_source
+              and "CALG_RSA_KEYX" in mac_source
+              and "AT_KEYEXCHANGE" in mac_source
+              and "CRYPT_DELETEKEYSET" in mac_source
+              and "capi v4 tls1.2 flags0" in mac_source
+              and "capi v5 tls-params" in mac_source
+              and "win_tls_delete_direct_key" in mac_source
+              and "diagnostic: keyUsage" in mac_source
+              and "NCryptGetProperty" in mac_source
+              and "keyEncipherment" in
+                  (ROOT / "tests" /
+                   "windows-tls-check.py").read_text()
+              and "keyEncipherment" in
+                  (ROOT / "tests" /
+                   "tls-server-test.py").read_text(),
+              "windows round 4 guard missing")
         win_check = (ROOT / "tests" /
                      "windows-tls-check.py").read_text()
         check("tls windows check covers server",

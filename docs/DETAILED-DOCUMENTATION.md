@@ -50,14 +50,16 @@ the truth, and the document that is wrong gets fixed.
 
 Machina is a programming language in full numbers. A Machina
 program is digits and whitespace only. No letters. No keywords. No
-names. No comments. 
-
-In Machina programming language, AI coding agents will write programs in numerical opcodes. This programming language is made basically for AI agents. Nevertheless, humans can read them back with the explain command, in plain words.
+names. No comments. AI agents write Machina programs. Humans read
+them back with the explain command, in plain words.
 
 Machina is a general-purpose language. It should be useful for
-everything Python, Rust, and Blood are useful for: command line tools,
+everything Python and Rust are useful for: command line tools,
 automation, data and text work, servers, systems programs, games,
-and graphical apps. The beautiful car racing game (another repo in my GitHub) on a Mac desktop is a proof demo, not the limit. 
+and graphical apps. The beautiful car racing game on a Mac desktop
+is a proof demo, not the limit. The racing game will live in its
+own separate repository, created by the maintainer, and will be
+built using Machina.
 
 Design principles:
 
@@ -918,7 +920,7 @@ chapter 12.
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
 | 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. | network 64 | emit-bin E300 named; emit-asm E300 |
-| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain and on Windows as an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials, administrator rights may be required for the Windows TLS server identity with a logged user store fallback, and a crash can orphan the named key; Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close. Windows server built iteration 44, unproved until the GitHub Actions Windows run, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain and on Windows as an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials, administrator rights may be required for the Windows TLS server identity with a logged user store fallback, and a crash can orphan the named key; Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Windows server built iteration 44, unproved until the GitHub Actions Windows run, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -1950,7 +1952,7 @@ make test-asan
 make fuzz
 ```
 
-Make test is the suite, 822 tests at iteration 44, including a
+Make test is the suite, 823 tests at iteration 44, including a
 fast seeded differential fuzz subset, the float formatter proof
 on 858282 values, the audio tone selftest, the Linux window test
 under Xvfb, and linux-x64 native run comparisons. Make test-asan
@@ -2777,7 +2779,7 @@ import under a random name in the machine key store,
 finalized, deleted on close, because Schannel as
 SYSTEM cannot use an ephemeral key or a user store
 key for server credentials, and a crash can orphan
-the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, each form logged with its status and the winning form cached. Only if the PFX route is reached is the key export policy raised for one in-process export under a random password, then restored to non-exportable; the PFX blob and password are wiped, the imported key is not exportable, and a persisted imported key is deleted on close. mismatched pair
+the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. mismatched pair
 refused by public half compare; Windows server built,
 unproved until the GitHub Actions Windows run of the
 extended check script, server cases included, no
