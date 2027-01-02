@@ -122,9 +122,11 @@ Mac. The macOS server builds its identity in memory from
 the PEM files, no keychain; proved on a real Mac
 2027-01-02, all three test stages pass. The Windows
 server uses Schannel; the key sits temporarily in the
-user key store under a random name, never exportable,
-deleted on close, because Schannel cannot use an
-ephemeral key for server credentials;
+machine key store under a random name, never
+exportable, deleted on close, because Schannel runs as
+SYSTEM and cannot use an ephemeral key or a user store
+key for server credentials. Administrator rights may
+be required on Windows for the TLS server identity;
 built, unproved until the GitHub Actions Windows run.
 The plain
 example serves a tiny HTTP response to itself on loopback

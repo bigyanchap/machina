@@ -9713,6 +9713,12 @@ typedef int32_t (WIN_TLS_CALL *WinNCryptFinalizeKeyFn)(
     uintptr_t, uint32_t);
 typedef int32_t (WIN_TLS_CALL *WinNCryptDeleteKeyFn)(
     uintptr_t, uint32_t);
+/* CryptAcquireCertificatePrivateKey, diagnostic only:
+   certificate, flags, parameters, key handle out, key
+   spec out, caller-frees out. */
+typedef int32_t (WIN_TLS_CALL *WinCryptAcquireCertKeyFn)(
+    const WinCertContext *, uint32_t, void *, uintptr_t *,
+    uint32_t *, int32_t *);
 /* SecPkgContext_ConnectionInfo, layout exact. */
 typedef struct {
     uint32_t dwProtocol;
@@ -9754,6 +9760,7 @@ static struct {
     WinNCryptFreeObjectFn ncrypt_free_object;
     WinNCryptFinalizeKeyFn ncrypt_finalize_key;
     WinNCryptDeleteKeyFn ncrypt_delete_key;
+    WinCryptAcquireCertKeyFn crypt_acquire_cert_key;
 } g_win_tls;
 
 /* Per-connection Schannel state, owned by the connection
@@ -9879,6 +9886,9 @@ static bool win_tls_load(void) {
     g_win_tls.ncrypt_delete_key =
         (WinNCryptDeleteKeyFn)win_tls_symbol(
             ncrypt, "NCryptDeleteKey");
+    g_win_tls.crypt_acquire_cert_key =
+        (WinCryptAcquireCertKeyFn)win_tls_symbol(
+            crypt32, "CryptAcquireCertificatePrivateKey");
     g_win_tls.ok = g_win_tls.acquire_credentials &&
         g_win_tls.initialize_context && g_win_tls.query_context &&
         g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
@@ -9900,7 +9910,8 @@ static bool win_tls_load(void) {
         g_win_tls.ncrypt_set_property &&
         g_win_tls.ncrypt_free_object &&
         g_win_tls.ncrypt_finalize_key &&
-        g_win_tls.ncrypt_delete_key;
+        g_win_tls.ncrypt_delete_key &&
+        g_win_tls.crypt_acquire_cert_key;
     bool ok = g_win_tls.ok;
     host_unlock();
     return ok;
@@ -10606,10 +10617,15 @@ static ssize_t win_tls_write_conn(MNet *conn,
    interpreter. The identity is built in memory from the
    runner-only PEM certificate chain and private key: the
    chain goes into a memory certificate store, and the
-   key is imported as a named NCrypt key in the user key
-   store under a random name, finalized, and deleted on
-   release, because Schannel in LSASS cannot use an
-   ephemeral unnamed key for server credentials. The two
+   key is imported as a named NCrypt key in the machine
+   key store under a random name, finalized, and deleted
+   on release, because Schannel in LSASS as SYSTEM
+   cannot use an ephemeral unnamed key, and round 2 CI
+   showed it cannot use the runner user store either
+   (SEC_E_UNKNOWN_CREDENTIALS 0x8009030d). Writing the
+   machine store may need administrator rights; without
+   them the import falls back to the user store, logged,
+   and Schannel refusal stays honest, never plain. The two
    are joined on the leaf certificate context through
    CERT_NCRYPT_KEY_HANDLE_PROP_ID and the provider info
    property. Nothing is written to the Windows
@@ -10634,6 +10650,7 @@ typedef struct {
     uintptr_t provider;
     uintptr_t key;
     bool key_persisted;
+    bool key_machine_store;
     uint16_t key_name[80];
 } WinTlsServerCtx;
 
@@ -10647,15 +10664,18 @@ static void win_tls_server_ctx_release(void *ctx_ptr) {
     if (g_win_tls.server_ok) {
         if (ctx->key && ctx->key_persisted) {
             /* NCryptDeleteKey removes the named key from
-               the user key store and frees the handle. */
+               the machine or user key store it was
+               imported into, and frees the handle. */
             int32_t del = g_win_tls.ncrypt_delete_key(
                 ctx->key, 0);
             if (del != 0)
                 fprintf(stderr, "tls: windows server "
                                 "NCryptDeleteKey failed "
                                 "(0x%08lx), named key may "
-                                "remain in user key store\n",
-                        (unsigned long)(uint32_t)del);
+                                "remain in %s key store\n",
+                        (unsigned long)(uint32_t)del,
+                        ctx->key_machine_store
+                            ? "machine" : "user");
         } else if (ctx->key)
             g_win_tls.ncrypt_free_object(ctx->key);
         if (ctx->provider)
@@ -11235,6 +11255,53 @@ static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
     return false;
 }
 
+/* Diagnostic only, before the throwaway acquire: can
+   this process get the private key back from the leaf
+   certificate association? CryptAcquireCertificate-
+   PrivateKey with CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG
+   0x40000 (NCrypt key only, never a legacy provider)
+   and CRYPT_ACQUIRE_COMPARE_KEY_FLAG 0x4 (the returned
+   key public half must match the certificate). Success
+   or failure with GetLastError is logged, so CI separates
+   a broken association from Schannel in LSASS being
+   unable to reach the store. The handle is freed with
+   NCryptFreeObject only when the caller-free flag says
+   this call owns it and the key spec is
+   CERT_NCRYPT_KEY_SPEC 0xffffffff, the only spec the
+   only-NCrypt flag can return. */
+static void win_tls_server_key_diagnostic(
+    WinTlsServerCtx *ctx) {
+    uintptr_t key = 0;
+    uint32_t key_spec = 0;
+    int32_t caller_free = 0;
+    int32_t ok = g_win_tls.crypt_acquire_cert_key(
+        ctx->leaf, 0x40000u | 0x4u, NULL, &key, &key_spec,
+        &caller_free);
+    if (ok && key) {
+        fprintf(stderr, "tls: windows server certificate "
+                        "private key association ok "
+                        "(key spec 0x%08lx, %s key store)\n",
+                (unsigned long)key_spec,
+                ctx->key_machine_store ? "machine"
+                                       : "user");
+        if (caller_free && key_spec == 0xffffffffu)
+            g_win_tls.ncrypt_free_object(key);
+    } else {
+#ifdef _WIN32
+        unsigned long error = (unsigned long)GetLastError();
+#else
+        unsigned long error = 0;
+#endif
+        fprintf(stderr, "tls: windows server certificate "
+                        "private key association failed "
+                        "(GetLastError %lu, %s key "
+                        "store)\n",
+                error,
+                ctx->key_machine_store ? "machine"
+                                       : "user");
+    }
+}
+
 /* Build the server identity from the runner files, or
    NULL with the stage named on stderr. Also acquires one
    throwaway inbound credential, so a Schannel refusal is
@@ -11353,13 +11420,21 @@ static void *win_tls_server_ctx_new(void) {
                NCrypt key for server credentials: the first
                CI run failed acquire with
                SEC_E_NO_CREDENTIALS 0x8009030e. So the key
-               is imported under a random unique name in
-               the user key store, finalized, and deleted
-               with NCryptDeleteKey when this identity is
-               released. The name carries 128 bits of OS
-               randomness, export policy stays 0, and a
-               crash can orphan the named key in the user
-               store; that limit is stated in the docs. */
+               is imported under a random unique name,
+               finalized, and deleted with NCryptDeleteKey
+               when this identity is released. Round 2 CI:
+               a named key in the runner user store still
+               failed every acquire form with
+               SEC_E_UNKNOWN_CREDENTIALS 0x8009030d, because
+               Schannel in LSASS runs as SYSTEM and cannot
+               read that user store. So the machine key
+               store is tried first. Writing it may need
+               administrator rights; on failure the import
+               falls back to the user store, logged, and
+               any Schannel refusal stays honest. The name
+               carries 128 bits of OS randomness, export
+               policy stays 0, and a crash can orphan the
+               named key; that limit is in the docs. */
             good = win_widen(
                 "Microsoft Software Key Storage Provider",
                 wide, 128) &&
@@ -11400,7 +11475,10 @@ static void *win_tls_server_ctx_new(void) {
                    name buffer makes the import a persisted
                    named key. NCRYPT_DO_NOT_FINALIZE_FLAG
                    0x400 lets properties be set first;
-                   NCryptFinalizeKey below completes it. */
+                   NCryptFinalizeKey below completes it.
+                   NCRYPT_MACHINE_KEY_FLAG is 0x20: import
+                   into the machine key store, where LSASS
+                   as SYSTEM can reach it. */
                 WinNCryptBuffer name_buffer;
                 name_buffer.cbBuffer =
                     (uint32_t)((44 + 1) * 2);
@@ -11419,9 +11497,45 @@ static void *win_tls_server_ctx_new(void) {
                         g_win_tls.ncrypt_import_key(
                             ctx->provider, 0, wide, &params,
                             &ctx->key, blob,
-                            (uint32_t)blob_len, 0x400u);
+                            (uint32_t)blob_len,
+                            0x400u | 0x20u);
                     good = import_status == 0 &&
                            ctx->key != 0;
+                    if (good) {
+                        ctx->key_machine_store = true;
+                        fprintf(stderr, "tls: windows "
+                                        "server named key "
+                                        "imported in "
+                                        "machine key "
+                                        "store\n");
+                    } else {
+                        fprintf(stderr, "tls: windows "
+                                        "server machine "
+                                        "key store import "
+                                        "failed (0x%08lx), "
+                                        "trying user key "
+                                        "store; "
+                                        "administrator "
+                                        "rights may be "
+                                        "required\n",
+                                (unsigned long)(uint32_t)
+                                    import_status);
+                        ctx->key = 0;
+                        import_status =
+                            g_win_tls.ncrypt_import_key(
+                                ctx->provider, 0, wide,
+                                &params, &ctx->key, blob,
+                                (uint32_t)blob_len, 0x400u);
+                        good = import_status == 0 &&
+                               ctx->key != 0;
+                        if (good)
+                            fprintf(stderr, "tls: "
+                                            "windows server "
+                                            "named key "
+                                            "imported in "
+                                            "user key "
+                                            "store\n");
+                    }
                 }
                 if (!good)
                     fprintf(stderr, "tls: windows server "
@@ -11496,10 +11610,12 @@ static void *win_tls_server_ctx_new(void) {
                             "attach private key to "
                             "certificate\n");
         if (good) {
-            /* CERT_KEY_PROV_INFO_PROP_ID is 2. Naming the
-               container and provider lets Schannel in
-               LSASS find the persisted key by name, not
-               only by this process handle. A refusal is
+            /* CERT_KEY_PROV_INFO_PROP_ID is 2, layout
+               container, provider, provider type, flags,
+               parameter count, parameters, key spec.
+               Naming the container and provider lets
+               Schannel in LSASS find the persisted key
+               by name, not only by this process handle. A refusal is
                logged, not fatal: the handle property
                above may still carry it. */
             uint16_t prov_wide[128];
@@ -11515,6 +11631,11 @@ static void *win_tls_server_ctx_new(void) {
             memset(&prov_info, 0, sizeof(prov_info));
             prov_info.container = ctx->key_name;
             prov_info.provider = prov_wide;
+            /* CRYPT_MACHINE_KEYSET is 0x20: the container
+               lives in the machine key store, matching
+               the import. Zero means the user store. */
+            prov_info.flags = ctx->key_machine_store
+                                  ? 0x20u : 0;
             prov_info.key_spec = 0xffffffffu;
             if (!win_widen(
                     "Microsoft Software Key Storage "
@@ -11527,6 +11648,7 @@ static void *win_tls_server_ctx_new(void) {
         }
     }
     if (good) {
+        win_tls_server_key_diagnostic(ctx);
         WinCredHandle cred;
         if (win_tls_server_acquire(ctx, &cred))
             g_win_tls.free_credentials(&cred);

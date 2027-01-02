@@ -263,10 +263,14 @@ source is a security bug, not a cosmetic bug.
   after import; encrypted private keys refuse. On
   Windows the chain lives in a memory certificate store
   and the key is an NCrypt import under a random name in
-  the user key store, finalized, never exportable,
-  deleted on close, because Schannel in LSASS cannot
-  use an ephemeral unnamed key for server credentials;
-  a crash can orphan the named key. Key bytes wiped after
+  the machine key store, finalized, never exportable,
+  deleted on close, because Schannel in LSASS as SYSTEM
+  cannot use an ephemeral unnamed key or a user store
+  key for server credentials. Administrator rights may
+  be required to write the machine store; without them
+  the import falls back to the user store, logged, and
+  Schannel refusal stays honest. A crash can orphan the
+  named key. Key bytes wiped after
   import, mismatched pair refused by public half compare
   before Schannel runs; built and stub-compiled on Linux,
   unproved until the GitHub Actions Windows run. Native

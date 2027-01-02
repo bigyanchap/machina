@@ -6559,7 +6559,7 @@ def main():
                   in mac_source,
               "CF constant loaded without dereference")
         # Windows server, iteration 44: Schannel accept
-        # loop, named NCrypt identity in the user key
+        # loop, named NCrypt identity in the machine key
         # store, deleted on release, mismatch refused by
         # public half compare before Schannel runs.
         # Unproved until the GitHub Actions Windows run;
@@ -6572,6 +6572,7 @@ def main():
                   "NCryptImportKey", "NCryptExportKey",
                   "NCryptSetProperty", "NCryptFreeObject",
                   "NCryptFinalizeKey", "NCryptDeleteKey",
+                  "CryptAcquireCertificatePrivateKey",
                   "Microsoft Software Key Storage Provider",
                   "RSAPRIVATEBLOB", "ECCPRIVATEBLOB",
                   "RSAPUBLICBLOB", "ECCPUBLICBLOB",
@@ -6618,6 +6619,30 @@ def main():
                   in mac_source
               and "0x400u | 0x1000u" in mac_source,
               "windows named key or ladder guard missing")
+        # Windows server CI round 2, 2027-01-02: named
+        # user store key still fails every acquire form,
+        # SEC_E_UNKNOWN_CREDENTIALS 0x8009030d. Schannel
+        # in LSASS runs as SYSTEM and cannot read the
+        # runner user store. Guards: machine key store
+        # import first with logged user store fallback,
+        # CRYPT_MACHINE_KEYSET in provider info, and a
+        # CryptAcquireCertificatePrivateKey association
+        # diagnostic logged before acquire.
+        check("tls windows server machine key store",
+              "NCRYPT_MACHINE_KEY_FLAG" in mac_source
+              and "0x400u | 0x20u" in mac_source
+              and "machine key" in mac_source
+              and "CRYPT_MACHINE_KEYSET" in mac_source
+              and "key_machine_store" in mac_source
+              and "CryptAcquireCertificatePrivateKey"
+                  in mac_source
+              and "CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG"
+                  in mac_source
+              and "CRYPT_ACQUIRE_COMPARE_KEY_FLAG"
+                  in mac_source
+              and "private key association" in mac_source
+              and "administrator" in mac_source,
+              "windows machine key store guard missing")
         win_check = (ROOT / "tests" /
                      "windows-tls-check.py").read_text()
         check("tls windows check covers server",
