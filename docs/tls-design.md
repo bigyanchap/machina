@@ -79,7 +79,7 @@ crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version
 after import. The check script
 gained server cases in the same CI step, so no workflow
 change is needed. Built and stub-compiled on Linux,
-unproved until the GitHub Actions Windows run. Native
+proved in the GitHub Actions Windows run 2027-01-02. Native
 TLS is a later
 step. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.

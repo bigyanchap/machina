@@ -273,7 +273,7 @@ source is a security bug, not a cosmetic bug.
   named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Key bytes wiped after
   import, mismatched pair refused by public half compare
   before Schannel runs; built and stub-compiled on Linux,
-  unproved until the GitHub Actions Windows run. Native
+  proved in the GitHub Actions Windows run 2027-01-02. Native
   emit refuses TLS_ACCEPT by name.
   Revocation is whatever the operating system stack does;
   Machina adds no side channel that breaks the grant rule.
