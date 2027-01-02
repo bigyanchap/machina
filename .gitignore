@@ -3,3 +3,4 @@ machina-asan
 ITERATIONS.md
 *.key
 *.pem
+.DS_Store

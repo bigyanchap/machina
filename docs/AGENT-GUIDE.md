@@ -307,8 +307,8 @@ at run time: SecIdentityCreate builds the identity in
 memory from the PEM certificate and RSA or EC private
 key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
-Mac server is stub-compiled and unproved until a real
-Mac run of `make tls-server-test`. The Windows TLS
+Mac server proved on a real Mac 2027-01-02:
+`make tls-server-test` passes all three stages. The Windows TLS
 server is not built yet: a tls listen grant there
 refuses and never listens plain. Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
