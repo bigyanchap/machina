@@ -85,11 +85,58 @@ using TLS_CONNECT or TLS_ACCEPT emits a dynamic ELF whose
 only needed library is libc.so.6 and whose only imports
 are dlopen and dlsym, resolving OpenSSL libssl and
 libcrypto at run time like the Linux interpreter, fail
-closed when missing, never plain. Native hosts are IP
-literals only; a hostname is refused honestly. Other
-native targets still refuse the TLS opcodes by name with
-E300. Non-TLS linux-x64 programs stay static ELF, byte
-for byte unchanged. Plain TCP and
+closed when missing, never plain. Iteration 46 builds
+native TLS for macos-arm64: the emitted Mach-O binds
+dlopen and dlsym only from libSystem, the same dyld
+route as native Mac window code, and emitted ARM64 code
+dlopens Security and CoreFoundation from fixed framework
+paths and calls SecureTransport through function
+pointers, mirroring the interpreter Mac client and
+server. Constants that are variables holding CF object
+pointers, kSecAttrKeyType and kCFBooleanTrue and kin,
+are dereferenced once after dlsym; callback struct
+tables keep their direct address. That audit is the
+interpreter lesson from the Mac server crash, applied
+to every constant the emitted code resolves. The server
+identity is built in memory, no keychain. Built, with
+Mach-O structure, strings, and non-TLS byte identity
+checked in the suite; the MacBook run verdict is
+pending, proved there by make native-tls-mac-test, so
+native Mac TLS is not proved on a real Mac yet. Native
+hosts are IP literals only; a hostname is refused
+honestly. Iteration 47 builds native TLS for
+windows-x64: the emitted PE imports kernel32, ws2_32,
+and bcrypt only, and emitted x86-64 code loads
+secur32, crypt32, ncrypt, and advapi32 at run time
+through LoadLibraryA and GetProcAddress, calling
+Schannel, the certificate chain API, NCrypt, and
+CryptoAPI through function pointers, mirroring the
+Windows interpreter client and server. Manual chain,
+expiry, and IP SAN verification, narrow runner
+--tls-ca anchor rule, no SNI for an IP literal, ALPN
+http/1.1, TLS 1.2 floor, exact grants before any
+socket, ambiguous tcp and tls grants refused, 5 second
+handshake deadline, read and write caps, close frees
+exactly once, missing DLL or symbol answers a dummy
+handle and ok false, never plain TCP. The server
+identity ladder is exactly iteration 44: named random
+NCrypt key in the machine key store first, export
+policy set before finalize, v5 with TLS parameters,
+v5 no parameters, v4, PFX no-persist and persisted,
+legacy CryptoAPI machine container, each form logged,
+first success cached, key and container deleted on
+close, mismatch refused by public half compare. Built,
+with PE structure, imports, TLS strings only in TLS
+binaries, and non-TLS Windows byte identity checked in
+the suite; the GitHub Actions run verdict is pending,
+proved there by the native PE cases in
+tests/windows-tls-check.py in the same CI step, no
+workflow change, test certificate keyUsage including
+keyEncipherment, pem and binary files cleaned after.
+Native Mac TLS also stays verdict pending. Linux-arm64
+still refuses the TLS opcodes by name with E300.
+Non-TLS native programs stay byte for
+byte unchanged. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully
@@ -332,9 +379,14 @@ symbols for dlopen and dlsym only, JUMP_SLOT relocations,
 and a GOT, all written by Machina with no assembler and
 no linker. The trust trade is dependence on the system
 dynamic loader, libc, and OpenSSL for TLS programs only.
-Mac and Windows native TLS remain later steps, harder on
-Windows where Schannel is a handle-and-buffer API with no
-socket ownership. Verify NOTE lines name exactly which
+Iteration 46 solves it for macos-arm64 with the existing
+Mach-O dlopen and dlsym binding and emitted SecureTransport
+callbacks; built, MacBook verdict pending. Iteration 47
+solves it for windows-x64 with the PE import route:
+kernel32, ws2_32, and bcrypt imports, secur32, crypt32,
+ncrypt, and advapi32 loaded at run time, Schannel as a
+handle-and-buffer API with no socket ownership, built,
+GitHub Actions verdict pending. Verify NOTE lines name exactly which
 targets have it. A native binary on a platform without
 TLS refuses the TLS opcodes by name with E300, never plain
 TCP fallback. Fallback to plain would be a silent
@@ -521,7 +573,11 @@ them early.
    chain policy naming the granted host. Proved on a
    GitHub Actions Windows runner on 2027-01-01, commit
    f020b6ec, both jobs green.
-5. Native TLS platform by platform, verify NOTE honesty.
+5. Native TLS platform by platform, verify NOTE honesty:
+   linux-x64 iteration 45 proved, macos-arm64 iteration 46
+   built with MacBook verdict pending, windows-x64
+   iteration 47 built with GitHub Actions verdict
+   pending.
 6. Server phase design, separate document, separate order.
 
 Each step: tests, sanitizers, fuzz, manual update, push only

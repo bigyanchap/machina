@@ -309,7 +309,20 @@ systems programs.
    Native TLS landed for linux-x64 in iteration 45 as a
    dynamic ELF needing libc only, importing dlopen and
    dlsym, resolving OpenSSL at run time, IP literal hosts
-   only; other native targets refuse with E300. Program signing landed in iteration 37:
+   only. Iteration 46 builds native TLS for macos-arm64:
+   Mach-O binding for dlopen and dlsym only, SecureTransport
+   and Security resolved at run time, identity in memory
+   with no keychain, non-TLS Mac binaries byte for byte
+   unchanged. Built, MacBook verdict pending, proved
+   there by make native-tls-mac-test. Iteration 47 builds
+   native TLS for windows-x64: PE importing kernel32,
+   ws2_32, and bcrypt only, secur32, crypt32, ncrypt, and
+   advapi32 loaded at run time, Schannel client and server
+   with the iteration 44 identity ladder, non-TLS Windows
+   binaries byte for byte unchanged. Built, GitHub Actions
+   verdict pending, proved there by the native PE cases in
+   tests/windows-tls-check.py, no workflow change.
+   Linux-arm64 still refuses with E300. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

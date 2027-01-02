@@ -90,7 +90,15 @@ tls-test-server: machina
 tls-server-test: machina
 	@$(PYTHON) -u tests/tls-server-test.py
 
+# Prove native Mac TLS (iteration 46) on a MacBook: emits
+# native macos-arm64 TLS client and server binaries, runs
+# ungranted, self-signed, CA, encrypted pong, and plain
+# refused cases, prints one PASS line each, and deletes
+# the test certificate, key, and binaries.
+native-tls-mac-test: machina
+	@$(PYTHON) -u tests/native-tls-mac-test.py
+
 clean:
 	rm -f machina machina-asan machina-small
 
-.PHONY: test test-asan fuzz bench small clean tls-test-server tls-server-test
+.PHONY: test test-asan fuzz bench small clean tls-test-server tls-server-test native-tls-mac-test

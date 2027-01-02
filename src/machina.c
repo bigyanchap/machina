@@ -286,13 +286,15 @@ enum {
     OP_UDP_BIND = 958, OP_UDP_CONNECT = 959,
     OP_UDP_SEND = 960, OP_UDP_RECV = 961, OP_UDP_PORT = 962,
     /* TLS client, iteration 39, Route A operating system TLS.
-       Native linux-x64 since iteration 45; other native
-       targets refuse it by name with E300. */
+       Native linux-x64 since iteration 45, macos-arm64
+       since iteration 46, and windows-x64 since iteration
+       47; linux-arm64 refuses it by name with E300. */
     OP_TLS_CONNECT = 963,
     /* TLS server, iteration 42 Linux, 43 macOS, 44 Windows.
        NET_LISTEN under a tls listen grant makes a TLS
        listener; TLS_ACCEPT handshakes one connection.
-       Native linux-x64 since iteration 45. */
+       Native linux-x64 since iteration 45, macos-arm64
+       since iteration 46, windows-x64 since iteration 47. */
     OP_TLS_ACCEPT = 964
 };
 
@@ -7648,9 +7650,16 @@ static bool count_alloc(uint64_t bytes) {
 /* linux-x64 program using TLS_CONNECT or TLS_ACCEPT is a       */
 /* dynamic ELF that needs libc, imports only dlopen and        */
 /* dlsym, and resolves OpenSSL at run time like the Linux       */
-/* interpreter; every other native target refuses the TLS      */
-/* opcodes by name with E300, never a plain fallback. Native   */
-/* TLS hosts are IP literals only; a hostname is refused.      */
+/* interpreter. Iteration 46: a macos-arm64 program using      */
+/* them carries the window Mach-O binding, dlopen and dlsym    */
+/* from libSystem only, and resolves SecureTransport and       */
+/* Security at run time like the Mac interpreter. Iteration   */
+/* 47: a windows-x64 program using them is a PE that loads     */
+/* Schannel, crypt32, ncrypt, and advapi32 at run time like    */
+/* the Windows interpreter. linux-arm64 refuses the TLS        */
+/* opcodes by name with E300,                                 */
+/* never a plain fallback. Native TLS hosts are IP literals    */
+/* only; a hostname is refused honestly.                       */
 /*                                                                    */
 /* A connect grant with port 0 allows connecting only to a listener  */
 /* or UDP bind this same run created under a port 0 listen grant     */
@@ -23440,13 +23449,19 @@ static bool emit_supported(uint64_t op) {
    Windows PE imports winmm only for audio programs. Linux
    ALSA is interpreter-only through dlopen; verify names that. */
 /* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64,
-   3 linux-x64. TLS opcodes are native only on linux-x64,
+   3 linux-x64. TLS opcodes are native on linux-x64 since
    iteration 45, through a dynamic ELF that imports dlopen
-   and dlsym from libc and resolves OpenSSL at run time.
-   Every other target refuses them by name with E300. */
+   and dlsym from libc and resolves OpenSSL at run time, and
+   on macos-arm64 since iteration 46, through the Mach-O
+   dlopen and dlsym binding resolving SecureTransport and
+   Security at run time, and on windows-x64 since
+   iteration 47, through the PE import route loading
+   Schannel, crypt32, ncrypt, and advapi32 at run time.
+   linux-arm64 refuses them by name with E300, never a
+   plain fallback. */
 static bool emit_bin_supported_target(uint64_t op, int target) {
     if (op == OP_TLS_CONNECT || op == OP_TLS_ACCEPT)
-        return target == 3;
+        return target == 3 || target == 1 || target == 2;
     if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
         return true;
     if (op >= OP_AUDIO_OPEN && op <= OP_AUDIO_TONE)
@@ -26309,9 +26324,13 @@ enum { CG_ALLOC_LOCK = 1024, CG_HOST_LOCK = 1152,
    UDP at bit 48, IPv6 at bit 49, TLS at bit 50). Grant kind
    bits add 16 for TLS. Object kinds: 0 TCP
    connection, 1 TCP listener, 2 UDP bound, 3 UDP connected,
-   4 TLS connection, 5 TLS listener. For kinds 4 and 5 the
-   peer sockaddr field holds the OpenSSL SSL pointer at 64
-   and the SSL_CTX pointer at 72; peer fields are UDP only.
+   4 TLS connection, 5 TLS listener. For kind 4 the peer
+   sockaddr field holds the TLS context pointer at 64 and
+   the per-connection state at 72 (OpenSSL SSL and SSL_CTX
+   on linux-x64; SSLContext and callback state on
+   macos-arm64). For kind 5 it holds the server identity at
+   72 (SSL_CTX, or the SecIdentity certificate array), with
+   64 zero. Peer fields are UDP only.
    A network object is 128 bytes: socket at 0, bound port at 8,
    bytes in at 16, type at 24, bytes out at 32, bound low-32
    address at 40, kind at 48, family code at 56 (1 IPv4,
@@ -40771,6 +40790,16 @@ enum { XIMP_GET_STD_HANDLE = 0, XIMP_WRITE_FILE,
        XIMP_GET_SOCK_NAME, XIMP_IOCTL_SOCKET, XIMP_SELECT,
        XIMP_WSA_GET_LAST_ERROR, XIMP_RECVFROM, XIMP_SENDTO,
        XIMP_GET_COMMAND_LINE_A,
+       /* Native Windows TLS, iteration 47: kernel32 loader
+          and file calls, only in TLS programs, in their own
+          descriptor group after every older identity, so
+          existing import identities and slot order never
+          move. Schannel, crypt32, ncrypt, and advapi32 are
+          loaded at run time through these two, like the
+          interpreter; ws2_32 comes with the network group. */
+       XIMP_LOAD_LIBRARY_A, XIMP_GET_PROC_ADDRESS,
+       XIMP_CREATE_FILE_A, XIMP_GET_FILE_ATTRIBUTES_A,
+       XIMP_GET_LAST_ERROR,
        XIMP_COUNT };
 static int x_imp_slot[XIMP_COUNT];
 /* Iteration 23: the x64 emitter serves windows-x64 (PE imports)
@@ -40785,7 +40814,8 @@ enum { XIMP_KERNEL_FIRST = 0,
        XIMP_WINMM_FIRST = XIMP_WAVE_OPEN,
        XIMP_CONC_FIRST = XIMP_CREATE_THREAD,
        XIMP_WS2_FIRST = XIMP_WSA_STARTUP,
-       XIMP_NET_KERNEL_FIRST = XIMP_GET_COMMAND_LINE_A };
+       XIMP_NET_KERNEL_FIRST = XIMP_GET_COMMAND_LINE_A,
+       XIMP_TLS_FIRST = XIMP_LOAD_LIBRARY_A };
 /* Windows window runtime labels. */
 enum { XWIN_ENQUEUE = 0, XWIN_WNDPROC, XWIN_PUMP,
        XWIN_DESTROY, XWIN_DROP, XWIN_OPEN, XWIN_PRESENT,
@@ -60009,6 +60039,348 @@ static const char *const x_tls_strings[XTLS_STR_COUNT] = {
     "not match\n",
 };
 
+/* Native TLS for windows-x64, iteration 47. A program that
+   uses TLS_CONNECT (963) or TLS_ACCEPT (964) is emitted as
+   a PE whose import table grows only by the kernel32
+   loader and file calls below, plus ws2_32 from the
+   network group and BCryptGenRandom for OS randomness.
+   Schannel (secur32.dll), crypt32.dll, ncrypt.dll, and
+   advapi32.dll are loaded at run time with LoadLibraryA
+   and every symbol is resolved with GetProcAddress and
+   checked, exactly like the Windows interpreter; a
+   missing library or symbol answers a dummy handle and
+   ok false, never plain TCP. The trust trade is stated
+   plainly: a TLS program depends on those system
+   libraries at run time, where every other windows-x64
+   program imports only what its features use. Non-TLS
+   programs keep their exact old bytes.
+   The string table shares the linux-x64 log fragment
+   indexes, so the shared network runtime logs the same
+   stages on both targets; windows-only fragments follow.
+   Symbol order mirrors the interpreter g_win_tls table:
+   secur32, then crypt32, then ncrypt, then advapi32. */
+enum { WT_SYM_ACQUIRE = 0, WT_SYM_INITIALIZE, WT_SYM_QUERY,
+       WT_SYM_ENCRYPT, WT_SYM_DECRYPT, WT_SYM_APPLY_TOKEN,
+       WT_SYM_DELETE_CTX, WT_SYM_FREE_CRED, WT_SYM_FREE_BUFFER,
+       WT_SYM_ACCEPT, WT_SYM_CERT_CHAIN, WT_SYM_CERT_POLICY,
+       WT_SYM_CERT_FREE_CHAIN, WT_SYM_CERT_OPEN_STORE,
+       WT_SYM_CERT_CLOSE_STORE, WT_SYM_CERT_ADD_STORE,
+       WT_SYM_CERT_CREATE, WT_SYM_CERT_FREE,
+       WT_SYM_CRYPT_STRING, WT_SYM_CERT_SET_PROP,
+       WT_SYM_ACQUIRE_CERT_KEY, WT_SYM_PFX_EXPORT,
+       WT_SYM_PFX_IMPORT, WT_SYM_CERT_ENUM, WT_SYM_CERT_DUP,
+       WT_SYM_NCRYPT_OPEN, WT_SYM_NCRYPT_IMPORT,
+       WT_SYM_NCRYPT_EXPORT, WT_SYM_NCRYPT_SET_PROP,
+       WT_SYM_NCRYPT_FREE, WT_SYM_NCRYPT_FINALIZE,
+       WT_SYM_NCRYPT_DELETE, WT_SYM_NCRYPT_GET_PROP,
+       WT_SYM_CAPI_ACQUIRE, WT_SYM_CAPI_IMPORT,
+       WT_SYM_CAPI_DESTROY, WT_SYM_CAPI_RELEASE,
+       WT_SYM_COUNT };
+/* Which loaded library each symbol comes from:
+   0 secur32, 1 crypt32, 2 ncrypt, 3 advapi32. */
+static const int wt_sym_dll[WT_SYM_COUNT] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3
+};
+/* Windows-only string indexes, after the shared log
+   fragments. */
+enum { WTX_HEX_OPEN = XTLS_STR_COUNT, WTX_CLOSE_NL,
+       WTX_CLOSE_REFUSED, WTX_ACQ_OK, WTX_ACQ_FAIL,
+       WTX_LABEL0, WTX_LABEL1, WTX_LABEL2, WTX_LABEL3,
+       WTX_LABEL4, WTX_LABEL5, WTX_LABEL6, WTX_LABEL7,
+       WTX_LABEL8, WTX_HTTP11, WTX_EXPORT_POLICY,
+       WTX_KEY_USAGE, WTX_ALG_NAME, WTX_LENGTH,
+       WTX_KSP, WTX_CAPI_PROV, WTX_RSA_PRIV_BLOB,
+       WTX_ECC_PRIV_BLOB, WTX_RSA_PUB_BLOB,
+       WTX_ECC_PUB_BLOB, WTX_KEY_PREFIX, WTX_CAPI_PREFIX,
+       WTX_HEX_DIGITS, WTX_BEGIN_CERT, WTX_END_CERT,
+       WTX_BEGIN_ENCRYPTED, WTX_BEGIN_RSA, WTX_END_RSA,
+       WTX_BEGIN_EC, WTX_END_EC, WTX_BEGIN_PKCS8,
+       WTX_END_PKCS8, WTX_USAGE_OID, WTX_CANNOT_ACQUIRE,
+       WTX_HS_TIMED_OUT, WTX_CLIENT_CERT_ASKED,
+       WTX_CHAIN_FAILED, WTX_STREAM_SIZES,
+       WTX_SERVER_UNAVAILABLE, WTX_CANNOT_READ_FILES,
+       WTX_CANNOT_OPEN_STORE, WTX_CERT_IMPORT_FAILED,
+       WTX_KEY_UNWRAP_FAILED, WTX_KEY_ENCRYPTED,
+       WTX_CANNOT_OPEN_PROVIDER, WTX_CANNOT_MAKE_NAME,
+       WTX_MACHINE_IMPORT_FAILED, WTX_MACHINE_IMPORT_TAIL,
+       WTX_IMPORTED_MACHINE, WTX_IMPORTED_USER,
+       WTX_IMPORT_KEY_FAILED, WTX_EC_WORD, WTX_RSA_WORD,
+       WTX_KEY_USAGE_REFUSED, WTX_EXPORT_POLICY_REFUSED,
+       WTX_FINALIZE_FAILED, WTX_KEY_MISMATCH,
+       WTX_ATTACH_FAILED, WTX_PROV_INFO_REFUSED,
+       WTX_DIAG_HEAD, WTX_PRESENT, WTX_ABSENT,
+       WTX_DIAG_EKU, WTX_DIAG_ALG, WTX_DIAG_LEN,
+       WTX_DIAG_BITS, WTX_DIAG_EC, WTX_DIAG_RSA,
+       WTX_ASSOC_OK, WTX_ASSOC_FAILED, WTX_MACHINE_WORD,
+       WTX_USER_WORD, WTX_ASSOC_TAIL,
+       WTX_CANNOT_ACQUIRE_SERVER, WTX_PFX_EXPORT_FAILED,
+       WTX_PFX_EXPORT_OK, WTX_BYTES_NL,
+       WTX_PFX_IMPORT_FAILED, WTX_PFX_NO_LEAF,
+       WTX_PFX_IMPORT_OK, WTX_PFX_POLICY_REFUSED,
+       WTX_PFX_CLEANUP_FAILED, WTX_PFX_CLEANUP_SKIPPED,
+       WTX_PFX_DELETE_FAILED, WTX_PFX_DELETE_SKIPPED,
+       WTX_DIRECT_DELETED, WTX_DIRECT_DELETE_FAILED,
+       WTX_CAPI_SKIPPED, WTX_CAPI_SHAPE,
+       WTX_CAPI_CONTAINER_FAILED, WTX_CAPI_IMPORT_FAILED,
+       WTX_CAPI_ATTACH_FAILED, WTX_CAPI_PROV_REFUSED,
+       WTX_CAPI_BUILT, WTX_CAPI_CONTAINER_DELETE_FAILED,
+       WTX_EXPORT_POLICY_SET_FAILED,
+       WTX_SERVER_HS_TIMED_OUT, WTX_SERVER_HS_FAILED,
+       WTX_SERVER_STREAM_SIZES, WTX_SERVER_PROTOCOL_FAILED,
+       WTX_SERVER_HS_OK, WTX_TLS13, WTX_TLS12,
+       WTX_CIPHER, WTX_BIT_NL, WTX_ACCEPT_TIMED_OUT,
+       WTX_ACCEPT_FAILED, WTX_SOCKET_WORD, WTX_LIBRARY_WORD,
+       WTX_IDENTITY_WORD, WTX_OK_WORD, WTX_INVALID_WORD,
+       WTX_UNAVAILABLE_WORD, WTX_MISSING_WORD,
+       WTX_GETLASTERROR, WTX_SKIPPED_PFX,
+       WTX_SKIPPED_CAPI, WTX_FORM_WORD, WTX_PFX_WORD,
+       WTX_CAPI_WORD, WTX_WIN_NL, WTX_WIN_FAILED,
+       WTX_MAY_REMAIN, WTX_IMPORTED_MAY_REMAIN,
+       WTX_UNKNOWN, WTX_COMMA, WTX_FAILED_GETLAST,
+       WTX_SET_FAILED, WTX_KEY_HEX, WTX_FAILED_HEX,
+       WTX_TRYING_DEFAULT, WTX_DELETE_KEY_FAILED,
+       WTX_MAY_REMAIN_IN, WTX_KEY_STORE_NL,
+       WTX_HEX_PREFIX,
+       WT_STR_COUNT };
+static const char *const win_tls_strings[WT_STR_COUNT] = {
+    "secur32.dll", "crypt32.dll", "ncrypt.dll",
+    "advapi32.dll",
+    "AcquireCredentialsHandleA",
+    "InitializeSecurityContextA",
+    "QueryContextAttributesA", "EncryptMessage",
+    "DecryptMessage", "ApplyControlToken",
+    "DeleteSecurityContext", "FreeCredentialsHandle",
+    "FreeContextBuffer", "AcceptSecurityContext",
+    "CertGetCertificateChain",
+    "CertVerifyCertificateChainPolicy",
+    "CertFreeCertificateChain", "CertOpenStore",
+    "CertCloseStore",
+    "CertAddCertificateContextToStore",
+    "CertCreateCertificateContext",
+    "CertFreeCertificateContext", "CryptStringToBinaryA",
+    "CertSetCertificateContextProperty",
+    "CryptAcquireCertificatePrivateKey",
+    "PFXExportCertStoreEx", "PFXImportCertStore",
+    "CertEnumCertificatesInStore",
+    "CertDuplicateCertificateContext",
+    "NCryptOpenStorageProvider", "NCryptImportKey",
+    "NCryptExportKey", "NCryptSetProperty",
+    "NCryptFreeObject", "NCryptFinalizeKey",
+    "NCryptDeleteKey", "NCryptGetProperty",
+    "CryptAcquireContextA", "CryptImportKey",
+    "CryptDestroyKey", "CryptReleaseContext",
+    "Microsoft Unified Security Protocol Provider",
+    "\x08http/1.1",
+    "tls: operating system TLS library unavailable, "
+    "connection refused\n",
+    "tls: cannot load --tls-ca file ",
+    ", connection refused\n",
+    "tls: no system trust store, connection refused\n",
+    "tls: handshake with ",
+    " failed, connection refused\n",
+    "tls: server sent no certificate for ",
+    "tls: protocol below TLS 1.2 for ",
+    "tls: certificate is not yet valid for ",
+    "tls: certificate has expired for ",
+    "tls: certificate does not chain to a trusted root for ",
+    "tls: certificate does not name the host for ",
+    "tls: certificate verification failed for ",
+    "tls: both tcp and tls listen grants for ",
+    " port ",
+    ", refusing ambiguous listener\n",
+    "tls: listen grant matched tls:",
+    ":", "\n",
+    "tls: no tls listen grant for ",
+    ", refusing before any socket\n",
+    "net: no listen grant for ",
+    "tls: loading server identity from --tls-cert and "
+    "--tls-key\n",
+    "tls: TLS listener needs runner --tls-cert FILE and "
+    "--tls-key FILE, refusing\n",
+    "tls: cannot load --tls-cert or --tls-key, refusing "
+    "to listen\n",
+    "tls: server identity loaded\n",
+    "tls: listening on ",
+    "net: listening on ",
+    " port ",
+    " (", ")\n",
+    "IPv4", "IPv6",
+    "net: listen socket failed for ",
+    "net: listen bind failed for ",
+    "net: listen failed for ",
+    ", error ",
+    "tls: server handshake failed, connection refused\n",
+    "tls: native TLS needs an IP literal host, refusing "
+    "hostname ",
+    "machina: --tls-ca file ",
+    "machina: --tls-cert and --tls-key must be given "
+    "together\n",
+    "machina: --tls-cert or --tls-key file is not readable\n",
+    "machina: warning, --tls-key file ",
+    " is readable by group or others; chmod 600 it\n",
+    " is not readable\n",
+    "machina: --tls-cert or --tls-key is bad or they do "
+    "not match\n",
+    " (0x", ")\n", "), connection refused\n",
+    "tls: windows server Schannel credentials acquired (",
+    "tls: windows server Schannel acquire form ",
+    "v5 tls-params alpn strong",
+    "v5 no-params strong",
+    "v4 tls1.2 flags0",
+    "pfx no-persist v5 tls-params",
+    "pfx no-persist v4 tls1.2 flags0",
+    "pfx persisted v5 tls-params",
+    "pfx persisted v4 tls1.2 flags0",
+    "capi v4 tls1.2 flags0",
+    "capi v5 tls-params",
+    "http/1.1", "Export Policy", "Key Usage",
+    "Algorithm Name", "Length",
+    "Microsoft Software Key Storage Provider",
+    "Microsoft Enhanced Cryptographic Provider v1.0",
+    "RSAPRIVATEBLOB", "ECCPRIVATEBLOB",
+    "RSAPUBLICBLOB", "ECCPUBLICBLOB",
+    "machina-tls-", "machina-tls-capi-",
+    "0123456789abcdef",
+    "-----BEGIN CERTIFICATE-----",
+    "-----END CERTIFICATE-----",
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----END RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+    "-----END EC PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----",
+    "-----END PRIVATE KEY-----",
+    "1.3.6.1.5.5.7.3.1",
+    "tls: cannot acquire Schannel credentials for ",
+    " timed out, connection refused\n",
+    "tls: server asked for a client certificate for ",
+    "tls: certificate chain failed for ",
+    "tls: cannot read Schannel stream sizes for ",
+    "tls: windows server Schannel or NCrypt unavailable, "
+    "refusing to listen plain\n",
+    "tls: windows server cannot read --tls-cert or "
+    "--tls-key file\n",
+    "tls: windows server cannot open memory certificate "
+    "store\n",
+    "tls: windows server certificate import failed, bad "
+    "certificate data\n",
+    "tls: windows server private key unwrap failed, want "
+    "unencrypted RSA or EC PEM\n",
+    "tls: windows server private key is encrypted, "
+    "refusing\n",
+    "tls: windows server cannot open NCrypt key storage "
+    "provider\n",
+    "tls: windows server cannot make random key name\n",
+    "tls: windows server machine key store import failed",
+    ", trying user key store; administrator rights may "
+    "be required\n",
+    "tls: windows server named key imported in machine "
+    "key store\n",
+    "tls: windows server named key imported in user key "
+    "store\n",
+    "tls: windows server NCryptImportKey failed for ",
+    "EC", "RSA",
+    "tls: windows server key usage property refused, "
+    "continuing\n",
+    "tls: windows server key export policy refused, "
+    "continuing\n",
+    "tls: windows server NCryptFinalizeKey failed",
+    "tls: windows server private key does not match leaf "
+    "certificate\n",
+    "tls: windows server cannot attach private key to "
+    "certificate\n",
+    "tls: windows server key provider info property "
+    "refused, continuing\n",
+    "tls: windows server identity diagnostic: keyUsage ",
+    "present", "absent",
+    ", extendedKeyUsage ",
+    ", key algorithm ",
+    ", key length ",
+    " bits, ",
+    "EC key\n", "RSA key\n",
+    "tls: windows server certificate private key "
+    "association ok (key spec ",
+    "tls: windows server certificate private key "
+    "association failed (GetLastError ",
+    "machine", "user",
+    " key store)\n",
+    "tls: windows server cannot acquire Schannel "
+    "credentials, refusing to listen\n",
+    "tls: windows server PFX export failed "
+    "(GetLastError ",
+    "tls: windows server PFX export ok, ",
+    " bytes\n",
+    "tls: windows server PFX import form ",
+    " has no leaf certificate\n",
+    " ok, leaf found\n",
+    "tls: windows server PFX imported key export policy "
+    "0 set refused, continuing\n",
+    "tls: windows server PFX cleanup key delete failed",
+    "tls: windows server PFX cleanup key delete skipped, "
+    "key spec ",
+    "tls: windows server PFX key delete failed",
+    "tls: windows server PFX key delete skipped, key "
+    "spec ",
+    "tls: windows server direct key deleted after ",
+    "tls: windows server direct key delete after ",
+    "tls: windows server CAPI route skipped, RSA key "
+    "only\n",
+    "tls: windows server CAPI blob shape refused\n",
+    "tls: windows server CAPI machine container create "
+    "failed (GetLastError ",
+    "tls: windows server CAPI CryptImportKey failed "
+    "(GetLastError ",
+    "tls: windows server CAPI attach provider to "
+    "certificate failed\n",
+    "tls: windows server CAPI provider info property "
+    "refused, continuing\n",
+    "tls: windows server CAPI identity built, machine "
+    "container\n",
+    "tls: windows server CAPI container delete failed, "
+    "named container may remain\n",
+    "tls: windows server export policy ",
+    "tls: windows server handshake timed out after 5000 "
+    "ms, connection refused\n",
+    "tls: windows server handshake failed",
+    "tls: windows server cannot read Schannel stream "
+    "sizes, connection refused\n",
+    "tls: windows server negotiated protocol check "
+    "failed",
+    "tls: windows server handshake ok, protocol ",
+    "TLS1.3", "TLS1.2",
+    ", cipher ",
+    " bit\n",
+    "tls: windows server accept timed out waiting for a "
+    "connection\n",
+    "tls: windows server accept failed before setup, ",
+    "socket ", "library ", "identity ",
+    "ok", "invalid", "unavailable", "missing",
+    " (GetLastError ",
+    " skipped, PFX export failed\n",
+    " skipped, CAPI identity build failed\n",
+    "tls: windows server acquire form ",
+    "PFX", "CAPI", " win\n", " win failed",
+    ", named key may remain\n",
+    ", imported key may remain\n",
+    "unknown", ", ",
+    " failed (GetLastError ",
+    " set failed",
+    " key (0x",
+    " failed (0x",
+    "), trying default provider\n",
+    "tls: windows server NCryptDeleteKey failed",
+    ", named key may remain in ",
+    " key store\n",
+    "0x",
+};
+_Static_assert(sizeof(win_tls_strings) /
+               sizeof(win_tls_strings[0]) == WT_STR_COUNT,
+               "windows TLS string table size");
+
 static size_t g_tls_str_base = 0;
 static size_t g_plt_dlopen = 0;
 static size_t g_plt_dlsym = 0;
@@ -60029,7 +60401,9 @@ static void xt_lea_str(X64Code *c, int reg, int index) {
    registers; callers keep live values in locals. */
 static void xt_log_str(X64Code *c, int index) {
     xt_lea_str(c, X_RCX, index);
-    x_mov_ri(c, X_RDX, strlen(x_tls_strings[index]));
+    x_mov_ri(c, X_RDX, strlen(g_x64_linux
+                                  ? x_tls_strings[index]
+                                  : win_tls_strings[index]));
     x_call(c, g_tls_lbl_log_write);
 }
 /* Write the span in rcx and rdx to stderr. */
@@ -60100,17 +60474,6328 @@ static void xt_log_listen_fail(X64Code *c, int frag) {
     xt_log_str(c, XTLS_LOG_FAMILY_CLOSE);
 }
 
+/* WT-BEGIN */
+
+/* Emitted windows-x64 TLS runtime, iteration 47. The
+   helpers below mirror the Windows interpreter TLS code
+   stage for stage: runtime loading with every symbol
+   checked, manual chain and name verification, the
+   server identity ladder from iteration 44, one 5 second
+   deadline per handshake, read, and write, and exactly
+   once freeing on close. Locals start at index 8 in
+   these helpers, because Windows stack arguments for the
+   widest calls, InitializeSecurityContextA with twelve,
+   reach rsp+88 and would overwrite locals 0 to 3. */
+enum { WC_FD = 0, WC_CRED = 8, WC_CRED_VALID = 24,
+       WC_CTX = 32, WC_CTX_VALID = 48, WC_SIZES = 56,
+       WC_ENC = 80, WC_ENC_LEN = 88, WC_ENC_CAP = 96,
+       WC_PLAIN = 104, WC_PLAIN_LEN = 112,
+       WC_PLAIN_OFF = 120, WC_CA_STORE = 128,
+       WC_ANCHOR_COUNT = 136, WC_ANCHORS = 144,
+       WC_SERVER = 656, WC_SERVER_CTX = 664,
+       WC_HOST_LEN = 672, WC_HOST = 680,
+       WC_IS_IP = 936, WC_SIZE = 1024 };
+enum { WS_REFS = 0, WS_STORE = 8, WS_LEAF = 16,
+       WS_PROVIDER = 24, WS_KEY = 32,
+       WS_KEY_PERSISTED = 40, WS_MACHINE = 48,
+       WS_FORM = 56, WS_PFX_STORE = 64, WS_PFX_LEAF = 72,
+       WS_PFX_PERSISTED = 80, WS_IS_EC = 88,
+       WS_RSA_BLOB = 96, WS_RSA_LEN = 104,
+       WS_CAPI_PROVIDER = 112, WS_CAPI_KEY = 120,
+       WS_CAPI_LEAF = 128, WS_CAPI_READY = 136,
+       WS_KEY_NAME = 144, WS_CAPI_CONTAINER = 304,
+       WS_SIZE = 512 };
+static const size_t *g_wt_heap = NULL;
+static const size_t *g_wt_net = NULL;
+static size_t g_wt_lbl_hex = 0;
+static size_t g_wt_lbl_now = 0;
+static size_t g_wt_lbl_deadline = 0;
+static size_t g_wt_lbl_set_wait = 0;
+static size_t g_wt_lbl_recv_more = 0;
+static size_t g_wt_lbl_send_all = 0;
+static size_t g_wt_lbl_read_file = 0;
+static size_t g_wt_lbl_find = 0;
+static size_t g_wt_lbl_widen = 0;
+static size_t g_wt_lbl_mem_eq = 0;
+static size_t g_wt_lbl_random = 0;
+static size_t g_wt_lbl_hex_name = 0;
+static size_t g_wt_lbl_pem_decode = 0;
+static size_t g_wt_lbl_der_tlv = 0;
+static size_t g_wt_lbl_der_int = 0;
+static size_t g_wt_lbl_rsa_blob = 0;
+static size_t g_wt_lbl_ec_blob = 0;
+static size_t g_wt_lbl_key_blob = 0;
+static size_t g_wt_lbl_key_matches = 0;
+static size_t g_wt_lbl_load_ca = 0;
+static size_t g_wt_lbl_verify = 0;
+static size_t g_wt_lbl_hs_loop = 0;
+static size_t g_wt_lbl_accept_loop = 0;
+static size_t g_wt_lbl_destroy = 0;
+static size_t g_wt_lbl_server_release = 0;
+static size_t g_wt_lbl_capi_cleanup = 0;
+static size_t g_wt_lbl_delete_direct = 0;
+static size_t g_wt_lbl_acquire_once = 0;
+static size_t g_wt_lbl_acquire_v5 = 0;
+static size_t g_wt_lbl_acquire_v4 = 0;
+static size_t g_wt_lbl_export_policy = 0;
+static size_t g_wt_lbl_pfx_export = 0;
+static size_t g_wt_lbl_acquire_pfx = 0;
+static size_t g_wt_lbl_capi_build = 0;
+static size_t g_wt_lbl_server_acquire = 0;
+static size_t g_wt_lbl_diagnostic = 0;
+
+static void wl_load(X64Code *c, int reg, int i) {
+    x_loc_load(c, reg, 8 + i);
+}
+static void wl_store(X64Code *c, int reg, int i) {
+    x_loc_store(c, reg, 8 + i);
+}
+static void wl_zero(X64Code *c, int i) {
+    x_loc_zero(c, 8 + i);
+}
+/* Load the qword field at off of the pointer in local i. */
+static void wf_load(X64Code *c, int reg, int i, int off) {
+    int base = reg == X_R10 ? X_R11 : X_R10;
+    wl_load(c, base, i);
+    x_load_mem(c, reg, base, off);
+}
+static void wf_store(X64Code *c, int reg, int i, int off) {
+    int base = reg == X_R10 ? X_R11 : X_R10;
+    wl_load(c, base, i);
+    x_store_mem(c, reg, base, off);
+}
+static void wf_lea(X64Code *c, int reg, int i, int off) {
+    wl_load(c, reg, i);
+    if (off) x_alu_ri(c, 0, reg, off);
+}
+static void wf_load32(X64Code *c, int reg, int i, int off) {
+    int base = reg == X_R10 ? X_R11 : X_R10;
+    wl_load(c, base, i);
+    x_load_dword_disp(c, reg, base, off);
+}
+/* Call one resolved TLS symbol through the table.
+   Arguments follow the Windows convention in rcx, rdx,
+   r8, r9, and stack slots from rsp+32. */
+static void wt_call(X64Code *c, int sym) {
+    xn_state_load(c, X_RAX, NG_TLS_TABLE);
+    x_byte(c, 0xFF);                    /* call [rax + disp32] */
+    x_byte(c, x_modrm(2, 2, X_RAX));
+    x_u32(c, (uint32_t)(sym * 8));
+}
+static void wt_call_int(X64Code *c, int sym) {
+    wt_call(c, sym);
+    x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+    /* movsxd rax, eax */
+}
+static void wjz(X64Code *c, int reg, size_t label) {
+    x_alu_rr(c, 0x85, reg, reg);
+    x_jcc(c, XCC_E, label);
+}
+static void wjnz(X64Code *c, int reg, size_t label) {
+    x_alu_rr(c, 0x85, reg, reg);
+    x_jcc(c, XCC_NE, label);
+}
+/* Stack argument slot n, counting from the fifth
+   argument as slot 0 at rsp+32. */
+static void wt_stack_arg(X64Code *c, int slot, int reg) {
+    x_store_mem(c, reg, X_RSP, 32 + slot * 8);
+}
+static void wt_stack_arg_imm(X64Code *c, int slot,
+                             uint64_t value) {
+    x_mov_ri(c, X_RAX, value);
+    wt_stack_arg(c, slot, X_RAX);
+}
+/* Allocate raw bytes in rcx, zeroed, result in rax. Raw
+   allocation keeps TLS internals out of the program
+   allocation budget, like the read buffer. */
+static void wt_alloc_zero(X64Code *c, uint64_t size) {
+    x_mov_ri(c, X_RCX, size);
+    x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+    x_mov_rr(c, X_RCX, X_RAX);
+    x_mov_ri(c, X_RDX, size);
+    x_call(c, g_wt_heap[HEAP_MEMSET0]);
+    /* memset0 returns dst in rax */
+}
+/* Wipe and free the buffer in local i, then clear it.
+   The length is in local len_i, or fixed when len_i is
+   negative and fixed_len is given. */
+static void wt_wipe_free_local(X64Code *c, int i, int len_i,
+                               uint64_t fixed_len) {
+    size_t done = x_new_label(c);
+    wl_load(c, X_RAX, i);
+    wjz(c, X_RAX, done);
+    x_mov_rr(c, X_RCX, X_RAX);
+    if (len_i >= 0) wl_load(c, X_RDX, len_i);
+    else x_mov_ri(c, X_RDX, fixed_len);
+    x_call(c, g_wt_heap[HEAP_MEMSET0]);
+    wl_load(c, X_RCX, i);
+    x_call(c, g_wt_heap[HEAP_FREE]);
+    wl_zero(c, i);
+    x_set_label(c, done);
+}
+static void wt_log_hex_reg(X64Code *c, int reg) {
+    if (reg != X_RCX) x_mov_rr(c, X_RCX, reg);
+    x_call(c, g_wt_lbl_hex);
+}
+/* Log " (0x" + eight hex digits of local i + tail. */
+static void wt_log_status(X64Code *c, int i, int tail) {
+    xt_log_str(c, WTX_HEX_OPEN);
+    wl_load(c, X_RCX, i);
+    wt_log_hex_reg(c, X_RCX);
+    xt_log_str(c, tail);
+}
+static void wt_log_host(X64Code *c, int state_local) {
+    wf_lea(c, X_RCX, state_local, WC_HOST);
+    wf_load(c, X_RDX, state_local, WC_HOST_LEN);
+    xt_log_span(c);
+}
+
+static void wt_emit_part1(X64Code *c) {
+    /* log_write(rcx ptr, rdx len): write the span to
+       stderr, retrying short writes. Stage logs mirror
+       the interpreter TLS lines; the program sees only
+       ok false. */
+    x_set_label(c, g_tls_lbl_log_write);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_zero(c, 2);                       /* done */
+    {
+        size_t loop = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 2);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, out);
+        x_mov_ri(c, X_RCX, (uint64_t)-12);
+        x_call_iat(c, XIMP_GET_STD_HANDLE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, out);
+        xn_cmp_imm(c, X_RAX, (uint64_t)-1);
+        x_jcc(c, XCC_E, out);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 0);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_load(c, X_R8, 1);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x29, X_R8, X_RAX);
+        x_lea_mem(c, X_R9, X_RSP, 192);
+        wt_stack_arg_imm(c, 0, 0);
+        x_call_iat(c, XIMP_WRITE_FILE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, out);
+        x_load_dword_disp(c, X_RAX, X_RSP, 192);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, out);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 2);
+        x_jmp(c, loop);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* log_cstr(rcx ptr): write a NUL-terminated string. */
+    x_set_label(c, g_tls_lbl_log_cstr);
+    x_io_prologue(c, 192);
+    wl_store(c, X_RCX, 0);
+    wl_zero(c, 1);                       /* len */
+    {
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 1);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, done);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    }
+    wl_load(c, X_RCX, 0);
+    wl_load(c, X_RDX, 1);
+    x_call(c, g_tls_lbl_log_write);
+    x_io_epilogue(c);
+
+    /* log_int(rcx value): signed decimal to stderr. */
+    x_set_label(c, g_tls_lbl_log_int);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_zero(c, 2);                       /* negative */
+    {
+        size_t digits = x_new_label(c);
+        size_t pos = x_new_label(c);
+        size_t write = x_new_label(c);
+        x_lea_mem(c, X_RAX, X_RSP, 224);
+        wl_store(c, X_RAX, 1);           /* cursor */
+        wl_load(c, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_GE, pos);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 2);
+        x_mov_ri(c, X_RDX, 0);
+        wl_load(c, X_RAX, 0);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 0);
+        x_set_label(c, pos);
+        x_set_label(c, digits);
+        wl_load(c, X_RAX, 0);
+        x_mov_ri(c, X_RCX, 10);
+        x_udiv(c, X_RCX);                       /* rax quot, rdx rem */
+        wl_store(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RDX, '0');
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_mov_ri(c, X_R8, 0);
+        x_store_byte(c, X_RDX, X_RAX, X_R8);
+        wl_load(c, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, digits);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, write);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_mov_ri(c, X_RDX, '-');
+        x_mov_ri(c, X_R8, 0);
+        x_store_byte(c, X_RDX, X_RAX, X_R8);
+        x_set_label(c, write);
+        wl_load(c, X_RCX, 1);
+        x_lea_mem(c, X_RDX, X_RSP, 224);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        x_call(c, g_tls_lbl_log_write);
+    }
+    x_io_epilogue(c);
+
+    /* log_hex(rcx value): eight lowercase hex digits of
+       the low 32 bits, the interpreter %08lx shape. */
+    x_set_label(c, g_wt_lbl_hex);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_zero(c, 1);                       /* i */
+    {
+        size_t loop = x_new_label(c);
+        size_t done = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, 8);
+        x_jcc(c, XCC_AE, done);
+        x_mov_ri(c, X_RDX, 7);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        x_shl_imm(c, X_RDX, 2);
+        wl_store(c, X_RDX, 2);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RCX, 2);
+        x_byte(c, 0x48); x_byte(c, 0xD3); x_byte(c, 0xE8);
+        /* shr rax, cl */
+        x_alu_ri(c, 4, X_RAX, 15);
+        xn_cmp_imm(c, X_RAX, 10);
+        {
+            size_t letter = x_new_label(c);
+            size_t digit_done = x_new_label(c);
+            x_jcc(c, XCC_AE, letter);
+            x_alu_ri(c, 0, X_RAX, '0');
+            x_jmp(c, digit_done);
+            x_set_label(c, letter);
+            x_alu_ri(c, 0, X_RAX, 'a' - 10);
+            x_set_label(c, digit_done);
+        }
+        x_lea_mem(c, X_RDX, X_RSP, 192);
+        wl_load(c, X_R8, 1);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, loop);
+        x_set_label(c, done);
+    }
+    x_lea_mem(c, X_RCX, X_RSP, 192);
+    x_mov_ri(c, X_RDX, 8);
+    x_call(c, g_tls_lbl_log_write);
+    x_io_epilogue(c);
+
+    /* tls_load() -> rax 1 when the client route is ready.
+       Loads secur32, crypt32, ncrypt, and advapi32 at run
+       time and resolves every symbol, like the Windows
+       interpreter. The client route needs the secur32
+       client symbols and the crypt32 chain symbols; the
+       server route additionally needs accept, the NCrypt
+       and CryptoAPI symbols, and both extra libraries.
+       The table holds the 37 symbol pointers, then the
+       server-ready flag. NG_TLS_OK mirrors the client
+       route. A missing library or symbol leaves the route
+       unready and every open answers dummy, never plain.
+       Runs under the network lock, once. */
+    x_set_label(c, g_tls_lbl_load);
+    x_io_prologue(c, 384);
+    /* locals: 0..3 library handles, 4 table, 5 unused,
+       6 client ok, 7 server ok */
+    for (int i = 0; i < 8; i++) wl_zero(c, i);
+    x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+    x_call(c, g_wt_net[NET_LOCK]);
+    xn_state_load(c, X_RAX, NG_TLS_TRIED);
+    {
+        size_t fresh = x_new_label(c);
+        size_t out = x_new_label(c);
+        wjz(c, X_RAX, fresh);
+        xn_state_load(c, X_RAX, NG_TLS_OK);
+        wl_store(c, X_RAX, 6);
+        x_jmp(c, out);
+        x_set_label(c, fresh);
+        x_mov_ri(c, X_RAX, 1);
+        xn_state_store(c, X_RAX, NG_TLS_TRIED);
+        for (int i = 0; i < 4; i++) {
+            xt_lea_str(c, X_RCX, i);
+            x_call_iat(c, XIMP_LOAD_LIBRARY_A);
+            wl_store(c, X_RAX, i);
+        }
+        wl_load(c, X_RAX, 0);
+        wjz(c, X_RAX, out);
+        wl_load(c, X_RAX, 1);
+        wjz(c, X_RAX, out);
+        wt_alloc_zero(c, (WT_SYM_COUNT + 1) * 8);
+        wl_store(c, X_RAX, 4);
+        xn_state_store(c, X_RAX, NG_TLS_TABLE);
+        for (int sym = 0; sym < WT_SYM_COUNT; sym++) {
+            size_t skip = x_new_label(c);
+            wl_load(c, X_RCX, wt_sym_dll[sym]);
+            wjz(c, X_RCX, skip);
+            xt_lea_str(c, X_RDX, 4 + sym);
+            x_call_iat(c, XIMP_GET_PROC_ADDRESS);
+            wl_load(c, X_RDX, 4);
+            x_store_mem(c, X_RAX, X_RDX, sym * 8);
+            x_set_label(c, skip);
+        }
+        /* client ok: symbols 0..8 and 10..18 present */
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 6);
+        wl_store(c, X_RAX, 7);
+        for (int sym = 0; sym < WT_SYM_COUNT; sym++) {
+            bool client_sym = sym <= WT_SYM_FREE_BUFFER ||
+                (sym >= WT_SYM_CERT_CHAIN &&
+                 sym <= WT_SYM_CRYPT_STRING);
+            size_t present = x_new_label(c);
+            wf_load(c, X_RAX, 4, sym * 8);
+            wjnz(c, X_RAX, present);
+            if (client_sym) wl_zero(c, 6);
+            wl_zero(c, 7);
+            x_set_label(c, present);
+        }
+        wl_load(c, X_RAX, 2);
+        size_t ncrypt_ok = x_new_label(c);
+        wjnz(c, X_RAX, ncrypt_ok);
+        wl_zero(c, 7);
+        x_set_label(c, ncrypt_ok);
+        wl_load(c, X_RAX, 3);
+        size_t advapi_ok = x_new_label(c);
+        wjnz(c, X_RAX, advapi_ok);
+        wl_zero(c, 7);
+        x_set_label(c, advapi_ok);
+        wl_load(c, X_RAX, 6);
+        size_t client_ok = x_new_label(c);
+        wjnz(c, X_RAX, client_ok);
+        wl_zero(c, 7);
+        x_set_label(c, client_ok);
+        wl_load(c, X_RAX, 6);
+        xn_state_store(c, X_RAX, NG_TLS_OK);
+        wl_load(c, X_RAX, 7);
+        wf_store(c, X_RAX, 4, WT_SYM_COUNT * 8);
+        x_set_label(c, out);
+    }
+    x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+    x_call(c, g_wt_net[NET_UNLOCK]);
+    wl_load(c, X_RAX, 6);
+    x_io_epilogue(c);
+
+    /* now_ms() -> rax: GetTickCount64. */
+    x_set_label(c, g_wt_lbl_now);
+    x_io_prologue(c, 128);
+    x_call_iat(c, XIMP_GET_TICK_COUNT64);
+    x_io_epilogue(c);
+
+    /* deadline() -> rax: now plus the 5 second budget
+       every handshake, read, and write shares. */
+    x_set_label(c, g_wt_lbl_deadline);
+    x_io_prologue(c, 128);
+    x_call(c, g_wt_lbl_now);
+    x_alu_ri(c, 0, X_RAX, 5000);
+    x_io_epilogue(c);
+
+    /* set_wait(rcx state, rdx deadline) -> rax 1 while
+       time remains. Points the socket receive and send
+       timeouts at the time left in the whole operation,
+       so a slow drip cannot stretch it past 5 seconds. */
+    x_set_label(c, g_wt_lbl_set_wait);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    x_call(c, g_wt_lbl_now);
+    wl_store(c, X_RAX, 2);
+    wl_load(c, X_RAX, 1);
+    wl_load(c, X_RDX, 2);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    {
+        size_t left = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_jcc(c, XCC_A, left);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, left);
+        x_alu_rr(c, 0x29, X_RAX, X_RDX);
+        xn_cmp_imm(c, X_RAX, 5000);
+        size_t capped = x_new_label(c);
+        x_jcc(c, XCC_BE, capped);
+        x_mov_ri(c, X_RAX, 5000);
+        x_set_label(c, capped);
+        x_store_dword_reg(c, X_RAX, X_RSP, 192);
+        for (int i = 0; i < 2; i++) {
+            wf_load(c, X_RCX, 0, WC_FD);
+            x_mov_ri(c, X_RDX, 0xFFFF);  /* SOL_SOCKET */
+            x_mov_ri(c, X_R8, i == 0 ? 0x1006 : 0x1005);
+            x_lea_mem(c, X_R9, X_RSP, 192);
+            wt_stack_arg_imm(c, 0, 4);
+            x_call_iat(c, XIMP_SET_SOCK_OPT);
+        }
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* recv_more(rcx state, rdx deadline) -> rax bytes
+       appended to the ciphertext buffer, 0 on a clean
+       close, -1 on timeout, error, or the 1 MiB cap. */
+    x_set_label(c, g_wt_lbl_recv_more);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        size_t room = x_new_label(c);
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        xn_cmp_imm(c, X_RAX, 1048576);
+        x_jcc(c, XCC_B, room);
+        x_jmp(c, fail);
+        x_set_label(c, room);
+        /* grow to enc_len + 16384 when needed */
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        x_alu_ri(c, 0, X_RAX, 16384);
+        wl_store(c, X_RAX, 2);           /* want cap */
+        wf_load(c, X_RDX, 0, WC_ENC_CAP);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t sized = x_new_label(c);
+        x_jcc(c, XCC_BE, sized);
+        wl_load(c, X_RCX, 2);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 3);           /* new buffer */
+        x_mov_rr(c, X_RCX, X_RAX);
+        wf_load(c, X_RDX, 0, WC_ENC);
+        wf_load(c, X_R8, 0, WC_ENC_LEN);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wf_load(c, X_RCX, 0, WC_ENC);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t had_old = x_new_label(c);
+        x_jcc(c, XCC_E, had_old);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, had_old);
+        wl_load(c, X_RAX, 3);
+        wf_store(c, X_RAX, 0, WC_ENC);
+        wl_load(c, X_RAX, 2);
+        wf_store(c, X_RAX, 0, WC_ENC_CAP);
+        x_set_label(c, sized);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RDX, 1);
+        x_call(c, g_wt_lbl_set_wait);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WC_FD);
+        wf_load(c, X_RDX, 0, WC_ENC);
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_mov_ri(c, X_R8, 16384);
+        x_mov_ri(c, X_R9, 0);
+        x_call_iat(c, XIMP_RECV);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_L, fail);
+        wf_load(c, X_RDX, 0, WC_ENC_LEN);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wf_store(c, X_RDX, 0, WC_ENC_LEN);
+        wl_load(c, X_RAX, 2);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* send_all(rcx state, rdx ptr, r8 len, r9 deadline)
+       -> rax 1 when every byte went out in time. */
+    x_set_label(c, g_wt_lbl_send_all);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    wl_zero(c, 4);                       /* done */
+    {
+        size_t loop = x_new_label(c);
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 4);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t more = x_new_label(c);
+        x_jcc(c, XCC_B, more);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, more);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RDX, 3);
+        x_call(c, g_wt_lbl_set_wait);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WC_FD);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_load(c, X_R8, 2);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x29, X_R8, X_RAX);
+        x_mov_ri(c, X_R9, 0);
+        x_call_iat(c, XIMP_SEND);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_LE, fail);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void wt_emit_part2(X64Code *c) {
+    /* read_file(rcx path) -> rax bytes, rdx length, or
+       rax 0. Runner TLS files only: at most 1 MiB, never
+       empty, NUL terminated for the PEM scans. The caller
+       wipes and frees. */
+    x_set_label(c, g_wt_lbl_read_file);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_zero(c, 1);                       /* handle */
+    wl_zero(c, 2);                       /* buffer */
+    wl_zero(c, 3);                       /* length */
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        size_t loop = x_new_label(c);
+        size_t done_read = x_new_label(c);
+        wl_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0x80000000ULL);   /* GENERIC_READ */
+        x_mov_ri(c, X_R8, 1);                /* share read */
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 3);           /* OPEN_EXISTING */
+        wt_stack_arg_imm(c, 1, 0x80);        /* normal */
+        wt_stack_arg_imm(c, 2, 0);
+        x_call_iat(c, XIMP_CREATE_FILE_A);
+        wl_store(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, (uint64_t)-1);
+        x_jcc(c, XCC_E, fail);
+        x_mov_ri(c, X_RCX, 1048577);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 2);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 3);
+        xn_cmp_imm(c, X_RAX, 1048576);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RCX, 1);
+        wl_load(c, X_RDX, 2);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_mov_ri(c, X_R8, 1048577);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x29, X_R8, X_RAX);
+        x_lea_mem(c, X_R9, X_RSP, 256);
+        wt_stack_arg_imm(c, 0, 0);
+        x_call_iat(c, XIMP_READ_FILE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        x_load_dword_disp(c, X_RAX, X_RSP, 256);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, done_read);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 3);
+        x_jmp(c, loop);
+        x_set_label(c, done_read);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        xn_cmp_imm(c, X_RAX, 1048576);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RDX, 2);
+        wl_load(c, X_R8, 3);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        wl_load(c, X_RCX, 1);
+        x_call_iat(c, XIMP_CLOSE_HANDLE);
+        wl_load(c, X_RAX, 2);
+        wl_load(c, X_RDX, 3);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_handle = x_new_label(c);
+        x_jcc(c, XCC_E, no_handle);
+        xn_cmp_imm(c, X_RAX, (uint64_t)-1);
+        x_jcc(c, XCC_E, no_handle);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call_iat(c, XIMP_CLOSE_HANDLE);
+        x_set_label(c, no_handle);
+        wt_wipe_free_local(c, 2, -1, 1048577);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* find(rcx haystack, rdx needle) -> rax pointer or 0.
+       Both NUL terminated; PEM markers in runner files. */
+    x_set_label(c, g_wt_lbl_find);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_zero(c, 2);                       /* i */
+    {
+        size_t outer = x_new_label(c);
+        size_t inner = x_new_label(c);
+        size_t match = x_new_label(c);
+        size_t advance = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, outer);
+        wl_zero(c, 3);                   /* j */
+        x_set_label(c, inner);
+        wl_load(c, X_RAX, 1);
+        wl_load(c, X_RDX, 3);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, match);
+        wl_store(c, X_RAX, 4);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 2);
+        wl_load(c, X_R8, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_R8);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_end = x_new_label(c);
+        x_jcc(c, XCC_NE, not_end);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, not_end);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, advance);
+        wl_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, inner);
+        x_set_label(c, advance);
+        wl_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 2);
+        x_jmp(c, outer);
+        x_set_label(c, match);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* widen(rcx ascii, rdx wide out, r8 capacity in
+       characters) -> rax 1. ASCII only, NUL terminated,
+       like the interpreter widening of fixed names. */
+    x_set_label(c, g_wt_lbl_widen);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_zero(c, 3);                       /* i */
+    {
+        size_t loop = x_new_label(c);
+        size_t ok = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t room = x_new_label(c);
+        x_jcc(c, XCC_B, room);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, room);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 3);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 3);
+        x_store_word(c, X_RAX, X_RDX, X_R8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, ok);
+        wl_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, loop);
+        x_set_label(c, ok);
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* mem_eq(rcx a, rdx b, r8 len) -> rax 1 when equal. */
+    x_set_label(c, g_wt_lbl_mem_eq);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_zero(c, 3);
+    {
+        size_t loop = x_new_label(c);
+        size_t equal = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, equal);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 3);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 4);
+        wl_load(c, X_RAX, 1);
+        wl_load(c, X_RDX, 3);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t same = x_new_label(c);
+        x_jcc(c, XCC_E, same);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, same);
+        wl_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, loop);
+        x_set_label(c, equal);
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* random(rcx out, rdx len) -> rax 1. Operating system
+       randomness only, no weak fallback: a key name or
+       password from time would be a lie. */
+    x_set_label(c, g_wt_lbl_random);
+    x_io_prologue(c, 192);
+    x_mov_rr(c, X_R8, X_RDX);
+    x_mov_rr(c, X_RDX, X_RCX);
+    x_mov_ri(c, X_RCX, 0);
+    x_mov_ri(c, X_R9, 2);
+    x_call_iat(c, XIMP_BCRYPT_GEN_RANDOM);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t ok = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_jcc(c, XCC_E, ok);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, ok);
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* hex_name(rcx prefix, rdx out) -> rax length or 0.
+       Prefix plus 32 hex digits from 16 random bytes,
+       NUL terminated. The caller sizes out for both. */
+    x_set_label(c, g_wt_lbl_hex_name);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_zero(c, 2);                       /* length */
+    wl_zero(c, 3);                       /* i */
+    {
+        size_t copy = x_new_label(c);
+        size_t copied = x_new_label(c);
+        size_t hex = x_new_label(c);
+        size_t done = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, copy);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 2);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, copied);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 2);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        wl_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 2);
+        x_jmp(c, copy);
+        x_set_label(c, copied);
+        x_lea_mem(c, X_RCX, X_RSP, 256);
+        x_mov_ri(c, X_RDX, 16);
+        x_call(c, g_wt_lbl_random);
+        wjz(c, X_RAX, out);
+        x_set_label(c, hex);
+        wl_load(c, X_RAX, 3);
+        xn_cmp_imm(c, X_RAX, 16);
+        x_jcc(c, XCC_AE, done);
+        for (int half = 0; half < 2; half++) {
+            x_lea_mem(c, X_RAX, X_RSP, 256);
+            wl_load(c, X_RDX, 3);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            if (half == 0) x_shr_imm(c, X_RAX, 4);
+            x_alu_ri(c, 4, X_RAX, 15);
+            xn_cmp_imm(c, X_RAX, 10);
+            size_t letter = x_new_label(c);
+            size_t digit_done = x_new_label(c);
+            x_jcc(c, XCC_AE, letter);
+            x_alu_ri(c, 0, X_RAX, '0');
+            x_jmp(c, digit_done);
+            x_set_label(c, letter);
+            x_alu_ri(c, 0, X_RAX, 'a' - 10);
+            x_set_label(c, digit_done);
+            wl_load(c, X_RDX, 1);
+            wl_load(c, X_R8, 2);
+            x_store_byte(c, X_RAX, X_RDX, X_R8);
+            wl_load(c, X_RAX, 2);
+            x_alu_ri(c, 0, X_RAX, 1);
+            wl_store(c, X_RAX, 2);
+        }
+        wl_load(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, hex);
+        x_set_label(c, done);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 2);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        wl_load(c, X_RAX, 2);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* pem_decode(rcx pem, rdx begin marker, r8 end
+       marker, r9 end marker length) -> rax DER bytes,
+       rdx length, or rax 0. Decodes the first block with
+       CryptStringToBinaryA including its header and
+       footer, like the interpreter. Caller wipes and
+       frees. */
+    x_set_label(c, g_wt_lbl_pem_decode);
+    x_io_prologue(c, 512);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    wl_zero(c, 4);                       /* begin */
+    wl_zero(c, 5);                       /* block length */
+    wl_zero(c, 6);                       /* der */
+    wl_zero(c, 7);                       /* der length */
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RDX, 1);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, fail);
+        wl_store(c, X_RAX, 4);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 2);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x29, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 5);
+        for (int pass = 0; pass < 2; pass++) {
+            wl_load(c, X_RCX, 4);
+            wl_load(c, X_RDX, 5);
+            x_mov_ri(c, X_R8, 0);
+            if (pass == 0) x_mov_ri(c, X_R9, 0);
+            else wl_load(c, X_R9, 6);
+            x_lea_mem(c, X_RAX, X_RSP, 320);
+            wt_stack_arg(c, 0, X_RAX);
+            wt_stack_arg_imm(c, 1, 0);
+            wt_stack_arg_imm(c, 2, 0);
+            wt_call_int(c, WT_SYM_CRYPT_STRING);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            if (pass == 0) {
+                x_load_dword_disp(c, X_RAX, X_RSP, 320);
+                wl_store(c, X_RAX, 7);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                x_jcc(c, XCC_E, fail);
+                xn_cmp_imm(c, X_RAX, 1048576);
+                x_jcc(c, XCC_A, fail);
+                x_mov_rr(c, X_RCX, X_RAX);
+                x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+                wl_store(c, X_RAX, 6);
+            }
+        }
+        x_load_dword_disp(c, X_RAX, X_RSP, 320);
+        wl_store(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        wl_load(c, X_RAX, 6);
+        wl_load(c, X_RDX, 7);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 6, 7, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* der_tlv(rcx at, rdx end, r8 out) -> rax 1. Out
+       holds tag, content, length, next as four qwords.
+       One byte tags, short and long lengths up to three
+       length bytes, indefinite refused, bounds checked,
+       like the interpreter walker. */
+    x_set_label(c, g_wt_lbl_der_tlv);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_zero(c, 3);                       /* length */
+    wl_zero(c, 4);                       /* header */
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        size_t short_len = x_new_label(c);
+        size_t have_len = x_new_label(c);
+        wl_load(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RAX, 2);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 1);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 5);           /* length byte */
+        xn_cmp_imm(c, X_RAX, 0x80);
+        x_jcc(c, XCC_B, short_len);
+        x_alu_ri(c, 4, X_RAX, 0x7F);
+        wl_store(c, X_RAX, 6);           /* n */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        xn_cmp_imm(c, X_RAX, 3);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RAX, 2);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, fail);
+        wl_zero(c, 7);                   /* i */
+        size_t len_loop = x_new_label(c);
+        x_set_label(c, len_loop);
+        wl_load(c, X_RAX, 7);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, have_len);
+        wl_load(c, X_RAX, 3);
+        x_shl_imm(c, X_RAX, 8);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RAX, 2);
+        wl_load(c, X_RDX, 7);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 7);
+        x_mov_ri(c, X_R8, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_R8);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x09, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 3);
+        wl_load(c, X_RAX, 7);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        x_jmp(c, len_loop);
+        x_set_label(c, short_len);
+        wl_load(c, X_RAX, 5);
+        wl_store(c, X_RAX, 3);
+        x_mov_ri(c, X_RAX, 2);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, have_len);
+        x_set_label(c, have_len);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t header_done = x_new_label(c);
+        x_jcc(c, XCC_NE, header_done);
+        wl_load(c, X_RAX, 6);
+        x_alu_ri(c, 0, X_RAX, 2);
+        wl_store(c, X_RAX, 4);
+        x_set_label(c, header_done);
+        /* content = at + header; length must fit */
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 7);           /* content */
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x29, X_RDX, X_RAX);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 0);
+        wl_load(c, X_RAX, 7);
+        wl_load(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 8);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 16);
+        wl_load(c, X_RAX, 7);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 24);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* der_int(rcx bytes, rdx length, r8 out, r9 width)
+       -> rax 1. Strips leading zero bytes, refuses a
+       value wider than the field, left pads with zeros. */
+    x_set_label(c, g_wt_lbl_der_int);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    {
+        size_t strip = x_new_label(c);
+        size_t stripped = x_new_label(c);
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, strip);
+        wl_load(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_BE, stripped);
+        wl_load(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, stripped);
+        wl_load(c, X_RAX, 0);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 0);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, strip);
+        x_set_label(c, stripped);
+        wl_load(c, X_RAX, 1);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RCX, 2);
+        wl_load(c, X_RDX, 3);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RCX, 2);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x29, X_RAX, X_RDX);
+        x_alu_rr(c, 0x01, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 0);
+        wl_load(c, X_R8, 1);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+/* Store fixed bytes at rsp+off, for OID compares. */
+static void wt_store_bytes_rsp(X64Code *c, int off,
+                               const unsigned char *bytes,
+                               int count) {
+    for (int i = 0; i < count; i++) {
+        x_mov_ri(c, X_RAX, bytes[i]);
+        x_store_byte_imm(c, X_RSP, off + i, X_RAX);
+    }
+}
+/* Call der_tlv with at in local at_i, end in local end_i,
+   out at rsp+out_off. Result in rax. */
+static void wt_tlv_call(X64Code *c, int at_i, int end_i,
+                        int out_off) {
+    wl_load(c, X_RCX, at_i);
+    wl_load(c, X_RDX, end_i);
+    x_lea_mem(c, X_R8, X_RSP, out_off);
+    x_call(c, g_wt_lbl_der_tlv);
+}
+
+static void wt_emit_part3(X64Code *c) {
+    /* rsa_blob(rcx DER, rdx length) -> rax blob, rdx
+       length, r8 0. PKCS#1 sequence of nine integers to
+       the NCrypt RSAPRIVATEBLOB shape, big-endian fixed
+       width fields, like the interpreter. Caller wipes
+       and frees. */
+    x_set_label(c, g_wt_lbl_rsa_blob);
+    x_io_prologue(c, 768);
+    /* locals: 0 der, 1 length, 2 at, 3 end, 4 count,
+       5 blob, 6 blob length, 7 bits, 8 mod width,
+       9 prime width, 10 exp length, 11 cursor,
+       12 stripped ptr, 13 stripped length, 14 tmp.
+       TLV out at rsp+384, parts at rsp+448, each part
+       pointer and length, 16 bytes. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_zero(c, 5);
+    wl_zero(c, 6);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 0);
+        wl_store(c, X_RAX, 2);
+        wt_tlv_call(c, 2, 3, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 2);
+        wl_zero(c, 4);
+        size_t part_loop = x_new_label(c);
+        size_t parts_done = x_new_label(c);
+        x_set_label(c, part_loop);
+        wl_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 9);
+        x_jcc(c, XCC_AE, parts_done);
+        wt_tlv_call(c, 2, 3, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 2);
+        x_jcc(c, XCC_NE, fail);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        wl_load(c, X_RAX, 4);
+        x_shl_imm(c, X_RAX, 4);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        x_store_mem(c, X_RAX, X_RDX, 0);
+        x_load_mem(c, X_RAX, X_RSP, 400);
+        x_store_mem(c, X_RAX, X_RDX, 8);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 2);
+        wl_load(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, part_loop);
+        x_set_label(c, parts_done);
+        wl_load(c, X_RAX, 2);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        /* version zero, one byte */
+        x_load_mem(c, X_RAX, X_RSP, 456);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 448);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        /* stripped modulus, part 1 at rsp+464 */
+        x_load_mem(c, X_RAX, X_RSP, 464);
+        wl_store(c, X_RAX, 12);
+        x_load_mem(c, X_RAX, X_RSP, 472);
+        wl_store(c, X_RAX, 13);
+        size_t strip = x_new_label(c);
+        size_t stripped = x_new_label(c);
+        x_set_label(c, strip);
+        wl_load(c, X_RAX, 13);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_BE, stripped);
+        wl_load(c, X_RAX, 12);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, stripped);
+        wl_load(c, X_RAX, 12);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 12);
+        wl_load(c, X_RAX, 13);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 13);
+        x_jmp(c, strip);
+        x_set_label(c, stripped);
+        wl_load(c, X_RAX, 13);
+        xn_cmp_imm(c, X_RAX, 128);
+        x_jcc(c, XCC_B, fail);
+        xn_cmp_imm(c, X_RAX, 1024);
+        x_jcc(c, XCC_A, fail);
+        /* bits from the top byte */
+        wl_load(c, X_RAX, 12);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 14);
+        wl_load(c, X_RAX, 13);
+        x_alu_ri(c, 5, X_RAX, 1);
+        x_shl_imm(c, X_RAX, 3);
+        wl_store(c, X_RAX, 7);
+        size_t bit_loop = x_new_label(c);
+        size_t bits_done = x_new_label(c);
+        x_set_label(c, bit_loop);
+        wl_load(c, X_RAX, 14);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, bits_done);
+        wl_load(c, X_RAX, 7);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RAX, 14);
+        x_shr_imm(c, X_RAX, 1);
+        wl_store(c, X_RAX, 14);
+        x_jmp(c, bit_loop);
+        x_set_label(c, bits_done);
+        wl_load(c, X_RAX, 7);
+        x_alu_ri(c, 0, X_RAX, 7);
+        x_shr_imm(c, X_RAX, 3);
+        wl_store(c, X_RAX, 8);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_shr_imm(c, X_RAX, 1);
+        wl_store(c, X_RAX, 9);
+        /* stripped exponent length, part 2 at rsp+480 */
+        x_load_mem(c, X_RAX, X_RSP, 480);
+        wl_store(c, X_RAX, 12);
+        x_load_mem(c, X_RAX, X_RSP, 488);
+        wl_store(c, X_RAX, 13);
+        size_t strip_e = x_new_label(c);
+        size_t stripped_e = x_new_label(c);
+        x_set_label(c, strip_e);
+        wl_load(c, X_RAX, 13);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_BE, stripped_e);
+        wl_load(c, X_RAX, 12);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, stripped_e);
+        wl_load(c, X_RAX, 12);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 12);
+        wl_load(c, X_RAX, 13);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 13);
+        x_jmp(c, strip_e);
+        x_set_label(c, stripped_e);
+        wl_load(c, X_RAX, 13);
+        wl_store(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        xn_cmp_imm(c, X_RAX, 8);
+        x_jcc(c, XCC_A, fail);
+        /* total = 24 + exp + mod + prime*5 + mod */
+        x_mov_ri(c, X_RAX, 24);
+        wl_load(c, X_RDX, 10);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 8);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 9);
+        for (int i = 0; i < 5; i++) {
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        }
+        wl_store(c, X_RAX, 6);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 5);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 6);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RDX, 5);
+        x_store_dword_imm(c, X_RDX, 0, 0x32415352);
+        wl_load(c, X_RAX, 7);
+        x_store_dword_reg(c, X_RAX, X_RDX, 4);
+        wl_load(c, X_RAX, 10);
+        x_store_dword_reg(c, X_RAX, X_RDX, 8);
+        wl_load(c, X_RAX, 8);
+        x_store_dword_reg(c, X_RAX, X_RDX, 12);
+        wl_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RDX, 16);
+        x_store_dword_reg(c, X_RAX, X_RDX, 20);
+        wl_load(c, X_RAX, 5);
+        x_alu_ri(c, 0, X_RAX, 24);
+        wl_store(c, X_RAX, 11);
+        /* exponent first, then the fixed order */
+        static const int order[8] = {2, 1, 4, 5, 6, 7, 8, 3};
+        for (int i = 0; i < 8; i++) {
+            int part = order[i];
+            int width_local = i == 0 ? 10 :
+                (i == 1 || i == 7) ? 8 : 9;
+            x_load_mem(c, X_RCX, X_RSP, 448 + part * 16);
+            x_load_mem(c, X_RDX, X_RSP, 456 + part * 16);
+            wl_load(c, X_R8, 11);
+            wl_load(c, X_R9, width_local);
+            x_call(c, g_wt_lbl_der_int);
+            wjz(c, X_RAX, fail);
+            wl_load(c, X_RAX, 11);
+            wl_load(c, X_RDX, width_local);
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+            wl_store(c, X_RAX, 11);
+        }
+        wl_load(c, X_RAX, 5);
+        wl_load(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 0);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 5, 6, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* ec_blob(rcx DER, rdx length, r8 expected coordinate
+       width or 0) -> rax blob, rdx length, r8 1. SEC1
+       sequence to the NCrypt ECCPRIVATEBLOB shape. The
+       public point must be present and uncompressed. */
+    x_set_label(c, g_wt_lbl_ec_blob);
+    x_io_prologue(c, 640);
+    /* locals: 0 der, 1 length, 2 expected, 3 at, 4 end,
+       5 private ptr, 6 private length, 7 public ptr,
+       8 public length, 9 coordinate, 10 blob,
+       11 blob length. TLV out at rsp+384. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    for (int i = 5; i < 12; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wl_load(c, X_RAX, 0);
+        wl_load(c, X_RDX, 1);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 4);
+        wl_load(c, X_RAX, 0);
+        wl_store(c, X_RAX, 3);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 3);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 4);
+        size_t field_loop = x_new_label(c);
+        size_t fields_done = x_new_label(c);
+        x_set_label(c, field_loop);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, fields_done);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t not_priv = x_new_label(c);
+        x_jcc(c, XCC_NE, not_priv);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, not_priv);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 5);
+        x_load_mem(c, X_RAX, X_RSP, 400);
+        wl_store(c, X_RAX, 6);
+        x_set_label(c, not_priv);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0xA1);
+        size_t next_field = x_new_label(c);
+        x_jcc(c, XCC_NE, next_field);
+        /* inner bit string: reuse locals 12 at, 13 end */
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 12);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 13);
+        wt_tlv_call(c, 12, 13, 416);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 416);
+        xn_cmp_imm(c, X_RAX, 3);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 432);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_B, fail);
+        x_load_mem(c, X_RAX, X_RSP, 424);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 424);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        x_load_mem(c, X_RAX, X_RSP, 432);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 8);
+        x_set_label(c, next_field);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, field_loop);
+        x_set_label(c, fields_done);
+        wl_load(c, X_RAX, 5);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 7);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 8);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_BE, fail);
+        wl_load(c, X_RAX, 7);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RAX, 8);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 9);
+        x_alu_ri(c, 4, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RAX, 9);
+        x_shr_imm(c, X_RAX, 1);
+        wl_store(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 32);
+        size_t coord_ok = x_new_label(c);
+        x_jcc(c, XCC_E, coord_ok);
+        xn_cmp_imm(c, X_RAX, 48);
+        x_jcc(c, XCC_E, coord_ok);
+        xn_cmp_imm(c, X_RAX, 66);
+        x_jcc(c, XCC_NE, fail);
+        x_set_label(c, coord_ok);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t expected_done = x_new_label(c);
+        x_jcc(c, XCC_E, expected_done);
+        wl_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        x_set_label(c, expected_done);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        wl_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, fail);
+        wl_load(c, X_RAX, 9);
+        x_mov_ri(c, X_RDX, 3);
+        x_imul_rr(c, X_RAX, X_RDX);
+        x_alu_ri(c, 0, X_RAX, 8);
+        wl_store(c, X_RAX, 11);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 10);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 11);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 32);
+        size_t magic32 = x_new_label(c);
+        size_t magic48 = x_new_label(c);
+        size_t magic_done = x_new_label(c);
+        x_jcc(c, XCC_E, magic32);
+        xn_cmp_imm(c, X_RAX, 48);
+        x_jcc(c, XCC_E, magic48);
+        wl_load(c, X_RDX, 10);
+        x_store_dword_imm(c, X_RDX, 0, 0x36534345);
+        x_jmp(c, magic_done);
+        x_set_label(c, magic32);
+        wl_load(c, X_RDX, 10);
+        x_store_dword_imm(c, X_RDX, 0, 0x32534345);
+        x_jmp(c, magic_done);
+        x_set_label(c, magic48);
+        wl_load(c, X_RDX, 10);
+        x_store_dword_imm(c, X_RDX, 0, 0x34534345);
+        x_set_label(c, magic_done);
+        wl_load(c, X_RDX, 10);
+        wl_load(c, X_RAX, 9);
+        x_store_dword_reg(c, X_RAX, X_RDX, 4);
+        for (int half = 0; half < 2; half++) {
+            wl_load(c, X_RCX, 10);
+            x_alu_ri(c, 0, X_RCX, 8);
+            wl_load(c, X_RAX, 9);
+            if (half == 1) x_alu_rr(c, 0x01, X_RCX, X_RAX);
+            wl_load(c, X_RDX, 7);
+            x_alu_ri(c, 0, X_RDX, 1);
+            if (half == 1) x_alu_rr(c, 0x01, X_RDX, X_RAX);
+            wl_load(c, X_R8, 9);
+            x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        }
+        wl_load(c, X_RCX, 5);
+        wl_load(c, X_RDX, 6);
+        wl_load(c, X_R8, 10);
+        x_alu_ri(c, 0, X_R8, 8);
+        wl_load(c, X_RAX, 9);
+        x_alu_rr(c, 0x01, X_R8, X_RAX);
+        x_alu_rr(c, 0x01, X_R8, X_RAX);
+        wl_load(c, X_R9, 9);
+        x_call(c, g_wt_lbl_der_int);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 10);
+        wl_load(c, X_RDX, 11);
+        x_mov_ri(c, X_R8, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 10, 11, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void wt_emit_part3b(X64Code *c) {
+    /* key_blob(rcx key file bytes) -> rax blob, rdx
+       length, r8 is_ec. PKCS#1, SEC1, or PKCS#8 holding
+       RSA or EC, like the interpreter. Encrypted keys
+       are refused by the caller before this runs. */
+    x_set_label(c, g_wt_lbl_key_blob);
+    x_io_prologue(c, 768);
+    /* locals: 0 pem, 1 der, 2 der length, 3 blob,
+       4 blob length, 5 is_ec, 6 at, 7 end, 8 oid ptr,
+       9 oid length, 10 params ptr, 11 params length,
+       12 inner ptr, 13 inner length, 14 coordinate.
+       TLV out rsp+384, second rsp+416, OID bytes
+       rsp+448. */
+    wl_store(c, X_RCX, 0);
+    for (int i = 1; i < 15; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        size_t try_ec = x_new_label(c);
+        size_t try_pkcs8 = x_new_label(c);
+        /* RSA PRIVATE KEY */
+        wl_load(c, X_RCX, 0);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_RSA);
+        xt_lea_str(c, X_R8, WTX_END_RSA);
+        x_mov_ri(c, X_R9,
+                 strlen(win_tls_strings[WTX_END_RSA]));
+        x_call(c, g_wt_lbl_pem_decode);
+        wjz(c, X_RAX, try_ec);
+        wl_store(c, X_RAX, 1);
+        wl_store(c, X_RDX, 2);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 2);
+        x_call(c, g_wt_lbl_rsa_blob);
+        wl_store(c, X_RAX, 3);
+        wl_store(c, X_RDX, 4);
+        wl_zero(c, 5);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        x_jmp(c, out);
+        x_set_label(c, try_ec);
+        wl_load(c, X_RCX, 0);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_EC);
+        xt_lea_str(c, X_R8, WTX_END_EC);
+        x_mov_ri(c, X_R9,
+                 strlen(win_tls_strings[WTX_END_EC]));
+        x_call(c, g_wt_lbl_pem_decode);
+        wjz(c, X_RAX, try_pkcs8);
+        wl_store(c, X_RAX, 1);
+        wl_store(c, X_RDX, 2);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 2);
+        x_mov_ri(c, X_R8, 0);
+        x_call(c, g_wt_lbl_ec_blob);
+        wl_store(c, X_RAX, 3);
+        wl_store(c, X_RDX, 4);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 5);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        x_jmp(c, out);
+        x_set_label(c, try_pkcs8);
+        wl_load(c, X_RCX, 0);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_PKCS8);
+        xt_lea_str(c, X_R8, WTX_END_PKCS8);
+        x_mov_ri(c, X_R9,
+                 strlen(win_tls_strings[WTX_END_PKCS8]));
+        x_call(c, g_wt_lbl_pem_decode);
+        wjz(c, X_RAX, fail);
+        wl_store(c, X_RAX, 1);
+        wl_store(c, X_RDX, 2);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RAX, 1);
+        wl_store(c, X_RAX, 6);
+        wt_tlv_call(c, 6, 7, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_load(c, X_RDX, 7);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 6);
+        /* version */
+        wt_tlv_call(c, 6, 7, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 2);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 6);
+        /* algorithm sequence */
+        wt_tlv_call(c, 6, 7, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 14);          /* after alg, temp */
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 6);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 7);
+        wt_tlv_call(c, 6, 7, 416);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 416);
+        xn_cmp_imm(c, X_RAX, 6);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 424);
+        wl_store(c, X_RAX, 8);
+        x_load_mem(c, X_RAX, X_RSP, 432);
+        wl_store(c, X_RAX, 9);
+        x_load_mem(c, X_RAX, X_RSP, 440);
+        wl_store(c, X_RAX, 6);
+        wl_load(c, X_RAX, 6);
+        wl_load(c, X_RDX, 7);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t no_params = x_new_label(c);
+        x_jcc(c, XCC_AE, no_params);
+        wt_tlv_call(c, 6, 7, 416);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 416);
+        xn_cmp_imm(c, X_RAX, 6);
+        size_t params_done = x_new_label(c);
+        x_jcc(c, XCC_NE, params_done);
+        x_load_mem(c, X_RAX, X_RSP, 424);
+        wl_store(c, X_RAX, 10);
+        x_load_mem(c, X_RAX, X_RSP, 432);
+        wl_store(c, X_RAX, 11);
+        x_set_label(c, params_done);
+        x_set_label(c, no_params);
+        wl_load(c, X_RAX, 14);
+        wl_store(c, X_RAX, 6);
+        wl_load(c, X_RAX, 1);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 7);
+        wt_tlv_call(c, 6, 7, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_load(c, X_RDX, 7);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 12);
+        x_load_mem(c, X_RAX, X_RSP, 400);
+        wl_store(c, X_RAX, 13);
+        wl_zero(c, 14);
+        /* RSA OID */
+        static const unsigned char rsa_oid[9] = {
+            0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01,
+            0x01, 0x01
+        };
+        wt_store_bytes_rsp(c, 448, rsa_oid, 9);
+        wl_load(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 9);
+        size_t not_rsa_oid = x_new_label(c);
+        x_jcc(c, XCC_NE, not_rsa_oid);
+        wl_load(c, X_RCX, 8);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        x_mov_ri(c, X_R8, 9);
+        x_call(c, g_wt_lbl_mem_eq);
+        wjz(c, X_RAX, not_rsa_oid);
+        wl_load(c, X_RCX, 12);
+        wl_load(c, X_RDX, 13);
+        x_call(c, g_wt_lbl_rsa_blob);
+        wl_store(c, X_RAX, 3);
+        wl_store(c, X_RDX, 4);
+        wl_zero(c, 5);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        x_jmp(c, out);
+        x_set_label(c, not_rsa_oid);
+        static const unsigned char ec_oid[7] = {
+            0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01
+        };
+        wt_store_bytes_rsp(c, 448, ec_oid, 7);
+        wl_load(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 7);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RCX, 8);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        x_mov_ri(c, X_R8, 7);
+        x_call(c, g_wt_lbl_mem_eq);
+        wjz(c, X_RAX, fail);
+        /* curve OID in params */
+        static const unsigned char p256[8] = {
+            0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+        };
+        static const unsigned char p384[5] = {
+            0x2B, 0x81, 0x04, 0x00, 0x22
+        };
+        static const unsigned char p521[5] = {
+            0x2B, 0x81, 0x04, 0x00, 0x23
+        };
+        const unsigned char *curves[3] = {p256, p384, p521};
+        int curve_lens[3] = {8, 5, 5};
+        int curve_coords[3] = {32, 48, 66};
+        for (int i = 0; i < 3; i++) {
+            size_t next_curve = x_new_label(c);
+            wl_load(c, X_RAX, 11);
+            xn_cmp_imm(c, X_RAX, (uint64_t)curve_lens[i]);
+            x_jcc(c, XCC_NE, next_curve);
+            wt_store_bytes_rsp(c, 448, curves[i],
+                               curve_lens[i]);
+            wl_load(c, X_RCX, 10);
+            x_lea_mem(c, X_RDX, X_RSP, 448);
+            x_mov_ri(c, X_R8, (uint64_t)curve_lens[i]);
+            x_call(c, g_wt_lbl_mem_eq);
+            wjz(c, X_RAX, next_curve);
+            x_mov_ri(c, X_RAX, (uint64_t)curve_coords[i]);
+            wl_store(c, X_RAX, 14);
+            x_set_label(c, next_curve);
+        }
+        wl_load(c, X_RAX, 14);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RCX, 12);
+        wl_load(c, X_RDX, 13);
+        wl_load(c, X_R8, 14);
+        x_call(c, g_wt_lbl_ec_blob);
+        wl_store(c, X_RAX, 3);
+        wl_store(c, X_RDX, 4);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 5);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wt_wipe_free_local(c, 3, 4, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_jmp(c, out);
+        x_set_label(c, out);
+        wl_load(c, X_RAX, 3);
+        wl_load(c, X_RDX, 4);
+        wl_load(c, X_R8, 5);
+    }
+    x_io_epilogue(c);
+
+    /* key_matches(rcx server identity) -> rax 1 when the
+       imported key public half equals the leaf
+       certificate public key, byte for byte after
+       stripping integer padding. A mismatch is refused
+       before any credential is acquired. */
+    x_set_label(c, g_wt_lbl_key_matches);
+    x_io_prologue(c, 1024);
+    /* locals: 0 identity, 1 exported, 2 exported length,
+       3 at, 4 end, 5 bits ptr, 6 bits length, 7 a ptr,
+       8 a length, 9 b ptr, 10 b length, 11 i,
+       12 skip count. Wide blob name rsp+512, TLV out
+       rsp+384, length dword rsp+704. */
+    wl_store(c, X_RCX, 0);
+    wl_zero(c, 1);
+    wl_zero(c, 2);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wf_load(c, X_RAX, 0, WS_IS_EC);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ec_name = x_new_label(c);
+        size_t name_done = x_new_label(c);
+        x_jcc(c, XCC_NE, ec_name);
+        xt_lea_str(c, X_RCX, WTX_RSA_PUB_BLOB);
+        x_jmp(c, name_done);
+        x_set_label(c, ec_name);
+        xt_lea_str(c, X_RCX, WTX_ECC_PUB_BLOB);
+        x_set_label(c, name_done);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 64);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, fail);
+        for (int pass = 0; pass < 2; pass++) {
+            wf_load(c, X_RCX, 0, WS_KEY);
+            x_mov_ri(c, X_RDX, 0);
+            x_lea_mem(c, X_R8, X_RSP, 512);
+            x_mov_ri(c, X_R9, 0);
+            wt_stack_arg_imm(c, 0, 0);
+            wt_stack_arg_imm(c, 1, 0);
+            x_lea_mem(c, X_RAX, X_RSP, 704);
+            wt_stack_arg(c, 2, X_RAX);
+            wt_stack_arg_imm(c, 3, 0);
+            if (pass == 1) {
+                wl_load(c, X_RAX, 1);
+                wt_stack_arg(c, 0, X_RAX);
+                wl_load(c, X_RAX, 2);
+                wt_stack_arg(c, 1, X_RAX);
+            }
+            wt_call_int(c, WT_SYM_NCRYPT_EXPORT);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, fail);
+            x_load_dword_disp(c, X_RAX, X_RSP, 704);
+            wl_store(c, X_RAX, 2);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            xn_cmp_imm(c, X_RAX, 65536);
+            x_jcc(c, XCC_A, fail);
+            if (pass == 0) {
+                x_mov_rr(c, X_RCX, X_RAX);
+                x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+                wl_store(c, X_RAX, 1);
+            }
+        }
+        /* leaf certificate DER */
+        wf_load(c, X_RAX, 0, WS_LEAF);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        wl_store(c, X_RDX, 3);
+        x_load_dword_disp(c, X_RDX, X_RAX, 16);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 4);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 3);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 4);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 3);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 4);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0xA0);
+        size_t skip4 = x_new_label(c);
+        size_t skip_set = x_new_label(c);
+        x_jcc(c, XCC_NE, skip4);
+        x_mov_ri(c, X_RAX, 5);
+        wl_store(c, X_RAX, 12);
+        x_jmp(c, skip_set);
+        x_set_label(c, skip4);
+        x_mov_ri(c, X_RAX, 4);
+        wl_store(c, X_RAX, 12);
+        x_set_label(c, skip_set);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 3);
+        wl_zero(c, 11);
+        size_t skip_loop = x_new_label(c);
+        size_t skip_done = x_new_label(c);
+        x_set_label(c, skip_loop);
+        wl_load(c, X_RAX, 11);
+        wl_load(c, X_RDX, 12);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, skip_done);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 11);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 11);
+        x_jmp(c, skip_loop);
+        x_set_label(c, skip_done);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 3);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 4);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 3);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 3);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 400);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_B, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 5);
+        x_load_mem(c, X_RAX, X_RSP, 400);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wl_store(c, X_RAX, 6);
+        wf_load(c, X_RAX, 0, WS_IS_EC);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ec_compare = x_new_label(c);
+        x_jcc(c, XCC_NE, ec_compare);
+        /* RSA: header shape, then modulus and exponent */
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 24);
+        x_jcc(c, XCC_B, fail);
+        wl_load(c, X_RAX, 1);
+        x_load_dword_disp(c, X_RDX, X_RAX, 8);
+        wl_store(c, X_RDX, 8);           /* exp length */
+        x_load_dword_disp(c, X_RDX, X_RAX, 12);
+        wl_store(c, X_RDX, 10);          /* mod length */
+        x_mov_ri(c, X_RAX, 24);
+        wl_load(c, X_RDX, 8);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 10);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RAX, 5);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 5);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 4);
+        wt_tlv_call(c, 3, 4, 384);
+        wjz(c, X_RAX, fail);
+        x_load_mem(c, X_RAX, X_RSP, 384);
+        xn_cmp_imm(c, X_RAX, 0x30);
+        x_jcc(c, XCC_NE, fail);
+        x_load_mem(c, X_RAX, X_RSP, 392);
+        wl_store(c, X_RAX, 3);
+        x_load_mem(c, X_RAX, X_RSP, 408);
+        wl_store(c, X_RAX, 4);
+        for (int field = 0; field < 2; field++) {
+            wt_tlv_call(c, 3, 4, 384);
+            wjz(c, X_RAX, fail);
+            x_load_mem(c, X_RAX, X_RSP, 384);
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_NE, fail);
+            x_load_mem(c, X_RAX, X_RSP, 392);
+            wl_store(c, X_RAX, 7);
+            x_load_mem(c, X_RAX, X_RSP, 400);
+            wl_store(c, X_RAX, 8 + 0);
+            /* a length reuses local 8 for modulus, then
+               exponent; blob length is reloaded below */
+            x_load_mem(c, X_RAX, X_RSP, 408);
+            wl_store(c, X_RAX, 3);
+            if (field == 0) {
+                wl_load(c, X_RAX, 1);
+                x_alu_ri(c, 0, X_RAX, 24);
+                wl_load(c, X_RDX, 8);
+                /* local 8 now holds cert modulus length,
+                   so reload exp length from the header */
+                wl_load(c, X_RAX, 1);
+                x_load_dword_disp(c, X_RDX, X_RAX, 8);
+                x_alu_ri(c, 0, X_RAX, 24);
+                x_alu_rr(c, 0x01, X_RAX, X_RDX);
+                wl_store(c, X_RAX, 9);
+                wl_load(c, X_RAX, 1);
+                x_load_dword_disp(c, X_RAX, X_RAX, 12);
+                wl_store(c, X_RAX, 10);
+            } else {
+                wl_load(c, X_RAX, 1);
+                x_alu_ri(c, 0, X_RAX, 24);
+                wl_store(c, X_RAX, 9);
+                wl_load(c, X_RAX, 1);
+                x_load_dword_disp(c, X_RAX, X_RAX, 8);
+                wl_store(c, X_RAX, 10);
+            }
+            /* strip a, then b */
+            for (int side = 0; side < 2; side++) {
+                int ptr_i = side == 0 ? 7 : 9;
+                int len_i = side == 0 ? 8 : 10;
+                size_t strip = x_new_label(c);
+                size_t stripped = x_new_label(c);
+                x_set_label(c, strip);
+                wl_load(c, X_RAX, len_i);
+                xn_cmp_imm(c, X_RAX, 1);
+                x_jcc(c, XCC_BE, stripped);
+                wl_load(c, X_RAX, ptr_i);
+                x_mov_ri(c, X_RDX, 0);
+                x_load_byte(c, X_RAX, X_RAX, X_RDX);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                x_jcc(c, XCC_NE, stripped);
+                wl_load(c, X_RAX, ptr_i);
+                x_alu_ri(c, 0, X_RAX, 1);
+                wl_store(c, X_RAX, ptr_i);
+                wl_load(c, X_RAX, len_i);
+                x_alu_ri(c, 5, X_RAX, 1);
+                wl_store(c, X_RAX, len_i);
+                x_jmp(c, strip);
+                x_set_label(c, stripped);
+            }
+            wl_load(c, X_RAX, 8);
+            wl_load(c, X_RDX, 10);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            x_jcc(c, XCC_NE, fail);
+            wl_load(c, X_RCX, 7);
+            wl_load(c, X_RDX, 9);
+            wl_load(c, X_R8, 8);
+            x_call(c, g_wt_lbl_mem_eq);
+            wjz(c, X_RAX, fail);
+        }
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, ec_compare);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 8);
+        x_jcc(c, XCC_B, fail);
+        wl_load(c, X_RAX, 1);
+        x_load_dword_disp(c, X_RAX, X_RAX, 4);
+        wl_store(c, X_RAX, 8);           /* coordinate */
+        x_alu_rr(c, 0x01, X_RAX, X_RAX);
+        x_alu_ri(c, 0, X_RAX, 8);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x01, X_RAX, X_RAX);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RAX, 5);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, fail);
+        wl_load(c, X_RCX, 5);
+        x_alu_ri(c, 0, X_RCX, 1);
+        wl_load(c, X_RDX, 1);
+        x_alu_ri(c, 0, X_RDX, 8);
+        wl_load(c, X_R8, 8);
+        x_alu_rr(c, 0x01, X_R8, X_R8);
+        x_call(c, g_wt_lbl_mem_eq);
+        wjz(c, X_RAX, fail);
+        x_mov_ri(c, X_RAX, 1);
+        x_set_label(c, out);
+        wl_store(c, X_RAX, 11);
+        wl_load(c, X_RCX, 1);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_exported = x_new_label(c);
+        x_jcc(c, XCC_E, no_exported);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_exported);
+        wl_load(c, X_RAX, 11);
+        x_io_epilogue(c);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+    }
+}
+
+static void wt_emit_part4(X64Code *c) {
+    /* load_ca(rcx state) -> rax 1. Loads the runner-only
+       --tls-ca file into an extra memory store plus the
+       anchor list kept for the byte compare in
+       verification. PEM blocks or one DER certificate.
+       The program cannot set, read, or widen this file. */
+    x_set_label(c, g_wt_lbl_load_ca);
+    x_io_prologue(c, 512);
+    /* locals: 0 state, 1 bytes, 2 length, 3 cursor,
+       4 der, 5 der length, 6 cert, 7 saw pem */
+    wl_store(c, X_RCX, 0);
+    for (int i = 1; i < 8; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        xn_state_load(c, X_RCX, NG_TLS_CA);
+        x_call(c, g_wt_lbl_read_file);
+        wjz(c, X_RAX, fail);
+        wl_store(c, X_RAX, 1);
+        wl_store(c, X_RDX, 2);
+        wl_store(c, X_RAX, 3);
+        x_mov_ri(c, X_RCX, 2);           /* memory store */
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 0);
+        wt_call(c, WT_SYM_CERT_OPEN_STORE);
+        wjz(c, X_RAX, fail);
+        wf_store(c, X_RAX, 0, WC_CA_STORE);
+        size_t block_loop = x_new_label(c);
+        size_t blocks_done = x_new_label(c);
+        x_set_label(c, block_loop);
+        wl_load(c, X_RCX, 3);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_CERT);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, blocks_done);
+        x_mov_ri(c, X_RDX, 1);
+        wl_store(c, X_RDX, 7);
+        wf_load(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        xn_cmp_imm(c, X_RAX, 64);
+        x_jcc(c, XCC_AE, fail);
+        wl_load(c, X_RCX, 3);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_CERT);
+        xt_lea_str(c, X_R8, WTX_END_CERT);
+        x_mov_ri(c, X_R9,
+                 strlen(win_tls_strings[WTX_END_CERT]));
+        x_call(c, g_wt_lbl_pem_decode);
+        wjz(c, X_RAX, fail);
+        wl_store(c, X_RAX, 4);
+        wl_store(c, X_RDX, 5);
+        x_mov_ri(c, X_RCX, 0x00010001);
+        x_mov_rr(c, X_RDX, X_RAX);
+        wl_load(c, X_R8, 5);
+        wt_call(c, WT_SYM_CERT_CREATE);
+        wl_store(c, X_RAX, 6);
+        wt_wipe_free_local(c, 4, 5, 0);
+        wl_load(c, X_RAX, 6);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WC_CA_STORE);
+        x_mov_rr(c, X_RDX, X_RAX);
+        x_mov_ri(c, X_R8, 4);            /* add always */
+        x_mov_ri(c, X_R9, 0);
+        wt_call_int(c, WT_SYM_CERT_ADD_STORE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t added = x_new_label(c);
+        x_jcc(c, XCC_NE, added);
+        wl_load(c, X_RCX, 6);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_jmp(c, fail);
+        x_set_label(c, added);
+        wf_load(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        wl_load(c, X_RDX, 0);
+        x_alu_ri(c, 0, X_RDX, WC_ANCHORS);
+        x_shl_imm(c, X_RAX, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_load(c, X_RAX, 6);
+        x_store_mem(c, X_RAX, X_RDX, 0);
+        wf_load(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        /* cursor past this block end marker */
+        wl_load(c, X_RCX, 3);
+        xt_lea_str(c, X_RDX, WTX_END_CERT);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, fail);
+        x_alu_ri(c, 0, X_RAX,
+                 strlen(win_tls_strings[WTX_END_CERT]));
+        wl_store(c, X_RAX, 3);
+        x_jmp(c, block_loop);
+        x_set_label(c, blocks_done);
+        wl_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pem_done = x_new_label(c);
+        x_jcc(c, XCC_NE, pem_done);
+        /* one DER certificate */
+        x_mov_ri(c, X_RCX, 0x00010001);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 2);
+        wt_call(c, WT_SYM_CERT_CREATE);
+        wl_store(c, X_RAX, 6);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WC_CA_STORE);
+        wl_load(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 4);
+        x_mov_ri(c, X_R9, 0);
+        wt_call_int(c, WT_SYM_CERT_ADD_STORE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t der_added = x_new_label(c);
+        x_jcc(c, XCC_NE, der_added);
+        wl_load(c, X_RCX, 6);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_jmp(c, fail);
+        x_set_label(c, der_added);
+        wl_load(c, X_RAX, 6);
+        wf_store(c, X_RAX, 0, WC_ANCHORS);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        x_set_label(c, pem_done);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wf_load(c, X_RAX, 0, WC_ANCHOR_COUNT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_anchor = x_new_label(c);
+        x_jcc(c, XCC_NE, have_anchor);
+        x_mov_ri(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, have_anchor);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 1, 2, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* verify(rcx state) -> rax 1 only when the SSL chain
+       policy answers dwError zero for the granted host.
+       Manual verification, because Schannel credential
+       validation is off: chain built cache-only so
+       nothing is fetched, revoked or badly signed or
+       distrusted chains refused outright, and the one
+       narrow ignore for an unknown CA whose chain top is
+       byte for byte a runner --tls-ca anchor. No ignore
+       for name, date, or usage, ever. Runs after every
+       handshake, before program bytes move. */
+    x_set_label(c, g_wt_lbl_verify);
+    x_io_prologue(c, 1280);
+    /* locals: 0 state, 1 peer, 2 chain, 3 status,
+       4 root is anchor, 5 i, 6 top, 7 good.
+       Chain para rsp+384 (72), usage id pointer rsp+464,
+       policy para rsp+480 (16), https data rsp+512 (24),
+       policy status rsp+544 (24), wide host rsp+576. */
+    wl_store(c, X_RCX, 0);
+    for (int i = 1; i < 8; i++) wl_zero(c, i);
+    {
+        size_t done = x_new_label(c);
+        wf_lea(c, X_RCX, 0, WC_CTX);
+        x_mov_ri(c, X_RDX, 0x53);
+        x_lea_mem(c, X_R8, X_RSP, 128 + 8);
+        wt_call_int(c, WT_SYM_QUERY);
+        wl_store(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_peer = x_new_label(c);
+        x_jcc(c, XCC_E, have_peer);
+        xt_log_str(c, XTLS_LOG_NO_CERT);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, done);
+        x_set_label(c, have_peer);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t peer_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, peer_ok);
+        xt_log_str(c, XTLS_LOG_NO_CERT);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, done);
+        x_set_label(c, peer_ok);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 72);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_store_dword_imm(c, X_RSP, 384, 72);
+        x_store_dword_imm(c, X_RSP, 384 + 16, 1);
+        xt_lea_str(c, X_RAX, WTX_USAGE_OID);
+        x_store_mem(c, X_RAX, X_RSP, 464);
+        x_lea_mem(c, X_RAX, X_RSP, 464);
+        x_store_mem(c, X_RAX, X_RSP, 384 + 24);
+        x_mov_ri(c, X_RCX, 0);
+        wl_load(c, X_RDX, 1);
+        x_mov_ri(c, X_R8, 0);
+        wf_load(c, X_R9, 0, WC_CA_STORE);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        wt_stack_arg(c, 0, X_RAX);
+        wt_stack_arg_imm(c, 1, 4);
+        wt_stack_arg_imm(c, 2, 0);
+        x_lea_mem(c, X_RAX, X_RSP, 128 + 16);
+        wt_stack_arg(c, 3, X_RAX);
+        wt_call_int(c, WT_SYM_CERT_CHAIN);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t chain_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, chain_ok);
+        xt_log_str(c, WTX_CHAIN_FAILED);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, done);
+        x_set_label(c, chain_ok);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t chain_present = x_new_label(c);
+        x_jcc(c, XCC_NE, chain_present);
+        xt_log_str(c, WTX_CHAIN_FAILED);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, done);
+        x_set_label(c, chain_present);
+        wl_load(c, X_RAX, 2);
+        x_load_dword_disp(c, X_RAX, X_RAX, 4);
+        x_alu_ri(c, 4, X_RAX, 0x4 | 0x8);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 2);
+        x_load_dword_disp(c, X_RAX, X_RAX, 4);
+        x_mov_ri(c, X_RDX, 0x2000000);
+        x_alu_rr(c, 0x21, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_hard = x_new_label(c);
+        x_jcc(c, XCC_E, not_hard);
+        xt_log_str(c, XTLS_LOG_VERIFY_FAILED);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, done);
+        x_set_label(c, not_hard);
+        /* chain top, when the shape is present */
+        wl_load(c, X_RAX, 2);
+        x_load_dword_disp(c, X_RAX, X_RAX, 12);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t top_done = x_new_label(c);
+        x_jcc(c, XCC_E, top_done);
+        wl_load(c, X_RAX, 2);
+        x_load_mem(c, X_RAX, X_RAX, 16);
+        x_load_mem(c, X_RAX, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, top_done);
+        wl_store(c, X_RAX, 6);
+        x_load_dword_disp(c, X_RAX, X_RAX, 12);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, top_done);
+        wl_store(c, X_RAX, 5);
+        wl_load(c, X_RAX, 6);
+        x_load_mem(c, X_RAX, X_RAX, 16);
+        wl_load(c, X_RDX, 5);
+        x_alu_ri(c, 5, X_RDX, 1);
+        x_shl_imm(c, X_RDX, 3);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_load_mem(c, X_RAX, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, top_done);
+        x_load_mem(c, X_RAX, X_RAX, 8);
+        wl_store(c, X_RAX, 6);
+        wl_zero(c, 5);
+        size_t anchor_loop = x_new_label(c);
+        x_set_label(c, anchor_loop);
+        wl_load(c, X_RAX, 5);
+        wf_load(c, X_RDX, 0, WC_ANCHOR_COUNT);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, top_done);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, top_done);
+        x_load_dword_disp(c, X_RAX, X_RAX, 16);
+        wl_load(c, X_RDX, 0);
+        x_alu_ri(c, 0, X_RDX, WC_ANCHORS);
+        wl_load(c, X_R8, 5);
+        x_shl_imm(c, X_R8, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_R8);
+        x_load_mem(c, X_RDX, X_RDX, 0);
+        x_load_dword_disp(c, X_RDX, X_RDX, 16);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t next_anchor = x_new_label(c);
+        x_jcc(c, XCC_NE, next_anchor);
+        wl_load(c, X_RAX, 6);
+        x_load_mem(c, X_RCX, X_RAX, 8);
+        wl_load(c, X_RDX, 0);
+        x_alu_ri(c, 0, X_RDX, WC_ANCHORS);
+        wl_load(c, X_R8, 5);
+        x_shl_imm(c, X_R8, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_R8);
+        x_load_mem(c, X_RDX, X_RDX, 0);
+        x_load_mem(c, X_RDX, X_RDX, 8);
+        wl_load(c, X_RAX, 6);
+        x_load_dword_disp(c, X_R8, X_RAX, 16);
+        x_call(c, g_wt_lbl_mem_eq);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, next_anchor);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_set_label(c, next_anchor);
+        wl_load(c, X_RAX, 5);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 5);
+        x_jmp(c, anchor_loop);
+        x_set_label(c, top_done);
+        wf_lea(c, X_RCX, 0, WC_HOST);
+        x_lea_mem(c, X_RDX, X_RSP, 576);
+        x_mov_ri(c, X_R8, 254);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, done);
+        x_lea_mem(c, X_RCX, X_RSP, 480);
+        x_mov_ri(c, X_RDX, 96);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_store_dword_imm(c, X_RSP, 512, 24);
+        x_store_dword_imm(c, X_RSP, 516, 2);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_ignore = x_new_label(c);
+        x_jcc(c, XCC_E, no_ignore);
+        x_store_dword_imm(c, X_RSP, 520, 0x100);
+        x_set_label(c, no_ignore);
+        x_lea_mem(c, X_RAX, X_RSP, 576);
+        x_store_mem(c, X_RAX, X_RSP, 528);
+        x_store_dword_imm(c, X_RSP, 480, 16);
+        x_lea_mem(c, X_RAX, X_RSP, 512);
+        x_store_mem(c, X_RAX, X_RSP, 488);
+        x_store_dword_imm(c, X_RSP, 544, 24);
+        x_mov_ri(c, X_RCX, 4);
+        wl_load(c, X_RDX, 2);
+        x_lea_mem(c, X_R8, X_RSP, 480);
+        x_lea_mem(c, X_R9, X_RSP, 544);
+        wt_call_int(c, WT_SYM_CERT_POLICY);
+        wl_store(c, X_RAX, 3);
+        x_load_dword_disp(c, X_RAX, X_RSP, 548);
+        wl_store(c, X_RAX, 5);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t policy_ran = x_new_label(c);
+        x_jcc(c, XCC_NE, policy_ran);
+        x_jmp(c, done);
+        x_set_label(c, policy_ran);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t policy_good = x_new_label(c);
+        x_jcc(c, XCC_E, policy_good);
+        xt_log_str(c, XTLS_LOG_VERIFY_FAILED);
+        wt_log_host(c, 0);
+        wt_log_status(c, 5, WTX_CLOSE_REFUSED);
+        x_jmp(c, done);
+        x_set_label(c, policy_good);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        x_set_label(c, done);
+        wl_load(c, X_RCX, 2);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_chain = x_new_label(c);
+        x_jcc(c, XCC_E, no_chain);
+        wt_call(c, WT_SYM_CERT_FREE_CHAIN);
+        x_set_label(c, no_chain);
+        wl_load(c, X_RCX, 1);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_peer = x_new_label(c);
+        x_jcc(c, XCC_E, no_peer);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_set_label(c, no_peer);
+        wl_load(c, X_RAX, 7);
+    }
+    x_io_epilogue(c);
+}
+
+/* Build the ALPN offer at rsp+off: http/1.1 only, the
+   SDK shape with ProtocolListsSize 16 and the whole
+   struct 20 bytes. */
+static void wt_alpn_build(X64Code *c, int off) {
+    x_lea_mem(c, X_RCX, X_RSP, off);
+    x_mov_ri(c, X_RDX, 24);
+    x_call(c, g_wt_heap[HEAP_MEMSET0]);
+    x_store_dword_imm(c, X_RSP, off, 16);
+    x_store_dword_imm(c, X_RSP, off + 4, 2);
+    x_store_word_imm(c, X_RSP, off + 8, 9);
+    x_lea_mem(c, X_RCX, X_RSP, off + 10);
+    xt_lea_str(c, X_RDX, XTLS_ALPN);
+    x_mov_ri(c, X_R8, 9);
+    x_call(c, g_wt_heap[HEAP_MEMCPY]);
+}
+/* Set one SecBuffer at rsp+off. */
+static void wt_buffer_imm(X64Code *c, int off, uint32_t cb,
+                          uint32_t type, int pv_reg) {
+    x_store_dword_imm(c, X_RSP, off, cb);
+    x_store_dword_imm(c, X_RSP, off + 4, type);
+    if (pv_reg >= 0) x_store_mem(c, pv_reg, X_RSP, off + 8);
+    else {
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, off + 8);
+    }
+}
+static void wt_desc_set(X64Code *c, int off, uint32_t count,
+                        int buffers_off) {
+    x_store_dword_imm(c, X_RSP, off, 0);
+    x_store_dword_imm(c, X_RSP, off + 4, count);
+    x_lea_mem(c, X_RAX, X_RSP, buffers_off);
+    x_store_mem(c, X_RAX, X_RSP, off + 8);
+}
+/* Keep the extra tail at the front of enc. Extra length
+   in local extra_i, state in local state_i. */
+static void wt_keep_extra(X64Code *c, int state_i,
+                          int extra_i) {
+    size_t done = x_new_label(c);
+    wl_load(c, X_RAX, extra_i);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    x_jcc(c, XCC_E, done);
+    wf_load(c, X_RDX, state_i, WC_ENC_LEN);
+    x_alu_rr(c, 0x39, X_RAX, X_RDX);
+    x_jcc(c, XCC_AE, done);
+    wf_load(c, X_RCX, state_i, WC_ENC);
+    wf_load(c, X_RDX, state_i, WC_ENC);
+    wf_load(c, X_RAX, state_i, WC_ENC_LEN);
+    wl_load(c, X_R8, extra_i);
+    x_alu_rr(c, 0x29, X_RAX, X_R8);
+    x_alu_rr(c, 0x01, X_RDX, X_RAX);
+    x_call(c, g_wt_heap[HEAP_MEMCPY]);
+    x_set_label(c, done);
+    wl_load(c, X_RAX, extra_i);
+    wf_store(c, X_RAX, state_i, WC_ENC_LEN);
+}
+
+static void wt_emit_part5(X64Code *c) {
+    /* hs_loop(rcx state, rdx first) -> rax 1. The
+       InitializeSecurityContext loop, first connect and
+       renegotiation. SECBUFFER_EXTRA bytes stay in enc
+       for DecryptMessage, never dropped and never
+       delivered before verification. One 5 second
+       deadline covers the whole loop. Target name is
+       NULL for IP literals, so no SNI; the chain policy
+       still names the IP. */
+    x_set_label(c, g_wt_lbl_hs_loop);
+    x_io_prologue(c, 768);
+    /* locals: 0 state, 1 first, 2 deadline, 3 need input,
+       4 round, 5 status, 6 extra, 7 sent.
+       ALPN rsp+384, in buffers rsp+416, in desc rsp+448,
+       out buffer rsp+464, out desc rsp+480, flags
+       rsp+496, expiry rsp+504. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    x_call(c, g_wt_lbl_deadline);
+    wl_store(c, X_RAX, 2);
+    wl_zero(c, 3);
+    wl_load(c, X_RAX, 1);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t need_set = x_new_label(c);
+        x_jcc(c, XCC_NE, need_set);
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, need_set);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_set_label(c, need_set);
+    }
+    wt_alpn_build(c, 384);
+    wl_zero(c, 4);
+    {
+        size_t loop = x_new_label(c);
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 64);
+        size_t round_ok = x_new_label(c);
+        x_jcc(c, XCC_B, round_ok);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_WITH);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, round_ok);
+        x_call(c, g_wt_lbl_now);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t in_time = x_new_label(c);
+        x_jcc(c, XCC_B, in_time);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_WITH);
+        wt_log_host(c, 0);
+        xt_log_str(c, WTX_HS_TIMED_OUT);
+        x_jmp(c, fail);
+        x_set_label(c, in_time);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_input = x_new_label(c);
+        x_jcc(c, XCC_E, have_input);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RDX, 2);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t got_input = x_new_label(c);
+        x_jcc(c, XCC_G, got_input);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_WITH);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, got_input);
+        wl_zero(c, 3);
+        x_set_label(c, have_input);
+        wt_desc_set(c, 448, 2, 416);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t token_input = x_new_label(c);
+        x_jcc(c, XCC_E, token_input);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, token_input);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        wt_buffer_imm(c, 416, 20, 18, X_RAX);
+        size_t input_done = x_new_label(c);
+        x_jmp(c, input_done);
+        x_set_label(c, token_input);
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        x_store_dword_reg(c, X_RAX, X_RSP, 416);
+        x_store_dword_imm(c, X_RSP, 420, 2);
+        wf_load(c, X_RAX, 0, WC_ENC);
+        x_store_mem(c, X_RAX, X_RSP, 424);
+        x_set_label(c, input_done);
+        wt_buffer_imm(c, 432, 0, 0, -1);
+        wt_buffer_imm(c, 464, 0, 2, -1);
+        wt_desc_set(c, 480, 1, 464);
+        wf_lea(c, X_RCX, 0, WC_CRED);
+        wf_load(c, X_RAX, 0, WC_CTX_VALID);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ctx_new = x_new_label(c);
+        size_t ctx_done = x_new_label(c);
+        x_jcc(c, XCC_E, ctx_new);
+        wf_lea(c, X_RDX, 0, WC_CTX);
+        x_jmp(c, ctx_done);
+        x_set_label(c, ctx_new);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, ctx_done);
+        wf_load(c, X_RAX, 0, WC_IS_IP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t target_name = x_new_label(c);
+        size_t target_done = x_new_label(c);
+        x_jcc(c, XCC_E, target_name);
+        x_mov_ri(c, X_R8, 0);
+        x_jmp(c, target_done);
+        x_set_label(c, target_name);
+        wf_lea(c, X_R8, 0, WC_HOST);
+        x_set_label(c, target_done);
+        x_mov_ri(c, X_R9, 0x8C11C);
+        wt_stack_arg_imm(c, 0, 0);
+        wt_stack_arg_imm(c, 1, 0x10);
+        x_lea_mem(c, X_RAX, X_RSP, 448);
+        wt_stack_arg(c, 2, X_RAX);
+        wt_stack_arg_imm(c, 3, 0);
+        wf_lea(c, X_RAX, 0, WC_CTX);
+        wt_stack_arg(c, 4, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 480);
+        wt_stack_arg(c, 5, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 496);
+        wt_stack_arg(c, 6, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 504);
+        wt_stack_arg(c, 7, X_RAX);
+        wt_call_int(c, WT_SYM_INITIALIZE);
+        wl_store(c, X_RAX, 5);
+        /* ctx valid on the four progress statuses */
+        static const uint64_t valid_status[4] = {
+            0, 0x90312, 0xFFFFFFFF80090318ULL, 0x90320
+        };
+        for (int i = 0; i < 4; i++) {
+            size_t next_status = x_new_label(c);
+            wl_load(c, X_RAX, 5);
+            xn_cmp_imm(c, X_RAX, valid_status[i]);
+            x_jcc(c, XCC_NE, next_status);
+            x_mov_ri(c, X_RAX, 1);
+            wf_store(c, X_RAX, 0, WC_CTX_VALID);
+            x_set_label(c, next_status);
+        }
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        x_load_dword_disp(c, X_RAX, X_RSP, 464);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_token = x_new_label(c);
+        x_jcc(c, XCC_E, no_token);
+        x_load_mem(c, X_RAX, X_RSP, 472);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_token);
+        wl_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDX, X_RSP, 472);
+        x_load_dword_disp(c, X_R8, X_RSP, 464);
+        wl_load(c, X_R9, 2);
+        x_call(c, g_wt_lbl_send_all);
+        wl_store(c, X_RAX, 7);
+        x_set_label(c, no_token);
+        x_load_mem(c, X_RCX, X_RSP, 472);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_buffer = x_new_label(c);
+        x_jcc(c, XCC_E, no_buffer);
+        wt_call_int(c, WT_SYM_FREE_BUFFER);
+        x_set_label(c, no_buffer);
+        wl_load(c, X_RAX, 7);
+        wjz(c, X_RAX, fail);
+        wl_zero(c, 6);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t extra_check = x_new_label(c);
+        x_jcc(c, XCC_E, extra_check);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t extra_done = x_new_label(c);
+        x_jcc(c, XCC_E, extra_done);
+        x_set_label(c, extra_check);
+        x_load_dword_disp(c, X_RAX, X_RSP, 436);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, extra_done);
+        x_load_dword_disp(c, X_RAX, X_RSP, 432);
+        wf_load(c, X_RDX, 0, WC_ENC_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, extra_done);
+        wl_store(c, X_RAX, 6);
+        x_set_label(c, extra_done);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_done = x_new_label(c);
+        x_jcc(c, XCC_NE, not_done);
+        wt_keep_extra(c, 0, 6);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, not_done);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0x90312);
+        size_t not_continue = x_new_label(c);
+        x_jcc(c, XCC_NE, not_continue);
+        wt_keep_extra(c, 0, 6);
+        wl_zero(c, 3);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t need_none = x_new_label(c);
+        x_jcc(c, XCC_NE, need_none);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_set_label(c, need_none);
+        wl_load(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, not_continue);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF80090318ULL);
+        size_t not_incomplete = x_new_label(c);
+        x_jcc(c, XCC_NE, not_incomplete);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, not_incomplete);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0x90320);
+        size_t not_client_cert = x_new_label(c);
+        x_jcc(c, XCC_NE, not_client_cert);
+        xt_log_str(c, WTX_CLIENT_CERT_ASKED);
+        wt_log_host(c, 0);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, not_client_cert);
+        xt_log_str(c, XTLS_LOG_HANDSHAKE_WITH);
+        wt_log_host(c, 0);
+        xt_log_str(c, WTX_FAILED_HEX);
+        wl_load(c, X_RCX, 5);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_REFUSED);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* accept_loop(rcx state, rdx first) -> rax 1. The
+       AcceptSecurityContext loop. No mutual authentication
+       flag, so no client certificate is requested. Plain
+       TCP to the TLS port fails the handshake and gets no
+       plaintext. First accept rechecks stream sizes and
+       the negotiated protocol against the TLS 1.2 floor. */
+    x_set_label(c, g_wt_lbl_accept_loop);
+    x_io_prologue(c, 768);
+    /* locals: 0 state, 1 first, 2 deadline, 3 need input,
+       4 round, 5 status, 6 extra, 7 sent, 8 extra index.
+       ALPN rsp+384, in buffers rsp+416, in desc rsp+464,
+       out buffer rsp+480, out desc rsp+496, flags
+       rsp+512, expiry rsp+520, connection info rsp+528. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    x_call(c, g_wt_lbl_deadline);
+    wl_store(c, X_RAX, 2);
+    wf_load(c, X_RAX, 0, WC_ENC_LEN);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    wl_zero(c, 3);
+    {
+        size_t need_set = x_new_label(c);
+        x_jcc(c, XCC_NE, need_set);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_set_label(c, need_set);
+    }
+    wt_alpn_build(c, 384);
+    wl_zero(c, 4);
+    {
+        size_t loop = x_new_label(c);
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        size_t done_loop = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 64);
+        size_t round_ok = x_new_label(c);
+        x_jcc(c, XCC_B, round_ok);
+        xt_log_str(c, WTX_SERVER_HS_FAILED);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, round_ok);
+        x_call(c, g_wt_lbl_now);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t in_time = x_new_label(c);
+        x_jcc(c, XCC_B, in_time);
+        xt_log_str(c, WTX_SERVER_HS_TIMED_OUT);
+        x_jmp(c, fail);
+        x_set_label(c, in_time);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_input = x_new_label(c);
+        x_jcc(c, XCC_E, have_input);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RDX, 2);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t got_input = x_new_label(c);
+        x_jcc(c, XCC_G, got_input);
+        xt_log_str(c, WTX_SERVER_HS_FAILED);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, got_input);
+        wl_zero(c, 3);
+        x_set_label(c, have_input);
+        wf_load(c, X_RAX, 0, WC_ENC_LEN);
+        x_store_dword_reg(c, X_RAX, X_RSP, 416);
+        x_store_dword_imm(c, X_RSP, 420, 2);
+        wf_load(c, X_RAX, 0, WC_ENC);
+        x_store_mem(c, X_RAX, X_RSP, 424);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 8);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t extra_slot = x_new_label(c);
+        x_jcc(c, XCC_E, extra_slot);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, extra_slot);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        wt_buffer_imm(c, 432, 20, 18, X_RAX);
+        x_mov_ri(c, X_RAX, 2);
+        wl_store(c, X_RAX, 8);
+        x_set_label(c, extra_slot);
+        wl_load(c, X_RAX, 8);
+        x_shl_imm(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 416);
+        wl_store(c, X_RAX, 6);           /* extra slot ptr */
+        x_mov_rr(c, X_RDX, X_RAX);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_dword_reg(c, X_RAX, X_RDX, 0);
+        x_store_dword_reg(c, X_RAX, X_RDX, 4);
+        x_store_mem(c, X_RAX, X_RDX, 8);
+        x_store_dword_imm(c, X_RSP, 464, 0);
+        wl_load(c, X_RAX, 8);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_store_dword_reg(c, X_RAX, X_RSP, 468);
+        x_lea_mem(c, X_RAX, X_RSP, 416);
+        x_store_mem(c, X_RAX, X_RSP, 472);
+        wt_buffer_imm(c, 480, 0, 2, -1);
+        wt_desc_set(c, 496, 1, 480);
+        wf_lea(c, X_RCX, 0, WC_CRED);
+        wf_load(c, X_RAX, 0, WC_CTX_VALID);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ctx_new = x_new_label(c);
+        size_t ctx_done = x_new_label(c);
+        x_jcc(c, XCC_E, ctx_new);
+        wf_lea(c, X_RDX, 0, WC_CTX);
+        x_jmp(c, ctx_done);
+        x_set_label(c, ctx_new);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, ctx_done);
+        x_lea_mem(c, X_R8, X_RSP, 464);
+        x_mov_ri(c, X_R9, 0xC11C);
+        wt_stack_arg_imm(c, 0, 0x10);
+        wf_lea(c, X_RAX, 0, WC_CTX);
+        wt_stack_arg(c, 1, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 496);
+        wt_stack_arg(c, 2, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 512);
+        wt_stack_arg(c, 3, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 520);
+        wt_stack_arg(c, 4, X_RAX);
+        wt_call_int(c, WT_SYM_ACCEPT);
+        wl_store(c, X_RAX, 5);
+        static const uint64_t valid_status[3] = {
+            0, 0x90312, 0xFFFFFFFF80090318ULL
+        };
+        for (int i = 0; i < 3; i++) {
+            size_t next_status = x_new_label(c);
+            wl_load(c, X_RAX, 5);
+            xn_cmp_imm(c, X_RAX, valid_status[i]);
+            x_jcc(c, XCC_NE, next_status);
+            x_mov_ri(c, X_RAX, 1);
+            wf_store(c, X_RAX, 0, WC_CTX_VALID);
+            x_set_label(c, next_status);
+        }
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        x_load_dword_disp(c, X_RAX, X_RSP, 480);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_token = x_new_label(c);
+        x_jcc(c, XCC_E, no_token);
+        x_load_mem(c, X_RAX, X_RSP, 488);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_token);
+        wl_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDX, X_RSP, 488);
+        x_load_dword_disp(c, X_R8, X_RSP, 480);
+        wl_load(c, X_R9, 2);
+        x_call(c, g_wt_lbl_send_all);
+        wl_store(c, X_RAX, 7);
+        x_set_label(c, no_token);
+        x_load_mem(c, X_RCX, X_RSP, 488);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_buffer = x_new_label(c);
+        x_jcc(c, XCC_E, no_buffer);
+        wt_call_int(c, WT_SYM_FREE_BUFFER);
+        x_set_label(c, no_buffer);
+        wl_load(c, X_RAX, 7);
+        wjz(c, X_RAX, fail);
+        wl_zero(c, 6);
+        wl_load(c, X_RAX, 8);
+        x_shl_imm(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 416);
+        x_load_dword_disp(c, X_RDX, X_RAX, 4);
+        xn_cmp_imm(c, X_RDX, 5);
+        size_t extra_done = x_new_label(c);
+        x_jcc(c, XCC_NE, extra_done);
+        x_load_dword_disp(c, X_RAX, X_RAX, 0);
+        wf_load(c, X_RDX, 0, WC_ENC_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, extra_done);
+        wl_store(c, X_RAX, 6);
+        x_set_label(c, extra_done);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_done = x_new_label(c);
+        x_jcc(c, XCC_NE, not_done);
+        wt_keep_extra(c, 0, 6);
+        x_jmp(c, done_loop);
+        x_set_label(c, not_done);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0x90312);
+        size_t not_continue = x_new_label(c);
+        x_jcc(c, XCC_NE, not_continue);
+        wt_keep_extra(c, 0, 6);
+        wl_zero(c, 3);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t need_none = x_new_label(c);
+        x_jcc(c, XCC_NE, need_none);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        x_set_label(c, need_none);
+        wl_load(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, not_continue);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF80090318ULL);
+        size_t not_incomplete = x_new_label(c);
+        x_jcc(c, XCC_NE, not_incomplete);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 3);
+        wl_load(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, not_incomplete);
+        xt_log_str(c, WTX_SERVER_HS_FAILED);
+        wt_log_status(c, 5, WTX_CLOSE_REFUSED);
+        x_jmp(c, fail);
+        x_set_label(c, done_loop);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t first_done = x_new_label(c);
+        x_jcc(c, XCC_NE, first_done);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, first_done);
+        wf_lea(c, X_RCX, 0, WC_CTX);
+        x_mov_ri(c, X_RDX, 4);
+        wf_lea(c, X_R8, 0, WC_SIZES);
+        wt_call_int(c, WT_SYM_QUERY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t sizes_ok = x_new_label(c);
+        x_jcc(c, XCC_E, sizes_ok);
+        xt_log_str(c, WTX_SERVER_STREAM_SIZES);
+        x_jmp(c, fail);
+        x_set_label(c, sizes_ok);
+        wf_load32(c, X_RAX, 0, WC_SIZES + 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t max_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, max_ok);
+        xt_log_str(c, WTX_SERVER_STREAM_SIZES);
+        x_jmp(c, fail);
+        x_set_label(c, max_ok);
+        x_lea_mem(c, X_RCX, X_RSP, 528);
+        x_mov_ri(c, X_RDX, 28);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wf_lea(c, X_RCX, 0, WC_CTX);
+        x_mov_ri(c, X_RDX, 0x5A);
+        x_lea_mem(c, X_R8, X_RSP, 528);
+        wt_call_int(c, WT_SYM_QUERY);
+        wl_store(c, X_RAX, 5);
+        x_load_dword_disp(c, X_RAX, X_RSP, 528);
+        wl_store(c, X_RAX, 6);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t query_ok = x_new_label(c);
+        x_jcc(c, XCC_E, query_ok);
+        xt_log_str(c, WTX_SERVER_PROTOCOL_FAILED);
+        wt_log_status(c, 6, WTX_CLOSE_REFUSED);
+        x_jmp(c, fail);
+        x_set_label(c, query_ok);
+        static const uint64_t protocols[4] = {
+            0x400, 0xC00, 0x1000, 0x3000
+        };
+        size_t protocol_ok = x_new_label(c);
+        for (int i = 0; i < 4; i++) {
+            wl_load(c, X_RAX, 6);
+            xn_cmp_imm(c, X_RAX, protocols[i]);
+            x_jcc(c, XCC_E, protocol_ok);
+        }
+        xt_log_str(c, WTX_SERVER_PROTOCOL_FAILED);
+        wt_log_status(c, 6, WTX_CLOSE_REFUSED);
+        x_jmp(c, fail);
+        x_set_label(c, protocol_ok);
+        xt_log_str(c, WTX_SERVER_HS_OK);
+        wl_load(c, X_RAX, 6);
+        xn_cmp_imm(c, X_RAX, 0x1000);
+        size_t tls12 = x_new_label(c);
+        size_t proto_logged = x_new_label(c);
+        x_jcc(c, XCC_E, tls12);
+        xn_cmp_imm(c, X_RAX, 0x3000);
+        x_jcc(c, XCC_E, tls12);
+        xt_log_str(c, WTX_TLS12);
+        x_jmp(c, proto_logged);
+        x_set_label(c, tls12);
+        xt_log_str(c, WTX_TLS13);
+        x_set_label(c, proto_logged);
+        xt_log_str(c, WTX_CIPHER);
+        xt_log_str(c, WTX_HEX_PREFIX);
+        x_load_dword_disp(c, X_RCX, X_RSP, 532);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_COMMA);
+        x_load_dword_disp(c, X_RCX, X_RSP, 536);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_BIT_NL);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* destroy(rcx state): free every TLS resource exactly
+       once. Shutdown is best effort inside one second;
+       the socket close after this is the guarantee. The
+       linear connection reaches here once, and failed
+       opens destroy their state before answering dummy. */
+    x_set_label(c, g_wt_lbl_destroy);
+    x_io_prologue(c, 768);
+    /* locals: 0 state, 1 i. Token rsp+384, token desc
+       rsp+400, out buffer rsp+416, out desc rsp+432,
+       flags rsp+448, expiry rsp+456, shutdown type
+       rsp+464. */
+    wl_store(c, X_RCX, 0);
+    {
+        size_t out = x_new_label(c);
+        wjz(c, X_RCX, out);
+        xn_state_load(c, X_RAX, NG_TLS_OK);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_library = x_new_label(c);
+        x_jcc(c, XCC_E, no_library);
+        wf_load(c, X_RAX, 0, WC_CTX_VALID);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_ctx = x_new_label(c);
+        x_jcc(c, XCC_E, no_ctx);
+        x_store_dword_imm(c, X_RSP, 464, 1);
+        x_lea_mem(c, X_RAX, X_RSP, 464);
+        wt_buffer_imm(c, 384, 4, 2, X_RAX);
+        wt_desc_set(c, 400, 1, 384);
+        wf_lea(c, X_RCX, 0, WC_CTX);
+        x_lea_mem(c, X_RDX, X_RSP, 400);
+        wt_call_int(c, WT_SYM_APPLY_TOKEN);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t token_ok = x_new_label(c);
+        x_jcc(c, XCC_E, token_ok);
+        x_jmp(c, no_ctx);
+        x_set_label(c, token_ok);
+        wt_buffer_imm(c, 416, 0, 2, -1);
+        wt_desc_set(c, 432, 1, 416);
+        wf_load(c, X_RAX, 0, WC_SERVER);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t client_close = x_new_label(c);
+        x_jcc(c, XCC_E, client_close);
+        xn_state_load(c, X_RAX, NG_TLS_TABLE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t server_close = x_new_label(c);
+        x_jcc(c, XCC_NE, server_close);
+        x_jmp(c, client_close);
+        x_set_label(c, server_close);
+        x_load_mem(c, X_RAX, X_RAX, WT_SYM_COUNT * 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, client_close);
+        wf_lea(c, X_RCX, 0, WC_CRED);
+        wf_lea(c, X_RDX, 0, WC_CTX);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0xC11C);
+        wt_stack_arg_imm(c, 0, 0x10);
+        wf_lea(c, X_RAX, 0, WC_CTX);
+        wt_stack_arg(c, 1, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 432);
+        wt_stack_arg(c, 2, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 448);
+        wt_stack_arg(c, 3, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 456);
+        wt_stack_arg(c, 4, X_RAX);
+        wt_call_int(c, WT_SYM_ACCEPT);
+        size_t close_token = x_new_label(c);
+        x_jmp(c, close_token);
+        x_set_label(c, client_close);
+        wf_lea(c, X_RCX, 0, WC_CRED);
+        wf_lea(c, X_RDX, 0, WC_CTX);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0x8C11C);
+        wt_stack_arg_imm(c, 0, 0);
+        wt_stack_arg_imm(c, 1, 0x10);
+        wt_stack_arg_imm(c, 2, 0);
+        wt_stack_arg_imm(c, 3, 0);
+        wf_lea(c, X_RAX, 0, WC_CTX);
+        wt_stack_arg(c, 4, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 432);
+        wt_stack_arg(c, 5, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 448);
+        wt_stack_arg(c, 6, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 456);
+        wt_stack_arg(c, 7, X_RAX);
+        wt_call_int(c, WT_SYM_INITIALIZE);
+        x_set_label(c, close_token);
+        x_load_dword_disp(c, X_RAX, X_RSP, 416);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_send = x_new_label(c);
+        x_jcc(c, XCC_E, no_send);
+        x_load_mem(c, X_RAX, X_RSP, 424);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_send);
+        wf_load(c, X_RAX, 0, WC_FD);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_L, no_send);
+        x_call(c, g_wt_lbl_now);
+        x_alu_ri(c, 0, X_RAX, 1000);
+        wl_store(c, X_RAX, 1);
+        wl_load(c, X_RCX, 0);
+        x_load_mem(c, X_RDX, X_RSP, 424);
+        x_load_dword_disp(c, X_R8, X_RSP, 416);
+        wl_load(c, X_R9, 1);
+        x_call(c, g_wt_lbl_send_all);
+        x_set_label(c, no_send);
+        x_load_mem(c, X_RCX, X_RSP, 424);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_buffer = x_new_label(c);
+        x_jcc(c, XCC_E, no_buffer);
+        wt_call_int(c, WT_SYM_FREE_BUFFER);
+        x_set_label(c, no_buffer);
+        x_set_label(c, no_ctx);
+        wf_load(c, X_RAX, 0, WC_CTX_VALID);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ctx_deleted = x_new_label(c);
+        x_jcc(c, XCC_E, ctx_deleted);
+        wf_lea(c, X_RCX, 0, WC_CTX);
+        wt_call_int(c, WT_SYM_DELETE_CTX);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WC_CTX_VALID);
+        x_set_label(c, ctx_deleted);
+        wf_load(c, X_RAX, 0, WC_CRED_VALID);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cred_freed = x_new_label(c);
+        x_jcc(c, XCC_E, cred_freed);
+        wf_lea(c, X_RCX, 0, WC_CRED);
+        wt_call_int(c, WT_SYM_FREE_CRED);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WC_CRED_VALID);
+        x_set_label(c, cred_freed);
+        wl_zero(c, 1);
+        size_t anchor_loop = x_new_label(c);
+        size_t anchors_done = x_new_label(c);
+        x_set_label(c, anchor_loop);
+        wl_load(c, X_RAX, 1);
+        wf_load(c, X_RDX, 0, WC_ANCHOR_COUNT);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, anchors_done);
+        wl_load(c, X_RDX, 0);
+        x_alu_ri(c, 0, X_RDX, WC_ANCHORS);
+        x_shl_imm(c, X_RAX, 3);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_load_mem(c, X_RCX, X_RDX, 0);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t next_anchor = x_new_label(c);
+        x_jcc(c, XCC_E, next_anchor);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_set_label(c, next_anchor);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, anchor_loop);
+        x_set_label(c, anchors_done);
+        wf_load(c, X_RCX, 0, WC_CA_STORE);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t store_closed = x_new_label(c);
+        x_jcc(c, XCC_E, store_closed);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CERT_CLOSE_STORE);
+        x_set_label(c, store_closed);
+        x_set_label(c, no_library);
+        wf_load(c, X_RCX, 0, WC_SERVER_CTX);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_identity = x_new_label(c);
+        x_jcc(c, XCC_E, no_identity);
+        x_call(c, g_wt_lbl_server_release);
+        x_set_label(c, no_identity);
+        wf_load(c, X_RCX, 0, WC_ENC);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_enc = x_new_label(c);
+        x_jcc(c, XCC_E, no_enc);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_enc);
+        wf_load(c, X_RCX, 0, WC_PLAIN);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_plain = x_new_label(c);
+        x_jcc(c, XCC_E, no_plain);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_plain);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+/* Load the ladder label pointer for the form in local
+   form_i into reg. Labels are data slots, so this is a
+   compare chain, one per form. */
+static void wt_label_ptr(X64Code *c, int form_i, int reg) {
+    size_t done = x_new_label(c);
+    for (int form = 0; form < 9; form++) {
+        size_t next = x_new_label(c);
+        wl_load(c, X_RAX, form_i);
+        xn_cmp_imm(c, X_RAX, (uint64_t)form);
+        x_jcc(c, XCC_NE, next);
+        xt_lea_str(c, reg, WTX_LABEL0 + form);
+        x_jmp(c, done);
+        x_set_label(c, next);
+    }
+    xt_lea_str(c, reg, WTX_LABEL0);
+    x_set_label(c, done);
+}
+/* Jump to label when the server route is not ready. */
+static void wt_jump_not_server_ok(X64Code *c, size_t label) {
+    xn_state_load(c, X_RAX, NG_TLS_TABLE);
+    wjz(c, X_RAX, label);
+    x_load_mem(c, X_RAX, X_RAX, WT_SYM_COUNT * 8);
+    wjz(c, X_RAX, label);
+}
+
+static void wt_emit_part6(X64Code *c) {
+    /* capi_cleanup(rcx identity): destroy the key,
+       release the provider, delete the named machine
+       container, free the duplicated leaf. Exactly once
+       per field, fields cleared as they go. */
+    x_set_label(c, g_wt_lbl_capi_cleanup);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    {
+        size_t out = x_new_label(c);
+        wt_jump_not_server_ok(c, out);
+        wf_load(c, X_RCX, 0, WS_CAPI_KEY);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_key = x_new_label(c);
+        x_jcc(c, XCC_E, no_key);
+        wt_call_int(c, WT_SYM_CAPI_DESTROY);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_CAPI_KEY);
+        x_set_label(c, no_key);
+        wf_load(c, X_RCX, 0, WS_CAPI_PROVIDER);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_provider = x_new_label(c);
+        x_jcc(c, XCC_E, no_provider);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CAPI_RELEASE);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_CAPI_PROVIDER);
+        x_set_label(c, no_provider);
+        wf_lea(c, X_RAX, 0, WS_CAPI_CONTAINER);
+        x_mov_ri(c, X_RDX, 0);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_container = x_new_label(c);
+        x_jcc(c, XCC_E, no_container);
+        x_lea_mem(c, X_RCX, X_RSP, 192);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 192);
+        wf_lea(c, X_RDX, 0, WS_CAPI_CONTAINER);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 1);
+        wt_stack_arg_imm(c, 0, 0x10 | 0x20);
+        wt_call_int(c, WT_SYM_CAPI_ACQUIRE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t deleted = x_new_label(c);
+        x_jcc(c, XCC_NE, deleted);
+        xt_log_str(c, WTX_CAPI_CONTAINER_DELETE_FAILED);
+        x_set_label(c, deleted);
+        wf_lea(c, X_RDX, 0, WS_CAPI_CONTAINER);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        x_set_label(c, no_container);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_leaf = x_new_label(c);
+        x_jcc(c, XCC_E, no_leaf);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_CAPI_LEAF);
+        x_set_label(c, no_leaf);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_CAPI_READY);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* delete_direct(rcx identity, rdx route word): delete
+       the direct NCrypt key once PFX or CAPI wins, so it
+       does not stay exportable in the store. */
+    x_set_label(c, g_wt_lbl_delete_direct);
+    x_io_prologue(c, 256);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    {
+        size_t out = x_new_label(c);
+        wf_load(c, X_RAX, 0, WS_KEY);
+        wjz(c, X_RAX, out);
+        wf_load(c, X_RAX, 0, WS_KEY_PERSISTED);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t free_only = x_new_label(c);
+        x_jcc(c, XCC_E, free_only);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_DELETE);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t deleted = x_new_label(c);
+        x_jcc(c, XCC_E, deleted);
+        xt_log_str(c, WTX_DIRECT_DELETE_FAILED);
+        wl_load(c, X_RCX, 1);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_WIN_FAILED);
+        wt_log_status(c, 2, WTX_MAY_REMAIN);
+        size_t logged = x_new_label(c);
+        x_jmp(c, logged);
+        x_set_label(c, deleted);
+        xt_log_str(c, WTX_DIRECT_DELETED);
+        wl_load(c, X_RCX, 1);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_WIN_NL);
+        x_set_label(c, logged);
+        size_t clear = x_new_label(c);
+        x_jmp(c, clear);
+        x_set_label(c, free_only);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        wt_call_int(c, WT_SYM_NCRYPT_FREE);
+        x_set_label(c, clear);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_KEY);
+        wf_store(c, X_RAX, 0, WS_KEY_PERSISTED);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* server_release(rcx identity): drop one reference;
+       the last one deletes the named key or container,
+       frees stores and certificates, and wipes the RSA
+       blob. A crash can orphan the named key; the docs
+       say so. */
+    x_set_label(c, g_wt_lbl_server_release);
+    x_io_prologue(c, 512);
+    /* locals: 0 identity, 1 refs, 2 status, 3 key,
+       4 spec. Key out rsp+320, spec rsp+328, free flag
+       rsp+336. */
+    wl_store(c, X_RCX, 0);
+    {
+        size_t out = x_new_label(c);
+        wjz(c, X_RCX, out);
+        x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+        x_call(c, g_wt_net[NET_LOCK]);
+        wf_load(c, X_RAX, 0, WS_REFS);
+        x_alu_ri(c, 5, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WS_REFS);
+        wl_store(c, X_RAX, 1);
+        x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+        x_call(c, g_wt_net[NET_UNLOCK]);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_G, out);
+        size_t no_library = x_new_label(c);
+        wt_jump_not_server_ok(c, no_library);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_capi_cleanup);
+        wf_load(c, X_RAX, 0, WS_PFX_LEAF);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_pfx_key = x_new_label(c);
+        x_jcc(c, XCC_E, no_pfx_key);
+        wf_load(c, X_RAX, 0, WS_PFX_PERSISTED);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_pfx_key);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 320);
+        x_store_mem(c, X_RAX, X_RSP, 328);
+        x_store_mem(c, X_RAX, X_RSP, 336);
+        wf_load(c, X_RCX, 0, WS_PFX_LEAF);
+        x_mov_ri(c, X_RDX, 0x40000 | 0x4);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 320);
+        x_lea_mem(c, X_RAX, X_RSP, 328);
+        wt_stack_arg(c, 0, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 336);
+        wt_stack_arg(c, 1, X_RAX);
+        wt_call_int(c, WT_SYM_ACQUIRE_CERT_KEY);
+        wl_store(c, X_RAX, 2);
+        x_load_mem(c, X_RAX, X_RSP, 320);
+        wl_store(c, X_RAX, 3);
+        x_load_dword_disp(c, X_RAX, X_RSP, 328);
+        wl_store(c, X_RAX, 4);
+        wl_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pfx_skip = x_new_label(c);
+        x_jcc(c, XCC_E, pfx_skip);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, pfx_skip);
+        wl_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+        x_jcc(c, XCC_NE, pfx_skip);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_DELETE);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_pfx_key);
+        xt_log_str(c, WTX_PFX_DELETE_FAILED);
+        wt_log_status(c, 2, WTX_IMPORTED_MAY_REMAIN);
+        x_jmp(c, no_pfx_key);
+        x_set_label(c, pfx_skip);
+        xt_log_str(c, WTX_PFX_DELETE_SKIPPED);
+        xt_log_str(c, WTX_HEX_PREFIX);
+        wl_load(c, X_RCX, 4);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_IMPORTED_MAY_REMAIN);
+        x_set_label(c, no_pfx_key);
+        wf_load(c, X_RCX, 0, WS_PFX_LEAF);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_pfx_leaf = x_new_label(c);
+        x_jcc(c, XCC_E, no_pfx_leaf);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_set_label(c, no_pfx_leaf);
+        wf_load(c, X_RCX, 0, WS_PFX_STORE);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_pfx_store = x_new_label(c);
+        x_jcc(c, XCC_E, no_pfx_store);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CERT_CLOSE_STORE);
+        x_set_label(c, no_pfx_store);
+        wf_load(c, X_RAX, 0, WS_KEY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t no_key = x_new_label(c);
+        x_jcc(c, XCC_E, no_key);
+        wf_load(c, X_RAX, 0, WS_KEY_PERSISTED);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t free_key = x_new_label(c);
+        x_jcc(c, XCC_E, free_key);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_DELETE);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, no_key);
+        xt_log_str(c, WTX_DELETE_KEY_FAILED);
+        wt_log_status(c, 2, WTX_MAY_REMAIN_IN);
+        wf_load(c, X_RAX, 0, WS_MACHINE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t user_store = x_new_label(c);
+        size_t store_logged = x_new_label(c);
+        x_jcc(c, XCC_E, user_store);
+        xt_log_str(c, WTX_MACHINE_WORD);
+        x_jmp(c, store_logged);
+        x_set_label(c, user_store);
+        xt_log_str(c, WTX_USER_WORD);
+        x_set_label(c, store_logged);
+        xt_log_str(c, WTX_KEY_STORE_NL);
+        x_jmp(c, no_key);
+        x_set_label(c, free_key);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        wt_call_int(c, WT_SYM_NCRYPT_FREE);
+        x_set_label(c, no_key);
+        wf_load(c, X_RCX, 0, WS_PROVIDER);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_provider = x_new_label(c);
+        x_jcc(c, XCC_E, no_provider);
+        wt_call_int(c, WT_SYM_NCRYPT_FREE);
+        x_set_label(c, no_provider);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_leaf = x_new_label(c);
+        x_jcc(c, XCC_E, no_leaf);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_set_label(c, no_leaf);
+        wf_load(c, X_RCX, 0, WS_STORE);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_store = x_new_label(c);
+        x_jcc(c, XCC_E, no_store);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CERT_CLOSE_STORE);
+        x_set_label(c, no_store);
+        x_set_label(c, no_library);
+        wf_load(c, X_RCX, 0, WS_RSA_BLOB);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_blob = x_new_label(c);
+        x_jcc(c, XCC_E, no_blob);
+        wf_load(c, X_RDX, 0, WS_RSA_LEN);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wf_load(c, X_RCX, 0, WS_RSA_BLOB);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_blob);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* acquire_once(rcx auth, rdx label, r8 cred out)
+       -> rax 1. One inbound acquire attempt, logged
+       either way with its ladder label. */
+    x_set_label(c, g_wt_lbl_acquire_once);
+    x_io_prologue(c, 384);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_mov_ri(c, X_RCX, 0);
+        xt_lea_str(c, X_RDX, XTLS_CIPHER_LIST);
+        x_mov_ri(c, X_R8, 1);
+        x_mov_ri(c, X_R9, 0);
+        wl_load(c, X_RAX, 0);
+        wt_stack_arg(c, 0, X_RAX);
+        wt_stack_arg_imm(c, 1, 0);
+        wt_stack_arg_imm(c, 2, 0);
+        wl_load(c, X_RAX, 2);
+        wt_stack_arg(c, 3, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 256);
+        wt_stack_arg(c, 4, X_RAX);
+        wt_call_int(c, WT_SYM_ACQUIRE);
+        wl_store(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        xt_log_str(c, WTX_ACQ_OK);
+        wl_load(c, X_RCX, 1);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_NL);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        xt_log_str(c, WTX_ACQ_FAIL);
+        wl_load(c, X_RCX, 1);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_FAILED_HEX);
+        wl_load(c, X_RCX, 3);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_NL);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* acquire_v5(rcx leaf, rdx with params, r8 label,
+       r9 cred out) -> rax 1. SCH_CREDENTIALS version 5;
+       with parameters, TLS_PARAMETERS disables everything
+       below TLS 1.2 and ALPN offers http/1.1. */
+    x_set_label(c, g_wt_lbl_acquire_v5);
+    x_io_prologue(c, 640);
+    /* locals: 0 leaf, 1 with params, 2 label, 3 cred.
+       Creds rsp+384, ALPN wide rsp+392, ALPN id rsp+424,
+       params rsp+440, credential rsp+480. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    {
+        size_t fail = x_new_label(c);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 176);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 384);
+        x_store_dword_imm(c, X_RSP, 480, 5);
+        x_store_dword_imm(c, X_RSP, 488, 1);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        x_store_mem(c, X_RAX, X_RSP, 496);
+        x_store_dword_imm(c, X_RSP, 532, 0x400000);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t call = x_new_label(c);
+        x_jcc(c, XCC_E, call);
+        xt_lea_str(c, X_RCX, WTX_HTTP11);
+        x_lea_mem(c, X_RDX, X_RSP, 392);
+        x_mov_ri(c, X_R8, 16);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, fail);
+        x_store_word_imm(c, X_RSP, 424, 16);
+        x_store_word_imm(c, X_RSP, 426, 18);
+        x_lea_mem(c, X_RAX, X_RSP, 392);
+        x_store_mem(c, X_RAX, X_RSP, 432);
+        x_store_dword_imm(c, X_RSP, 440, 1);
+        x_lea_mem(c, X_RAX, X_RSP, 424);
+        x_store_mem(c, X_RAX, X_RSP, 448);
+        x_store_dword_imm(c, X_RSP, 456, 0x3FF);
+        x_load_dword_disp(c, X_RAX, X_RSP, 532);
+        x_alu_ri(c, 1, X_RAX, 0x80);
+        x_store_dword_reg(c, X_RAX, X_RSP, 532);
+        x_store_dword_imm(c, X_RSP, 536, 1);
+        x_lea_mem(c, X_RAX, X_RSP, 440);
+        x_store_mem(c, X_RAX, X_RSP, 544);
+        x_set_label(c, call);
+        x_lea_mem(c, X_RCX, X_RSP, 480);
+        wl_load(c, X_RDX, 2);
+        wl_load(c, X_R8, 3);
+        x_call(c, g_wt_lbl_acquire_once);
+        x_io_epilogue(c);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+    }
+    x_io_epilogue(c);
+
+    /* acquire_v4(rcx leaf, rdx label, r8 cred out)
+       -> rax 1. Legacy SCHANNEL_CRED version 4, TLS 1.2
+       server only, no flags. */
+    x_set_label(c, g_wt_lbl_acquire_v4);
+    x_io_prologue(c, 640);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    x_lea_mem(c, X_RCX, X_RSP, 384);
+    x_mov_ri(c, X_RDX, 176);
+    x_call(c, g_wt_heap[HEAP_MEMSET0]);
+    wl_load(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 384);
+    x_store_dword_imm(c, X_RSP, 480, 4);
+    x_store_dword_imm(c, X_RSP, 484, 1);
+    x_lea_mem(c, X_RAX, X_RSP, 384);
+    x_store_mem(c, X_RAX, X_RSP, 488);
+    x_store_dword_imm(c, X_RSP, 480 + 56, 0x400);
+    x_lea_mem(c, X_RCX, X_RSP, 480);
+    wl_load(c, X_RDX, 1);
+    wl_load(c, X_R8, 2);
+    x_call(c, g_wt_lbl_acquire_once);
+    x_io_epilogue(c);
+
+    /* export_policy(rcx identity, rdx policy) -> rax 1.
+       Persisted NCrypt export policy on the direct key,
+       logged on refusal. */
+    x_set_label(c, g_wt_lbl_export_policy);
+    x_io_prologue(c, 512);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        xt_lea_str(c, X_RCX, WTX_EXPORT_POLICY);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_mov_ri(c, X_R8, 32);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 1);
+        x_store_dword_reg(c, X_RAX, X_RSP, 448);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_lea_mem(c, X_R8, X_RSP, 448);
+        x_mov_ri(c, X_R9, 4);
+        wt_stack_arg_imm(c, 0, 0x80000000ULL);
+        wt_call_int(c, WT_SYM_NCRYPT_SET_PROP);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ok = x_new_label(c);
+        x_jcc(c, XCC_E, ok);
+        xt_log_str(c, WTX_EXPORT_POLICY_SET_FAILED);
+        wl_load(c, X_RCX, 1);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_SET_FAILED);
+        wt_log_status(c, 2, WTX_CLOSE_NL);
+        x_jmp(c, fail);
+        x_set_label(c, ok);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void wt_emit_part7(X64Code *c) {
+    /* pfx_export(rcx identity, rdx blob out, r8 length
+       out, r9 password wide out) -> rax 1. Exports the
+       identity store under a random 128 bit hex password.
+       Allow-export was set before finalize; a restore to
+       0 is attempted after, logged if refused. Caller
+       wipes blob and password. */
+    x_set_label(c, g_wt_lbl_pfx_export);
+    x_io_prologue(c, 640);
+    /* locals: 0 identity, 1 blob out, 2 length out,
+       3 password, 4 blob, 5 length, 6 want, 7 error,
+       8 ok, 9 i. Password text rsp+384, blob struct
+       rsp+448, random bytes rsp+464. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    for (int i = 4; i < 10; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wl_load(c, X_RAX, 1);
+        x_mov_ri(c, X_RDX, 0);
+        x_store_mem(c, X_RDX, X_RAX, 0);
+        wl_load(c, X_RAX, 2);
+        x_store_mem(c, X_RDX, X_RAX, 0);
+        x_lea_mem(c, X_RCX, X_RSP, 464);
+        x_mov_ri(c, X_RDX, 16);
+        x_call(c, g_wt_lbl_random);
+        wjz(c, X_RAX, fail);
+        wl_zero(c, 9);
+        size_t hex_loop = x_new_label(c);
+        size_t hex_done = x_new_label(c);
+        x_set_label(c, hex_loop);
+        wl_load(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 16);
+        x_jcc(c, XCC_AE, hex_done);
+        for (int half = 0; half < 2; half++) {
+            x_lea_mem(c, X_RAX, X_RSP, 464);
+            wl_load(c, X_RDX, 9);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            if (half == 0) x_shr_imm(c, X_RAX, 4);
+            x_alu_ri(c, 4, X_RAX, 15);
+            xn_cmp_imm(c, X_RAX, 10);
+            size_t letter = x_new_label(c);
+            size_t digit_done = x_new_label(c);
+            x_jcc(c, XCC_AE, letter);
+            x_alu_ri(c, 0, X_RAX, '0');
+            x_jmp(c, digit_done);
+            x_set_label(c, letter);
+            x_alu_ri(c, 0, X_RAX, 'a' - 10);
+            x_set_label(c, digit_done);
+            x_lea_mem(c, X_RDX, X_RSP, 384);
+            wl_load(c, X_R8, 9);
+            x_shl_imm(c, X_R8, 1);
+            if (half == 1) x_alu_ri(c, 0, X_R8, 1);
+            x_store_byte(c, X_RAX, X_RDX, X_R8);
+        }
+        wl_load(c, X_RAX, 9);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, hex_loop);
+        x_set_label(c, hex_done);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_byte_imm(c, X_RSP, 416, X_RAX);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        wl_load(c, X_RDX, 3);
+        x_mov_ri(c, X_R8, 64);
+        x_call(c, g_wt_lbl_widen);
+        wl_store(c, X_RAX, 8);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 96);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RAX, 8);
+        wjz(c, X_RAX, fail);
+        wl_zero(c, 8);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 448);
+        x_store_mem(c, X_RAX, X_RSP, 456);
+        wf_load(c, X_RCX, 0, WS_STORE);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        wl_load(c, X_R8, 3);
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 0x4 | 0x2);
+        wt_call_int(c, WT_SYM_PFX_EXPORT);
+        wl_store(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t sized = x_new_label(c);
+        x_jcc(c, XCC_NE, sized);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 7);
+        x_jmp(c, sized);
+        x_set_label(c, sized);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t export_done = x_new_label(c);
+        x_jcc(c, XCC_E, export_done);
+        x_load_dword_disp(c, X_RAX, X_RSP, 448);
+        wl_store(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t size_bad = x_new_label(c);
+        x_jcc(c, XCC_E, size_bad);
+        xn_cmp_imm(c, X_RAX, 4194304);
+        x_jcc(c, XCC_A, size_bad);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 4);
+        x_store_mem(c, X_RAX, X_RSP, 456);
+        wf_load(c, X_RCX, 0, WS_STORE);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        wl_load(c, X_R8, 3);
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 0x4 | 0x2);
+        wt_call_int(c, WT_SYM_PFX_EXPORT);
+        wl_store(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t second_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, second_ok);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 7);
+        x_jmp(c, export_done);
+        x_set_label(c, second_ok);
+        x_load_dword_disp(c, X_RAX, X_RSP, 448);
+        wl_store(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, size_bad);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_BE, export_done);
+        x_set_label(c, size_bad);
+        wl_zero(c, 8);
+        x_set_label(c, export_done);
+        wl_load(c, X_RCX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_call(c, g_wt_lbl_export_policy);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t failed_log = x_new_label(c);
+        x_jcc(c, XCC_E, failed_log);
+        wl_load(c, X_RAX, 4);
+        wl_load(c, X_RDX, 1);
+        x_store_mem(c, X_RAX, X_RDX, 0);
+        wl_load(c, X_RAX, 5);
+        wl_load(c, X_RDX, 2);
+        x_store_mem(c, X_RAX, X_RDX, 0);
+        wl_zero(c, 4);
+        xt_log_str(c, WTX_PFX_EXPORT_OK);
+        wl_load(c, X_RCX, 5);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_BYTES_NL);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, failed_log);
+        xt_log_str(c, WTX_PFX_EXPORT_FAILED);
+        wl_load(c, X_RCX, 7);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_NL);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 4, 6, 0);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* acquire_pfx(rcx identity, rdx parameter block)
+       -> rax 1. Block holds blob, length, password,
+       no-persist, use-v5, label, cred out as qwords.
+       Import always asks for the CNG provider and the
+       machine keyset; the leaf is found by exact encoded
+       bytes. On success store and leaf move into the
+       identity; on failure a persisted imported key is
+       deleted here. */
+    x_set_label(c, g_wt_lbl_acquire_pfx);
+    x_io_prologue(c, 768);
+    /* locals: 0 identity, 1 block, 2 store, 3 leaf,
+       4 at, 5 error, 6 key, 7 spec, 8 good.
+       PFX struct rsp+384, wide rsp+400, policy rsp+464,
+       key out rsp+472, spec rsp+480, free rsp+488. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    for (int i = 2; i < 9; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        x_store_dword_reg(c, X_RDX, X_RSP, 384);
+        x_load_mem(c, X_RDX, X_RAX, 0);
+        x_store_mem(c, X_RDX, X_RSP, 392);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RDX, X_RAX, 16);
+        x_mov_ri(c, X_R8, 0x200 | 0x20);
+        x_load_mem(c, X_RAX, X_RAX, 24);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t flags_done = x_new_label(c);
+        x_jcc(c, XCC_E, flags_done);
+        x_alu_ri(c, 1, X_R8, 0x8000);
+        x_set_label(c, flags_done);
+        wt_call(c, WT_SYM_PFX_IMPORT);
+        wl_store(c, X_RAX, 2);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t imported = x_new_label(c);
+        x_jcc(c, XCC_NE, imported);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 5);
+        xt_log_str(c, WTX_PFX_IMPORT_FAILED);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RCX, X_RAX, 40);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_FAILED_GETLAST);
+        wl_load(c, X_RCX, 5);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_NL);
+        x_jmp(c, fail);
+        x_set_label(c, imported);
+        size_t enum_loop = x_new_label(c);
+        size_t enum_done = x_new_label(c);
+        x_set_label(c, enum_loop);
+        wl_load(c, X_RCX, 2);
+        wl_load(c, X_RDX, 4);
+        wt_call(c, WT_SYM_CERT_ENUM);
+        wl_store(c, X_RAX, 4);
+        wjz(c, X_RAX, enum_done);
+        x_load_dword_disp(c, X_RAX, X_RAX, 16);
+        wf_load(c, X_RDX, 0, WS_LEAF);
+        x_load_dword_disp(c, X_RDX, X_RDX, 16);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, enum_loop);
+        wl_load(c, X_RAX, 4);
+        x_load_mem(c, X_RCX, X_RAX, 8);
+        wf_load(c, X_RAX, 0, WS_LEAF);
+        x_load_mem(c, X_RDX, X_RAX, 8);
+        wl_load(c, X_RAX, 4);
+        x_load_dword_disp(c, X_R8, X_RAX, 16);
+        x_call(c, g_wt_lbl_mem_eq);
+        wjz(c, X_RAX, enum_loop);
+        wl_load(c, X_RAX, 4);
+        wl_store(c, X_RAX, 3);
+        x_set_label(c, enum_done);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t leaf_found = x_new_label(c);
+        x_jcc(c, XCC_NE, leaf_found);
+        xt_log_str(c, WTX_PFX_IMPORT_FAILED);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RCX, X_RAX, 40);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_PFX_NO_LEAF);
+        wl_load(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CERT_CLOSE_STORE);
+        wl_zero(c, 2);
+        x_jmp(c, fail);
+        x_set_label(c, leaf_found);
+        xt_log_str(c, WTX_PFX_IMPORT_FAILED);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RCX, X_RAX, 40);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_PFX_IMPORT_OK);
+        /* imported key export policy 0 */
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 472);
+        x_store_mem(c, X_RAX, X_RSP, 480);
+        x_store_mem(c, X_RAX, X_RSP, 488);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 0x40000 | 0x4);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 472);
+        x_lea_mem(c, X_RAX, X_RSP, 480);
+        wt_stack_arg(c, 0, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 488);
+        wt_stack_arg(c, 1, X_RAX);
+        wt_call_int(c, WT_SYM_ACQUIRE_CERT_KEY);
+        wl_store(c, X_RAX, 8);
+        x_load_mem(c, X_RAX, X_RSP, 472);
+        wl_store(c, X_RAX, 6);
+        x_load_dword_disp(c, X_RAX, X_RSP, 480);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t policy_done = x_new_label(c);
+        x_jcc(c, XCC_E, policy_done);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, policy_done);
+        wl_load(c, X_RAX, 7);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+        x_jcc(c, XCC_NE, policy_done);
+        xt_lea_str(c, X_RCX, WTX_EXPORT_POLICY);
+        x_lea_mem(c, X_RDX, X_RSP, 400);
+        x_mov_ri(c, X_R8, 32);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, policy_done);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_dword_reg(c, X_RAX, X_RSP, 464);
+        wl_load(c, X_RCX, 6);
+        x_lea_mem(c, X_RDX, X_RSP, 400);
+        x_lea_mem(c, X_R8, X_RSP, 464);
+        x_mov_ri(c, X_R9, 4);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RAX, X_RAX, 24);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t persist_done = x_new_label(c);
+        x_jcc(c, XCC_NE, persist_done);
+        wt_stack_arg_imm(c, 0, 0x80000000ULL);
+        size_t persist_set = x_new_label(c);
+        x_jmp(c, persist_set);
+        x_set_label(c, persist_done);
+        wt_stack_arg_imm(c, 0, 0);
+        x_set_label(c, persist_set);
+        wt_call_int(c, WT_SYM_NCRYPT_SET_PROP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t policy_set = x_new_label(c);
+        x_jcc(c, XCC_E, policy_set);
+        xt_log_str(c, WTX_PFX_POLICY_REFUSED);
+        x_set_label(c, policy_set);
+        x_load_dword_disp(c, X_RAX, X_RSP, 488);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, policy_done);
+        wl_load(c, X_RCX, 6);
+        wt_call_int(c, WT_SYM_NCRYPT_FREE);
+        x_set_label(c, policy_done);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RAX, X_RAX, 32);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t use_v4 = x_new_label(c);
+        x_jcc(c, XCC_E, use_v4);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 1);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_R8, X_RAX, 40);
+        x_load_mem(c, X_R9, X_RAX, 48);
+        x_call(c, g_wt_lbl_acquire_v5);
+        size_t acquired = x_new_label(c);
+        x_jmp(c, acquired);
+        x_set_label(c, use_v4);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RDX, X_RAX, 40);
+        x_load_mem(c, X_R8, X_RAX, 48);
+        x_call(c, g_wt_lbl_acquire_v4);
+        x_set_label(c, acquired);
+        wl_store(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t acquire_failed = x_new_label(c);
+        x_jcc(c, XCC_E, acquire_failed);
+        wl_load(c, X_RAX, 2);
+        wf_store(c, X_RAX, 0, WS_PFX_STORE);
+        wl_load(c, X_RAX, 3);
+        wf_store(c, X_RAX, 0, WS_PFX_LEAF);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RAX, X_RAX, 24);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t persisted_set = x_new_label(c);
+        x_jcc(c, XCC_NE, persisted_set);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WS_PFX_PERSISTED);
+        x_set_label(c, persisted_set);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, acquire_failed);
+        wl_load(c, X_RAX, 1);
+        x_load_mem(c, X_RAX, X_RAX, 24);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cleanup_done = x_new_label(c);
+        x_jcc(c, XCC_NE, cleanup_done);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 472);
+        x_store_mem(c, X_RAX, X_RSP, 480);
+        x_store_mem(c, X_RAX, X_RSP, 488);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 0x40000 | 0x4);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 472);
+        x_lea_mem(c, X_RAX, X_RSP, 480);
+        wt_stack_arg(c, 0, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 488);
+        wt_stack_arg(c, 1, X_RAX);
+        wt_call_int(c, WT_SYM_ACQUIRE_CERT_KEY);
+        wl_store(c, X_RAX, 8);
+        x_load_mem(c, X_RAX, X_RSP, 472);
+        wl_store(c, X_RAX, 6);
+        x_load_dword_disp(c, X_RAX, X_RSP, 480);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cleanup_skip = x_new_label(c);
+        x_jcc(c, XCC_E, cleanup_skip);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, cleanup_skip);
+        wl_load(c, X_RAX, 7);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+        x_jcc(c, XCC_NE, cleanup_skip);
+        wl_load(c, X_RCX, 6);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_DELETE);
+        wl_store(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, cleanup_done);
+        xt_log_str(c, WTX_PFX_CLEANUP_FAILED);
+        wt_log_status(c, 8, WTX_IMPORTED_MAY_REMAIN);
+        x_jmp(c, cleanup_done);
+        x_set_label(c, cleanup_skip);
+        xt_log_str(c, WTX_PFX_CLEANUP_SKIPPED);
+        xt_log_str(c, WTX_HEX_PREFIX);
+        wl_load(c, X_RCX, 7);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_IMPORTED_MAY_REMAIN);
+        x_set_label(c, cleanup_done);
+        wl_load(c, X_RCX, 3);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        wl_load(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_CERT_CLOSE_STORE);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void wt_emit_part7b(X64Code *c) {
+    /* capi_build(rcx identity) -> rax 1. Legacy CryptoAPI
+       route: named machine container, RSA key imported
+       as a CAPI PRIVATEKEYBLOB with each field reversed
+       to little-endian, provider and key spec attached
+       to a duplicated leaf. RSA only. */
+    x_set_label(c, g_wt_lbl_capi_build);
+    x_io_prologue(c, 1152);
+    /* locals: 0 identity, 1 blob, 2 blob length, 3 bits,
+       4 exp length, 5 mod length, 6 prime length,
+       7 capi blob, 8 capi length, 9 i, 10 j, 11 field,
+       12 out, 13 width, 14 error, 15 good.
+       Container wide rsp+512, provider wide rsp+672,
+       provider info rsp+928, key spec rsp+976. */
+    wl_store(c, X_RCX, 0);
+    for (int i = 7; i < 16; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        wf_load(c, X_RAX, 0, WS_CAPI_READY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_ready = x_new_label(c);
+        x_jcc(c, XCC_E, not_ready);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, not_ready);
+        wf_load(c, X_RAX, 0, WS_IS_EC);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t rsa_route = x_new_label(c);
+        x_jcc(c, XCC_E, rsa_route);
+        xt_log_str(c, WTX_CAPI_SKIPPED);
+        x_jmp(c, fail);
+        x_set_label(c, rsa_route);
+        wf_load(c, X_RAX, 0, WS_RSA_BLOB);
+        wl_store(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_blob = x_new_label(c);
+        x_jcc(c, XCC_NE, have_blob);
+        xt_log_str(c, WTX_CAPI_SKIPPED);
+        x_jmp(c, fail);
+        x_set_label(c, have_blob);
+        wf_load(c, X_RAX, 0, WS_RSA_LEN);
+        wl_store(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 24);
+        x_jcc(c, XCC_B, fail);
+        wl_load(c, X_RAX, 1);
+        x_load_dword_disp(c, X_RDX, X_RAX, 4);
+        wl_store(c, X_RDX, 3);
+        x_load_dword_disp(c, X_RDX, X_RAX, 8);
+        wl_store(c, X_RDX, 4);
+        x_load_dword_disp(c, X_RDX, X_RAX, 12);
+        wl_store(c, X_RDX, 5);
+        x_load_dword_disp(c, X_RDX, X_RAX, 16);
+        wl_store(c, X_RDX, 6);
+        wl_load(c, X_RAX, 4);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t shape_bad = x_new_label(c);
+        x_jcc(c, XCC_E, shape_bad);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_A, shape_bad);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, shape_bad);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, shape_bad);
+        x_mov_ri(c, X_RAX, 24);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 5);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 6);
+        for (int i = 0; i < 5; i++) {
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        }
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t shape_ok = x_new_label(c);
+        x_jcc(c, XCC_E, shape_ok);
+        x_set_label(c, shape_bad);
+        xt_log_str(c, WTX_CAPI_SHAPE);
+        x_jmp(c, fail);
+        x_set_label(c, shape_ok);
+        x_mov_ri(c, X_RAX, 20);
+        wl_load(c, X_RDX, 5);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 6);
+        for (int i = 0; i < 5; i++) {
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        }
+        wl_store(c, X_RAX, 8);
+        x_mov_rr(c, X_RCX, X_RAX);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 7);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 8);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RDX, 7);
+        x_mov_ri(c, X_RAX, 7);
+        x_mov_ri(c, X_R8, 0);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        x_mov_ri(c, X_RAX, 2);
+        x_mov_ri(c, X_R8, 1);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        x_store_dword_imm(c, X_RDX, 4, 0xA400);
+        x_store_dword_imm(c, X_RDX, 8, 0x32415352);
+        wl_load(c, X_RAX, 3);
+        x_store_dword_reg(c, X_RAX, X_RDX, 12);
+        /* public exponent as a little-endian value */
+        wl_zero(c, 9);
+        wl_zero(c, 14);
+        size_t exp_loop = x_new_label(c);
+        size_t exp_done = x_new_label(c);
+        x_set_label(c, exp_loop);
+        wl_load(c, X_RAX, 9);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, exp_done);
+        wl_load(c, X_RAX, 14);
+        x_shl_imm(c, X_RAX, 8);
+        wl_store(c, X_RAX, 14);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 24);
+        wl_load(c, X_RDX, 9);
+        x_load_byte(c, X_RAX, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 14);
+        x_alu_rr(c, 0x09, X_RDX, X_RAX);
+        wl_store(c, X_RDX, 14);
+        wl_load(c, X_RAX, 9);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, exp_loop);
+        x_set_label(c, exp_done);
+        wl_load(c, X_RDX, 7);
+        wl_load(c, X_RAX, 14);
+        x_store_dword_reg(c, X_RAX, X_RDX, 16);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 24);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 11);
+        wl_load(c, X_RAX, 7);
+        x_alu_ri(c, 0, X_RAX, 20);
+        wl_store(c, X_RAX, 12);
+        static const int widths[7] = {0, 1, 1, 1, 1, 1, 0};
+        for (int field = 0; field < 7; field++) {
+            wl_load(c, X_RAX, widths[field] ? 6 : 5);
+            wl_store(c, X_RAX, 13);
+            wl_zero(c, 10);
+            size_t rev_loop = x_new_label(c);
+            size_t rev_done = x_new_label(c);
+            x_set_label(c, rev_loop);
+            wl_load(c, X_RAX, 10);
+            wl_load(c, X_RDX, 13);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            x_jcc(c, XCC_AE, rev_done);
+            wl_load(c, X_RAX, 11);
+            wl_load(c, X_RDX, 13);
+            x_alu_ri(c, 5, X_RDX, 1);
+            wl_load(c, X_R8, 10);
+            x_alu_rr(c, 0x29, X_RDX, X_R8);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            wl_load(c, X_RDX, 12);
+            wl_load(c, X_R8, 10);
+            x_store_byte(c, X_RAX, X_RDX, X_R8);
+            wl_load(c, X_RAX, 10);
+            x_alu_ri(c, 0, X_RAX, 1);
+            wl_store(c, X_RAX, 10);
+            x_jmp(c, rev_loop);
+            x_set_label(c, rev_done);
+            wl_load(c, X_RAX, 11);
+            wl_load(c, X_RDX, 13);
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+            wl_store(c, X_RAX, 11);
+            wl_load(c, X_RAX, 12);
+            x_alu_rr(c, 0x01, X_RAX, X_RDX);
+            wl_store(c, X_RAX, 12);
+        }
+        xt_lea_str(c, X_RCX, WTX_CAPI_PREFIX);
+        wf_lea(c, X_RDX, 0, WS_CAPI_CONTAINER);
+        x_call(c, g_wt_lbl_hex_name);
+        wjz(c, X_RAX, fail);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 15);
+        wf_lea(c, X_RCX, 0, WS_CAPI_PROVIDER);
+        wf_lea(c, X_RDX, 0, WS_CAPI_CONTAINER);
+        xt_lea_str(c, X_R8, WTX_CAPI_PROV);
+        x_mov_ri(c, X_R9, 1);
+        wt_stack_arg_imm(c, 0, 0x8 | 0x20);
+        wt_call_int(c, WT_SYM_CAPI_ACQUIRE);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t provider_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, provider_ok);
+        wf_load(c, X_RAX, 0, WS_CAPI_PROVIDER);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, provider_ok);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 14);
+        xt_log_str(c, WTX_CAPI_CONTAINER_FAILED);
+        wl_load(c, X_RCX, 14);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_TRYING_DEFAULT);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 0, WS_CAPI_PROVIDER);
+        wf_lea(c, X_RCX, 0, WS_CAPI_PROVIDER);
+        wf_lea(c, X_RDX, 0, WS_CAPI_CONTAINER);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 1);
+        wt_stack_arg_imm(c, 0, 0x8 | 0x20);
+        wt_call_int(c, WT_SYM_CAPI_ACQUIRE);
+        wl_store(c, X_RAX, 15);
+        x_set_label(c, provider_ok);
+        wl_load(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t import_key = x_new_label(c);
+        x_jcc(c, XCC_E, import_key);
+        wf_load(c, X_RAX, 0, WS_CAPI_PROVIDER);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t provider_ready = x_new_label(c);
+        x_jcc(c, XCC_NE, provider_ready);
+        wl_zero(c, 15);
+        x_set_label(c, provider_ready);
+        x_set_label(c, import_key);
+        wl_load(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t after_import = x_new_label(c);
+        x_jcc(c, XCC_E, after_import);
+        wf_load(c, X_RCX, 0, WS_CAPI_PROVIDER);
+        wl_load(c, X_RDX, 7);
+        wl_load(c, X_R8, 8);
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 0);
+        wf_lea(c, X_RAX, 0, WS_CAPI_KEY);
+        wt_stack_arg(c, 1, X_RAX);
+        wt_call_int(c, WT_SYM_CAPI_IMPORT);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t key_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, key_ok);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 14);
+        xt_log_str(c, WTX_CAPI_IMPORT_FAILED);
+        wl_load(c, X_RCX, 14);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_CLOSE_NL);
+        x_jmp(c, after_import);
+        x_set_label(c, key_ok);
+        wf_load(c, X_RAX, 0, WS_CAPI_KEY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, after_import);
+        wl_zero(c, 15);
+        x_set_label(c, after_import);
+        wt_wipe_free_local(c, 7, 8, 0);
+        wl_load(c, X_RAX, 15);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        wt_call(c, WT_SYM_CERT_DUP);
+        wf_store(c, X_RAX, 0, WS_CAPI_LEAF);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        x_mov_ri(c, X_RDX, 1);
+        x_mov_ri(c, X_R8, 0);
+        wf_load(c, X_R9, 0, WS_CAPI_PROVIDER);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        wl_store(c, X_RAX, 15);
+        x_store_dword_imm(c, X_RSP, 976, 1);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        x_mov_ri(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 976);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        wl_load(c, X_RDX, 15);
+        x_alu_rr(c, 0x21, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t attached = x_new_label(c);
+        x_jcc(c, XCC_NE, attached);
+        xt_log_str(c, WTX_CAPI_ATTACH_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, attached);
+        x_lea_mem(c, X_RCX, X_RSP, 928);
+        x_mov_ri(c, X_RDX, 48);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_lea_mem(c, X_RAX, X_RSP, 512);
+        x_store_mem(c, X_RAX, X_RSP, 928);
+        x_lea_mem(c, X_RAX, X_RSP, 672);
+        x_store_mem(c, X_RAX, X_RSP, 936);
+        x_store_dword_imm(c, X_RSP, 944, 1);
+        x_store_dword_imm(c, X_RSP, 948, 0x20);
+        x_store_dword_imm(c, X_RSP, 968, 1);
+        wf_lea(c, X_RCX, 0, WS_CAPI_CONTAINER);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 80);
+        x_call(c, g_wt_lbl_widen);
+        wl_store(c, X_RAX, 15);
+        xt_lea_str(c, X_RCX, WTX_CAPI_PROV);
+        x_lea_mem(c, X_RDX, X_RSP, 672);
+        x_mov_ri(c, X_R8, 128);
+        x_call(c, g_wt_lbl_widen);
+        wl_load(c, X_RDX, 15);
+        x_alu_rr(c, 0x21, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t prov_refused = x_new_label(c);
+        x_jcc(c, XCC_E, prov_refused);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        x_mov_ri(c, X_RDX, 2);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 928);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t prov_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, prov_ok);
+        x_set_label(c, prov_refused);
+        xt_log_str(c, WTX_CAPI_PROV_REFUSED);
+        x_set_label(c, prov_ok);
+        xt_log_str(c, WTX_CAPI_BUILT);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WS_CAPI_READY);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 7, 8, 0);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_capi_cleanup);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* server_acquire(rcx identity, rdx cred out) -> rax
+       1. The iteration 44 ladder, in order, each form
+       logged: v5 with TLS parameters, v5 without, v4,
+       PFX no-persist then persisted (v5 then v4 each),
+       then legacy CryptoAPI. The first success is
+       cached and reused per connection; PFX or CAPI
+       winning deletes the direct key. */
+    x_set_label(c, g_wt_lbl_server_acquire);
+    x_io_prologue(c, 768);
+    /* locals: 0 identity, 1 cred, 2 form, 3 first,
+       4 last, 5 pfx blob, 6 pfx length, 7 pfx tried,
+       8 pfx ready, 9 good, 10 label.
+       Password rsp+384, PFX block rsp+512. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    for (int i = 5; i < 11; i++) wl_zero(c, i);
+    wf_load(c, X_RAX, 0, WS_FORM);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t cached = x_new_label(c);
+        size_t range_done = x_new_label(c);
+        x_jcc(c, XCC_GE, cached);
+        wl_zero(c, 3);
+        x_mov_ri(c, X_RAX, 9);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, range_done);
+        x_set_label(c, cached);
+        wl_store(c, X_RAX, 3);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 4);
+        x_set_label(c, range_done);
+    }
+    wl_load(c, X_RAX, 3);
+    wl_store(c, X_RAX, 2);
+    {
+        size_t loop = x_new_label(c);
+        size_t success = x_new_label(c);
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_set_label(c, loop);
+        wl_load(c, X_RAX, 2);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_GE, fail);
+        wl_zero(c, 9);
+        wt_label_ptr(c, 2, X_RAX);
+        wl_store(c, X_RAX, 10);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 0);
+        size_t not0 = x_new_label(c);
+        size_t form_done = x_new_label(c);
+        x_jcc(c, XCC_NE, not0);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_mov_ri(c, X_RDX, 1);
+        wl_load(c, X_R8, 10);
+        wl_load(c, X_R9, 1);
+        x_call(c, g_wt_lbl_acquire_v5);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, not0);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t not1 = x_new_label(c);
+        x_jcc(c, XCC_NE, not1);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_mov_ri(c, X_RDX, 0);
+        wl_load(c, X_R8, 10);
+        wl_load(c, X_R9, 1);
+        x_call(c, g_wt_lbl_acquire_v5);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, not1);
+        xn_cmp_imm(c, X_RAX, 2);
+        size_t not2 = x_new_label(c);
+        x_jcc(c, XCC_NE, not2);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        wl_load(c, X_RDX, 10);
+        wl_load(c, X_R8, 1);
+        x_call(c, g_wt_lbl_acquire_v4);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, not2);
+        xn_cmp_imm(c, X_RAX, 7);
+        size_t pfx_forms = x_new_label(c);
+        x_jcc(c, XCC_B, pfx_forms);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_capi_build);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t capi_ready = x_new_label(c);
+        x_jcc(c, XCC_NE, capi_ready);
+        xt_log_str(c, WTX_FORM_WORD);
+        wl_load(c, X_RCX, 10);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_SKIPPED_CAPI);
+        x_jmp(c, form_done);
+        x_set_label(c, capi_ready);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 7);
+        size_t capi_v5 = x_new_label(c);
+        x_jcc(c, XCC_NE, capi_v5);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        wl_load(c, X_RDX, 10);
+        wl_load(c, X_R8, 1);
+        x_call(c, g_wt_lbl_acquire_v4);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, capi_v5);
+        wf_load(c, X_RCX, 0, WS_CAPI_LEAF);
+        x_mov_ri(c, X_RDX, 1);
+        wl_load(c, X_R8, 10);
+        wl_load(c, X_R9, 1);
+        x_call(c, g_wt_lbl_acquire_v5);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, pfx_forms);
+        wf_load(c, X_RAX, 0, WS_FORM);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pfx_export_route = x_new_label(c);
+        x_jcc(c, XCC_L, pfx_export_route);
+        wf_load(c, X_RAX, 0, WS_PFX_LEAF);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, pfx_export_route);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 3);
+        size_t cached_v4 = x_new_label(c);
+        x_jcc(c, XCC_E, cached_v4);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, cached_v4);
+        wf_load(c, X_RCX, 0, WS_PFX_LEAF);
+        wl_load(c, X_RDX, 10);
+        wl_load(c, X_R8, 1);
+        x_call(c, g_wt_lbl_acquire_v4);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, cached_v4);
+        wf_load(c, X_RCX, 0, WS_PFX_LEAF);
+        x_mov_ri(c, X_RDX, 1);
+        wl_load(c, X_R8, 10);
+        wl_load(c, X_R9, 1);
+        x_call(c, g_wt_lbl_acquire_v5);
+        wl_store(c, X_RAX, 9);
+        x_jmp(c, form_done);
+        x_set_label(c, pfx_export_route);
+        wl_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pfx_tried = x_new_label(c);
+        x_jcc(c, XCC_NE, pfx_tried);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RCX, 0);
+        x_lea_mem(c, X_RDX, X_RSP, 128 + 40);
+        x_lea_mem(c, X_R8, X_RSP, 128 + 48);
+        x_lea_mem(c, X_R9, X_RSP, 384);
+        x_call(c, g_wt_lbl_pfx_export);
+        wl_store(c, X_RAX, 8);
+        x_set_label(c, pfx_tried);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pfx_ready = x_new_label(c);
+        x_jcc(c, XCC_NE, pfx_ready);
+        xt_log_str(c, WTX_FORM_WORD);
+        wl_load(c, X_RCX, 10);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, WTX_SKIPPED_PFX);
+        x_jmp(c, form_done);
+        x_set_label(c, pfx_ready);
+        x_lea_mem(c, X_RCX, X_RSP, 512);
+        x_mov_ri(c, X_RDX, 56);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wl_load(c, X_RAX, 5);
+        x_store_mem(c, X_RAX, X_RSP, 512);
+        wl_load(c, X_RAX, 6);
+        x_store_mem(c, X_RAX, X_RSP, 520);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        x_store_mem(c, X_RAX, X_RSP, 528);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 5);
+        size_t persisted_form = x_new_label(c);
+        x_jcc(c, XCC_AE, persisted_form);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 536);
+        x_set_label(c, persisted_form);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 3);
+        size_t v5_form = x_new_label(c);
+        size_t use_v5_done = x_new_label(c);
+        x_jcc(c, XCC_E, v5_form);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, use_v5_done);
+        x_set_label(c, v5_form);
+        x_mov_ri(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 544);
+        x_set_label(c, use_v5_done);
+        wl_load(c, X_RAX, 10);
+        x_store_mem(c, X_RAX, X_RSP, 552);
+        wl_load(c, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 560);
+        wl_load(c, X_RCX, 0);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_call(c, g_wt_lbl_acquire_pfx);
+        wl_store(c, X_RAX, 9);
+        x_set_label(c, form_done);
+        wl_load(c, X_RAX, 9);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, success);
+        wl_load(c, X_RAX, 2);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 2);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_B, loop);
+        xt_log_str(c, WTX_CANNOT_ACQUIRE_SERVER);
+        x_jmp(c, fail);
+        x_set_label(c, success);
+        wl_load(c, X_RAX, 2);
+        wf_store(c, X_RAX, 0, WS_FORM);
+        xn_cmp_imm(c, X_RAX, 3);
+        size_t keep_direct = x_new_label(c);
+        x_jcc(c, XCC_B, keep_direct);
+        wl_load(c, X_RCX, 0);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 7);
+        size_t pfx_route = x_new_label(c);
+        x_jcc(c, XCC_B, pfx_route);
+        xt_lea_str(c, X_RDX, WTX_CAPI_WORD);
+        size_t route_done = x_new_label(c);
+        x_jmp(c, route_done);
+        x_set_label(c, pfx_route);
+        xt_lea_str(c, X_RDX, WTX_PFX_WORD);
+        x_set_label(c, route_done);
+        x_call(c, g_wt_lbl_delete_direct);
+        x_set_label(c, keep_direct);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 7);
+        size_t keep_capi = x_new_label(c);
+        x_jcc(c, XCC_AE, keep_capi);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_capi_cleanup);
+        x_set_label(c, keep_capi);
+        wt_wipe_free_local(c, 5, 6, 0);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 128);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_mov_ri(c, X_RAX, 1);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 5, 6, 0);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 128);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* diagnostic(rcx identity): extension presence, key
+       algorithm and length, and whether the leaf key
+       association answers. Logged once at identity build
+       so a CI log separates certificate shape, key shape,
+       and store reach. */
+    x_set_label(c, g_wt_lbl_diagnostic);
+    x_io_prologue(c, 768);
+    /* locals: 0 identity, 1 i, 2 has key usage,
+       3 has extended usage, 4 der, 5 der length,
+       6 algorithm length, 7 key bits, 8 key, 9 spec,
+       10 caller free, 11 error.
+       Wide rsp+384, algorithm wide rsp+448, algorithm
+       text rsp+576, lengths rsp+640, key out rsp+656. */
+    wl_store(c, X_RCX, 0);
+    for (int i = 1; i < 12; i++) wl_zero(c, i);
+    wf_load(c, X_RAX, 0, WS_LEAF);
+    x_load_mem(c, X_RDX, X_RAX, 8);
+    wl_store(c, X_RDX, 4);
+    x_load_dword_disp(c, X_RDX, X_RAX, 16);
+    wl_store(c, X_RDX, 5);
+    {
+        size_t scan = x_new_label(c);
+        size_t scan_done = x_new_label(c);
+        x_set_label(c, scan);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 3);
+        wl_load(c, X_RDX, 5);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, scan_done);
+        for (int which = 0; which < 2; which++) {
+            wl_load(c, X_RAX, 4);
+            wl_load(c, X_RDX, 1);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            xn_cmp_imm(c, X_RAX, 0x55);
+            size_t next = x_new_label(c);
+            x_jcc(c, XCC_NE, next);
+            wl_load(c, X_RAX, 4);
+            wl_load(c, X_RDX, 1);
+            x_alu_ri(c, 0, X_RDX, 1);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            xn_cmp_imm(c, X_RAX, 0x1D);
+            x_jcc(c, XCC_NE, next);
+            wl_load(c, X_RAX, 4);
+            wl_load(c, X_RDX, 1);
+            x_alu_ri(c, 0, X_RDX, 2);
+            x_load_byte(c, X_RAX, X_RAX, X_RDX);
+            xn_cmp_imm(c, X_RAX, which == 0 ? 0x0F : 0x25);
+            x_jcc(c, XCC_NE, next);
+            x_mov_ri(c, X_RAX, 1);
+            wl_store(c, X_RAX, which == 0 ? 2 : 3);
+            x_set_label(c, next);
+        }
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, scan);
+        x_set_label(c, scan_done);
+    }
+    x_lea_mem(c, X_RCX, X_RSP, 576);
+    x_mov_ri(c, X_RDX, 64);
+    x_call(c, g_wt_heap[HEAP_MEMSET0]);
+    wf_load(c, X_RAX, 0, WS_KEY);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t alg_done = x_new_label(c);
+        x_jcc(c, XCC_E, alg_done);
+        xt_lea_str(c, X_RCX, WTX_ALG_NAME);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_mov_ri(c, X_R8, 32);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, alg_done);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_lea_mem(c, X_R8, X_RSP, 448);
+        x_mov_ri(c, X_R9, 128);
+        x_lea_mem(c, X_RAX, X_RSP, 640);
+        wt_stack_arg(c, 0, X_RAX);
+        wt_stack_arg_imm(c, 1, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_GET_PROP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, alg_done);
+        x_load_dword_disp(c, X_RAX, X_RSP, 640);
+        x_shr_imm(c, X_RAX, 1);
+        xn_cmp_imm(c, X_RAX, 63);
+        size_t chars_ok = x_new_label(c);
+        x_jcc(c, XCC_BE, chars_ok);
+        x_mov_ri(c, X_RAX, 63);
+        x_set_label(c, chars_ok);
+        wl_store(c, X_RAX, 6);
+        wl_zero(c, 1);
+        size_t copy = x_new_label(c);
+        size_t copy_done = x_new_label(c);
+        x_set_label(c, copy);
+        wl_load(c, X_RAX, 1);
+        wl_load(c, X_RDX, 6);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, copy_done);
+        x_lea_mem(c, X_RAX, X_RSP, 448);
+        wl_load(c, X_RDX, 1);
+        x_load_word(c, X_RAX, X_RAX, X_RDX);
+        xn_cmp_imm(c, X_RAX, 128);
+        size_t ascii = x_new_label(c);
+        x_jcc(c, XCC_B, ascii);
+        x_mov_ri(c, X_RAX, '?');
+        x_set_label(c, ascii);
+        x_lea_mem(c, X_RDX, X_RSP, 576);
+        wl_load(c, X_R8, 1);
+        x_store_byte(c, X_RAX, X_RDX, X_R8);
+        wl_load(c, X_RAX, 1);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 1);
+        x_jmp(c, copy);
+        x_set_label(c, copy_done);
+        x_set_label(c, alg_done);
+    }
+    wf_load(c, X_RAX, 0, WS_KEY);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t bits_done = x_new_label(c);
+        x_jcc(c, XCC_E, bits_done);
+        xt_lea_str(c, X_RCX, WTX_LENGTH);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_mov_ri(c, X_R8, 32);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, bits_done);
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_lea_mem(c, X_RDX, X_RSP, 384);
+        x_lea_mem(c, X_R8, X_RSP, 128 + 56);
+        x_mov_ri(c, X_R9, 4);
+        x_lea_mem(c, X_RAX, X_RSP, 648);
+        wt_stack_arg(c, 0, X_RAX);
+        wt_stack_arg_imm(c, 1, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_GET_PROP);
+        x_set_label(c, bits_done);
+    }
+    xt_log_str(c, WTX_DIAG_HEAD);
+    wl_load(c, X_RAX, 2);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t absent = x_new_label(c);
+        size_t logged = x_new_label(c);
+        x_jcc(c, XCC_E, absent);
+        xt_log_str(c, WTX_PRESENT);
+        x_jmp(c, logged);
+        x_set_label(c, absent);
+        xt_log_str(c, WTX_ABSENT);
+        x_set_label(c, logged);
+    }
+    xt_log_str(c, WTX_DIAG_EKU);
+    wl_load(c, X_RAX, 3);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t absent = x_new_label(c);
+        size_t logged = x_new_label(c);
+        x_jcc(c, XCC_E, absent);
+        xt_log_str(c, WTX_PRESENT);
+        x_jmp(c, logged);
+        x_set_label(c, absent);
+        xt_log_str(c, WTX_ABSENT);
+        x_set_label(c, logged);
+    }
+    xt_log_str(c, WTX_DIAG_ALG);
+    x_load_byte_disp(c, X_RAX, X_RSP, 576);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t unknown = x_new_label(c);
+        size_t logged = x_new_label(c);
+        x_jcc(c, XCC_E, unknown);
+        x_lea_mem(c, X_RCX, X_RSP, 576);
+        xt_log_cstr(c, X_RCX);
+        x_jmp(c, logged);
+        x_set_label(c, unknown);
+        xt_log_str(c, WTX_UNKNOWN);
+        x_set_label(c, logged);
+    }
+    xt_log_str(c, WTX_DIAG_LEN);
+    wl_load(c, X_RCX, 7);
+    xt_log_int(c, X_RCX);
+    xt_log_str(c, WTX_DIAG_BITS);
+    wf_load(c, X_RAX, 0, WS_IS_EC);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t rsa = x_new_label(c);
+        size_t logged = x_new_label(c);
+        x_jcc(c, XCC_E, rsa);
+        xt_log_str(c, WTX_DIAG_EC);
+        x_jmp(c, logged);
+        x_set_label(c, rsa);
+        xt_log_str(c, WTX_DIAG_RSA);
+        x_set_label(c, logged);
+    }
+    x_mov_ri(c, X_RAX, 0);
+    x_store_mem(c, X_RAX, X_RSP, 656);
+    x_store_mem(c, X_RAX, X_RSP, 664);
+    x_store_mem(c, X_RAX, X_RSP, 672);
+    wf_load(c, X_RCX, 0, WS_LEAF);
+    x_mov_ri(c, X_RDX, 0x40000 | 0x4);
+    x_mov_ri(c, X_R8, 0);
+    x_lea_mem(c, X_R9, X_RSP, 656);
+    x_lea_mem(c, X_RAX, X_RSP, 664);
+    wt_stack_arg(c, 0, X_RAX);
+    x_lea_mem(c, X_RAX, X_RSP, 672);
+    wt_stack_arg(c, 1, X_RAX);
+    wt_call_int(c, WT_SYM_ACQUIRE_CERT_KEY);
+    wl_store(c, X_RAX, 11);
+    x_load_mem(c, X_RAX, X_RSP, 656);
+    wl_store(c, X_RAX, 8);
+    x_load_dword_disp(c, X_RAX, X_RSP, 664);
+    wl_store(c, X_RAX, 9);
+    x_load_dword_disp(c, X_RAX, X_RSP, 672);
+    wl_store(c, X_RAX, 10);
+    wl_load(c, X_RAX, 11);
+    x_alu_rr(c, 0x85, X_RAX, X_RAX);
+    {
+        size_t failed = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_jcc(c, XCC_E, failed);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, failed);
+        xt_log_str(c, WTX_ASSOC_OK);
+        xt_log_str(c, WTX_HEX_PREFIX);
+        wl_load(c, X_RCX, 9);
+        wt_log_hex_reg(c, X_RCX);
+        xt_log_str(c, WTX_COMMA);
+        wf_load(c, X_RAX, 0, WS_MACHINE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t user_store = x_new_label(c);
+        size_t store_logged = x_new_label(c);
+        x_jcc(c, XCC_E, user_store);
+        xt_log_str(c, WTX_MACHINE_WORD);
+        x_jmp(c, store_logged);
+        x_set_label(c, user_store);
+        xt_log_str(c, WTX_USER_WORD);
+        x_set_label(c, store_logged);
+        xt_log_str(c, WTX_ASSOC_TAIL);
+        wl_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, out);
+        wl_load(c, X_RAX, 9);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+        x_jcc(c, XCC_NE, out);
+        wl_load(c, X_RCX, 8);
+        wt_call_int(c, WT_SYM_NCRYPT_FREE);
+        x_jmp(c, out);
+        x_set_label(c, failed);
+        x_call_iat(c, XIMP_GET_LAST_ERROR);
+        wl_store(c, X_RAX, 11);
+        xt_log_str(c, WTX_ASSOC_FAILED);
+        wl_load(c, X_RCX, 11);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, WTX_COMMA);
+        wf_load(c, X_RAX, 0, WS_MACHINE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t user_store2 = x_new_label(c);
+        size_t store_logged2 = x_new_label(c);
+        x_jcc(c, XCC_E, user_store2);
+        xt_log_str(c, WTX_MACHINE_WORD);
+        x_jmp(c, store_logged2);
+        x_set_label(c, user_store2);
+        xt_log_str(c, WTX_USER_WORD);
+        x_set_label(c, store_logged2);
+        xt_log_str(c, WTX_ASSOC_TAIL);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void wt_emit_part8(X64Code *c) {
+    /* server_ctx() -> rax identity or 0. Builds the
+       server identity from the runner files: chain into
+       a memory store, key imported as a named NCrypt key
+       in the machine key store (Schannel runs in LSASS
+       as SYSTEM and cannot use an ephemeral or user-store
+       key), export policy set before finalize, public
+       half matched, key joined to the leaf, diagnostic
+       logged, and one throwaway credential acquired
+       through the ladder so a refusal is a startup exit
+       2, not a first-connection surprise. */
+    x_set_label(c, g_tls_lbl_server_ctx);
+    x_io_prologue(c, 1024);
+    /* locals: 0 identity, 1 cert bytes, 2 cert length,
+       3 key bytes, 4 key length, 5 cursor, 6 der,
+       7 der length, 8 cert, 9 stored, 10 count,
+       11 saw pem, 12 blob, 13 blob length, 14 is ec,
+       15 status, 16 good, 17 name text length.
+       Wide rsp+512, name buffer rsp+768, params desc
+       rsp+784, provider info rsp+800, key spec rsp+848,
+       usage/policy dword rsp+856, cred rsp+864. */
+    for (int i = 0; i < 18; i++) wl_zero(c, i);
+    {
+        size_t fail = x_new_label(c);
+        size_t cert_fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        xn_state_load(c, X_RAX, NG_TLS_CERT);
+        wjz(c, X_RAX, fail);
+        xn_state_load(c, X_RAX, NG_TLS_KEY);
+        wjz(c, X_RAX, fail);
+        x_call(c, g_tls_lbl_load);
+        size_t load_ok = x_new_label(c);
+        wjnz(c, X_RAX, load_ok);
+        xt_log_str(c, WTX_SERVER_UNAVAILABLE);
+        x_jmp(c, fail);
+        x_set_label(c, load_ok);
+        size_t server_ready = x_new_label(c);
+        wt_jump_not_server_ok(c, server_ready);
+        size_t server_ok_label = x_new_label(c);
+        x_jmp(c, server_ok_label);
+        x_set_label(c, server_ready);
+        xt_log_str(c, WTX_SERVER_UNAVAILABLE);
+        x_jmp(c, fail);
+        x_set_label(c, server_ok_label);
+        xn_state_load(c, X_RCX, NG_TLS_CERT);
+        x_call(c, g_wt_lbl_read_file);
+        wl_store(c, X_RAX, 1);
+        wl_store(c, X_RDX, 2);
+        xn_state_load(c, X_RCX, NG_TLS_KEY);
+        x_call(c, g_wt_lbl_read_file);
+        wl_store(c, X_RAX, 3);
+        wl_store(c, X_RDX, 4);
+        wt_alloc_zero(c, WS_SIZE);
+        wl_store(c, X_RAX, 0);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WS_REFS);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        wf_store(c, X_RAX, 0, WS_FORM);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t files_ok = x_new_label(c);
+        x_jcc(c, XCC_E, files_ok);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t files_good = x_new_label(c);
+        x_jcc(c, XCC_NE, files_good);
+        x_set_label(c, files_ok);
+        xt_log_str(c, WTX_CANNOT_READ_FILES);
+        x_jmp(c, fail);
+        x_set_label(c, files_good);
+        x_mov_ri(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        wt_stack_arg_imm(c, 0, 0);
+        wt_call(c, WT_SYM_CERT_OPEN_STORE);
+        wf_store(c, X_RAX, 0, WS_STORE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t store_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, store_ok);
+        xt_log_str(c, WTX_CANNOT_OPEN_STORE);
+        x_jmp(c, fail);
+        x_set_label(c, store_ok);
+        wl_load(c, X_RAX, 1);
+        wl_store(c, X_RAX, 5);
+        size_t cert_loop = x_new_label(c);
+        size_t certs_done = x_new_label(c);
+        x_set_label(c, cert_loop);
+        wl_load(c, X_RCX, 5);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_CERT);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, certs_done);
+        x_mov_ri(c, X_RDX, 1);
+        wl_store(c, X_RDX, 11);
+        wl_load(c, X_RAX, 10);
+        xn_cmp_imm(c, X_RAX, 64);
+        size_t count_ok = x_new_label(c);
+        x_jcc(c, XCC_B, count_ok);
+        x_jmp(c, cert_fail);
+        x_set_label(c, count_ok);
+        wl_load(c, X_RCX, 5);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_CERT);
+        xt_lea_str(c, X_R8, WTX_END_CERT);
+        x_mov_ri(c, X_R9,
+                 strlen(win_tls_strings[WTX_END_CERT]));
+        x_call(c, g_wt_lbl_pem_decode);
+        wjz(c, X_RAX, cert_fail);
+        wl_store(c, X_RAX, 6);
+        wl_store(c, X_RDX, 7);
+        x_mov_ri(c, X_RCX, 0x00010001);
+        x_mov_rr(c, X_RDX, X_RAX);
+        wl_load(c, X_R8, 7);
+        wt_call(c, WT_SYM_CERT_CREATE);
+        wl_store(c, X_RAX, 8);
+        wt_wipe_free_local(c, 6, 7, 0);
+        wl_load(c, X_RAX, 8);
+        wjz(c, X_RAX, cert_fail);
+        x_mov_ri(c, X_RAX, 0);
+        wl_store(c, X_RAX, 9);
+        wf_load(c, X_RCX, 0, WS_STORE);
+        wl_load(c, X_RDX, 8);
+        x_mov_ri(c, X_R8, 4);
+        x_lea_mem(c, X_R9, X_RSP, 128 + 72);
+        wt_call_int(c, WT_SYM_CERT_ADD_STORE);
+        wl_store(c, X_RAX, 15);
+        wl_load(c, X_RCX, 8);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        wl_load(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t added = x_new_label(c);
+        x_jcc(c, XCC_NE, added);
+        x_jmp(c, cert_fail);
+        x_set_label(c, added);
+        wl_load(c, X_RAX, 9);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, fail);
+        wl_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t chain_cert = x_new_label(c);
+        x_jcc(c, XCC_NE, chain_cert);
+        wl_load(c, X_RAX, 9);
+        wf_store(c, X_RAX, 0, WS_LEAF);
+        size_t count_up = x_new_label(c);
+        x_jmp(c, count_up);
+        x_set_label(c, chain_cert);
+        wl_load(c, X_RCX, 9);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        x_set_label(c, count_up);
+        wl_load(c, X_RAX, 10);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 10);
+        wl_load(c, X_RCX, 5);
+        xt_lea_str(c, X_RDX, WTX_END_CERT);
+        x_call(c, g_wt_lbl_find);
+        wjz(c, X_RAX, cert_fail);
+        x_alu_ri(c, 0, X_RAX,
+                 strlen(win_tls_strings[WTX_END_CERT]));
+        wl_store(c, X_RAX, 5);
+        x_jmp(c, cert_loop);
+        x_set_label(c, certs_done);
+        wl_load(c, X_RAX, 11);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pem_done = x_new_label(c);
+        x_jcc(c, XCC_NE, pem_done);
+        x_mov_ri(c, X_RCX, 0x00010001);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 2);
+        wt_call(c, WT_SYM_CERT_CREATE);
+        wl_store(c, X_RAX, 8);
+        wjz(c, X_RAX, cert_fail);
+        x_mov_ri(c, X_RAX, 0);
+        wl_store(c, X_RAX, 9);
+        wf_load(c, X_RCX, 0, WS_STORE);
+        wl_load(c, X_RDX, 8);
+        x_mov_ri(c, X_R8, 4);
+        x_lea_mem(c, X_R9, X_RSP, 128 + 72);
+        wt_call_int(c, WT_SYM_CERT_ADD_STORE);
+        wl_store(c, X_RAX, 15);
+        wl_load(c, X_RCX, 8);
+        wt_call_int(c, WT_SYM_CERT_FREE);
+        wl_load(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t der_added = x_new_label(c);
+        x_jcc(c, XCC_NE, der_added);
+        x_jmp(c, cert_fail);
+        x_set_label(c, der_added);
+        wl_load(c, X_RAX, 9);
+        wjz(c, X_RAX, cert_fail);
+        wf_store(c, X_RAX, 0, WS_LEAF);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 10);
+        x_set_label(c, pem_done);
+        wl_load(c, X_RAX, 10);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_leaf = x_new_label(c);
+        x_jcc(c, XCC_NE, have_leaf);
+        x_jmp(c, cert_fail);
+        x_set_label(c, have_leaf);
+        /* encrypted key refused by name */
+        wl_load(c, X_RCX, 3);
+        xt_lea_str(c, X_RDX, WTX_BEGIN_ENCRYPTED);
+        x_call(c, g_wt_lbl_find);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t not_encrypted = x_new_label(c);
+        x_jcc(c, XCC_E, not_encrypted);
+        xt_log_str(c, WTX_KEY_ENCRYPTED);
+        xt_log_str(c, WTX_KEY_UNWRAP_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, not_encrypted);
+        wl_load(c, X_RCX, 3);
+        x_call(c, g_wt_lbl_key_blob);
+        wl_store(c, X_RAX, 12);
+        wl_store(c, X_RDX, 13);
+        wl_store(c, X_R8, 14);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t blob_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, blob_ok);
+        xt_log_str(c, WTX_KEY_UNWRAP_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, blob_ok);
+        wl_load(c, X_RAX, 14);
+        wf_store(c, X_RAX, 0, WS_IS_EC);
+        xt_lea_str(c, X_RCX, WTX_KSP);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 128);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, fail);
+        wf_lea(c, X_RCX, 0, WS_PROVIDER);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_OPEN);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t provider_ok = x_new_label(c);
+        x_jcc(c, XCC_E, provider_ok);
+        xt_log_str(c, WTX_CANNOT_OPEN_PROVIDER);
+        x_jmp(c, fail);
+        x_set_label(c, provider_ok);
+        wf_load(c, X_RAX, 0, WS_PROVIDER);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t provider_present = x_new_label(c);
+        x_jcc(c, XCC_NE, provider_present);
+        xt_log_str(c, WTX_CANNOT_OPEN_PROVIDER);
+        x_jmp(c, fail);
+        x_set_label(c, provider_present);
+        xt_lea_str(c, X_RCX, WTX_KEY_PREFIX);
+        x_lea_mem(c, X_RDX, X_RSP, 880);
+        x_call(c, g_wt_lbl_hex_name);
+        wl_store(c, X_RAX, 17);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t name_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, name_ok);
+        xt_log_str(c, WTX_CANNOT_MAKE_NAME);
+        x_jmp(c, fail);
+        x_set_label(c, name_ok);
+        x_lea_mem(c, X_RCX, X_RSP, 880);
+        wf_lea(c, X_RDX, 0, WS_KEY_NAME);
+        x_mov_ri(c, X_R8, 80);
+        x_call(c, g_wt_lbl_widen);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t wide_name_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, wide_name_ok);
+        xt_log_str(c, WTX_CANNOT_MAKE_NAME);
+        x_jmp(c, fail);
+        x_set_label(c, wide_name_ok);
+        x_lea_mem(c, X_RCX, X_RSP, 880);
+        x_mov_ri(c, X_RDX, 64);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        /* name buffer and parameter descriptor */
+        x_store_dword_imm(c, X_RSP, 768, 90);
+        x_store_dword_imm(c, X_RSP, 772, 45);
+        wf_lea(c, X_RAX, 0, WS_KEY_NAME);
+        x_store_mem(c, X_RAX, X_RSP, 776);
+        x_store_dword_imm(c, X_RSP, 784, 0);
+        x_store_dword_imm(c, X_RSP, 788, 1);
+        x_lea_mem(c, X_RAX, X_RSP, 768);
+        x_store_mem(c, X_RAX, X_RSP, 792);
+        wl_load(c, X_RAX, 14);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ec_blob_name = x_new_label(c);
+        size_t blob_name_done = x_new_label(c);
+        x_jcc(c, XCC_NE, ec_blob_name);
+        xt_lea_str(c, X_RCX, WTX_RSA_PRIV_BLOB);
+        x_jmp(c, blob_name_done);
+        x_set_label(c, ec_blob_name);
+        xt_lea_str(c, X_RCX, WTX_ECC_PRIV_BLOB);
+        x_set_label(c, blob_name_done);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 128);
+        x_call(c, g_wt_lbl_widen);
+        wjz(c, X_RAX, fail);
+        size_t imported = x_new_label(c);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            wf_load(c, X_RCX, 0, WS_PROVIDER);
+            x_mov_ri(c, X_RDX, 0);
+            x_lea_mem(c, X_R8, X_RSP, 512);
+            x_lea_mem(c, X_R9, X_RSP, 784);
+            wf_lea(c, X_RAX, 0, WS_KEY);
+            wt_stack_arg(c, 0, X_RAX);
+            wl_load(c, X_RAX, 12);
+            wt_stack_arg(c, 1, X_RAX);
+            wl_load(c, X_RAX, 13);
+            wt_stack_arg(c, 2, X_RAX);
+            wt_stack_arg_imm(c, 3,
+                             attempt == 0 ? 0x400 | 0x20
+                                          : 0x400);
+            wt_call_int(c, WT_SYM_NCRYPT_IMPORT);
+            wl_store(c, X_RAX, 15);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t import_ok = x_new_label(c);
+            x_jcc(c, XCC_E, import_ok);
+            if (attempt == 0) {
+                xt_log_str(c, WTX_MACHINE_IMPORT_FAILED);
+                wt_log_status(c, 15,
+                              WTX_MACHINE_IMPORT_TAIL);
+                x_mov_ri(c, X_RAX, 0);
+                wf_store(c, X_RAX, 0, WS_KEY);
+                size_t next_attempt = x_new_label(c);
+                x_jmp(c, next_attempt);
+                x_set_label(c, import_ok);
+                wf_load(c, X_RAX, 0, WS_KEY);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                size_t key_present = x_new_label(c);
+                x_jcc(c, XCC_NE, key_present);
+                x_mov_ri(c, X_RAX, (uint64_t)-1);
+                wl_store(c, X_RAX, 15);
+                xt_log_str(c, WTX_MACHINE_IMPORT_FAILED);
+                wt_log_status(c, 15,
+                              WTX_MACHINE_IMPORT_TAIL);
+                x_jmp(c, next_attempt);
+                x_set_label(c, key_present);
+                x_mov_ri(c, X_RAX, 1);
+                wf_store(c, X_RAX, 0, WS_MACHINE);
+                xt_log_str(c, WTX_IMPORTED_MACHINE);
+                x_jmp(c, imported);
+                x_set_label(c, next_attempt);
+            } else {
+                x_jmp(c, fail);
+                x_set_label(c, import_ok);
+                wf_load(c, X_RAX, 0, WS_KEY);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                size_t key_present = x_new_label(c);
+                x_jcc(c, XCC_NE, key_present);
+                x_jmp(c, fail);
+                x_set_label(c, key_present);
+                xt_log_str(c, WTX_IMPORTED_USER);
+                x_jmp(c, imported);
+            }
+        }
+        x_set_label(c, imported);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 0, WS_KEY_PERSISTED);
+        wl_load(c, X_RAX, 14);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t wipe_blob = x_new_label(c);
+        x_jcc(c, XCC_NE, wipe_blob);
+        wl_load(c, X_RAX, 12);
+        wf_store(c, X_RAX, 0, WS_RSA_BLOB);
+        wl_load(c, X_RAX, 13);
+        wf_store(c, X_RAX, 0, WS_RSA_LEN);
+        wl_zero(c, 12);
+        size_t blob_kept = x_new_label(c);
+        x_jmp(c, blob_kept);
+        x_set_label(c, wipe_blob);
+        wt_wipe_free_local(c, 12, 13, 0);
+        x_set_label(c, blob_kept);
+        /* key usage and export policy before finalize */
+        for (int prop = 0; prop < 2; prop++) {
+            xt_lea_str(c, X_RCX,
+                       prop == 0 ? WTX_KEY_USAGE
+                                 : WTX_EXPORT_POLICY);
+            x_lea_mem(c, X_RDX, X_RSP, 512);
+            x_mov_ri(c, X_R8, 128);
+            x_call(c, g_wt_lbl_widen);
+            wjz(c, X_RAX, fail);
+            x_store_dword_imm(c, X_RSP, 856,
+                              prop == 0 ? 3 : 1);
+            wf_load(c, X_RCX, 0, WS_KEY);
+            x_lea_mem(c, X_RDX, X_RSP, 512);
+            x_lea_mem(c, X_R8, X_RSP, 856);
+            x_mov_ri(c, X_R9, 4);
+            wt_stack_arg_imm(c, 0, 0x80000000ULL);
+            wt_call_int(c, WT_SYM_NCRYPT_SET_PROP);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t prop_ok = x_new_label(c);
+            x_jcc(c, XCC_E, prop_ok);
+            xt_log_str(c, prop == 0
+                              ? WTX_KEY_USAGE_REFUSED
+                              : WTX_EXPORT_POLICY_REFUSED);
+            x_set_label(c, prop_ok);
+        }
+        wf_load(c, X_RCX, 0, WS_KEY);
+        x_mov_ri(c, X_RDX, 0);
+        wt_call_int(c, WT_SYM_NCRYPT_FINALIZE);
+        wl_store(c, X_RAX, 15);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t finalized = x_new_label(c);
+        x_jcc(c, XCC_E, finalized);
+        xt_log_str(c, WTX_FINALIZE_FAILED);
+        wt_log_status(c, 15, WTX_CLOSE_NL);
+        x_jmp(c, fail);
+        x_set_label(c, finalized);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_key_matches);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t matches = x_new_label(c);
+        x_jcc(c, XCC_NE, matches);
+        xt_log_str(c, WTX_KEY_MISMATCH);
+        x_jmp(c, fail);
+        x_set_label(c, matches);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_mov_ri(c, X_RDX, 78);
+        x_mov_ri(c, X_R8, 0);
+        wf_load(c, X_R9, 0, WS_KEY);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        wl_store(c, X_RAX, 16);
+        x_store_dword_imm(c, X_RSP, 848, 0xFFFFFFFF);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_mov_ri(c, X_RDX, 6);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 848);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        wl_load(c, X_RDX, 16);
+        x_alu_rr(c, 0x21, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 16);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t attached = x_new_label(c);
+        x_jcc(c, XCC_NE, attached);
+        xt_log_str(c, WTX_ATTACH_FAILED);
+        x_jmp(c, fail);
+        x_set_label(c, attached);
+        x_lea_mem(c, X_RCX, X_RSP, 800);
+        x_mov_ri(c, X_RDX, 48);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        wf_lea(c, X_RAX, 0, WS_KEY_NAME);
+        x_store_mem(c, X_RAX, X_RSP, 800);
+        x_lea_mem(c, X_RAX, X_RSP, 512);
+        x_store_mem(c, X_RAX, X_RSP, 808);
+        wf_load(c, X_RAX, 0, WS_MACHINE);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t user_flags = x_new_label(c);
+        x_jcc(c, XCC_E, user_flags);
+        x_store_dword_imm(c, X_RSP, 820, 0x20);
+        x_set_label(c, user_flags);
+        x_store_dword_imm(c, X_RSP, 840, 0xFFFFFFFF);
+        xt_lea_str(c, X_RCX, WTX_KSP);
+        x_lea_mem(c, X_RDX, X_RSP, 512);
+        x_mov_ri(c, X_R8, 128);
+        x_call(c, g_wt_lbl_widen);
+        wl_store(c, X_RAX, 16);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t prov_refused = x_new_label(c);
+        x_jcc(c, XCC_E, prov_refused);
+        wf_load(c, X_RCX, 0, WS_LEAF);
+        x_mov_ri(c, X_RDX, 2);
+        x_mov_ri(c, X_R8, 0);
+        x_lea_mem(c, X_R9, X_RSP, 800);
+        wt_call_int(c, WT_SYM_CERT_SET_PROP);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t prov_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, prov_ok);
+        x_set_label(c, prov_refused);
+        xt_log_str(c, WTX_PROV_INFO_REFUSED);
+        x_set_label(c, prov_ok);
+        wl_load(c, X_RCX, 0);
+        x_call(c, g_wt_lbl_diagnostic);
+        wl_load(c, X_RCX, 0);
+        x_lea_mem(c, X_RDX, X_RSP, 864);
+        x_call(c, g_wt_lbl_server_acquire);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t acquired = x_new_label(c);
+        x_jcc(c, XCC_NE, acquired);
+        x_jmp(c, fail);
+        x_set_label(c, acquired);
+        x_lea_mem(c, X_RCX, X_RSP, 864);
+        wt_call_int(c, WT_SYM_FREE_CRED);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wt_wipe_free_local(c, 3, 4, 0);
+        wt_wipe_free_local(c, 12, 13, 0);
+        wl_load(c, X_RAX, 0);
+        x_jmp(c, out);
+        x_set_label(c, cert_fail);
+        xt_log_str(c, WTX_CERT_IMPORT_FAILED);
+        x_set_label(c, fail);
+        wt_wipe_free_local(c, 1, 2, 0);
+        wt_wipe_free_local(c, 3, 4, 0);
+        wt_wipe_free_local(c, 12, 13, 0);
+        wl_load(c, X_RCX, 0);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_identity = x_new_label(c);
+        x_jcc(c, XCC_E, no_identity);
+        x_call(c, g_wt_lbl_server_release);
+        x_set_label(c, no_identity);
+        x_mov_ri(c, X_RAX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+/* Reset socket timeouts to 5 seconds on the state fd.
+   Result in rax. */
+static void wt_reset_timeouts(X64Code *c, int state_i) {
+    x_mov_ri(c, X_RAX, 5000);
+    x_store_dword_reg(c, X_RAX, X_RSP, 320);
+    for (int i = 0; i < 2; i++) {
+        wf_load(c, X_RCX, state_i, WC_FD);
+        x_mov_ri(c, X_RDX, 0xFFFF);
+        x_mov_ri(c, X_R8, i == 0 ? 0x1006 : 0x1005);
+        x_lea_mem(c, X_R9, X_RSP, 320);
+        wt_stack_arg_imm(c, 0, 4);
+        x_call_iat(c, XIMP_SET_SOCK_OPT);
+    }
+    x_mov_ri(c, X_RAX, 1);
+}
+
+static void wt_emit_part9(X64Code *c) {
+    /* client_hs(rcx fd, rdx host ptr, r8 host length,
+       r9 family) -> rax 1, rdx state, r8 0. Manual
+       credential validation, no default credentials,
+       strong crypto, TLS 1.2 floor by protocol bits,
+       ALPN http/1.1, no SNI for the IP literal native
+       TLS requires, then mandatory chain and name
+       verification before program bytes. Failure destroys
+       the state and answers 0, never plain. */
+    x_set_label(c, g_tls_lbl_client_hs);
+    x_io_prologue(c, 640);
+    /* locals: 0 fd, 1 host ptr, 2 host length, 3 family,
+       4 state, 5 status. Credential struct rsp+384. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    wl_store(c, X_R9, 3);
+    wl_zero(c, 4);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_call(c, g_tls_lbl_load);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t loaded = x_new_label(c);
+        x_jcc(c, XCC_NE, loaded);
+        xt_log_str(c, XTLS_LOG_UNAVAILABLE);
+        x_jmp(c, fail);
+        x_set_label(c, loaded);
+        wt_alloc_zero(c, WC_SIZE);
+        wl_store(c, X_RAX, 4);
+        wl_load(c, X_RAX, 0);
+        wf_store(c, X_RAX, 4, WC_FD);
+        wl_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 253);
+        size_t len_ok = x_new_label(c);
+        x_jcc(c, XCC_BE, len_ok);
+        x_mov_ri(c, X_RAX, 253);
+        wl_store(c, X_RAX, 2);
+        x_set_label(c, len_ok);
+        wl_load(c, X_RAX, 2);
+        wf_store(c, X_RAX, 4, WC_HOST_LEN);
+        wf_lea(c, X_RCX, 4, WC_HOST);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 2);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wl_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ip_set = x_new_label(c);
+        x_jcc(c, XCC_E, ip_set);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 4, WC_IS_IP);
+        x_set_label(c, ip_set);
+        xn_state_load(c, X_RAX, NG_TLS_CA);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ca_done = x_new_label(c);
+        x_jcc(c, XCC_E, ca_done);
+        wl_load(c, X_RCX, 4);
+        x_call(c, g_wt_lbl_load_ca);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, ca_done);
+        xt_log_str(c, XTLS_LOG_CA_LOAD);
+        xn_state_load(c, X_RCX, NG_TLS_CA);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, ca_done);
+        x_lea_mem(c, X_RCX, X_RSP, 384);
+        x_mov_ri(c, X_RDX, 80);
+        x_call(c, g_wt_heap[HEAP_MEMSET0]);
+        x_store_dword_imm(c, X_RSP, 384, 4);
+        x_store_dword_imm(c, X_RSP, 384 + 56,
+                          0xC00 | 0x3000);
+        x_store_dword_imm(c, X_RSP, 384 + 72,
+                          0x8 | 0x10 | 0x400000);
+        x_mov_ri(c, X_RCX, 0);
+        xt_lea_str(c, X_RDX, XTLS_CIPHER_LIST);
+        x_mov_ri(c, X_R8, 2);
+        x_mov_ri(c, X_R9, 0);
+        x_lea_mem(c, X_RAX, X_RSP, 384);
+        wt_stack_arg(c, 0, X_RAX);
+        wt_stack_arg_imm(c, 1, 0);
+        wt_stack_arg_imm(c, 2, 0);
+        wf_lea(c, X_RAX, 4, WC_CRED);
+        wt_stack_arg(c, 3, X_RAX);
+        x_lea_mem(c, X_RAX, X_RSP, 480);
+        wt_stack_arg(c, 4, X_RAX);
+        wt_call_int(c, WT_SYM_ACQUIRE);
+        wl_store(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cred_ok = x_new_label(c);
+        x_jcc(c, XCC_E, cred_ok);
+        xt_log_str(c, WTX_CANNOT_ACQUIRE);
+        wt_log_host(c, 4);
+        wt_log_status(c, 5, WTX_CLOSE_REFUSED);
+        x_jmp(c, fail);
+        x_set_label(c, cred_ok);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 4, WC_CRED_VALID);
+        wl_load(c, X_RCX, 4);
+        x_mov_ri(c, X_RDX, 1);
+        x_call(c, g_wt_lbl_hs_loop);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RCX, 4);
+        x_call(c, g_wt_lbl_verify);
+        wjz(c, X_RAX, fail);
+        wf_lea(c, X_RCX, 4, WC_CTX);
+        x_mov_ri(c, X_RDX, 4);
+        wf_lea(c, X_R8, 4, WC_SIZES);
+        wt_call_int(c, WT_SYM_QUERY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t sizes_ok = x_new_label(c);
+        x_jcc(c, XCC_E, sizes_ok);
+        xt_log_str(c, WTX_STREAM_SIZES);
+        wt_log_host(c, 4);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, sizes_ok);
+        wf_load32(c, X_RAX, 4, WC_SIZES + 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t max_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, max_ok);
+        xt_log_str(c, WTX_STREAM_SIZES);
+        wt_log_host(c, 4);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, fail);
+        x_set_label(c, max_ok);
+        wt_reset_timeouts(c, 4);
+        x_mov_ri(c, X_RAX, 1);
+        wl_load(c, X_RDX, 4);
+        x_mov_ri(c, X_R8, 0);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wl_load(c, X_RCX, 4);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_state = x_new_label(c);
+        x_jcc(c, XCC_E, no_state);
+        x_call(c, g_wt_lbl_destroy);
+        x_set_label(c, no_state);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_mov_ri(c, X_R8, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* server_hs(rcx fd, rdx identity) -> rax 1, rdx
+       state. Retains the identity, acquires one inbound
+       credential from the cached ladder form, and runs
+       the accept loop. Failure destroys the state, which
+       releases the identity, and answers 0. */
+    x_set_label(c, g_tls_lbl_server_hs);
+    x_io_prologue(c, 512);
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_zero(c, 2);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        x_call(c, g_tls_lbl_load);
+        size_t setup_bad = x_new_label(c);
+        size_t setup_ok = x_new_label(c);
+        wt_jump_not_server_ok(c, setup_bad);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, setup_bad);
+        x_jmp(c, setup_ok);
+        x_set_label(c, setup_bad);
+        xt_log_str(c, WTX_ACCEPT_FAILED);
+        xt_log_str(c, WTX_SOCKET_WORD);
+        xt_log_str(c, WTX_OK_WORD);
+        xt_log_str(c, WTX_COMMA);
+        xt_log_str(c, WTX_LIBRARY_WORD);
+        size_t library_ok = x_new_label(c);
+        size_t library_logged = x_new_label(c);
+        wt_jump_not_server_ok(c, library_ok);
+        xt_log_str(c, WTX_OK_WORD);
+        x_jmp(c, library_logged);
+        x_set_label(c, library_ok);
+        xt_log_str(c, WTX_UNAVAILABLE_WORD);
+        x_set_label(c, library_logged);
+        xt_log_str(c, WTX_COMMA);
+        xt_log_str(c, WTX_IDENTITY_WORD);
+        wl_load(c, X_RAX, 1);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t identity_missing = x_new_label(c);
+        size_t identity_logged = x_new_label(c);
+        x_jcc(c, XCC_E, identity_missing);
+        xt_log_str(c, WTX_OK_WORD);
+        x_jmp(c, identity_logged);
+        x_set_label(c, identity_missing);
+        xt_log_str(c, WTX_MISSING_WORD);
+        x_set_label(c, identity_logged);
+        xt_log_str(c, XTLS_LOG_NL);
+        x_jmp(c, fail);
+        x_set_label(c, setup_ok);
+        wt_alloc_zero(c, WC_SIZE);
+        wl_store(c, X_RAX, 2);
+        wl_load(c, X_RAX, 0);
+        wf_store(c, X_RAX, 2, WC_FD);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 2, WC_SERVER);
+        wl_load(c, X_RAX, 1);
+        wf_store(c, X_RAX, 2, WC_SERVER_CTX);
+        x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+        x_call(c, g_wt_net[NET_LOCK]);
+        wf_load(c, X_RAX, 1, WS_REFS);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wf_store(c, X_RAX, 1, WS_REFS);
+        x_lea_mem(c, X_RCX, X_R14, NG_LOCK);
+        x_call(c, g_wt_net[NET_UNLOCK]);
+        wl_load(c, X_RCX, 1);
+        wf_lea(c, X_RDX, 2, WC_CRED);
+        x_call(c, g_wt_lbl_server_acquire);
+        wjz(c, X_RAX, fail);
+        x_mov_ri(c, X_RAX, 1);
+        wf_store(c, X_RAX, 2, WC_CRED_VALID);
+        wl_load(c, X_RCX, 2);
+        x_mov_ri(c, X_RDX, 1);
+        x_call(c, g_wt_lbl_accept_loop);
+        wjz(c, X_RAX, fail);
+        wt_reset_timeouts(c, 2);
+        x_mov_ri(c, X_RAX, 1);
+        wl_load(c, X_RDX, 2);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wl_load(c, X_RCX, 2);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_state = x_new_label(c);
+        x_jcc(c, XCC_E, no_state);
+        x_call(c, g_wt_lbl_destroy);
+        x_set_label(c, no_state);
+        x_mov_ri(c, X_RAX, 0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* read(rcx object, rdx buffer, r8 max) -> rax bytes
+       or -1. Plain leftover first, then DecryptMessage
+       records inside one 5 second deadline. Renegotiation
+       reruns the loop and, on the client, verification.
+       The caller enforces the byte caps. */
+    x_set_label(c, g_tls_lbl_read);
+    x_io_prologue(c, 640);
+    /* locals: 0 object, 1 buffer, 2 max, 3 state,
+       4 deadline, 5 status, 6 data ptr, 7 data length,
+       8 extra, 9 give, 10 i, 11 plain.
+       Buffers rsp+384, desc rsp+448. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    x_load_mem(c, X_RAX, X_RCX, 64);
+    wl_store(c, X_RAX, 3);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        xn_state_load(c, X_RAX, NG_TLS_OK);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RAX, 3, WC_CTX_VALID);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RAX, 3, WC_PLAIN_LEN);
+        wf_load(c, X_RDX, 3, WC_PLAIN_OFF);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t no_leftover = x_new_label(c);
+        x_jcc(c, XCC_BE, no_leftover);
+        x_alu_rr(c, 0x29, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 9);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t give_ok = x_new_label(c);
+        x_jcc(c, XCC_BE, give_ok);
+        wl_store(c, X_RDX, 9);
+        x_set_label(c, give_ok);
+        wl_load(c, X_RCX, 1);
+        wf_load(c, X_RDX, 3, WC_PLAIN);
+        wf_load(c, X_RAX, 3, WC_PLAIN_OFF);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        wl_load(c, X_R8, 9);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wf_load(c, X_RAX, 3, WC_PLAIN_OFF);
+        wl_load(c, X_RDX, 9);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wf_store(c, X_RAX, 3, WC_PLAIN_OFF);
+        wf_load(c, X_RDX, 3, WC_PLAIN_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t leftover_kept = x_new_label(c);
+        x_jcc(c, XCC_B, leftover_kept);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 3, WC_PLAIN_LEN);
+        wf_store(c, X_RAX, 3, WC_PLAIN_OFF);
+        x_set_label(c, leftover_kept);
+        wl_load(c, X_RAX, 9);
+        x_jmp(c, out);
+        x_set_label(c, no_leftover);
+        x_call(c, g_wt_lbl_deadline);
+        wl_store(c, X_RAX, 4);
+        size_t loop = x_new_label(c);
+        x_set_label(c, loop);
+        x_call(c, g_wt_lbl_now);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_AE, fail);
+        wf_load(c, X_RAX, 3, WC_ENC_LEN);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_enc = x_new_label(c);
+        x_jcc(c, XCC_NE, have_enc);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RDX, 4);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_LE, fail);
+        x_jmp(c, loop);
+        x_set_label(c, have_enc);
+        wf_load(c, X_RAX, 3, WC_ENC_LEN);
+        x_store_dword_reg(c, X_RAX, X_RSP, 384);
+        x_store_dword_imm(c, X_RSP, 388, 1);
+        wf_load(c, X_RAX, 3, WC_ENC);
+        x_store_mem(c, X_RAX, X_RSP, 392);
+        for (int i = 1; i < 4; i++) {
+            wt_buffer_imm(c, 384 + i * 16, 0, 0, -1);
+        }
+        wt_desc_set(c, 448, 4, 384);
+        wf_lea(c, X_RCX, 3, WC_CTX);
+        x_lea_mem(c, X_RDX, X_RSP, 448);
+        x_mov_ri(c, X_R8, 0);
+        x_mov_ri(c, X_R9, 0);
+        wt_call_int(c, WT_SYM_DECRYPT);
+        wl_store(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0xFFFFFFFF80090318ULL);
+        size_t not_partial = x_new_label(c);
+        x_jcc(c, XCC_NE, not_partial);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RDX, 4);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_LE, fail);
+        x_jmp(c, loop);
+        x_set_label(c, not_partial);
+        wl_load(c, X_RAX, 5);
+        xn_cmp_imm(c, X_RAX, 0x90321);
+        size_t not_renegotiate = x_new_label(c);
+        x_jcc(c, XCC_NE, not_renegotiate);
+        wl_zero(c, 8);
+        wl_zero(c, 10);
+        size_t extra_scan = x_new_label(c);
+        size_t extra_done = x_new_label(c);
+        x_set_label(c, extra_scan);
+        wl_load(c, X_RAX, 10);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_AE, extra_done);
+        x_shl_imm(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 384);
+        x_load_dword_disp(c, X_RDX, X_RAX, 4);
+        xn_cmp_imm(c, X_RDX, 5);
+        size_t next_buffer = x_new_label(c);
+        x_jcc(c, XCC_NE, next_buffer);
+        x_load_dword_disp(c, X_RAX, X_RAX, 0);
+        wf_load(c, X_RDX, 3, WC_ENC_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, next_buffer);
+        wl_store(c, X_RAX, 8);
+        x_set_label(c, next_buffer);
+        wl_load(c, X_RAX, 10);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 10);
+        x_jmp(c, extra_scan);
+        x_set_label(c, extra_done);
+        wt_keep_extra(c, 3, 8);
+        wf_load(c, X_RAX, 3, WC_SERVER);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t client_renegotiate = x_new_label(c);
+        x_jcc(c, XCC_E, client_renegotiate);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 0);
+        x_call(c, g_wt_lbl_accept_loop);
+        wjz(c, X_RAX, fail);
+        size_t renegotiated = x_new_label(c);
+        x_jmp(c, renegotiated);
+        x_set_label(c, client_renegotiate);
+        wl_load(c, X_RCX, 3);
+        x_mov_ri(c, X_RDX, 0);
+        x_call(c, g_wt_lbl_hs_loop);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RCX, 3);
+        x_call(c, g_wt_lbl_verify);
+        wjz(c, X_RAX, fail);
+        x_set_label(c, renegotiated);
+        x_call(c, g_wt_lbl_deadline);
+        wl_store(c, X_RAX, 4);
+        x_jmp(c, loop);
+        x_set_label(c, not_renegotiate);
+        wl_load(c, X_RAX, 5);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        wl_zero(c, 6);
+        wl_zero(c, 7);
+        wl_zero(c, 8);
+        wl_zero(c, 10);
+        size_t scan = x_new_label(c);
+        size_t scan_done = x_new_label(c);
+        x_set_label(c, scan);
+        wl_load(c, X_RAX, 10);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_AE, scan_done);
+        x_shl_imm(c, X_RAX, 4);
+        x_alu_ri(c, 0, X_RAX, 384);
+        wl_store(c, X_RAX, 11);
+        x_load_dword_disp(c, X_RAX, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t not_data = x_new_label(c);
+        x_jcc(c, XCC_NE, not_data);
+        wl_load(c, X_RAX, 11);
+        x_load_mem(c, X_RAX, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, not_data);
+        wl_store(c, X_RAX, 6);
+        wl_load(c, X_RAX, 11);
+        x_load_dword_disp(c, X_RAX, X_RAX, 0);
+        wl_store(c, X_RAX, 7);
+        x_set_label(c, not_data);
+        wl_load(c, X_RAX, 11);
+        x_load_dword_disp(c, X_RAX, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 5);
+        size_t next_scan = x_new_label(c);
+        x_jcc(c, XCC_NE, next_scan);
+        wl_load(c, X_RAX, 11);
+        x_load_dword_disp(c, X_RAX, X_RAX, 0);
+        wf_load(c, X_RDX, 3, WC_ENC_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_A, next_scan);
+        wl_store(c, X_RAX, 8);
+        x_set_label(c, next_scan);
+        wl_load(c, X_RAX, 10);
+        x_alu_ri(c, 0, X_RAX, 1);
+        wl_store(c, X_RAX, 10);
+        x_jmp(c, scan);
+        x_set_label(c, scan_done);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t have_data = x_new_label(c);
+        x_jcc(c, XCC_E, have_data);
+        wl_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, have_data);
+        x_set_label(c, have_data);
+        wl_load(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t data_present = x_new_label(c);
+        x_jcc(c, XCC_NE, data_present);
+        wt_keep_extra(c, 3, 8);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, loop);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RDX, 4);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_LE, fail);
+        x_jmp(c, loop);
+        x_set_label(c, data_present);
+        wl_load(c, X_RAX, 7);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t data_nonempty = x_new_label(c);
+        x_jcc(c, XCC_NE, data_nonempty);
+        wt_keep_extra(c, 3, 8);
+        wl_load(c, X_RAX, 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, loop);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RDX, 4);
+        x_call(c, g_wt_lbl_recv_more);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_LE, fail);
+        x_jmp(c, loop);
+        x_set_label(c, data_nonempty);
+        wl_load(c, X_RCX, 7);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 11);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 6);
+        wl_load(c, X_R8, 7);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wt_keep_extra(c, 3, 8);
+        wf_load(c, X_RCX, 3, WC_PLAIN);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_old_plain = x_new_label(c);
+        x_jcc(c, XCC_E, no_old_plain);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_old_plain);
+        wl_load(c, X_RAX, 11);
+        wf_store(c, X_RAX, 3, WC_PLAIN);
+        wl_load(c, X_RAX, 7);
+        wf_store(c, X_RAX, 3, WC_PLAIN_LEN);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 3, WC_PLAIN_OFF);
+        wl_load(c, X_RAX, 7);
+        wl_store(c, X_RAX, 9);
+        wl_load(c, X_RDX, 2);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t give_set = x_new_label(c);
+        x_jcc(c, XCC_BE, give_set);
+        wl_store(c, X_RDX, 9);
+        x_set_label(c, give_set);
+        wl_load(c, X_RCX, 1);
+        wf_load(c, X_RDX, 3, WC_PLAIN);
+        wl_load(c, X_R8, 9);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wl_load(c, X_RAX, 9);
+        wf_store(c, X_RAX, 3, WC_PLAIN_OFF);
+        wf_load(c, X_RDX, 3, WC_PLAIN_LEN);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        size_t kept = x_new_label(c);
+        x_jcc(c, XCC_B, kept);
+        x_mov_ri(c, X_RAX, 0);
+        wf_store(c, X_RAX, 3, WC_PLAIN_LEN);
+        wf_store(c, X_RAX, 3, WC_PLAIN_OFF);
+        x_set_label(c, kept);
+        wl_load(c, X_RAX, 9);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+
+    /* write(rcx object, rdx bytes, r8 length) -> rax
+       plaintext bytes or -1. One EncryptMessage chunk
+       framed by the stream sizes, sent whole inside one
+       5 second deadline. */
+    x_set_label(c, g_tls_lbl_write);
+    x_io_prologue(c, 640);
+    /* locals: 0 object, 1 bytes, 2 length, 3 state,
+       4 chunk, 5 wire, 6 total, 7 status, 8 wire length.
+       Buffers rsp+384, desc rsp+448. */
+    wl_store(c, X_RCX, 0);
+    wl_store(c, X_RDX, 1);
+    wl_store(c, X_R8, 2);
+    x_load_mem(c, X_RAX, X_RCX, 64);
+    wl_store(c, X_RAX, 3);
+    wl_zero(c, 5);
+    {
+        size_t fail = x_new_label(c);
+        size_t out = x_new_label(c);
+        xn_state_load(c, X_RAX, NG_TLS_OK);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 3);
+        wjz(c, X_RAX, fail);
+        wf_load(c, X_RAX, 3, WC_CTX_VALID);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 2);
+        wl_store(c, X_RAX, 4);
+        wf_load32(c, X_RAX, 3, WC_SIZES + 8);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t max_done = x_new_label(c);
+        x_jcc(c, XCC_E, max_done);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x39, X_RDX, X_RAX);
+        x_jcc(c, XCC_BE, max_done);
+        wl_store(c, X_RAX, 4);
+        x_set_label(c, max_done);
+        wl_load(c, X_RAX, 4);
+        xn_cmp_imm(c, X_RAX, 16384);
+        size_t chunk_ok = x_new_label(c);
+        x_jcc(c, XCC_BE, chunk_ok);
+        x_mov_ri(c, X_RAX, 16384);
+        wl_store(c, X_RAX, 4);
+        x_set_label(c, chunk_ok);
+        wf_load32(c, X_RAX, 3, WC_SIZES);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wf_load32(c, X_RDX, 3, WC_SIZES + 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 6);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t total_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, total_ok);
+        x_mov_ri(c, X_RAX, 1);
+        wl_store(c, X_RAX, 6);
+        x_set_label(c, total_ok);
+        wl_load(c, X_RCX, 6);
+        x_call(c, g_wt_heap[HEAP_ALLOC_RAW]);
+        wl_store(c, X_RAX, 5);
+        x_mov_rr(c, X_RCX, X_RAX);
+        wf_load32(c, X_RAX, 3, WC_SIZES);
+        x_alu_rr(c, 0x01, X_RCX, X_RAX);
+        wl_load(c, X_RDX, 1);
+        wl_load(c, X_R8, 4);
+        x_call(c, g_wt_heap[HEAP_MEMCPY]);
+        wf_load32(c, X_RAX, 3, WC_SIZES);
+        x_store_dword_reg(c, X_RAX, X_RSP, 384);
+        x_store_dword_imm(c, X_RSP, 388, 7);
+        wl_load(c, X_RAX, 5);
+        x_store_mem(c, X_RAX, X_RSP, 392);
+        wl_load(c, X_RAX, 4);
+        x_store_dword_reg(c, X_RAX, X_RSP, 400);
+        x_store_dword_imm(c, X_RSP, 404, 1);
+        wl_load(c, X_RAX, 5);
+        wf_load32(c, X_RDX, 3, WC_SIZES);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_store_mem(c, X_RAX, X_RSP, 408);
+        wf_load32(c, X_RAX, 3, WC_SIZES + 4);
+        x_store_dword_reg(c, X_RAX, X_RSP, 416);
+        x_store_dword_imm(c, X_RSP, 420, 6);
+        wl_load(c, X_RAX, 5);
+        wf_load32(c, X_RDX, 3, WC_SIZES);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_load(c, X_RDX, 4);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_store_mem(c, X_RAX, X_RSP, 424);
+        wt_buffer_imm(c, 432, 0, 0, -1);
+        wt_desc_set(c, 448, 4, 384);
+        wf_lea(c, X_RCX, 3, WC_CTX);
+        x_mov_ri(c, X_RDX, 0);
+        x_lea_mem(c, X_R8, X_RSP, 448);
+        x_mov_ri(c, X_R9, 0);
+        wt_call_int(c, WT_SYM_ENCRYPT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, fail);
+        x_load_dword_disp(c, X_RAX, X_RSP, 384);
+        x_load_dword_disp(c, X_RDX, X_RSP, 400);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_load_dword_disp(c, X_RDX, X_RSP, 416);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        wl_store(c, X_RAX, 8);
+        x_call(c, g_wt_lbl_deadline);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RCX, 3);
+        wl_load(c, X_RDX, 5);
+        wl_load(c, X_R8, 8);
+        wl_load(c, X_R9, 7);
+        x_call(c, g_wt_lbl_send_all);
+        wl_store(c, X_RAX, 7);
+        wl_load(c, X_RCX, 5);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        wl_zero(c, 5);
+        wl_load(c, X_RAX, 7);
+        wjz(c, X_RAX, fail);
+        wl_load(c, X_RAX, 4);
+        x_jmp(c, out);
+        x_set_label(c, fail);
+        wl_load(c, X_RCX, 5);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        size_t no_wire = x_new_label(c);
+        x_jcc(c, XCC_E, no_wire);
+        x_call(c, g_wt_heap[HEAP_FREE]);
+        x_set_label(c, no_wire);
+        x_mov_ri(c, X_RAX, (uint64_t)-1);
+        x_set_label(c, out);
+    }
+    x_io_epilogue(c);
+}
+
+static void x_emit_win_tls(X64Code *c, const size_t *heap,
+                           const size_t *net) {
+    g_wt_heap = heap;
+    g_wt_net = net;
+    g_wt_lbl_hex = x_new_label(c);
+    g_wt_lbl_now = x_new_label(c);
+    g_wt_lbl_deadline = x_new_label(c);
+    g_wt_lbl_set_wait = x_new_label(c);
+    g_wt_lbl_recv_more = x_new_label(c);
+    g_wt_lbl_send_all = x_new_label(c);
+    g_wt_lbl_read_file = x_new_label(c);
+    g_wt_lbl_find = x_new_label(c);
+    g_wt_lbl_widen = x_new_label(c);
+    g_wt_lbl_mem_eq = x_new_label(c);
+    g_wt_lbl_random = x_new_label(c);
+    g_wt_lbl_hex_name = x_new_label(c);
+    g_wt_lbl_pem_decode = x_new_label(c);
+    g_wt_lbl_der_tlv = x_new_label(c);
+    g_wt_lbl_der_int = x_new_label(c);
+    g_wt_lbl_rsa_blob = x_new_label(c);
+    g_wt_lbl_ec_blob = x_new_label(c);
+    g_wt_lbl_key_blob = x_new_label(c);
+    g_wt_lbl_key_matches = x_new_label(c);
+    g_wt_lbl_load_ca = x_new_label(c);
+    g_wt_lbl_verify = x_new_label(c);
+    g_wt_lbl_hs_loop = x_new_label(c);
+    g_wt_lbl_accept_loop = x_new_label(c);
+    g_wt_lbl_destroy = x_new_label(c);
+    g_wt_lbl_server_release = x_new_label(c);
+    g_wt_lbl_capi_cleanup = x_new_label(c);
+    g_wt_lbl_delete_direct = x_new_label(c);
+    g_wt_lbl_acquire_once = x_new_label(c);
+    g_wt_lbl_acquire_v5 = x_new_label(c);
+    g_wt_lbl_acquire_v4 = x_new_label(c);
+    g_wt_lbl_export_policy = x_new_label(c);
+    g_wt_lbl_pfx_export = x_new_label(c);
+    g_wt_lbl_acquire_pfx = x_new_label(c);
+    g_wt_lbl_capi_build = x_new_label(c);
+    g_wt_lbl_server_acquire = x_new_label(c);
+    g_wt_lbl_diagnostic = x_new_label(c);
+    wt_emit_part1(c);
+    wt_emit_part2(c);
+    wt_emit_part3(c);
+    wt_emit_part3b(c);
+    wt_emit_part4(c);
+    wt_emit_part5(c);
+    wt_emit_part6(c);
+    wt_emit_part7(c);
+    wt_emit_part7b(c);
+    wt_emit_part8(c);
+    wt_emit_part9(c);
+}
+
+/* WT-END */
+
 static void x_emit_network(X64Code *c, const size_t *heap,
                            size_t *net, bool uses_tls,
                            size_t tls_str_base) {
-    /* Native TLS, iteration 45, linux-x64 only. tls_probe
-       also covers Windows, which shares this emitter: a
-       plain listener there must still see a tls listen grant
-       and answer a dummy TLS listener, never plain TCP, even
-       though TLS opcodes themselves refuse on Windows with
-       E300 before emission. Linux programs without TLS
-       opcodes emit exactly the old bytes. */
-    bool tls_native = g_x64_linux && uses_tls;
+    /* Native TLS: linux-x64 since iteration 45 through
+       OpenSSL, windows-x64 since iteration 47 through
+       Schannel. tls_probe also covers plain Windows
+       network programs, which share this emitter: a plain
+       listener there must still see a tls listen grant and
+       answer a dummy TLS listener, never plain TCP.
+       Programs without TLS opcodes emit exactly the old
+       bytes on both targets. */
+    bool tls_native = uses_tls;
     bool tls_probe = !g_x64_linux || uses_tls;
     g_tls_str_base = tls_str_base;
     g_tls_lbl_log_write = x_new_label(c);
@@ -60679,7 +67364,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         }
     }
 
-    if (tls_native) {
+    if (tls_native && !g_x64_linux) {
+        x_emit_win_tls(c, heap, net);
+    }
+    if (tls_native && g_x64_linux) {
         /* log_write(rcx ptr, rdx len): write the span to
            stderr, retrying short writes and EINTR. Stage
            logs mirror the interpreter TLS lines; the program
@@ -61147,7 +67835,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         }
         x_io_epilogue(c);
     }
-    if (tls_native) {
+    if (tls_native && g_x64_linux) {
         /* tls_client_hs(rcx fd, rdx host ptr, r8 host len,
            r9 family) -> rax 1, rdx ssl, r8 ctx on success;
            rax 0 and zero ssl and ctx on failure, with the
@@ -62119,8 +68807,9 @@ static void x_emit_network(X64Code *c, const size_t *heap,
            certificate and key come together and readable, a
            group or other readable key warns, and a throwaway
            server context proves the pair loads and matches,
-           exit 2 otherwise. OpenSSL loads eagerly here, on
-           the main thread, because this program uses TLS;
+           exit 2 otherwise. The TLS library loads eagerly
+           here, on the main thread, because this program
+           uses TLS;
            a missing library alone does not stop startup, it
            answers dummy and ok false at the first TLS open,
            never plain. */
@@ -62130,11 +68819,26 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         size_t ca_done = x_new_label(c);
         x_jcc(c, XCC_E, ca_done);
-        x_mov_rr(c, X_RDI, X_RAX);
-        x_mov_ri(c, X_RSI, 4);           /* R_OK */
-        x_syscall(c, 21);                /* access */
-        x_alu_rr(c, 0x85, X_RAX, X_RAX);
-        x_jcc(c, XCC_E, ca_done);
+        if (g_x64_linux) {
+            x_mov_rr(c, X_RDI, X_RAX);
+            x_mov_ri(c, X_RSI, 4);       /* R_OK */
+            x_syscall(c, 21);            /* access */
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, ca_done);
+        } else {
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_call_iat(c, XIMP_GET_FILE_ATTRIBUTES_A);
+            xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+            size_t ca_present = x_new_label(c);
+            x_jcc(c, XCC_NE, ca_present);
+            size_t ca_bad = x_new_label(c);
+            x_jmp(c, ca_bad);
+            x_set_label(c, ca_present);
+            x_alu_ri(c, 4, X_RAX, 0x10);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, ca_done);
+            x_set_label(c, ca_bad);
+        }
         xt_log_str(c, XTLS_LOG_CA_NOT_READABLE);
         xn_state_load(c, X_RCX, NG_TLS_CA);
         xt_log_cstr(c, X_RCX);
@@ -62160,18 +68864,39 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_jmp(c, exit2);
         x_set_label(c, pair_ok);
         for (int i = 0; i < 2; i++) {
-            xn_state_load(c, X_RDI,
-                          i == 0 ? NG_TLS_CERT : NG_TLS_KEY);
-            x_mov_ri(c, X_RSI, 4);
-            x_syscall(c, 21);
-            x_alu_rr(c, 0x85, X_RAX, X_RAX);
             size_t readable = x_new_label(c);
-            x_jcc(c, XCC_E, readable);
+            if (g_x64_linux) {
+                xn_state_load(c, X_RDI,
+                              i == 0 ? NG_TLS_CERT
+                                     : NG_TLS_KEY);
+                x_mov_ri(c, X_RSI, 4);
+                x_syscall(c, 21);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                x_jcc(c, XCC_E, readable);
+            } else {
+                xn_state_load(c, X_RCX,
+                              i == 0 ? NG_TLS_CERT
+                                     : NG_TLS_KEY);
+                x_call_iat(c, XIMP_GET_FILE_ATTRIBUTES_A);
+                xn_cmp_imm(c, X_RAX, 0xFFFFFFFF);
+                size_t present = x_new_label(c);
+                x_jcc(c, XCC_NE, present);
+                size_t bad = x_new_label(c);
+                x_jmp(c, bad);
+                x_set_label(c, present);
+                x_alu_ri(c, 4, X_RAX, 0x10);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                x_jcc(c, XCC_E, readable);
+                x_set_label(c, bad);
+            }
             xt_log_str(c, XTLS_LOG_CERT_KEY_NOT_READABLE);
             x_jmp(c, exit2);
             x_set_label(c, readable);
         }
-        /* key mode warning: stat, st_mode at offset 24 */
+        /* key mode warning: stat, st_mode at offset 24.
+           Windows has no mode bits to warn on, like the
+           interpreter main there. */
+        if (g_x64_linux) {
         xn_state_load(c, X_RDI, NG_TLS_KEY);
         x_lea_mem(c, X_RSI, X_RSP, 3200);
         x_syscall(c, 4);                 /* stat */
@@ -62187,6 +68912,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         xt_log_cstr(c, X_RCX);
         xt_log_str(c, XTLS_LOG_KEY_WARNING_END);
         x_set_label(c, mode_done);
+        }
         x_call(c, g_tls_lbl_server_ctx);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         size_t pair_good = x_new_label(c);
@@ -62194,12 +68920,22 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         xt_log_str(c, XTLS_LOG_CERT_KEY_BAD);
         x_jmp(c, exit2);
         x_set_label(c, pair_good);
-        x_mov_rr(c, X_RDI, X_RAX);
-        xt_call_sym(c, XT_SYM_CTX_FREE);
+        if (g_x64_linux) {
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_FREE);
+        } else {
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_call(c, g_wt_lbl_server_release);
+        }
         x_jmp(c, init_ok);
         x_set_label(c, exit2);
-        x_mov_ri(c, X_RDI, 2);
-        x_syscall(c, 60);                /* exit */
+        if (g_x64_linux) {
+            x_mov_ri(c, X_RDI, 2);
+            x_syscall(c, 60);            /* exit */
+        } else {
+            x_mov_ri(c, X_RCX, 2);
+            x_call_iat(c, XIMP_EXIT_PROCESS);
+        }
         x_byte(c, 0xCC);
         x_set_label(c, init_ok);
         x_call(c, g_tls_lbl_load);
@@ -63088,8 +69824,12 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     if (tls_native) {
         size_t sock_ok = x_new_label(c);
         x_jcc(c, XCC_GE, sock_ok);
-        x_byte(c, 0x48); x_byte(c, 0xF7);
-        x_byte(c, 0xD8);                 /* neg rax: errno */
+        if (g_x64_linux) {
+            x_byte(c, 0x48); x_byte(c, 0xF7);
+            x_byte(c, 0xD8);             /* neg rax: errno */
+        } else {
+            x_call_iat(c, XIMP_WSA_GET_LAST_ERROR);
+        }
         x_store_mem(c, X_RAX, X_RSP, 304);
         x_loc_load(c, X_RAX, 0);
         xn_cmp_imm(c, X_RAX, 1);
@@ -63301,7 +70041,17 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_loc_load(c, X_R8, 9);
         x_call_iat(c, XIMP_BIND);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
-        x_jcc(c, XCC_NE, open_fail_sock);
+        if (tls_native) {
+            size_t bind_ok = x_new_label(c);
+            x_jcc(c, XCC_E, bind_ok);
+            x_call_iat(c, XIMP_WSA_GET_LAST_ERROR);
+            x_store_mem(c, X_RAX, X_RSP, 304);
+            xt_log_listen_fail(c, XTLS_LOG_BIND_FAILED);
+            x_jmp(c, open_fail_sock);
+            x_set_label(c, bind_ok);
+        } else {
+            x_jcc(c, XCC_NE, open_fail_sock);
+        }
         x_loc_load(c, X_RAX, 0);
         size_t bind_no_listen = x_new_label(c);
         if (tls_probe) {
@@ -63315,7 +70065,17 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_mov_ri(c, X_RDX, 16);
         x_call_iat(c, XIMP_LISTEN);
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
-        x_jcc(c, XCC_NE, open_fail_sock);
+        if (tls_native) {
+            size_t listen_ok = x_new_label(c);
+            x_jcc(c, XCC_E, listen_ok);
+            x_call_iat(c, XIMP_WSA_GET_LAST_ERROR);
+            x_store_mem(c, X_RAX, X_RSP, 304);
+            xt_log_listen_fail(c, XTLS_LOG_LISTEN_FAILED);
+            x_jmp(c, open_fail_sock);
+            x_set_label(c, listen_ok);
+        } else {
+            x_jcc(c, XCC_NE, open_fail_sock);
+        }
         x_set_label(c, bind_no_listen);
     }
     x_loc_load(c, X_RCX, 5);
@@ -63676,8 +70436,13 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         size_t dummy_no_ctx = x_new_label(c);
         x_jcc(c, XCC_E, dummy_no_ctx);
-        x_mov_rr(c, X_RDI, X_RAX);
-        xt_call_sym(c, XT_SYM_CTX_FREE);
+        if (g_x64_linux) {
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_FREE);
+        } else {
+            x_mov_rr(c, X_RCX, X_RAX);
+            x_call(c, g_wt_lbl_server_release);
+        }
         x_mov_ri(c, X_RAX, 0);
         x_store_mem(c, X_RAX, X_RSP, 264);
         x_set_label(c, dummy_no_ctx);
@@ -64400,7 +71165,35 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     xn_state_store(c, X_RAX, NG_LIVE_CONNS);
     x_set_label(c, close_unlock);
     x_call(c, net[NET_UNLOCK]);
-    if (tls_native) {
+    if (tls_native && !g_x64_linux) {
+        /* TLS close, exactly once: destroy the connection
+           state, which shuts down and frees Schannel
+           resources and releases the server identity an
+           accepted connection retained, or release the
+           listener identity, then close the socket. */
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 48);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t close_win_listener = x_new_label(c);
+        size_t close_win_done = x_new_label(c);
+        x_jcc(c, XCC_NE, close_win_listener);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 64);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        x_jcc(c, XCC_E, close_win_done);
+        x_call(c, g_wt_lbl_destroy);
+        x_jmp(c, close_win_done);
+        x_set_label(c, close_win_listener);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, close_win_done);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RCX, X_RCX, 72);
+        x_alu_rr(c, 0x85, X_RCX, X_RCX);
+        x_jcc(c, XCC_E, close_win_done);
+        x_call(c, g_wt_lbl_server_release);
+        x_set_label(c, close_win_done);
+    }
+    if (tls_native && g_x64_linux) {
         /* TLS close, exactly once: shutdown and free the
            SSL, free the context this object owns (a client
            connection or a listener; an accepted connection
@@ -64473,10 +71266,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     bool uses_audio = prog_uses_audio(prog);
     bool uses_concurrency = prog_uses_concurrency(prog);
     bool uses_network = prog_uses_network(prog);
-    /* Native TLS, iteration 45: linux-x64 only. Windows
-       programs with TLS opcodes were refused by name before
-       this emitter ran, so uses_tls is false there. */
-    bool uses_tls = linux &&
+    /* Native TLS: linux-x64 since iteration 45 through a
+       dynamic ELF, windows-x64 since iteration 47 through
+       the PE import route. Only a program using the TLS
+       opcodes carries the TLS runtime and strings. */
+    bool uses_tls =
         prog_uses_op(prog, OP_TLS_CONNECT, OP_TLS_ACCEPT, 0, 0);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
@@ -64531,9 +71325,23 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         }
     }
     if (uses_network) {
-        for (int i = XIMP_WS2_FIRST; i < XIMP_COUNT; i++) {
+        for (int i = XIMP_WS2_FIRST; i < XIMP_TLS_FIRST; i++) {
             imp_enabled[i] = true;
         }
+    }
+    if (uses_tls && !linux) {
+        /* Iteration 47: the loader and file calls the TLS
+           runtime needs, plus tick count for deadlines,
+           read and close for the runner files, and
+           BCryptGenRandom for key names and passwords.
+           Only TLS programs grow this surface. */
+        for (int i = XIMP_TLS_FIRST; i < XIMP_COUNT; i++) {
+            imp_enabled[i] = true;
+        }
+        imp_enabled[XIMP_READ_FILE] = true;
+        imp_enabled[XIMP_CLOSE_HANDLE] = true;
+        imp_enabled[XIMP_GET_TICK_COUNT64] = true;
+        imp_enabled[XIMP_BCRYPT_GEN_RANDOM] = true;
     }
     if (linux) {
         /* No imports at all: raw syscalls only. */
@@ -64543,7 +71351,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        user32 and gdi32 for window programs, then bcrypt. Each
        group ends with a null terminator. A plain program keeps
        the exact old layout: kernel names, null, bcrypt, null. */
-    static const int imp_groups[8][2] = {
+    static const int imp_groups[9][2] = {
         {XIMP_KERNEL_FIRST, XIMP_USER32_FIRST},
         {XIMP_USER32_FIRST, XIMP_GDI32_FIRST},
         {XIMP_GDI32_FIRST, XIMP_BCRYPT_GEN_RANDOM},
@@ -64551,11 +71359,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         {XIMP_BCRYPT_GEN_RANDOM, XIMP_WINMM_FIRST},
         {XIMP_CONC_FIRST, XIMP_WS2_FIRST},
         {XIMP_WS2_FIRST, XIMP_NET_KERNEL_FIRST},
-        {XIMP_NET_KERNEL_FIRST, XIMP_COUNT}
+        {XIMP_NET_KERNEL_FIRST, XIMP_TLS_FIRST},
+        {XIMP_TLS_FIRST, XIMP_COUNT}
     };
-    int imp_group_first[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int imp_group_first[9] = {-1, -1, -1, -1, -1,
+                              -1, -1, -1, -1};
     int imp_entries_total = 0;
-    for (int g = 0; g < 8; g++) {
+    for (int g = 0; g < 9; g++) {
         int first = -1;
         for (int i = imp_groups[g][0]; i < imp_groups[g][1];
              i++) {
@@ -66516,7 +73326,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        resolves it. GOT[1] and GOT[2] are filled by the
        dynamic loader, GOT[3] and GOT[4] start at the push
        instruction in each stub for lazy binding. */
-    if (uses_tls) {
+    if (uses_tls && linux) {
         x_set_label(&c, lbl_plt0);
         x_byte(&c, 0xFF); x_byte(&c, 0x35);   /* push GOT[1] */
         x_fixup(&c, 3, 1);
@@ -66542,7 +73352,10 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                         win_str_count +
                         (uses_audio ? 1 : 0) +
                         (linux && uses_audio ? 1 : 0) +
-                        (uses_tls ? XTLS_STR_COUNT : 0);
+                        (uses_tls
+                             ? (linux ? XTLS_STR_COUNT
+                                      : WT_STR_COUNT)
+                             : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define XDATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -66633,9 +73446,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     }
     /* Native TLS strings, only in TLS programs. */
     if (uses_tls) {
-        for (int i = 0; i < XTLS_STR_COUNT; i++) {
+        int tls_str_count = linux ? XTLS_STR_COUNT
+                                  : WT_STR_COUNT;
+        for (int i = 0; i < tls_str_count; i++) {
             data_offset[tls_str_base + (size_t)i] = data_len;
-            for (const char *p = x_tls_strings[i]; *p; p++) {
+            const char *text = linux ? x_tls_strings[i]
+                                     : win_tls_strings[i];
+            for (const char *p = text; *p; p++) {
                 XDATA_PUSH(*p);
             }
             XDATA_PUSH(0);
@@ -66942,7 +73759,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
        random instruction. */
     const uint32_t imp_desc_off = 0;
     int imp_desc_count = 1;                /* null descriptor */
-    for (int g = 0; g < 8; g++) {
+    for (int g = 0; g < 9; g++) {
         if (imp_group_first[g] >= 0) imp_desc_count++;
     }
     const uint32_t imp_desc_size = (uint32_t)imp_desc_count * 20;
@@ -66981,11 +73798,14 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         "accept", "closesocket", "recv", "send", "setsockopt",
         "getsockopt", "getsockname", "ioctlsocket", "select",
         "WSAGetLastError", "recvfrom", "sendto",
-        "GetCommandLineA"
+        "GetCommandLineA",
+        "LoadLibraryA", "GetProcAddress", "CreateFileA",
+        "GetFileAttributesA", "GetLastError"
     };
-    static const char *const imp_dll_names[8] = {
+    static const char *const imp_dll_names[9] = {
         "kernel32.dll", "user32.dll", "gdi32.dll", "winmm.dll",
-        "bcrypt.dll", "kernel32.dll", "ws2_32.dll", "kernel32.dll"
+        "bcrypt.dll", "kernel32.dll", "ws2_32.dll",
+        "kernel32.dll", "kernel32.dll"
     };
     uint32_t imp_name_off[XIMP_COUNT] = { 0 };
     uint32_t cursor = imp_iat_off + imp_entries * 8;
@@ -66995,8 +73815,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         cursor += 2 + (uint32_t)strlen(imp_names[i]) + 1;
         cursor = (cursor + 1) & ~1u;
     }
-    uint32_t imp_dll_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int g = 0; g < 8; g++) {
+    uint32_t imp_dll_off[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int g = 0; g < 9; g++) {
         if (imp_group_first[g] < 0) continue;
         imp_dll_off[g] = cursor;
         cursor += (uint32_t)strlen(imp_dll_names[g]) + 1;
@@ -67156,7 +73976,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
            with real addresses. */
         size_t rd = rdata_file_off;
         int desc_index = 0;
-        for (int g = 0; g < 8; g++) {
+        for (int g = 0; g < 9; g++) {
             if (imp_group_first[g] < 0) continue;
             uint32_t first = (uint32_t)imp_group_first[g];
             size_t desc = rd + imp_desc_off +
@@ -67177,7 +73997,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             memcpy(image + rd + imp_name_off[i] + 2, imp_names[i],
                    strlen(imp_names[i]) + 1);
         }
-        for (int g = 0; g < 8; g++) {
+        for (int g = 0; g < 9; g++) {
             if (imp_group_first[g] < 0) continue;
             memcpy(image + rd + imp_dll_off[g], imp_dll_names[g],
                    strlen(imp_dll_names[g]) + 1);
@@ -67298,8 +74118,3479 @@ static void bn_hex_digit(BinCode *c, size_t bad) {
     bin_set_label(c, done);
 }
 
+/* Native TLS for macos-arm64, iteration 46. A program that
+   uses TLS_CONNECT (963) or TLS_ACCEPT (964) carries the
+   window Mach-O binding, dlopen and dlsym from libSystem
+   only, and resolves SecureTransport and Security at run
+   time from fixed framework paths, like the interpreter
+   iterations 40 and 43. Every other Mac program carries
+   none of this and keeps its exact old bytes. The locks
+   mirror the interpreter and native linux-x64 iteration
+   45: exact tls grant before any socket, IP literal hosts
+   only, certificate chain, expiry, and IP SAN checked,
+   runner --tls-ca, --tls-cert, and --tls-key only, server
+   identity in memory with no keychain, TLS 1.2 floor and
+   1.3 ceiling, ALPN http/1.1, plain TCP refused with no
+   plaintext, stage logging, startup validation exit 2,
+   5 second handshake, read and write caps, close frees
+   exactly once. A missing framework or symbol answers a
+   dummy with ok false, never plain, and the program
+   still starts unless runner cert and key validation
+   cannot pass. Built here; the MacBook verdict is
+   pending, so this is not proved on a real Mac yet. */
+
+/* Symbol and constant slots in the TLS globals. Kind F is
+   a function, D is a variable holding a CF object pointer
+   (kSecAttrKeyType, kCFBooleanTrue, and kin: dlsym gives
+   the variable address, so the load dereferences it once,
+   the interpreter mac_tls_const lesson), and T is a
+   callback struct table whose address is the value
+   itself. Every constant below was audited against that
+   rule. SSLGetNegotiatedCipher is the one optional
+   symbol, used only for the server handshake log line,
+   mirroring the interpreter. */
+enum {
+    BT_SYM_SSLCreateContext = 0,
+    BT_SYM_SSLSetIOFuncs = 1,
+    BT_SYM_SSLSetConnection = 2,
+    BT_SYM_SSLSetPeerDomainName = 3,
+    BT_SYM_SSLSetSessionOption = 4,
+    BT_SYM_SSLSetProtocolVersionMin = 5,
+    BT_SYM_SSLSetProtocolVersionMax = 6,
+    BT_SYM_SSLSetALPNProtocols = 7,
+    BT_SYM_SSLHandshake = 8,
+    BT_SYM_SSLRead = 9,
+    BT_SYM_SSLWrite = 10,
+    BT_SYM_SSLClose = 11,
+    BT_SYM_SSLCopyPeerCertificates = 12,
+    BT_SYM_SSLGetNegotiatedProtocolVersion = 13,
+    BT_SYM_SSLGetSupportedCiphers = 14,
+    BT_SYM_SSLSetEnabledCiphers = 15,
+    BT_SYM_SecPolicyCreateSSL = 16,
+    BT_SYM_SecTrustSetAnchorCertificates = 17,
+    BT_SYM_SecTrustSetAnchorCertificatesOnly = 18,
+    BT_SYM_SecTrustEvaluateWithError = 19,
+    BT_SYM_SecCertificateCreateWithData = 20,
+    BT_SYM_SecTrustCreateWithCertificates = 21,
+    BT_SYM_SSLSetCertificate = 22,
+    BT_SYM_SSLSetClientSideAuthenticate = 23,
+    BT_SYM_SecKeyCreateWithData = 24,
+    BT_SYM_SecIdentityCreate = 25,
+    BT_SYM_SSLGetNegotiatedCipher = 26,
+    BT_SYM_CFRelease = 27,
+    BT_SYM_CFStringCreateWithCString = 28,
+    BT_SYM_CFDataCreate = 29,
+    BT_SYM_CFArrayCreate = 30,
+    BT_SYM_CFDictionaryCreate = 31,
+    BT_SYM_CFNumberCreate = 32,
+    BT_SYM_CFErrorCopyDescription = 33,
+    BT_SYM_CFErrorGetCode = 34,
+    BT_SYM_CFStringGetCString = 35,
+    BT_SYM_kSecAttrKeyType = 36,
+    BT_SYM_kSecAttrKeyClass = 37,
+    BT_SYM_kSecAttrKeyTypeRSA = 38,
+    BT_SYM_kSecAttrKeyTypeECSECPrimeRandom = 39,
+    BT_SYM_kSecAttrKeyClassPrivate = 40,
+    BT_SYM_kSecAttrKeySizeInBits = 41,
+    BT_SYM_kSecAttrCanSign = 42,
+    BT_SYM_kCFBooleanTrue = 43,
+    BT_SYM_kCFTypeArrayCallBacks = 44,
+    BT_SYM_kCFTypeDictionaryKeyCallBacks = 45,
+    BT_SYM_kCFTypeDictionaryValueCallBacks = 46,
+    BT_SYM_COUNT = 47
+};
+static const char bt_sym_kind[BT_SYM_COUNT] = {
+    'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'F', 'D', 'D', 'D', 'D', 'D', 'D', 'D', 'D', 'T', 'T', 'T'
+};
+static const char bt_sym_handle[BT_SYM_COUNT] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1
+};
+static const char bt_sym_required[BT_SYM_COUNT] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
+/* TLS globals after the concurrency globals, so window,
+   audio, and concurrency layouts never move. */
+enum { TG_TRIED = 1048, TG_OK = 1056, TG_FN = 1064,
+       TG_GLOBALS_SIZE = 1064 + 47 * 8 };
+
+/* Data strings, emitted only in Mac TLS binaries. */
+enum { BT_PATH_SECURITY = 0, BT_PATH_CF,
+       BT_STR_SYM_SSLCreateContext = 2,
+       BT_STR_SYM_SSLSetIOFuncs = 3,
+       BT_STR_SYM_SSLSetConnection = 4,
+       BT_STR_SYM_SSLSetPeerDomainName = 5,
+       BT_STR_SYM_SSLSetSessionOption = 6,
+       BT_STR_SYM_SSLSetProtocolVersionMin = 7,
+       BT_STR_SYM_SSLSetProtocolVersionMax = 8,
+       BT_STR_SYM_SSLSetALPNProtocols = 9,
+       BT_STR_SYM_SSLHandshake = 10,
+       BT_STR_SYM_SSLRead = 11,
+       BT_STR_SYM_SSLWrite = 12,
+       BT_STR_SYM_SSLClose = 13,
+       BT_STR_SYM_SSLCopyPeerCertificates = 14,
+       BT_STR_SYM_SSLGetNegotiatedProtocolVersion = 15,
+       BT_STR_SYM_SSLGetSupportedCiphers = 16,
+       BT_STR_SYM_SSLSetEnabledCiphers = 17,
+       BT_STR_SYM_SecPolicyCreateSSL = 18,
+       BT_STR_SYM_SecTrustSetAnchorCertificates = 19,
+       BT_STR_SYM_SecTrustSetAnchorCertificatesOnly = 20,
+       BT_STR_SYM_SecTrustEvaluateWithError = 21,
+       BT_STR_SYM_SecCertificateCreateWithData = 22,
+       BT_STR_SYM_SecTrustCreateWithCertificates = 23,
+       BT_STR_SYM_SSLSetCertificate = 24,
+       BT_STR_SYM_SSLSetClientSideAuthenticate = 25,
+       BT_STR_SYM_SecKeyCreateWithData = 26,
+       BT_STR_SYM_SecIdentityCreate = 27,
+       BT_STR_SYM_SSLGetNegotiatedCipher = 28,
+       BT_STR_SYM_CFRelease = 29,
+       BT_STR_SYM_CFStringCreateWithCString = 30,
+       BT_STR_SYM_CFDataCreate = 31,
+       BT_STR_SYM_CFArrayCreate = 32,
+       BT_STR_SYM_CFDictionaryCreate = 33,
+       BT_STR_SYM_CFNumberCreate = 34,
+       BT_STR_SYM_CFErrorCopyDescription = 35,
+       BT_STR_SYM_CFErrorGetCode = 36,
+       BT_STR_SYM_CFStringGetCString = 37,
+       BT_STR_SYM_kSecAttrKeyType = 38,
+       BT_STR_SYM_kSecAttrKeyClass = 39,
+       BT_STR_SYM_kSecAttrKeyTypeRSA = 40,
+       BT_STR_SYM_kSecAttrKeyTypeECSECPrimeRandom = 41,
+       BT_STR_SYM_kSecAttrKeyClassPrivate = 42,
+       BT_STR_SYM_kSecAttrKeySizeInBits = 43,
+       BT_STR_SYM_kSecAttrCanSign = 44,
+       BT_STR_SYM_kCFBooleanTrue = 45,
+       BT_STR_SYM_kCFTypeArrayCallBacks = 46,
+       BT_STR_SYM_kCFTypeDictionaryKeyCallBacks = 47,
+       BT_STR_SYM_kCFTypeDictionaryValueCallBacks = 48,
+       BT_ALPN = 49,
+       BT_PEM_CERT_BEGIN = 50,
+       BT_PEM_CERT_END = 51,
+       BT_PEM_RSA_BEGIN = 52,
+       BT_PEM_RSA_END = 53,
+       BT_PEM_EC_BEGIN = 54,
+       BT_PEM_EC_END = 55,
+       BT_PEM_PK8_BEGIN = 56,
+       BT_PEM_PK8_END = 57,
+       BT_UNAVAILABLE = 58,
+       BT_HS_WITH = 59,
+       BT_HS_TIMEOUT = 60,
+       BT_FAILED_OPEN = 61,
+       BT_SPACE = 62,
+       BT_REFUSED_END = 63,
+       BT_BELOW = 64,
+       BT_COMMA_REFUSED = 65,
+       BT_NO_CERT = 66,
+       BT_OPEN_PAREN = 67,
+       BT_TRUST_BUILD = 68,
+       BT_CA_LOAD = 69,
+       BT_CA_ANCHOR = 70,
+       BT_CA_WIDEN = 71,
+       BT_VERIFY_FAIL = 72,
+       BT_COLON_SPACE = 73,
+       BT_SRV_CANNOT_READ = 74,
+       BT_SRV_CERT_IMPORT = 75,
+       BT_SRV_KEY_UNWRAP = 76,
+       BT_SRV_SECKEY = 77,
+       BT_EC_WORD = 78,
+       BT_RSA_WORD = 79,
+       BT_BIT_KEY = 80,
+       BT_CLOSE_NL = 81,
+       BT_SRV_IDENTITY = 82,
+       BT_SRV_PREFIX = 83,
+       BT_STAGE_VER_MIN = 84,
+       BT_STAGE_CIPHER_FULL = 85,
+       BT_STAGE_CIPHER_FALLBACK = 86,
+       BT_SRV_NO_CIPHER = 87,
+       BT_SRV_FALLBACK_OK = 88,
+       BT_ACCEPTED = 89,
+       BT_SUITES = 90,
+       BT_SRV_ALPN_REFUSED = 91,
+       BT_ALPN_CONTINUE = 92,
+       BT_SRV_ACCEPT_TIMEOUT = 93,
+       BT_SRV_BEFORE_SETUP = 94,
+       BT_LIBRARY_WORD = 95,
+       BT_IDENTITY_WORD = 96,
+       BT_OK_WORD = 97,
+       BT_INVALID_WORD = 98,
+       BT_UNAVAILABLE_WORD = 99,
+       BT_MISSING_WORD = 100,
+       BT_NEWLINE = 101,
+       BT_SRV_CREATE_NULL = 102,
+       BT_SRV_NONBLOCK = 103,
+       BT_SRV_HS_TIMEOUT = 104,
+       BT_SRV_NEGOTIATED = 105,
+       BT_VERSION_WORD = 106,
+       BT_SRV_HS_OK = 107,
+       BT_TLS13 = 108,
+       BT_TLS12 = 109,
+       BT_CIPHER_WORD = 110,
+       BT_CIPHER_QUERY_FAILED = 111,
+       BT_BOTH_GRANTS = 112,
+       BT_PORT_WORD = 113,
+       BT_AMBIGUOUS = 114,
+       BT_GRANT_MATCHED = 115,
+       BT_COLON = 116,
+       BT_NO_LISTEN_GRANT = 117,
+       BT_REFUSING_SOCKET = 118,
+       BT_NO_TLS_GRANT = 119,
+       BT_LOADING_IDENTITY = 120,
+       BT_NEEDS_CERT_KEY = 121,
+       BT_CANNOT_LOAD_IDENTITY = 122,
+       BT_IDENTITY_LOADED = 123,
+       BT_HOSTNAME_REFUSED = 124,
+       BT_TLS_LISTENING = 125,
+       BT_NET_LISTENING = 126,
+       BT_IPV4 = 127,
+       BT_IPV6 = 128,
+       BT_CLOSE_PAREN_NL = 129,
+       BT_SOCKET_FAILED = 130,
+       BT_BIND_FAILED = 131,
+       BT_LISTEN_FAILED = 132,
+       BT_ERROR_WORD = 133,
+       BT_START_CA = 134,
+       BT_NOT_READABLE = 135,
+       BT_START_TOGETHER = 136,
+       BT_START_CERT_KEY_READABLE = 137,
+       BT_START_KEY_WARN = 138,
+       BT_KEY_WARN_END = 139,
+       BT_START_BAD_MATCH = 140,
+       BT_STATUS_0 = 141,
+       BT_STATUS_1 = 142,
+       BT_STATUS_2 = 143,
+       BT_STATUS_3 = 144,
+       BT_STATUS_4 = 145,
+       BT_STATUS_5 = 146,
+       BT_STATUS_6 = 147,
+       BT_STATUS_7 = 148,
+       BT_STATUS_8 = 149,
+       BT_STATUS_9 = 150,
+       BT_STATUS_10 = 151,
+       BT_STATUS_11 = 152,
+       BT_STATUS_12 = 153,
+       BT_STATUS_13 = 154,
+       BT_STATUS_14 = 155,
+       BT_STATUS_15 = 156,
+       BT_STATUS_16 = 157,
+       BT_STATUS_17 = 158,
+       BT_STATUS_18 = 159,
+       BT_STATUS_19 = 160,
+       BT_STATUS_20 = 161,
+       BT_STATUS_21 = 162,
+       BT_STATUS_22 = 163,
+       BT_STATUS_23 = 164,
+       BT_STATUS_24 = 165,
+       BT_STATUS_25 = 166,
+       BT_STATUS_26 = 167,
+       BT_STATUS_27 = 168,
+       BT_STATUS_UNKNOWN = 169,
+       BT_COUNT = 170 };
+static const char *const mac_tls_native_strings[BT_COUNT] = {
+    "/System/Library/Frameworks/Security.framework/Security",
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    "SSLCreateContext",
+    "SSLSetIOFuncs",
+    "SSLSetConnection",
+    "SSLSetPeerDomainName",
+    "SSLSetSessionOption",
+    "SSLSetProtocolVersionMin",
+    "SSLSetProtocolVersionMax",
+    "SSLSetALPNProtocols",
+    "SSLHandshake",
+    "SSLRead",
+    "SSLWrite",
+    "SSLClose",
+    "SSLCopyPeerCertificates",
+    "SSLGetNegotiatedProtocolVersion",
+    "SSLGetSupportedCiphers",
+    "SSLSetEnabledCiphers",
+    "SecPolicyCreateSSL",
+    "SecTrustSetAnchorCertificates",
+    "SecTrustSetAnchorCertificatesOnly",
+    "SecTrustEvaluateWithError",
+    "SecCertificateCreateWithData",
+    "SecTrustCreateWithCertificates",
+    "SSLSetCertificate",
+    "SSLSetClientSideAuthenticate",
+    "SecKeyCreateWithData",
+    "SecIdentityCreate",
+    "SSLGetNegotiatedCipher",
+    "CFRelease",
+    "CFStringCreateWithCString",
+    "CFDataCreate",
+    "CFArrayCreate",
+    "CFDictionaryCreate",
+    "CFNumberCreate",
+    "CFErrorCopyDescription",
+    "CFErrorGetCode",
+    "CFStringGetCString",
+    "kSecAttrKeyType",
+    "kSecAttrKeyClass",
+    "kSecAttrKeyTypeRSA",
+    "kSecAttrKeyTypeECSECPrimeRandom",
+    "kSecAttrKeyClassPrivate",
+    "kSecAttrKeySizeInBits",
+    "kSecAttrCanSign",
+    "kCFBooleanTrue",
+    "kCFTypeArrayCallBacks",
+    "kCFTypeDictionaryKeyCallBacks",
+    "kCFTypeDictionaryValueCallBacks",
+    "http/1.1",
+    "-----BEGIN CERTIFICATE-----",
+    "-----END CERTIFICATE-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----END RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+    "-----END EC PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----",
+    "-----END PRIVATE KEY-----",
+    "tls: operating system TLS library unavailable, connection refused\n",
+    "tls: handshake with ",
+    " timed out, connection refused\n",
+    " failed (",
+    " ",
+    "), connection refused\n",
+    "tls: protocol below TLS 1.2 for ",
+    ", connection refused\n",
+    "tls: server sent no certificate for ",
+    " (",
+    "tls: cannot build trust object for ",
+    "tls: cannot load --tls-ca file ",
+    "tls: cannot set --tls-ca anchor for ",
+    "tls: cannot widen anchors for ",
+    "tls: certificate verification failed for ",
+    ": ",
+    "tls: mac server cannot read --tls-cert or --tls-key file\n",
+    "tls: mac server certificate import failed, bad certificate data\n",
+    "tls: mac server private key unwrap failed, want unencrypted RSA or EC PEM\n",
+    "tls: mac server SecKeyCreateWithData failed for ",
+    "EC",
+    "RSA",
+    " bit key (",
+    ")\n",
+    "tls: mac server SecIdentityCreate failed, key does not match leaf certificate\n",
+    "tls: mac server ",
+    "SSLSetProtocolVersionMin TLS1.2",
+    "SSLSetEnabledCiphers full list",
+    "SSLSetEnabledCiphers fallback",
+    "tls: mac server no wanted cipher suite is supported\n",
+    "tls: mac server cipher fallback ",
+    " accepted, ",
+    " suites\n",
+    "tls: mac server SSLSetALPNProtocols refused (",
+    "), continuing without ALPN\n",
+    "tls: mac server accept timed out waiting for a connection\n",
+    "tls: mac server accept failed before setup, socket ",
+    ", library ",
+    ", identity ",
+    "ok",
+    "invalid",
+    "unavailable",
+    "missing",
+    "\n",
+    "tls: mac server SSLCreateContext returned NULL\n",
+    "tls: mac server cannot set socket nonblocking\n",
+    "tls: mac server handshake timed out after 5000 ms, connection refused\n",
+    "tls: mac server negotiated version check failed (",
+    ", version ",
+    "tls: mac server handshake ok, protocol ",
+    "TLS1.3",
+    "TLS1.2",
+    ", cipher 0x",
+    " (cipher query failed)",
+    "tls: both tcp and tls listen grants for ",
+    " port ",
+    ", refusing ambiguous listener\n",
+    "tls: listen grant matched tls:",
+    ":",
+    "net: no listen grant for ",
+    ", refusing before any socket\n",
+    "tls: no tls listen grant for ",
+    "tls: loading server identity from --tls-cert and --tls-key\n",
+    "tls: TLS listener needs runner --tls-cert FILE and --tls-key FILE, refusing\n",
+    "tls: cannot load --tls-cert or --tls-key, refusing to listen\n",
+    "tls: server identity loaded\n",
+    "tls: native TLS needs an IP literal host, refusing hostname ",
+    "tls: listening on ",
+    "net: listening on ",
+    "IPv4",
+    "IPv6",
+    ")\n",
+    "net: listen socket failed for ",
+    "net: listen bind failed for ",
+    "net: listen failed for ",
+    ", error ",
+    "machina: --tls-ca file ",
+    " is not readable\n",
+    "machina: --tls-cert and --tls-key must be given together\n",
+    "machina: --tls-cert or --tls-key file is not readable\n",
+    "machina: warning, --tls-key file ",
+    " is readable by group or others; chmod 600 it\n",
+    "machina: --tls-cert or --tls-key is bad or they do not match\n",
+    "noErr",
+    "errSSLParam",
+    "errSSLProtocol",
+    "errSSLNegotiation",
+    "errSSLFatalAlert",
+    "errSSLWouldBlock",
+    "errSSLClosedGraceful",
+    "errSSLClosedAbort",
+    "errSSLXCertChainInvalid",
+    "errSSLBadCert",
+    "errSSLCrypto",
+    "errSSLInternal",
+    "errSSLUnknownRootCert",
+    "errSSLNoRootCert",
+    "errSSLCertExpired",
+    "errSSLClosedNoNotify",
+    "errSSLBufferOverflow",
+    "errSSLBadCipherSuite",
+    "errSSLPeerBadRecordMac",
+    "errSSLPeerHandshakeFail",
+    "errSSLPeerBadCert",
+    "errSSLPeerCertUnknown",
+    "errSSLPeerUnknownCA",
+    "errSSLPeerProtocolVersion",
+    "errSSLServerAuthCompleted",
+    "errSSLHostNameMismatch",
+    "errSSLConnectionRefused",
+    "errSSLBadConfiguration",
+    "unknown SecureTransport status",
+};
+static const int bt_status_codes[] = {
+    0, -50, -9800, -9801, -9802, -9803, -9805, -9806, -9807, -9808, -9809, -9810, -9812, -9813, -9814, -9816, -9817, -9818, -9820, -9824, -9825, -9829, -9831, -9836, -9841, -9843, -9844, -9848
+};
+
+
+/* Emitted-code labels for the Mac TLS helpers. */
+enum { BTL_LOG_WRITE = 0, BTL_LOG_CSTR, BTL_LOG_INT,
+       BTL_LOG_HEX4, BTL_LOAD, BTL_NOW_MS, BTL_WAIT,
+       BTL_READ_CB, BTL_WRITE_CB, BTL_STATUS_NAME,
+       BTL_STAGE_FAIL, BTL_FIND_STR, BTL_B64_DECODE,
+       BTL_READ_FILE, BTL_LOAD_CA, BTL_DER_TLV, BTL_EC_X963,
+       BTL_RSA_BITS, BTL_UNWRAP_KEY, BTL_SERVER_CERTS,
+       BTL_CONFIGURE, BTL_SET_ALPN, BTL_VERIFY_PEER,
+       BTL_CLIENT_HS, BTL_SERVER_HS, BTL_TLS_READ,
+       BTL_TLS_WRITE, BTL_DESTROY_CONN, BTL_RELEASE_ARRAY,
+       BTL_NONBLOCK, BTL_ERROR_DETAIL, BTL_COUNT };
+static size_t g_bt_str_base;
+static const size_t *g_bt_heap;
+static const size_t *g_bt_net;
+static size_t g_bt_lbl[BTL_COUNT];
+
+/* Per-connection callback state, heap allocated, 64 bytes:
+   fd at 0, ALPN string at 8, ALPN array at 16, want_read
+   at 24, want_write at 32, moved at 40. It mirrors the
+   interpreter MacTlsConn and is owned by the kind 4 object
+   field at 72, freed exactly once on close or failure. */
+
+static void bt_str(BinCode *c, int idx, int rd) {
+    bin_adr_data(c, rd, g_bt_str_base + (size_t)idx);
+}
+static void bt_log(BinCode *c, int idx) {
+    bt_str(c, idx, 0);
+    bin_movz(c, 1, strlen(mac_tls_native_strings[idx]), 0);
+    bin_bl(c, g_bt_lbl[BTL_LOG_WRITE]);
+}
+static void bt_log_span(BinCode *c) {
+    /* x0 ptr, x1 len already set. */
+    bin_bl(c, g_bt_lbl[BTL_LOG_WRITE]);
+}
+static void bt_call(BinCode *c, int sym) {
+    bin_adrp_globals(c, 16);
+    bin_ldr_off(c, 16, 16, TG_FN + sym * 8);
+    bin_blr(c, 16);
+}
+static void bt_load_global(BinCode *c, int rd, int off) {
+    bin_adrp_globals(c, rd);
+    bin_ldr_off(c, rd, rd, off);
+}
+static void bt_store_global(BinCode *c, int rs, int off) {
+    /* rs must not be x9. */
+    bin_adrp_globals(c, 9);
+    bin_str_off(c, rs, 9, off);
+}
+static void bt_sxtw(BinCode *c, int rd, int rn) {
+    /* sxtw rd, wn: OSStatus is a signed 32-bit result. */
+    bin_word(c, 0x93407C00u | ((uint32_t)rn << 5) |
+             (uint32_t)rd);
+}
+static void bt_release(BinCode *c, int reg) {
+    /* CFRelease(reg) when reg is nonzero. Preserves locals;
+       clobbers caller-saved registers. */
+    size_t skip = bin_new_label(c);
+    bin_cbz(c, reg, skip);
+    if (reg != 0) bin_mov_reg(c, 0, reg);
+    bt_call(c, BT_SYM_CFRelease);
+    bin_set_label(c, skip);
+}
+/* Load local i into x0 and CFRelease it when nonzero, then
+   zero the local so a second cleanup path cannot repeat it. */
+static void bt_release_local(BinCode *c, int i) {
+    BN_LD(0, i);
+    BN_ZERO(i);
+    bt_release(c, 0);
+}
+
+static void bin_emit_mac_tls(BinCode *c, const size_t *heap,
+                             const size_t *net,
+                             size_t str_base) {
+    g_bt_str_base = str_base;
+    g_bt_heap = heap;
+    g_bt_net = net;
+    for (int i = 0; i < BTL_COUNT; i++)
+        g_bt_lbl[i] = bin_new_label(c);
+
+    /* log_write(x0 ptr, x1 len): write the span to stderr,
+       retrying short writes and EINTR. Stage logs mirror
+       the interpreter TLS lines; the program sees only ok
+       false. */
+    bin_set_label(c, g_bt_lbl[BTL_LOG_WRITE]);
+    bn_pro(c, 64);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ZERO(2);
+    {
+        size_t loop = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        size_t ok = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 2); BN_LD(10, 1);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, out);
+        bin_movz(c, 0, 2, 0);
+        BN_LD(1, 0); BN_LD(9, 2);
+        bin_add_reg(c, 1, 1, 9);
+        BN_LD(2, 1);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_syscall(c, true, 1, 4);     /* write */
+        bin_bcond(c, CC_LO, ok);
+        bin_cmp_imm(c, 0, 4);           /* EINTR */
+        bin_bcond(c, CC_EQ, loop);
+        bin_b(c, out);
+        bin_set_label(c, ok);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LE, out);
+        BN_LD(9, 2);
+        bin_add_reg(c, 9, 9, 0);
+        BN_ST(9, 2);
+        bin_b(c, loop);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 64);
+
+    /* log_cstr(x0 ptr): write a NUL-terminated string. */
+    bin_set_label(c, g_bt_lbl[BTL_LOG_CSTR]);
+    bn_pro(c, 64);
+    BN_ST(0, 0); BN_ZERO(1);
+    {
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 0); BN_LD(10, 1);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cbz(c, 11, done);
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 1);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+    }
+    BN_LD(0, 0); BN_LD(1, 1);
+    bin_bl(c, g_bt_lbl[BTL_LOG_WRITE]);
+    bn_epi(c, 64);
+
+    /* log_int(x0 value): signed decimal to stderr. */
+    bin_set_label(c, g_bt_lbl[BTL_LOG_INT]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ZERO(1);
+    {
+        size_t nonneg = bin_new_label(c);
+        size_t digits = bin_new_label(c);
+        size_t sign = bin_new_label(c);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_GE, nonneg);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 1);
+        BN_LD(9, 0);
+        bin_neg_reg(c, 9, 9);
+        BN_ST(9, 0);
+        bin_set_label(c, nonneg);
+        bin_movz(c, 9, 127, 0);
+        BN_ST(9, 2);                    /* write position */
+        bin_set_label(c, digits);
+        BN_LD(0, 0);
+        bin_movz(c, 10, 10, 0);
+        bin_udiv_reg(c, 11, 0, 10);
+        bin_mul_reg(c, 12, 11, 10);
+        bin_sub_reg(c, 12, 0, 12);      /* remainder */
+        BN_ST(11, 0);
+        bin_add_imm(c, 12, 12, '0');
+        BN_LD(9, 2);
+        bin_strb_reg(c, 12, 31, 9);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_ST(9, 2);
+        BN_LD(9, 0);
+        bin_cbnz(c, 9, digits);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, sign);
+        bin_movz(c, 12, '-', 0);
+        BN_LD(9, 2);
+        bin_strb_reg(c, 12, 31, 9);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_ST(9, 2);
+        bin_set_label(c, sign);
+        BN_LD(9, 2);
+        bin_add_imm(c, 0, 31, 1);
+        bin_add_reg(c, 0, 0, 9);
+        bin_movz(c, 1, 127, 0);
+        bin_sub_reg(c, 1, 1, 9);
+        bin_bl(c, g_bt_lbl[BTL_LOG_WRITE]);
+    }
+    bn_epi(c, 128);
+
+    /* log_hex4(x0 value): four lower-case hex digits. */
+    bin_set_label(c, g_bt_lbl[BTL_LOG_HEX4]);
+    bn_pro(c, 64);
+    BN_ST(0, 0); BN_ZERO(1);
+    {
+        size_t loop = bin_new_label(c);
+        size_t digit = bin_new_label(c);
+        size_t store = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 1);
+        bin_cmp_imm(c, 9, 4);
+        bin_bcond(c, CC_HS, store);
+        bin_movz(c, 10, 3, 0);
+        bin_sub_reg(c, 10, 10, 9);
+        bin_lsl_imm(c, 10, 10, 2);      /* shift 12, 8, 4, 0 */
+        BN_LD(11, 0);
+        bin_lsr_reg(c, 11, 11, 10);
+        bin_and_mask(c, 11, 11, 4);
+        bin_cmp_imm(c, 11, 10);
+        bin_bcond(c, CC_LO, digit);
+        bin_add_imm(c, 11, 11, 'a' - 10);
+        bin_b(c, store);
+        bin_set_label(c, digit);
+        bin_add_imm(c, 11, 11, '0');
+        bin_set_label(c, store);
+        BN_LD(9, 1);
+        bin_cmp_imm(c, 9, 4);
+        size_t out = bin_new_label(c);
+        bin_bcond(c, CC_HS, out);
+        bin_add_imm(c, 10, 31, 32);
+        bin_strb_reg(c, 11, 10, 9);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 1);
+        bin_b(c, loop);
+        bin_set_label(c, out);
+    }
+    bin_add_imm(c, 0, 31, 32);
+    bin_movz(c, 1, 4, 0);
+    bin_bl(c, g_bt_lbl[BTL_LOG_WRITE]);
+    bn_epi(c, 64);
+
+    /* status_name(x0 status) -> x0 ptr, x1 len. */
+    bin_set_label(c, g_bt_lbl[BTL_STATUS_NAME]);
+    bn_pro(c, 64);
+    BN_ST(0, 0);
+    {
+        size_t hits[sizeof(bt_status_codes) /
+                    sizeof(bt_status_codes[0])];
+        size_t done = bin_new_label(c);
+        for (size_t i = 0; i < sizeof(hits) / sizeof(hits[0]);
+             i++) {
+            hits[i] = bin_new_label(c);
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, bt_status_codes[i]);
+            bin_bcond(c, CC_EQ, hits[i]);
+        }
+        bt_str(c, BT_STATUS_UNKNOWN, 0);
+        bin_movz(c, 1,
+                 strlen(mac_tls_native_strings[
+                     BT_STATUS_UNKNOWN]), 0);
+        bin_b(c, done);
+        for (size_t i = 0; i < sizeof(hits) / sizeof(hits[0]);
+             i++) {
+            bin_set_label(c, hits[i]);
+            bt_str(c, BT_STATUS_0 + (int)i, 0);
+            bin_movz(c, 1,
+                     strlen(mac_tls_native_strings[
+                         BT_STATUS_0 + (int)i]), 0);
+            bin_b(c, done);
+        }
+        bin_set_label(c, done);
+    }
+    bn_epi(c, 64);
+
+    /* stage_fail(x0 stage ptr, x1 stage len, x2 status):
+       the interpreter mac server stage line. */
+    bin_set_label(c, g_bt_lbl[BTL_STAGE_FAIL]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    bt_log(c, BT_SRV_PREFIX);
+    BN_LD(0, 0); BN_LD(1, 1);
+    bt_log_span(c);
+    bt_log(c, BT_FAILED_OPEN);
+    BN_LD(0, 2);
+    bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+    bt_log(c, BT_SPACE);
+    BN_LD(0, 2);
+    bin_bl(c, g_bt_lbl[BTL_STATUS_NAME]);
+    bt_log_span(c);
+    bt_log(c, BT_REFUSED_END);
+    bn_epi(c, 128);
+
+    /* now_ms() -> x0 monotonic milliseconds from the ARM
+       counter, the same route as the native IO clock. A zero
+       counter frequency returns 0; Apple Silicon always
+       reports a frequency, and the wait helper still ends on
+       a poll timeout, so no loop can spin forever. */
+    bin_set_label(c, g_bt_lbl[BTL_NOW_MS]);
+    bn_pro(c, 64);
+    bin_word(c, 0xD53BE040u);           /* mrs x0, cntvct_el0 */
+    BN_ST(0, 0);
+    bin_word(c, 0xD53BE001u);           /* mrs x1, cntfrq_el0 */
+    BN_ST(1, 1);
+    {
+        size_t out = bin_new_label(c);
+        size_t good = bin_new_label(c);
+        bin_cbnz(c, 1, good);
+        bin_movz(c, 0, 0, 0);
+        bin_b(c, out);
+        bin_set_label(c, good);
+        BN_LD(0, 0); BN_LD(1, 1);
+        bin_udiv_reg(c, 9, 0, 1);       /* seconds */
+        bin_mul_reg(c, 10, 9, 1);
+        bin_sub_reg(c, 10, 0, 10);      /* remainder ticks */
+        bin_movz(c, 11, 1000, 0);
+        bin_mul_reg(c, 9, 9, 11);
+        bin_mul_reg(c, 10, 10, 11);
+        BN_LD(1, 1);
+        bin_udiv_reg(c, 10, 10, 1);
+        bin_add_reg(c, 0, 9, 10);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 64);
+
+    /* wait_io(x0 io, x1 deadline) -> x0 1 ready, 0 not.
+       Waits only on directions a callback blocked on; the
+       remaining time is recomputed after every poll, so a
+       signal can never stretch the deadline. */
+    bin_set_label(c, g_bt_lbl[BTL_WAIT]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1);
+    {
+        size_t loop = bin_new_label(c);
+        size_t out0 = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        size_t have_events = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 1);
+        bin_sub_reg(c, 9, 9, 0);        /* remaining */
+        BN_ST(9, 2);
+        bin_cmp_imm0(c, 9);
+        bin_bcond(c, CC_LE, out0);
+        BN_ZERO(3);                     /* events */
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 24);      /* want_read */
+        bin_cbz(c, 10, have_events);
+        bin_movz(c, 10, 1, 0);          /* POLLIN */
+        BN_ST(10, 3);
+        bin_set_label(c, have_events);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 32);      /* want_write */
+        size_t check_events = bin_new_label(c);
+        bin_cbz(c, 10, check_events);
+        BN_LD(10, 3);
+        bin_movz(c, 11, 4, 0);          /* POLLOUT */
+        bin_orr_reg(c, 10, 10, 11);
+        BN_ST(10, 3);
+        bin_set_label(c, check_events);
+        BN_LD(10, 3);
+        size_t poll_it = bin_new_label(c);
+        bin_cbnz(c, 10, poll_it);
+        bin_movz(c, 10, 1, 0);
+        BN_ST(10, 3);
+        bin_set_label(c, poll_it);
+        /* pollfd at sp+64: fd, events, revents. */
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 0);        /* fd */
+        BN_LD(10, 3);
+        bin_lsl_imm(c, 10, 10, 32);
+        bin_orr_reg(c, 9, 9, 10);
+        bin_str_off(c, 9, 31, 64);
+        bin_add_imm(c, 0, 31, 64);
+        bin_movz(c, 1, 1, 0);
+        BN_LD(2, 2);
+        bin_cmp_imm(c, 2, 5000);
+        size_t timeout_ok = bin_new_label(c);
+        bin_bcond(c, CC_LE, timeout_ok);
+        bin_movz(c, 2, 5000, 0);
+        bin_set_label(c, timeout_ok);
+        bin_syscall(c, true, 73, 230);  /* poll */
+        size_t poll_ok = bin_new_label(c);
+        bin_bcond(c, CC_LO, poll_ok);
+        bin_cmp_imm(c, 0, 4);           /* EINTR */
+        bin_bcond(c, CC_EQ, loop);
+        bin_b(c, out0);
+        bin_set_label(c, poll_ok);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LE, out0);
+        bin_ldr_off(c, 9, 31, 64);
+        bin_lsr_imm(c, 9, 9, 48);       /* revents */
+        bin_and_mask(c, 9, 9, 16);
+        bin_movz(c, 10, 0x20, 0);       /* POLLNVAL */
+        bin_and_reg(c, 11, 9, 10);
+        bin_cbnz(c, 11, out0);
+        BN_LD(10, 3);
+        bin_movz(c, 11, 0x18, 0);       /* POLLHUP|POLLERR */
+        bin_orr_reg(c, 10, 10, 11);
+        bin_and_reg(c, 11, 9, 10);
+        bin_cbnz(c, 11, out);
+        bin_b(c, loop);
+        bin_set_label(c, out);
+        bin_movz(c, 0, 1, 0);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, out0);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, done);
+    }
+    bn_epi(c, 128);
+
+    /* SecureTransport read callback. Fills as much as the
+       socket already holds; a short read reports its bytes
+       with errSSLWouldBlock. moved counts bytes handed over
+       in this call, so the caller retries at once instead
+       of waiting for a peer that waits for us. */
+    bin_set_label(c, g_bt_lbl[BTL_READ_CB]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    bin_ldr_off(c, 9, 2, 0);
+    BN_ST(9, 3);                        /* want */
+    BN_ZERO(4);                         /* done */
+    {
+        size_t loop = bin_new_label(c);
+        size_t full = bin_new_label(c);
+        size_t would_block = bin_new_label(c);
+        size_t graceful = bin_new_label(c);
+        size_t abort_it = bin_new_label(c);
+        size_t finish = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 4); BN_LD(10, 3);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, full);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);        /* fd */
+        BN_LD(1, 1); BN_LD(9, 4);
+        bin_add_reg(c, 1, 1, 9);
+        BN_LD(2, 3);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_movz(c, 3, 0, 0);
+        bin_movz(c, 4, 0, 0);
+        bin_movz(c, 5, 0, 0);
+        bin_syscall(c, true, 207, 29);  /* recvfrom */
+        size_t got = bin_new_label(c);
+        bin_bcond(c, CC_LO, got);
+        bin_cmp_imm(c, 0, 4);           /* EINTR */
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 0, 35);          /* EAGAIN */
+        bin_bcond(c, CC_EQ, would_block);
+        bin_b(c, abort_it);
+        bin_set_label(c, got);
+        bin_cmp_imm0(c, 0);
+        size_t some = bin_new_label(c);
+        bin_bcond(c, CC_GT, some);
+        BN_LD(9, 4);
+        bin_cbnz(c, 9, would_block);
+        bin_b(c, graceful);
+        bin_set_label(c, some);
+        BN_LD(9, 4);
+        bin_add_reg(c, 9, 9, 0);
+        BN_ST(9, 4);
+        BN_LD(10, 0);
+        bin_ldr_off(c, 11, 10, 40);     /* moved */
+        bin_add_reg(c, 11, 11, 0);
+        bin_str_off(c, 11, 10, 40);
+        bin_b(c, loop);
+        bin_set_label(c, full);
+        bin_movz(c, 9, 0, 0);
+        BN_ST(9, 5);
+        bin_b(c, finish);
+        bin_set_label(c, would_block);
+        BN_LD(9, 0);
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, 24);      /* want_read */
+        bin_imm(c, 9, (uint64_t)(int64_t)-9803);
+        BN_ST(9, 5);
+        bin_b(c, finish);
+        bin_set_label(c, graceful);
+        bin_imm(c, 9, (uint64_t)(int64_t)-9805);
+        BN_ST(9, 5);
+        bin_b(c, finish);
+        bin_set_label(c, abort_it);
+        bin_imm(c, 9, (uint64_t)(int64_t)-9806);
+        BN_ST(9, 5);
+        bin_set_label(c, finish);
+        BN_LD(9, 2); BN_LD(10, 4);
+        bin_str_off(c, 10, 9, 0);       /* *data_length */
+        BN_LD(0, 5);
+    }
+    bn_epi(c, 128);
+
+    /* SecureTransport write callback, the mirror image. */
+    bin_set_label(c, g_bt_lbl[BTL_WRITE_CB]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    bin_ldr_off(c, 9, 2, 0);
+    BN_ST(9, 3);
+    BN_ZERO(4);
+    {
+        size_t loop = bin_new_label(c);
+        size_t full = bin_new_label(c);
+        size_t would_block = bin_new_label(c);
+        size_t abort_it = bin_new_label(c);
+        size_t finish = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 4); BN_LD(10, 3);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, full);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 0);
+        BN_LD(1, 1); BN_LD(9, 4);
+        bin_add_reg(c, 1, 1, 9);
+        BN_LD(2, 3);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_movz(c, 3, 0, 0);
+        bin_movz(c, 4, 0, 0);
+        bin_movz(c, 5, 0, 0);
+        bin_syscall(c, true, 206, 133); /* sendto */
+        size_t sent = bin_new_label(c);
+        bin_bcond(c, CC_LO, sent);
+        bin_cmp_imm(c, 0, 4);
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 0, 35);
+        bin_bcond(c, CC_EQ, would_block);
+        bin_b(c, abort_it);
+        bin_set_label(c, sent);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LE, would_block);
+        BN_LD(9, 4);
+        bin_add_reg(c, 9, 9, 0);
+        BN_ST(9, 4);
+        BN_LD(10, 0);
+        bin_ldr_off(c, 11, 10, 40);
+        bin_add_reg(c, 11, 11, 0);
+        bin_str_off(c, 11, 10, 40);
+        bin_b(c, loop);
+        bin_set_label(c, full);
+        bin_movz(c, 9, 0, 0);
+        BN_ST(9, 5);
+        bin_b(c, finish);
+        bin_set_label(c, would_block);
+        BN_LD(9, 0);
+        bin_movz(c, 10, 1, 0);
+        bin_str_off(c, 10, 9, 32);      /* want_write */
+        bin_imm(c, 9, (uint64_t)(int64_t)-9803);
+        BN_ST(9, 5);
+        bin_b(c, finish);
+        bin_set_label(c, abort_it);
+        bin_imm(c, 9, (uint64_t)(int64_t)-9806);
+        BN_ST(9, 5);
+        bin_set_label(c, finish);
+        BN_LD(9, 2); BN_LD(10, 4);
+        bin_str_off(c, 10, 9, 0);
+        BN_LD(0, 5);
+    }
+    bn_epi(c, 128);
+
+    /* nonblock(x0 fd) -> x0 1 when the socket is set
+       nonblocking for the SecureTransport callbacks. */
+    bin_set_label(c, g_bt_lbl[BTL_NONBLOCK]);
+    bn_pro(c, 64);
+    BN_ST(0, 0);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_movz(c, 1, 3, 0);           /* F_GETFL */
+        bin_movz(c, 2, 0, 0);
+        bin_syscall(c, true, 25, 92);   /* fcntl */
+        bin_bcond(c, CC_HS, fail);
+        bin_movz(c, 9, 4, 0);           /* O_NONBLOCK */
+        bin_orr_reg(c, 2, 0, 9);
+        BN_LD(0, 0);
+        bin_movz(c, 1, 4, 0);           /* F_SETFL */
+        bin_syscall(c, true, 25, 92);
+        bin_bcond(c, CC_HS, fail);
+        bin_movz(c, 0, 1, 0);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 64);
+
+    /* load() -> x0 1 when Security and CoreFoundation
+       resolved, else 0. Every required symbol must resolve;
+       a missing framework or symbol fails closed and the
+       caller answers a dummy, never plain. Constants that
+       are variables holding pointers are dereferenced once
+       here; callback tables keep their direct address. The
+       caller must not hold the network lock. Eager load at
+       startup keeps later loads off spawned threads. */
+    bin_set_label(c, g_bt_lbl[BTL_LOAD]);
+    bn_pro(c, 128);
+    BN_ZERO(2);                         /* result */
+    bin_bl(c, net[NET_LOCK]);
+    bt_load_global(c, 9, TG_TRIED);
+    {
+        size_t fresh = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        size_t fail = bin_new_label(c);
+        bin_cbz(c, 9, fresh);
+        bt_load_global(c, 9, TG_OK);
+        BN_ST(9, 2);
+        bin_b(c, out);
+        bin_set_label(c, fresh);
+        bin_movz(c, 10, 1, 0);
+        bt_store_global(c, 10, TG_TRIED);
+        /* dlopen Security, RTLD_NOW 2, through GOT slot 0. */
+        bt_str(c, BT_PATH_SECURITY, 0);
+        bin_movz(c, 1, 2, 0);
+        bin_adrp_globals(c, 16);
+        bin_ldr_off(c, 16, 16, 0);
+        bin_blr(c, 16);
+        BN_ST(0, 0);
+        bin_cbz(c, 0, fail);
+        bt_str(c, BT_PATH_CF, 0);
+        bin_movz(c, 1, 2, 0);
+        bin_adrp_globals(c, 16);
+        bin_ldr_off(c, 16, 16, 0);
+        bin_blr(c, 16);
+        BN_ST(0, 1);
+        bin_cbz(c, 0, fail);
+        for (int i = 0; i < BT_SYM_COUNT; i++) {
+            BN_LD(0, bt_sym_handle[i] ? 1 : 0);
+            bt_str(c, BT_STR_SYM_SSLCreateContext + i, 1);
+            bin_adrp_globals(c, 16);
+            bin_ldr_off(c, 16, 16, 8);
+            bin_blr(c, 16);
+            if (bt_sym_required[i]) {
+                bin_cbz(c, 0, fail);
+            }
+            if (bt_sym_kind[i] == 'D') {
+                /* Variable holding a CF pointer: store the
+                   pointer it holds, not its address. */
+                bin_ldr_off(c, 0, 0, 0);
+                if (bt_sym_required[i]) {
+                    bin_cbz(c, 0, fail);
+                }
+            }
+            bt_store_global(c, 0, TG_FN + i * 8);
+        }
+        bin_movz(c, 10, 1, 0);
+        bt_store_global(c, 10, TG_OK);
+        BN_ST(10, 2);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        BN_ZERO(2);
+        bin_set_label(c, out);
+    }
+    bin_bl(c, net[NET_UNLOCK]);
+    BN_LD(0, 2);
+    bn_epi(c, 128);
+
+    /* find_str(x0 hay, x1 hay len, x2 needle cstr) -> x0
+       pointer to the first match, or 0. */
+    bin_set_label(c, g_bt_lbl[BTL_FIND_STR]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3);                         /* needle len */
+    BN_ZERO(4);                         /* i */
+    {
+        size_t len_loop = bin_new_label(c);
+        size_t len_done = bin_new_label(c);
+        size_t outer = bin_new_label(c);
+        size_t inner = bin_new_label(c);
+        size_t next_i = bin_new_label(c);
+        size_t found = bin_new_label(c);
+        size_t out0 = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_set_label(c, len_loop);
+        BN_LD(9, 2); BN_LD(10, 3);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cbz(c, 11, len_done);
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 3);
+        bin_b(c, len_loop);
+        bin_set_label(c, len_done);
+        bin_set_label(c, outer);
+        BN_LD(9, 4); BN_LD(10, 3);
+        bin_add_reg(c, 9, 9, 10);
+        BN_LD(10, 1);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HI, out0);
+        BN_ZERO(5);                     /* j */
+        bin_set_label(c, inner);
+        BN_LD(9, 5); BN_LD(10, 3);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, found);
+        BN_LD(9, 0); BN_LD(10, 4); BN_LD(11, 5);
+        bin_add_reg(c, 10, 10, 11);
+        bin_ldrb_reg(c, 12, 9, 10);
+        BN_LD(9, 2);
+        bin_ldrb_reg(c, 13, 9, 11);
+        bin_cmp_reg(c, 12, 13);
+        bin_bcond(c, CC_NE, next_i);
+        BN_LD(9, 5);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 5);
+        bin_b(c, inner);
+        bin_set_label(c, next_i);
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        bin_b(c, outer);
+        bin_set_label(c, found);
+        BN_LD(0, 0); BN_LD(9, 4);
+        bin_add_reg(c, 0, 0, 9);
+        bin_b(c, out);
+        bin_set_label(c, out0);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* b64_decode(x0 src, x1 len, x2 dst, x3 cap) -> x0
+       bytes written, or -1. Whitespace is skipped, the
+       first padding mark ends the body, any other bad
+       character refuses, like the interpreter. */
+    bin_set_label(c, g_bt_lbl[BTL_B64_DECODE]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2); BN_ST(3, 3);
+    BN_ZERO(4); BN_ZERO(5); BN_ZERO(6); BN_ZERO(7);
+    {
+        size_t loop = bin_new_label(c);
+        size_t next = bin_new_label(c);
+        size_t value = bin_new_label(c);
+        size_t bad = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 4); BN_LD(10, 1);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, done);
+        BN_LD(9, 0); BN_LD(10, 4);
+        bin_ldrb_reg(c, 11, 9, 10);
+        BN_ST(11, 8);                   /* byte */
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        bin_cmp_imm(c, 11, ' ');
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 11, '\t');
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 11, '\r');
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 11, '\n');
+        bin_bcond(c, CC_EQ, loop);
+        bin_cmp_imm(c, 11, '=');
+        bin_bcond(c, CC_EQ, done);
+        /* value in x12, or bad */
+        size_t lower = bin_new_label(c);
+        size_t digit = bin_new_label(c);
+        size_t plus = bin_new_label(c);
+        size_t slash = bin_new_label(c);
+        bin_cmp_imm(c, 11, 'A');
+        bin_bcond(c, CC_LO, lower);
+        bin_cmp_imm(c, 11, 'Z');
+        bin_bcond(c, CC_HI, lower);
+        bin_sub_imm(c, 12, 11, 'A');
+        bin_b(c, value);
+        bin_set_label(c, lower);
+        bin_cmp_imm(c, 11, 'a');
+        bin_bcond(c, CC_LO, digit);
+        bin_cmp_imm(c, 11, 'z');
+        bin_bcond(c, CC_HI, digit);
+        bin_sub_imm(c, 12, 11, 'a' - 26);
+        bin_b(c, value);
+        bin_set_label(c, digit);
+        bin_cmp_imm(c, 11, '0');
+        bin_bcond(c, CC_LO, plus);
+        bin_cmp_imm(c, 11, '9');
+        bin_bcond(c, CC_HI, plus);
+        bin_sub_imm(c, 12, 11, '0' - 52);
+        bin_b(c, value);
+        bin_set_label(c, plus);
+        bin_cmp_imm(c, 11, '+');
+        size_t not_plus = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_plus);
+        bin_movz(c, 12, 62, 0);
+        bin_b(c, value);
+        bin_set_label(c, not_plus);
+        bin_cmp_imm(c, 11, '/');
+        bin_bcond(c, CC_NE, bad);
+        bin_movz(c, 12, 63, 0);
+        (void)slash;
+        bin_set_label(c, value);
+        BN_LD(9, 5);
+        bin_lsl_imm(c, 9, 9, 6);
+        bin_orr_reg(c, 9, 9, 12);
+        BN_ST(9, 5);                    /* acc */
+        BN_LD(9, 6);
+        bin_add_imm(c, 9, 9, 6);
+        BN_ST(9, 6);                    /* acc bits */
+        bin_cmp_imm(c, 9, 8);
+        bin_bcond(c, CC_LO, loop);
+        bin_sub_imm(c, 9, 9, 8);
+        BN_ST(9, 6);
+        BN_LD(10, 7); BN_LD(11, 3);
+        bin_cmp_reg(c, 10, 11);
+        bin_bcond(c, CC_HS, bad);
+        BN_LD(12, 5);
+        bin_lsr_reg(c, 12, 12, 9);
+        bin_and_mask(c, 12, 12, 8);
+        BN_LD(13, 2);
+        bin_strb_reg(c, 12, 13, 10);
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 7);
+        /* mask acc to the remaining bits */
+        BN_LD(9, 6);
+        bin_cbz(c, 9, next);
+        bin_movz(c, 10, 1, 0);
+        bin_lsl_reg(c, 10, 10, 9);
+        bin_sub_imm(c, 10, 10, 1);
+        BN_LD(11, 5);
+        bin_and_reg(c, 11, 11, 10);
+        BN_ST(11, 5);
+        bin_b(c, loop);
+        bin_set_label(c, next);
+        BN_ZERO(5);
+        bin_b(c, loop);
+        bin_set_label(c, bad);
+        bin_imm(c, 0, (uint64_t)(int64_t)-1);
+        bin_b(c, out);
+        bin_set_label(c, done);
+        BN_LD(0, 7);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* read_file(x0 path) -> x0 buffer, x1 length, or x0 0.
+       At most 1 MiB, empty refuses, like the interpreter.
+       The caller frees the buffer and wipes key bytes. */
+    bin_set_label(c, g_bt_lbl[BTL_READ_FILE]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ZERO(1); BN_ZERO(2); BN_ZERO(3);
+    {
+        size_t fail = bin_new_label(c);
+        size_t fail_close = bin_new_label(c);
+        size_t loop = bin_new_label(c);
+        size_t done = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_imm(c, 0, 1048577);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 1);
+        bin_cbz(c, 0, fail);
+        bin_imm(c, 0, (uint64_t)(int64_t)-2);   /* AT_FDCWD */
+        BN_LD(1, 0);
+        bin_movz(c, 2, 0, 0);           /* O_RDONLY */
+        bin_movz(c, 3, 0, 0);
+        bin_syscall(c, true, 257, 463); /* openat */
+        bin_bcond(c, CC_HS, fail);
+        BN_ST(0, 3);
+        bin_set_label(c, loop);
+        BN_LD(0, 3);
+        BN_LD(1, 1); BN_LD(9, 2);
+        bin_add_reg(c, 1, 1, 9);
+        bin_imm(c, 2, 1048577);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_syscall(c, true, 0, 3);     /* read */
+        size_t read_ok = bin_new_label(c);
+        bin_bcond(c, CC_LO, read_ok);
+        bin_cmp_imm(c, 0, 4);
+        bin_bcond(c, CC_EQ, loop);
+        bin_b(c, fail_close);
+        bin_set_label(c, read_ok);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_EQ, done);
+        bin_bcond(c, CC_LT, fail_close);
+        BN_LD(9, 2);
+        bin_add_reg(c, 9, 9, 0);
+        BN_ST(9, 2);
+        bin_imm(c, 10, 1048576);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HI, fail_close);
+        bin_b(c, loop);
+        bin_set_label(c, done);
+        BN_LD(0, 3);
+        bin_syscall(c, true, 3, 6);     /* close */
+        BN_LD(9, 2);
+        bin_cbz(c, 9, fail);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bin_b(c, out);
+        bin_set_label(c, fail_close);
+        BN_LD(0, 3);
+        bin_syscall(c, true, 3, 6);
+        bin_set_label(c, fail);
+        BN_LD(0, 1);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* error_detail(x0 error, x1 buffer 512) -> x0 code.
+       Fills the buffer with the CFError description or an
+       empty string, releasing the description. The caller
+       releases the error itself. */
+    bin_set_label(c, g_bt_lbl[BTL_ERROR_DETAIL]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ZERO(2);
+    {
+        size_t out = bin_new_label(c);
+        BN_LD(9, 1);
+        bin_strb_off(c, 31, 9, 0);
+        BN_LD(9, 0);
+        bin_cbz(c, 9, out);
+        BN_LD(0, 0);
+        bt_call(c, BT_SYM_CFErrorGetCode);
+        BN_ST(0, 2);
+        BN_LD(0, 0);
+        bt_call(c, BT_SYM_CFErrorCopyDescription);
+        BN_ST(0, 3);
+        bin_cbz(c, 0, out);
+        BN_LD(1, 1);
+        bin_movz(c, 2, 512, 0);
+        bin_imm(c, 3, 0x08000100u);     /* UTF-8 */
+        bt_call(c, BT_SYM_CFStringGetCString);
+        size_t keep = bin_new_label(c);
+        bin_and_mask(c, 9, 0, 8);
+        bin_cbnz(c, 9, keep);
+        BN_LD(9, 1);
+        bin_strb_off(c, 31, 9, 0);
+        bin_set_label(c, keep);
+        bt_release_local(c, 3);
+        bin_set_label(c, out);
+        BN_LD(0, 2);
+    }
+    bn_epi(c, 128);
+
+    /* load_ca(x0 path) -> x0 CFArray of anchor certificates
+       or 0. PEM with one or more CERTIFICATE blocks, or one
+       DER certificate, at most 64, like the interpreter. */
+    bin_set_label(c, g_bt_lbl[BTL_LOAD_CA]);
+    bn_pro(c, 768);
+    /* locals: 0 path, 1 buf, 2 len, 3 count, 4 cursor,
+       5 der buf, 6 array, 7 begin, 8 end; certs at sp+128 */
+    BN_ST(0, 0);
+    BN_ZERO(1); BN_ZERO(3); BN_ZERO(5); BN_ZERO(6);
+    {
+        size_t fail = bin_new_label(c);
+        size_t build = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        BN_LD(0, 0);
+        bin_bl(c, g_bt_lbl[BTL_READ_FILE]);
+        BN_ST(0, 1); BN_ST(1, 2);
+        bin_cbz(c, 0, fail);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 5);
+        bin_cbz(c, 0, fail);
+        BN_LD(9, 1);
+        BN_ST(9, 4);                    /* cursor */
+        size_t loop = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(0, 4);
+        BN_LD(9, 1); BN_LD(10, 2);
+        bin_add_reg(c, 9, 9, 10);
+        bin_sub_reg(c, 1, 9, 0);
+        bt_str(c, BT_PEM_CERT_BEGIN, 2);
+        bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+        BN_ST(0, 7);
+        size_t pem = bin_new_label(c);
+        bin_cbnz(c, 0, pem);
+        BN_LD(9, 3);
+        bin_cbnz(c, 9, build);
+        /* one DER certificate: the whole file */
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 1); BN_LD(2, 2);
+        bt_call(c, BT_SYM_CFDataCreate);
+        BN_ST(0, 9);
+        bin_cbz(c, 0, fail);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 9);
+        bt_call(c, BT_SYM_SecCertificateCreateWithData);
+        BN_ST(0, 10);
+        bt_release_local(c, 9);
+        BN_LD(9, 10);
+        bin_cbz(c, 9, fail);
+        bin_str_off(c, 9, 31, 128);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 3);
+        bin_b(c, build);
+        bin_set_label(c, pem);
+        BN_LD(9, 3);
+        bin_cmp_imm(c, 9, 64);
+        bin_bcond(c, CC_HS, fail);
+        BN_LD(0, 7);
+        bin_add_imm(c, 0, 0,
+                    (int)strlen(mac_tls_native_strings[
+                        BT_PEM_CERT_BEGIN]));
+        BN_ST(0, 11);                   /* body */
+        BN_LD(9, 1); BN_LD(10, 2);
+        bin_add_reg(c, 9, 9, 10);
+        bin_sub_reg(c, 1, 9, 0);
+        bt_str(c, BT_PEM_CERT_END, 2);
+        bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+        BN_ST(0, 8);
+        bin_cbz(c, 0, fail);
+        BN_LD(0, 11);
+        BN_LD(9, 8);
+        bin_sub_reg(c, 1, 9, 0);
+        BN_LD(2, 5); BN_LD(3, 2);
+        bin_bl(c, g_bt_lbl[BTL_B64_DECODE]);
+        BN_ST(0, 12);                   /* der len */
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LE, fail);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 5); BN_LD(2, 12);
+        bt_call(c, BT_SYM_CFDataCreate);
+        BN_ST(0, 9);
+        bin_cbz(c, 0, fail);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 9);
+        bt_call(c, BT_SYM_SecCertificateCreateWithData);
+        BN_ST(0, 10);
+        bt_release_local(c, 9);
+        BN_LD(9, 10);
+        bin_cbz(c, 9, fail);
+        BN_LD(10, 3);
+        bin_lsl_imm(c, 10, 10, 3);
+        bin_add_imm(c, 11, 31, 128);
+        bin_add_reg(c, 11, 11, 10);
+        bin_str_off(c, 9, 11, 0);
+        BN_LD(9, 3);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 3);
+        BN_LD(9, 8);
+        bin_add_imm(c, 9, 9,
+                    (int)strlen(mac_tls_native_strings[
+                        BT_PEM_CERT_END]));
+        BN_ST(9, 4);
+        bin_b(c, loop);
+        bin_set_label(c, build);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 1, 31, 128);
+        BN_LD(2, 3);
+        bt_load_global(c, 3, TG_FN +
+                       BT_SYM_kCFTypeArrayCallBacks * 8);
+        bt_call(c, BT_SYM_CFArrayCreate);
+        BN_ST(0, 6);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        BN_ZERO(6);
+        bin_set_label(c, out);
+        /* release collected certificates exactly once */
+        BN_ZERO(4);
+        size_t rel_loop = bin_new_label(c);
+        size_t rel_done = bin_new_label(c);
+        bin_set_label(c, rel_loop);
+        BN_LD(9, 4); BN_LD(10, 3);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, rel_done);
+        bin_lsl_imm(c, 9, 9, 3);
+        bin_add_imm(c, 10, 31, 128);
+        bin_add_reg(c, 10, 10, 9);
+        bin_ldr_off(c, 0, 10, 0);
+        bt_release(c, 0);
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        bin_b(c, rel_loop);
+        bin_set_label(c, rel_done);
+        BN_LD(0, 5);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(0, 1);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(0, 6);
+    }
+    bn_epi(c, 768);
+
+    /* der_tlv(x0 buf, x1 len, x2 pos) -> x0 tag or -1,
+       x1 content pos, x2 content len, x3 next pos. Short
+       and long form lengths only, bounds checked. */
+    bin_set_label(c, g_bt_lbl[BTL_DER_TLV]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        size_t short_len = bin_new_label(c);
+        BN_LD(9, 1); BN_LD(10, 2);
+        bin_sub_reg(c, 9, 9, 10);
+        bin_cmp_imm(c, 9, 2);
+        bin_bcond(c, CC_LO, fail);
+        BN_LD(9, 0); BN_LD(10, 2);
+        bin_ldrb_reg(c, 11, 9, 10);
+        BN_ST(11, 3);                   /* tag */
+        bin_add_imm(c, 10, 10, 1);
+        bin_ldrb_reg(c, 11, 9, 10);
+        BN_ST(11, 4);                   /* length byte */
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 5);                   /* content pos */
+        bin_movz(c, 9, 0x80, 0);
+        bin_and_reg(c, 12, 11, 9);
+        bin_cbz(c, 12, short_len);
+        bin_and_mask(c, 11, 11, 7);     /* length bytes */
+        bin_cbz(c, 11, fail);
+        bin_cmp_imm(c, 11, 3);
+        bin_bcond(c, CC_HI, fail);
+        BN_ST(11, 6);
+        BN_LD(9, 1); BN_LD(10, 5);
+        bin_sub_reg(c, 9, 9, 10);
+        bin_cmp_reg(c, 9, 11);
+        bin_bcond(c, CC_LO, fail);
+        BN_ZERO(7);                     /* content len */
+        BN_ZERO(8);                     /* i */
+        size_t len_loop = bin_new_label(c);
+        size_t len_done = bin_new_label(c);
+        bin_set_label(c, len_loop);
+        BN_LD(9, 8); BN_LD(10, 6);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, len_done);
+        BN_LD(9, 0); BN_LD(10, 5); BN_LD(11, 8);
+        bin_add_reg(c, 10, 10, 11);
+        bin_ldrb_reg(c, 12, 9, 10);
+        BN_LD(9, 7);
+        bin_lsl_imm(c, 9, 9, 8);
+        bin_orr_reg(c, 9, 9, 12);
+        BN_ST(9, 7);
+        BN_LD(9, 8);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 8);
+        bin_b(c, len_loop);
+        bin_set_label(c, len_done);
+        BN_LD(9, 5); BN_LD(10, 6);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 5);
+        size_t check = bin_new_label(c);
+        bin_b(c, check);
+        bin_set_label(c, short_len);
+        BN_LD(9, 4);
+        BN_ST(9, 7);
+        bin_set_label(c, check);
+        BN_LD(9, 1); BN_LD(10, 5);
+        bin_sub_reg(c, 9, 9, 10);
+        BN_LD(10, 7);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_LO, fail);
+        BN_LD(0, 3); BN_LD(1, 5); BN_LD(2, 7);
+        bin_add_reg(c, 3, 1, 2);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        bin_imm(c, 0, (uint64_t)(int64_t)-1);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* rsa_bits(x0 der, x1 len) -> x0 modulus bits or 0. */
+    bin_set_label(c, g_bt_lbl[BTL_RSA_BITS]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        BN_LD(0, 0); BN_LD(1, 1);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        bin_cmp_imm(c, 0, 0x30);
+        bin_bcond(c, CC_NE, fail);
+        BN_ST(1, 2);                    /* pos */
+        BN_LD(0, 0); BN_LD(1, 1); BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        bin_cmp_imm(c, 0, 0x02);
+        bin_bcond(c, CC_NE, fail);
+        BN_ST(3, 2);
+        BN_LD(0, 0); BN_LD(1, 1); BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        bin_cmp_imm(c, 0, 0x02);
+        bin_bcond(c, CC_NE, fail);
+        BN_ST(1, 2); BN_ST(2, 3);       /* modulus pos, len */
+        bin_cbz(c, 2, fail);
+        size_t strip = bin_new_label(c);
+        size_t stripped = bin_new_label(c);
+        bin_set_label(c, strip);
+        BN_LD(9, 3);
+        bin_cmp_imm(c, 9, 1);
+        bin_bcond(c, CC_LS, stripped);
+        BN_LD(9, 0); BN_LD(10, 2);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cbnz(c, 11, stripped);
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 2);
+        BN_LD(9, 3);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_ST(9, 3);
+        bin_b(c, strip);
+        bin_set_label(c, stripped);
+        BN_LD(9, 3);
+        bin_lsl_imm(c, 9, 9, 3);       /* bits */
+        BN_ST(9, 4);
+        BN_LD(9, 0); BN_LD(10, 2);
+        bin_ldrb_reg(c, 11, 9, 10);
+        BN_ST(11, 5);                   /* top byte */
+        size_t bit_loop = bin_new_label(c);
+        size_t bit_done = bin_new_label(c);
+        bin_set_label(c, bit_loop);
+        BN_LD(11, 5);
+        bin_movz(c, 9, 0x80, 0);
+        bin_and_reg(c, 12, 11, 9);
+        bin_cbnz(c, 12, bit_done);
+        BN_LD(9, 4);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        BN_LD(11, 5);
+        bin_lsl_imm(c, 11, 11, 1);
+        BN_ST(11, 5);
+        bin_b(c, bit_loop);
+        bin_set_label(c, bit_done);
+        BN_LD(0, 4);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* ec_x963(x0 der, x1 len) -> x0 buffer, x1 length, or
+       x0 0. SEC1 ECPrivateKey to ANSI X9.63 form: 0x04, X,
+       Y, private scalar padded to the coordinate length.
+       The public point comes from the [1] field; without
+       it the key refuses. Caller wipes and frees. */
+    bin_set_label(c, g_bt_lbl[BTL_EC_X963]);
+    bn_pro(c, 256);
+    /* locals: 0 der, 1 len, 2 pos, 3 end, 4 priv pos,
+       5 priv len, 6 pub pos, 7 pub len, 8 out, 9 out len,
+       10 coord */
+    BN_ST(0, 0); BN_ST(1, 1);
+    BN_ZERO(4); BN_ZERO(6); BN_ZERO(8);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        BN_LD(0, 0); BN_LD(1, 1);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        bin_cmp_imm(c, 0, 0x30);
+        bin_bcond(c, CC_NE, fail);
+        BN_ST(1, 2);
+        bin_add_reg(c, 9, 1, 2);
+        BN_ST(9, 3);                    /* end */
+        size_t loop = bin_new_label(c);
+        size_t loop_done = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 2); BN_LD(10, 3);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, loop_done);
+        BN_LD(0, 0); BN_LD(1, 1); BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        BN_ST(0, 11); BN_ST(1, 12);
+        BN_ST(2, 13); BN_ST(3, 2);
+        bin_cmp_imm0(c, 0);
+        bin_bcond(c, CC_LT, fail);
+        bin_cmp_imm(c, 0, 0x04);
+        size_t not_priv = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_priv);
+        BN_LD(9, 4);
+        bin_cbnz(c, 9, loop);
+        BN_LD(9, 12);
+        BN_ST(9, 4);
+        BN_LD(9, 13);
+        BN_ST(9, 5);
+        bin_b(c, loop);
+        bin_set_label(c, not_priv);
+        BN_LD(9, 11);
+        bin_cmp_imm(c, 9, 0xa1);
+        bin_bcond(c, CC_NE, loop);
+        /* inner BIT STRING inside [1] */
+        BN_LD(0, 0); BN_LD(1, 1); BN_LD(2, 12);
+        bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+        bin_cmp_imm(c, 0, 0x03);
+        bin_bcond(c, CC_NE, fail);
+        bin_cmp_imm(c, 2, 2);
+        bin_bcond(c, CC_LO, fail);
+        BN_ST(1, 6); BN_ST(2, 7);
+        BN_LD(9, 0); BN_LD(10, 6);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cbnz(c, 11, fail);          /* unused bits */
+        BN_LD(9, 6);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 6);
+        BN_LD(9, 7);
+        bin_sub_imm(c, 9, 9, 1);
+        BN_ST(9, 7);
+        bin_b(c, loop);
+        bin_set_label(c, loop_done);
+        BN_LD(9, 4);
+        bin_cbz(c, 9, fail);
+        BN_LD(9, 6);
+        bin_cbz(c, 9, fail);
+        BN_LD(9, 7);
+        bin_cmp_imm(c, 9, 3);
+        bin_bcond(c, CC_LO, fail);
+        BN_LD(9, 0); BN_LD(10, 6);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cmp_imm(c, 11, 4);
+        bin_bcond(c, CC_NE, fail);
+        BN_LD(9, 7);
+        bin_sub_imm(c, 9, 9, 1);
+        bin_and_mask(c, 10, 9, 1);
+        bin_cbnz(c, 10, fail);
+        bin_lsr_imm(c, 9, 9, 1);
+        BN_ST(9, 10);                   /* coord */
+        BN_LD(9, 5);
+        bin_cbz(c, 9, fail);
+        BN_LD(10, 10);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HI, fail);
+        BN_LD(9, 7); BN_LD(10, 10);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 9);                    /* out len */
+        BN_LD(0, 9);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 8);
+        bin_cbz(c, 0, fail);
+        BN_LD(0, 8);
+        BN_LD(9, 0);
+        BN_LD(1, 6);
+        bin_add_reg(c, 1, 9, 1);
+        BN_LD(2, 7);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        BN_LD(0, 8); BN_LD(9, 7);
+        bin_add_reg(c, 0, 0, 9);
+        BN_LD(1, 10); BN_LD(9, 5);
+        bin_sub_reg(c, 1, 1, 9);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 8); BN_LD(9, 9); BN_LD(10, 5);
+        bin_add_reg(c, 0, 0, 9);
+        bin_sub_reg(c, 0, 0, 10);
+        BN_LD(9, 0);
+        BN_LD(10, 4);
+        bin_add_reg(c, 1, 9, 10);
+        BN_LD(2, 5);
+        bin_bl(c, heap[HEAP_MEMCPY]);
+        BN_LD(0, 8); BN_LD(1, 9);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        BN_LD(0, 8);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 256);
+
+    /* unwrap_key(x0 pem, x1 pem len) -> x0 raw key buffer,
+       x1 raw len, x2 is_ec, x3 key bits, or x0 0. RSA
+       PKCS#1, EC SEC1, and PKCS#8 unencrypted PEM only;
+       encrypted keys refuse. Caller wipes and frees. */
+    bin_set_label(c, g_bt_lbl[BTL_UNWRAP_KEY]);
+    bn_pro(c, 256);
+    /* locals: 0 pem, 1 len, 2 der, 3 der len, 4 raw,
+       5 raw len, 6 is_ec, 7 bits, 8 begin, 9 end,
+       10 pos, 11 inner pos, 12 inner len, 13 oid pos,
+       14 oid len, 15 ec flag */
+    BN_ST(0, 0); BN_ST(1, 1);
+    BN_ZERO(2); BN_ZERO(4);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        static const int begin_idx[3] = {
+            BT_PEM_RSA_BEGIN, BT_PEM_EC_BEGIN, BT_PEM_PK8_BEGIN
+        };
+        static const int end_idx[3] = {
+            BT_PEM_RSA_END, BT_PEM_EC_END, BT_PEM_PK8_END
+        };
+        static const unsigned char rsa_oid[] = {
+            0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01
+        };
+        static const unsigned char ec_oid[] = {
+            0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01
+        };
+        for (int kind = 0; kind < 3; kind++) {
+            size_t next_kind = bin_new_label(c);
+            BN_LD(0, 0); BN_LD(1, 1);
+            bt_str(c, begin_idx[kind], 2);
+            bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+            BN_ST(0, 8);
+            bin_cbz(c, 0, next_kind);
+            bin_add_imm(c, 0, 0,
+                        (int)strlen(mac_tls_native_strings[
+                            begin_idx[kind]]));
+            BN_ST(0, 16);               /* body */
+            BN_LD(9, 0);
+            BN_LD(10, 1);
+            bin_add_reg(c, 9, 9, 10);
+            bin_sub_reg(c, 1, 9, 0);
+            bt_str(c, end_idx[kind], 2);
+            bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+            BN_ST(0, 9);
+            bin_cbz(c, 0, fail);
+            bin_imm(c, 0, 1048576);
+            bin_bl(c, heap[HEAP_ALLOC_RAW]);
+            BN_ST(0, 2);
+            bin_cbz(c, 0, fail);
+            BN_LD(0, 16);
+            BN_LD(9, 9);
+            bin_sub_reg(c, 1, 9, 0);
+            BN_LD(2, 2);
+            bin_imm(c, 3, 1048576);
+            bin_bl(c, g_bt_lbl[BTL_B64_DECODE]);
+            BN_ST(0, 3);
+            bin_cmp_imm0(c, 0);
+            bin_bcond(c, CC_LE, fail);
+            if (kind == 0) {
+                BN_LD(9, 2);
+                BN_ST(9, 4);
+                BN_ZERO(2);
+                BN_LD(9, 3);
+                BN_ST(9, 5);
+                BN_ZERO(6);
+                BN_LD(0, 4); BN_LD(1, 5);
+                bin_bl(c, g_bt_lbl[BTL_RSA_BITS]);
+                BN_ST(0, 7);
+                bin_cbz(c, 0, fail);
+                bin_b(c, out);
+            } else if (kind == 1) {
+                BN_LD(0, 2); BN_LD(1, 3);
+                bin_bl(c, g_bt_lbl[BTL_EC_X963]);
+                BN_ST(0, 4); BN_ST(1, 5);
+                bin_movz(c, 9, 1, 0);
+                BN_ST(9, 6);
+                /* wipe and free the DER */
+                BN_LD(0, 2); BN_LD(1, 3);
+                bin_bl(c, heap[HEAP_MEMSET0]);
+                BN_LD(0, 2);
+                bin_bl(c, heap[HEAP_FREE]);
+                BN_ZERO(2);
+                BN_LD(9, 4);
+                bin_cbz(c, 9, fail);
+                BN_LD(9, 5);
+                bin_sub_imm(c, 9, 9, 1);
+                bin_movz(c, 10, 3, 0);
+                bin_udiv_reg(c, 9, 9, 10);
+                bin_lsl_imm(c, 9, 9, 3);
+                BN_ST(9, 7);
+                bin_cbz(c, 9, fail);
+                bin_b(c, out);
+            } else {
+                /* PKCS#8: SEQUENCE { version, SEQUENCE { OID },
+                   OCTET STRING inner key } */
+                BN_LD(0, 2); BN_LD(1, 3);
+                bin_movz(c, 2, 0, 0);
+                bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+                bin_cmp_imm(c, 0, 0x30);
+                bin_bcond(c, CC_NE, fail);
+                BN_ST(1, 10);
+                BN_LD(0, 2); BN_LD(1, 3); BN_LD(2, 10);
+                bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+                bin_cmp_imm(c, 0, 0x02);
+                bin_bcond(c, CC_NE, fail);
+                BN_ST(3, 10);
+                BN_LD(0, 2); BN_LD(1, 3); BN_LD(2, 10);
+                bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+                bin_cmp_imm(c, 0, 0x30);
+                bin_bcond(c, CC_NE, fail);
+                BN_ST(1, 17);           /* alg pos */
+                BN_ST(3, 10);
+                BN_LD(0, 2); BN_LD(1, 3); BN_LD(2, 17);
+                bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+                bin_cmp_imm(c, 0, 0x06);
+                bin_bcond(c, CC_NE, fail);
+                BN_ST(1, 13); BN_ST(2, 14);
+                BN_ZERO(15);
+                size_t oid_ec = bin_new_label(c);
+                size_t oid_done = bin_new_label(c);
+                BN_LD(9, 14);
+                bin_cmp_imm(c, 9, (int)sizeof(rsa_oid));
+                bin_bcond(c, CC_NE, oid_ec);
+                for (size_t i = 0; i < sizeof(rsa_oid); i++) {
+                    BN_LD(9, 2); BN_LD(10, 13);
+                    bin_add_imm(c, 10, 10, (int)i);
+                    bin_ldrb_reg(c, 11, 9, 10);
+                    bin_cmp_imm(c, 11, rsa_oid[i]);
+                    bin_bcond(c, CC_NE, oid_ec);
+                }
+                bin_b(c, oid_done);
+                bin_set_label(c, oid_ec);
+                BN_LD(9, 14);
+                bin_cmp_imm(c, 9, (int)sizeof(ec_oid));
+                bin_bcond(c, CC_NE, fail);
+                for (size_t i = 0; i < sizeof(ec_oid); i++) {
+                    BN_LD(9, 2); BN_LD(10, 13);
+                    bin_add_imm(c, 10, 10, (int)i);
+                    bin_ldrb_reg(c, 11, 9, 10);
+                    bin_cmp_imm(c, 11, ec_oid[i]);
+                    bin_bcond(c, CC_NE, fail);
+                }
+                bin_movz(c, 9, 1, 0);
+                BN_ST(9, 15);
+                bin_set_label(c, oid_done);
+                BN_LD(0, 2); BN_LD(1, 3); BN_LD(2, 10);
+                bin_bl(c, g_bt_lbl[BTL_DER_TLV]);
+                bin_cmp_imm(c, 0, 0x04);
+                bin_bcond(c, CC_NE, fail);
+                BN_ST(1, 11); BN_ST(2, 12);
+                BN_LD(9, 15);
+                BN_ST(9, 6);
+                size_t pk8_ec = bin_new_label(c);
+                bin_cbnz(c, 9, pk8_ec);
+                BN_LD(0, 12);
+                bin_bl(c, heap[HEAP_ALLOC_RAW]);
+                BN_ST(0, 4);
+                bin_cbz(c, 0, fail);
+                BN_LD(9, 12);
+                BN_ST(9, 5);
+                BN_LD(0, 4);
+                BN_LD(9, 2); BN_LD(10, 11);
+                bin_add_reg(c, 1, 9, 10);
+                BN_LD(2, 12);
+                bin_bl(c, heap[HEAP_MEMCPY]);
+                BN_LD(9, 2); BN_LD(10, 11);
+                bin_add_reg(c, 0, 9, 10);
+                BN_LD(1, 12);
+                bin_bl(c, g_bt_lbl[BTL_RSA_BITS]);
+                BN_ST(0, 7);
+                size_t pk8_wipe = bin_new_label(c);
+                bin_b(c, pk8_wipe);
+                bin_set_label(c, pk8_ec);
+                BN_LD(9, 2); BN_LD(10, 11);
+                bin_add_reg(c, 0, 9, 10);
+                BN_LD(1, 12);
+                bin_bl(c, g_bt_lbl[BTL_EC_X963]);
+                BN_ST(0, 4); BN_ST(1, 5);
+                BN_LD(9, 4);
+                size_t ec_bits = bin_new_label(c);
+                bin_cbnz(c, 9, ec_bits);
+                BN_ZERO(7);
+                bin_b(c, pk8_wipe);
+                bin_set_label(c, ec_bits);
+                BN_LD(9, 5);
+                bin_sub_imm(c, 9, 9, 1);
+                bin_movz(c, 10, 3, 0);
+                bin_udiv_reg(c, 9, 9, 10);
+                bin_lsl_imm(c, 9, 9, 3);
+                BN_ST(9, 7);
+                bin_set_label(c, pk8_wipe);
+                BN_LD(0, 2); BN_LD(1, 3);
+                bin_bl(c, heap[HEAP_MEMSET0]);
+                BN_LD(0, 2);
+                bin_bl(c, heap[HEAP_FREE]);
+                BN_ZERO(2);
+                BN_LD(9, 4);
+                bin_cbz(c, 9, fail);
+                BN_LD(9, 7);
+                bin_cbz(c, 9, fail);
+                bin_b(c, out);
+            }
+            bin_set_label(c, next_kind);
+        }
+        bin_b(c, fail);
+        bin_set_label(c, out);
+        BN_LD(0, 4); BN_LD(1, 5); BN_LD(2, 6); BN_LD(3, 7);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, fail);
+        BN_LD(0, 2); BN_LD(1, 3);
+        size_t wipe_der = bin_new_label(c);
+        BN_LD(9, 2);
+        bin_cbnz(c, 9, wipe_der);
+        size_t wipe_raw = bin_new_label(c);
+        bin_b(c, wipe_raw);
+        bin_set_label(c, wipe_der);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, wipe_raw);
+        BN_LD(9, 4);
+        size_t zero_out = bin_new_label(c);
+        bin_cbz(c, 9, zero_out);
+        BN_LD(0, 4); BN_LD(1, 5);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 4);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, zero_out);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);
+        bin_set_label(c, done);
+    }
+    bn_epi(c, 256);
+
+    /* server_certs() -> x0 CFArray [identity, chain...] or
+       0. Builds a SecIdentity in memory from the runner
+       --tls-cert and --tls-key files; no keychain is
+       touched and key bytes are wiped after import. */
+    bin_set_label(c, g_bt_lbl[BTL_SERVER_CERTS]);
+    bn_pro(c, 2048);
+    /* locals: 0 cert buf, 1 cert len, 2 key buf, 3 key len,
+       4 count, 5 cursor, 6 der, 7 identity, 8 array,
+       9 raw, 10 raw len, 11 is_ec, 12 bits, 13 data,
+       14 size, 15 attrs, 16 error, 17 key, 18 begin,
+       19 end, 20 i, 21 body, 22 der len, 23 cert;
+       certs sp+256, items sp+768, keys sp+1280,
+       values sp+1312, detail sp+1344 */
+    BN_ZERO(0); BN_ZERO(2); BN_ZERO(4); BN_ZERO(6);
+    BN_ZERO(7); BN_ZERO(8); BN_ZERO(9);
+    {
+        size_t done = bin_new_label(c);
+        bin_bl(c, g_bt_lbl[BTL_LOAD]);
+        bin_cbz(c, 0, done);
+        BN_STATE_LD(9, NG_TLS_CERT);
+        bin_cbz(c, 9, done);
+        BN_STATE_LD(9, NG_TLS_KEY);
+        bin_cbz(c, 9, done);
+        BN_STATE_LD(0, NG_TLS_CERT);
+        bin_bl(c, g_bt_lbl[BTL_READ_FILE]);
+        BN_ST(0, 0); BN_ST(1, 1);
+        BN_STATE_LD(0, NG_TLS_KEY);
+        bin_bl(c, g_bt_lbl[BTL_READ_FILE]);
+        BN_ST(0, 2); BN_ST(1, 3);
+        BN_LD(9, 0);
+        size_t cannot_read = bin_new_label(c);
+        bin_cbz(c, 9, cannot_read);
+        BN_LD(9, 2);
+        bin_cbz(c, 9, cannot_read);
+        size_t cert_go = bin_new_label(c);
+        bin_b(c, cert_go);
+        bin_set_label(c, cannot_read);
+        bt_log(c, BT_SRV_CANNOT_READ);
+        bin_b(c, done);
+        bin_set_label(c, cert_go);
+        BN_LD(9, 0);
+        BN_ST(9, 5);
+        size_t loop = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(0, 5);
+        BN_LD(9, 0); BN_LD(10, 1);
+        bin_add_reg(c, 9, 9, 10);
+        bin_sub_reg(c, 1, 9, 0);
+        bt_str(c, BT_PEM_CERT_BEGIN, 2);
+        bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+        BN_ST(0, 18);
+        size_t pem = bin_new_label(c);
+        bin_cbnz(c, 0, pem);
+        BN_LD(9, 4);
+        size_t unwrap = bin_new_label(c);
+        bin_cbnz(c, 9, unwrap);
+        /* one DER certificate */
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 0); BN_LD(2, 1);
+        bt_call(c, BT_SYM_CFDataCreate);
+        BN_ST(0, 13);
+        bin_cbz(c, 0, done);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 13);
+        bt_call(c, BT_SYM_SecCertificateCreateWithData);
+        BN_ST(0, 23);
+        bt_release_local(c, 13);
+        BN_LD(9, 23);
+        bin_cbz(c, 9, done);
+        bin_add_imm(c, 10, 31, 256);
+        bin_str_off(c, 9, 10, 0);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 4);
+        bin_b(c, unwrap);
+        bin_set_label(c, pem);
+        BN_LD(9, 4);
+        bin_cmp_imm(c, 9, 64);
+        bin_bcond(c, CC_HS, done);
+        BN_LD(0, 18);
+        bin_add_imm(c, 0, 0,
+                    (int)strlen(mac_tls_native_strings[
+                        BT_PEM_CERT_BEGIN]));
+        BN_ST(0, 21);
+        BN_LD(9, 0); BN_LD(10, 1);
+        bin_add_reg(c, 9, 9, 10);
+        bin_sub_reg(c, 1, 9, 0);
+        bt_str(c, BT_PEM_CERT_END, 2);
+        bin_bl(c, g_bt_lbl[BTL_FIND_STR]);
+        BN_ST(0, 19);
+        bin_cbz(c, 0, done);
+        bin_imm(c, 0, 1048576);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 6);
+        bin_cbz(c, 0, done);
+        BN_LD(0, 21);
+        BN_LD(9, 19);
+        bin_sub_reg(c, 1, 9, 0);
+        BN_LD(2, 6);
+        bin_imm(c, 3, 1048576);
+        bin_bl(c, g_bt_lbl[BTL_B64_DECODE]);
+        BN_ST(0, 22);
+        bin_cmp_imm0(c, 0);
+        size_t der_ok = bin_new_label(c);
+        bin_bcond(c, CC_GT, der_ok);
+        BN_LD(0, 6);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_ZERO(6);
+        bin_b(c, done);
+        bin_set_label(c, der_ok);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 6); BN_LD(2, 22);
+        bt_call(c, BT_SYM_CFDataCreate);
+        BN_ST(0, 13);
+        BN_LD(0, 6);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_ZERO(6);
+        BN_LD(9, 13);
+        bin_cbz(c, 9, done);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 13);
+        bt_call(c, BT_SYM_SecCertificateCreateWithData);
+        BN_ST(0, 23);
+        bt_release_local(c, 13);
+        BN_LD(9, 23);
+        size_t cert_ok = bin_new_label(c);
+        bin_cbnz(c, 9, cert_ok);
+        bt_log(c, BT_SRV_CERT_IMPORT);
+        bin_b(c, done);
+        bin_set_label(c, cert_ok);
+        BN_LD(10, 4);
+        bin_lsl_imm(c, 10, 10, 3);
+        bin_add_imm(c, 11, 31, 256);
+        bin_add_reg(c, 11, 11, 10);
+        bin_str_off(c, 9, 11, 0);
+        BN_LD(9, 4);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 4);
+        BN_LD(9, 19);
+        bin_add_imm(c, 9, 9,
+                    (int)strlen(mac_tls_native_strings[
+                        BT_PEM_CERT_END]));
+        BN_ST(9, 5);
+        bin_b(c, loop);
+        bin_set_label(c, unwrap);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bin_bl(c, g_bt_lbl[BTL_UNWRAP_KEY]);
+        BN_ST(0, 9); BN_ST(1, 10);
+        BN_ST(2, 11); BN_ST(3, 12);
+        size_t key_import = bin_new_label(c);
+        bin_cbnz(c, 0, key_import);
+        bt_log(c, BT_SRV_KEY_UNWRAP);
+        bin_b(c, done);
+        bin_set_label(c, key_import);
+        bin_movz(c, 0, 0, 0);
+        BN_LD(1, 9); BN_LD(2, 10);
+        bt_call(c, BT_SYM_CFDataCreate);
+        BN_ST(0, 13);
+        /* CFNumberCreate(NULL, kCFNumberIntType 9, &bits) */
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 9, 0);
+        bin_add_imm(c, 2, 31, 96);
+        bt_call(c, BT_SYM_CFNumberCreate);
+        BN_ST(0, 14);
+        /* keys and values: dereferenced constants only */
+        bin_add_imm(c, 10, 31, 1280);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrKeyType * 8);
+        bin_str_off(c, 9, 10, 0);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrKeyClass * 8);
+        bin_str_off(c, 9, 10, 8);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrKeySizeInBits * 8);
+        bin_str_off(c, 9, 10, 16);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrCanSign * 8);
+        bin_str_off(c, 9, 10, 24);
+        bin_add_imm(c, 10, 31, 1312);
+        BN_LD(9, 11);
+        size_t ec_value = bin_new_label(c);
+        size_t value_done = bin_new_label(c);
+        bin_cbnz(c, 9, ec_value);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrKeyTypeRSA * 8);
+        bin_b(c, value_done);
+        bin_set_label(c, ec_value);
+        bt_load_global(c, 9, TG_FN +
+                       BT_SYM_kSecAttrKeyTypeECSECPrimeRandom * 8);
+        bin_set_label(c, value_done);
+        bin_str_off(c, 9, 10, 0);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kSecAttrKeyClassPrivate * 8);
+        bin_str_off(c, 9, 10, 8);
+        BN_LD(9, 14);
+        bin_str_off(c, 9, 10, 16);
+        bt_load_global(c, 9, TG_FN + BT_SYM_kCFBooleanTrue * 8);
+        bin_str_off(c, 9, 10, 24);
+        BN_ZERO(15); BN_ZERO(16); BN_ZERO(17);
+        BN_LD(9, 14);
+        size_t make_attrs = bin_new_label(c);
+        bin_cbnz(c, 9, make_attrs);
+        size_t have_key = bin_new_label(c);
+        bin_b(c, have_key);
+        bin_set_label(c, make_attrs);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 1, 31, 1280);
+        bin_add_imm(c, 2, 31, 1312);
+        bin_movz(c, 3, 4, 0);
+        bt_load_global(c, 4, TG_FN +
+                       BT_SYM_kCFTypeDictionaryKeyCallBacks * 8);
+        bt_load_global(c, 5, TG_FN +
+                       BT_SYM_kCFTypeDictionaryValueCallBacks * 8);
+        bt_call(c, BT_SYM_CFDictionaryCreate);
+        BN_ST(0, 15);
+        BN_LD(9, 13);
+        size_t make_key = bin_new_label(c);
+        bin_cbz(c, 9, have_key);
+        BN_LD(9, 15);
+        bin_cbz(c, 9, have_key);
+        bin_set_label(c, make_key);
+        BN_LD(0, 13); BN_LD(1, 15);
+        bin_add_imm(c, 2, 31, 128);
+        bt_call(c, BT_SYM_SecKeyCreateWithData);
+        BN_ST(0, 17);
+        bin_set_label(c, have_key);
+        BN_LD(9, 17);
+        size_t key_ok = bin_new_label(c);
+        bin_cbnz(c, 9, key_ok);
+        BN_LD(0, 16);
+        bin_add_imm(c, 1, 31, 1344);
+        bin_bl(c, g_bt_lbl[BTL_ERROR_DETAIL]);
+        BN_ST(0, 20);
+        bt_log(c, BT_SRV_SECKEY);
+        BN_LD(9, 11);
+        size_t log_ec = bin_new_label(c);
+        size_t log_type_done = bin_new_label(c);
+        bin_cbnz(c, 9, log_ec);
+        bt_log(c, BT_RSA_WORD);
+        bin_b(c, log_type_done);
+        bin_set_label(c, log_ec);
+        bt_log(c, BT_EC_WORD);
+        bin_set_label(c, log_type_done);
+        bt_log(c, BT_SPACE);
+        BN_LD(0, 12);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_BIT_KEY);
+        BN_LD(0, 20);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bin_add_imm(c, 9, 31, 1344);
+        bin_ldrb_off(c, 10, 9, 0);
+        size_t detail_done = bin_new_label(c);
+        bin_cbz(c, 10, detail_done);
+        bt_log(c, BT_COLON_SPACE);
+        bin_add_imm(c, 0, 31, 1344);
+        bin_bl(c, g_bt_lbl[BTL_LOG_CSTR]);
+        bin_set_label(c, detail_done);
+        bt_log(c, BT_CLOSE_NL);
+        bin_set_label(c, key_ok);
+        bt_release_local(c, 16);
+        bt_release_local(c, 15);
+        bt_release_local(c, 14);
+        bt_release_local(c, 13);
+        BN_LD(9, 17);
+        bin_cbz(c, 9, done);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 9, 31, 256);
+        bin_ldr_off(c, 1, 9, 0);
+        BN_LD(2, 17);
+        bt_call(c, BT_SYM_SecIdentityCreate);
+        BN_ST(0, 7);
+        bt_release_local(c, 17);
+        BN_LD(9, 7);
+        size_t identity_ok = bin_new_label(c);
+        bin_cbnz(c, 9, identity_ok);
+        bt_log(c, BT_SRV_IDENTITY);
+        bin_b(c, done);
+        bin_set_label(c, identity_ok);
+        bin_add_imm(c, 10, 31, 768);
+        BN_LD(9, 7);
+        bin_str_off(c, 9, 10, 0);
+        BN_ZERO(20);
+        size_t items_loop = bin_new_label(c);
+        size_t items_done = bin_new_label(c);
+        bin_set_label(c, items_loop);
+        BN_LD(9, 20);
+        bin_add_imm(c, 9, 9, 1);
+        BN_LD(10, 4);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, items_done);
+        BN_LD(9, 20);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 20);
+        bin_lsl_imm(c, 9, 9, 3);
+        bin_add_imm(c, 10, 31, 256);
+        bin_add_reg(c, 10, 10, 9);
+        bin_ldr_off(c, 11, 10, 0);
+        bin_add_imm(c, 10, 31, 768);
+        bin_add_reg(c, 10, 10, 9);
+        bin_str_off(c, 11, 10, 0);
+        bin_b(c, items_loop);
+        bin_set_label(c, items_done);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 1, 31, 768);
+        BN_LD(2, 4);
+        bt_load_global(c, 3, TG_FN +
+                       BT_SYM_kCFTypeArrayCallBacks * 8);
+        bt_call(c, BT_SYM_CFArrayCreate);
+        BN_ST(0, 8);
+        bin_set_label(c, done);
+        BN_LD(9, 9);
+        size_t raw_done = bin_new_label(c);
+        bin_cbz(c, 9, raw_done);
+        BN_LD(0, 9); BN_LD(1, 10);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 9);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, raw_done);
+        bt_release_local(c, 7);
+        BN_ZERO(20);
+        size_t rel_loop = bin_new_label(c);
+        size_t rel_done = bin_new_label(c);
+        bin_set_label(c, rel_loop);
+        BN_LD(9, 20); BN_LD(10, 4);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, rel_done);
+        bin_lsl_imm(c, 9, 9, 3);
+        bin_add_imm(c, 10, 31, 256);
+        bin_add_reg(c, 10, 10, 9);
+        bin_ldr_off(c, 0, 10, 0);
+        bt_release(c, 0);
+        BN_LD(9, 20);
+        bin_add_imm(c, 9, 9, 1);
+        BN_ST(9, 20);
+        bin_b(c, rel_loop);
+        bin_set_label(c, rel_done);
+        BN_LD(0, 6);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(0, 0);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(9, 2);
+        size_t key_buf_done = bin_new_label(c);
+        bin_cbz(c, 9, key_buf_done);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, key_buf_done);
+        BN_LD(0, 8);
+    }
+    bn_epi(c, 2048);
+
+    /* configure(x0 context, x1 server) -> x0 1 or 0. TLS
+       1.2 floor, 1.3 ceiling, wanted suites intersected
+       with supported suites. Server fallback lists stay
+       authenticated encryption with forward secrecy only,
+       each refusal logged, like the interpreter. Cipher
+       suites are 16-bit values on Apple Silicon. */
+    bin_set_label(c, g_bt_lbl[BTL_CONFIGURE]);
+    bn_pro(c, 1024);
+    /* locals: 0 ctx, 1 server, 2 status, 3 supported count,
+       4 enabled count, 5 j, 6 fallback count;
+       supported sp+128, enabled sp+640, fallback sp+688 */
+    BN_ST(0, 0); BN_ST(1, 1);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        static const int wanted[] = {
+            0x1302, 0x1303, 0x1301, 0xc02c, 0xc030,
+            0xcca9, 0xcca8, 0xc02b, 0xc02f
+        };
+        static const int fallbacks[2][6] = {
+            { 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f },
+            { 0xc030, 0xcca8, 0xc02f, 0, 0, 0 }
+        };
+        static const int fallback_counts[2] = { 6, 3 };
+        BN_LD(0, 0);
+        bin_movz(c, 1, 8, 0);
+        bt_call(c, BT_SYM_SSLSetProtocolVersionMin);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 2);
+        size_t min_ok = bin_new_label(c);
+        bin_cbz(c, 0, min_ok);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, fail);
+        bt_str(c, BT_STAGE_VER_MIN, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STAGE_VER_MIN]), 0);
+        BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, fail);
+        bin_set_label(c, min_ok);
+        BN_LD(0, 0);
+        bin_movz(c, 1, 10, 0);
+        bt_call(c, BT_SYM_SSLSetProtocolVersionMax);
+        bt_sxtw(c, 0, 0);
+        size_t max_ok = bin_new_label(c);
+        bin_cbz(c, 0, max_ok);
+        BN_LD(0, 0);
+        bin_movz(c, 1, 8, 0);
+        bt_call(c, BT_SYM_SSLSetProtocolVersionMax);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 2);
+        bin_cbz(c, 0, max_ok);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, fail);
+        bt_str(c, BT_STR_SYM_SSLSetProtocolVersionMax, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLSetProtocolVersionMax]),
+                 0);
+        BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, fail);
+        bin_set_label(c, max_ok);
+        bin_movz(c, 9, 256, 0);
+        BN_ST(9, 3);
+        BN_LD(0, 0);
+        bin_add_imm(c, 1, 31, 128);
+        bin_add_imm(c, 2, 31, 24);
+        bt_call(c, BT_SYM_SSLGetSupportedCiphers);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 2);
+        size_t supported_ok = bin_new_label(c);
+        bin_cbz(c, 0, supported_ok);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, fail);
+        bt_str(c, BT_STR_SYM_SSLGetSupportedCiphers, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLGetSupportedCiphers]),
+                 0);
+        BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, fail);
+        bin_set_label(c, supported_ok);
+        BN_LD(9, 3);
+        bin_cmp_imm(c, 9, 256);
+        size_t count_ok = bin_new_label(c);
+        bin_bcond(c, CC_LS, count_ok);
+        bin_movz(c, 9, 256, 0);
+        BN_ST(9, 3);
+        bin_set_label(c, count_ok);
+        BN_ZERO(4);
+        for (size_t w = 0;
+             w < sizeof(wanted) / sizeof(wanted[0]); w++) {
+            size_t loop = bin_new_label(c);
+            size_t next_w = bin_new_label(c);
+            BN_ZERO(5);
+            bin_set_label(c, loop);
+            BN_LD(9, 5); BN_LD(10, 3);
+            bin_cmp_reg(c, 9, 10);
+            bin_bcond(c, CC_HS, next_w);
+            bin_add_imm(c, 10, 31, 128);
+            BN_LD(9, 5);
+            bin_lsl_imm(c, 9, 9, 1);
+            bin_add_reg(c, 10, 10, 9);
+            bin_word(c, 0x79400000u | (10u << 5) | 11u);
+            /* ldrh w11, [x10] */
+            bin_cmp_imm(c, 11, wanted[w]);
+            size_t match = bin_new_label(c);
+            bin_bcond(c, CC_EQ, match);
+            BN_LD(9, 5);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 5);
+            bin_b(c, loop);
+            bin_set_label(c, match);
+            bin_add_imm(c, 10, 31, 640);
+            BN_LD(9, 4);
+            bin_lsl_imm(c, 9, 9, 1);
+            bin_add_reg(c, 10, 10, 9);
+            bin_movz(c, 11, (uint64_t)wanted[w], 0);
+            bin_word(c, 0x79000000u | (10u << 5) | 11u);
+            /* strh w11, [x10] */
+            BN_LD(9, 4);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 4);
+            bin_set_label(c, next_w);
+        }
+        BN_LD(9, 4);
+        size_t have_enabled = bin_new_label(c);
+        bin_cbnz(c, 9, have_enabled);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, fail);
+        bt_log(c, BT_SRV_NO_CIPHER);
+        bin_b(c, fail);
+        bin_set_label(c, have_enabled);
+        BN_LD(0, 0);
+        bin_add_imm(c, 1, 31, 640);
+        BN_LD(2, 4);
+        bt_call(c, BT_SYM_SSLSetEnabledCiphers);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 2);
+        size_t enabled_ok = bin_new_label(c);
+        bin_cbz(c, 0, enabled_ok);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, fail);
+        bt_str(c, BT_STAGE_CIPHER_FULL, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STAGE_CIPHER_FULL]), 0);
+        BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        for (int f = 0; f < 2; f++) {
+            BN_ZERO(6);
+            for (int w = 0; w < fallback_counts[f]; w++) {
+                size_t loop = bin_new_label(c);
+                size_t next_w = bin_new_label(c);
+                BN_ZERO(5);
+                bin_set_label(c, loop);
+                BN_LD(9, 5); BN_LD(10, 3);
+                bin_cmp_reg(c, 9, 10);
+                bin_bcond(c, CC_HS, next_w);
+                bin_add_imm(c, 10, 31, 128);
+                BN_LD(9, 5);
+                bin_lsl_imm(c, 9, 9, 1);
+                bin_add_reg(c, 10, 10, 9);
+                bin_word(c, 0x79400000u | (10u << 5) | 11u);
+                bin_cmp_imm(c, 11, fallbacks[f][w]);
+                size_t match = bin_new_label(c);
+                bin_bcond(c, CC_EQ, match);
+                BN_LD(9, 5);
+                bin_add_imm(c, 9, 9, 1);
+                BN_ST(9, 5);
+                bin_b(c, loop);
+                bin_set_label(c, match);
+                bin_add_imm(c, 10, 31, 688);
+                BN_LD(9, 6);
+                bin_lsl_imm(c, 9, 9, 1);
+                bin_add_reg(c, 10, 10, 9);
+                bin_movz(c, 11, (uint64_t)fallbacks[f][w], 0);
+                bin_word(c, 0x79000000u | (10u << 5) | 11u);
+                BN_LD(9, 6);
+                bin_add_imm(c, 9, 9, 1);
+                BN_ST(9, 6);
+                bin_set_label(c, next_w);
+            }
+            BN_LD(9, 6);
+            size_t try_it = bin_new_label(c);
+            size_t next_f = bin_new_label(c);
+            bin_cbnz(c, 9, try_it);
+            bin_b(c, next_f);
+            bin_set_label(c, try_it);
+            BN_LD(0, 0);
+            bin_add_imm(c, 1, 31, 688);
+            BN_LD(2, 6);
+            bt_call(c, BT_SYM_SSLSetEnabledCiphers);
+            bt_sxtw(c, 0, 0);
+            BN_ST(0, 2);
+            size_t fallback_ok = bin_new_label(c);
+            bin_cbz(c, 0, fallback_ok);
+            bt_str(c, BT_STAGE_CIPHER_FALLBACK, 0);
+            bin_movz(c, 1, strlen(mac_tls_native_strings[
+                               BT_STAGE_CIPHER_FALLBACK]), 0);
+            BN_LD(2, 2);
+            bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+            bin_b(c, next_f);
+            bin_set_label(c, fallback_ok);
+            bt_log(c, BT_SRV_FALLBACK_OK);
+            bin_movz(c, 0, (uint64_t)(f + 1), 0);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_ACCEPTED);
+            BN_LD(0, 6);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_SUITES);
+            bin_b(c, enabled_ok);
+            bin_set_label(c, next_f);
+        }
+        bin_b(c, fail);
+        bin_set_label(c, enabled_ok);
+        bin_movz(c, 0, 1, 0);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 1024);
+
+    /* set_alpn(x0 context, x1 io, x2 server) -> x0 1 or 0.
+       ALPN http/1.1. A server refusal is logged and the
+       handshake continues without ALPN, because ALPN is a
+       preference, not a security check; a client refusal
+       refuses, like the interpreter. */
+    bin_set_label(c, g_bt_lbl[BTL_SET_ALPN]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_movz(c, 0, 0, 0);
+        bt_str(c, BT_ALPN, 1);
+        bin_imm(c, 2, 0x08000100u);
+        bt_call(c, BT_SYM_CFStringCreateWithCString);
+        BN_LD(9, 1);
+        bin_str_off(c, 0, 9, 8);
+        bin_cbz(c, 0, fail);
+        bin_str_off(c, 0, 31, 64);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 1, 31, 64);
+        bin_movz(c, 2, 1, 0);
+        bt_load_global(c, 3, TG_FN +
+                       BT_SYM_kCFTypeArrayCallBacks * 8);
+        bt_call(c, BT_SYM_CFArrayCreate);
+        BN_LD(9, 1);
+        bin_str_off(c, 0, 9, 16);
+        bin_cbz(c, 0, fail);
+        BN_LD(0, 0);
+        BN_LD(9, 1);
+        bin_ldr_off(c, 1, 9, 16);
+        bt_call(c, BT_SYM_SSLSetALPNProtocols);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 3);
+        size_t ok = bin_new_label(c);
+        bin_cbz(c, 0, ok);
+        BN_LD(9, 2);
+        bin_cbz(c, 9, fail);
+        bt_log(c, BT_SRV_ALPN_REFUSED);
+        BN_LD(0, 3);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_SPACE);
+        BN_LD(0, 3);
+        bin_bl(c, g_bt_lbl[BTL_STATUS_NAME]);
+        bt_log_span(c);
+        bt_log(c, BT_ALPN_CONTINUE);
+        bin_set_label(c, ok);
+        bin_movz(c, 0, 1, 0);
+        bin_b(c, out);
+        bin_set_label(c, fail);
+        bin_movz(c, 0, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 128);
+
+    /* verify_peer(x0 context, x1 host ptr, x2 host len) ->
+       x0 1 only on a true SecTrustEvaluateWithError. A
+       fresh trust object is built from the peer
+       certificates with an SSL policy naming the granted
+       host, so chain, expiry, and IP SAN are mandatory.
+       The runner CA anchor is added and system anchors
+       still count; it never replaces a check. */
+    bin_set_label(c, g_bt_lbl[BTL_VERIFY_PEER]);
+    bn_pro(c, 1024);
+    /* locals: 0 ctx, 1 host, 2 len, 3 certificates, 4 trust,
+       5 host string, 6 policy, 7 anchors, 8 status,
+       9 error, 10 good, 11 code, 12 i;
+       host buffer sp+128, detail sp+384 */
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3); BN_ZERO(4); BN_ZERO(5); BN_ZERO(6);
+    BN_ZERO(7); BN_ZERO(9); BN_ZERO(10);
+    {
+        size_t done = bin_new_label(c);
+        BN_ZERO(12);
+        size_t copy_loop = bin_new_label(c);
+        size_t copy_done = bin_new_label(c);
+        bin_set_label(c, copy_loop);
+        BN_LD(9, 12); BN_LD(10, 2);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, copy_done);
+        BN_LD(9, 1); BN_LD(10, 12);
+        bin_ldrb_reg(c, 11, 9, 10);
+        bin_cmp_imm(c, 11, 'A');
+        size_t keep = bin_new_label(c);
+        bin_bcond(c, CC_LO, keep);
+        bin_cmp_imm(c, 11, 'Z');
+        bin_bcond(c, CC_HI, keep);
+        bin_add_imm(c, 11, 11, 32);
+        bin_set_label(c, keep);
+        bin_add_imm(c, 9, 31, 128);
+        BN_LD(10, 12);
+        bin_strb_reg(c, 11, 9, 10);
+        bin_add_imm(c, 10, 10, 1);
+        BN_ST(10, 12);
+        bin_b(c, copy_loop);
+        bin_set_label(c, copy_done);
+        bin_add_imm(c, 9, 31, 128);
+        BN_LD(10, 2);
+        bin_strb_reg(c, 31, 9, 10);
+        BN_LD(0, 0);
+        bin_add_imm(c, 1, 31, 24);
+        bt_call(c, BT_SYM_SSLCopyPeerCertificates);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 8);
+        size_t certs_ok = bin_new_label(c);
+        size_t no_cert = bin_new_label(c);
+        bin_cbnz(c, 0, no_cert);
+        BN_LD(9, 3);
+        bin_cbz(c, 9, no_cert);
+        bin_b(c, certs_ok);
+        bin_set_label(c, no_cert);
+        bt_log(c, BT_NO_CERT);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_OPEN_PAREN);
+        BN_LD(0, 8);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, done);
+        bin_set_label(c, certs_ok);
+        bin_movz(c, 0, 0, 0);
+        bin_add_imm(c, 1, 31, 128);
+        bin_imm(c, 2, 0x08000100u);
+        bt_call(c, BT_SYM_CFStringCreateWithCString);
+        BN_ST(0, 5);
+        bin_cbz(c, 0, done);
+        bin_movz(c, 0, 1, 0);
+        BN_LD(1, 5);
+        bt_call(c, BT_SYM_SecPolicyCreateSSL);
+        BN_ST(0, 6);
+        bin_cbz(c, 0, done);
+        BN_LD(0, 3); BN_LD(1, 6);
+        bin_add_imm(c, 2, 31, 32);
+        bt_call(c, BT_SYM_SecTrustCreateWithCertificates);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 8);
+        size_t trust_good = bin_new_label(c);
+        size_t trust_bad = bin_new_label(c);
+        bin_cbnz(c, 0, trust_bad);
+        BN_LD(9, 4);
+        bin_cbz(c, 9, trust_bad);
+        bin_b(c, trust_good);
+        bin_set_label(c, trust_bad);
+        bt_log(c, BT_TRUST_BUILD);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_OPEN_PAREN);
+        BN_LD(0, 8);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, done);
+        bin_set_label(c, trust_good);
+        BN_STATE_LD(9, NG_TLS_CA);
+        size_t evaluate = bin_new_label(c);
+        bin_cbz(c, 9, evaluate);
+        BN_STATE_LD(0, NG_TLS_CA);
+        bin_bl(c, g_bt_lbl[BTL_LOAD_CA]);
+        BN_ST(0, 7);
+        size_t anchors_ok = bin_new_label(c);
+        bin_cbnz(c, 0, anchors_ok);
+        bt_log(c, BT_CA_LOAD);
+        BN_STATE_LD(0, NG_TLS_CA);
+        bin_bl(c, g_bt_lbl[BTL_LOG_CSTR]);
+        bt_log(c, BT_COMMA_REFUSED);
+        bin_b(c, done);
+        bin_set_label(c, anchors_ok);
+        BN_LD(0, 4); BN_LD(1, 7);
+        bt_call(c, BT_SYM_SecTrustSetAnchorCertificates);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 8);
+        size_t set_ok = bin_new_label(c);
+        bin_cbz(c, 0, set_ok);
+        bt_log(c, BT_CA_ANCHOR);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_OPEN_PAREN);
+        BN_LD(0, 8);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, done);
+        bin_set_label(c, set_ok);
+        BN_LD(0, 4);
+        bin_movz(c, 1, 0, 0);
+        bt_call(c, BT_SYM_SecTrustSetAnchorCertificatesOnly);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 8);
+        size_t widen_ok = bin_new_label(c);
+        bin_cbz(c, 0, widen_ok);
+        bt_log(c, BT_CA_WIDEN);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_OPEN_PAREN);
+        BN_LD(0, 8);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, done);
+        bin_set_label(c, widen_ok);
+        bin_set_label(c, evaluate);
+        BN_LD(0, 4);
+        bin_add_imm(c, 1, 31, 72);
+        bt_call(c, BT_SYM_SecTrustEvaluateWithError);
+        bin_and_mask(c, 9, 0, 8);
+        BN_ST(9, 10);
+        bin_cbnz(c, 9, done);
+        BN_LD(0, 9);
+        bin_add_imm(c, 1, 31, 384);
+        bin_bl(c, g_bt_lbl[BTL_ERROR_DETAIL]);
+        BN_ST(0, 11);
+        bt_log(c, BT_VERIFY_FAIL);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_OPEN_PAREN);
+        BN_LD(0, 11);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bin_add_imm(c, 9, 31, 384);
+        bin_ldrb_off(c, 10, 9, 0);
+        size_t detail_done = bin_new_label(c);
+        bin_cbz(c, 10, detail_done);
+        bt_log(c, BT_COLON_SPACE);
+        bin_add_imm(c, 0, 31, 384);
+        bin_bl(c, g_bt_lbl[BTL_LOG_CSTR]);
+        bin_set_label(c, detail_done);
+        bt_log(c, BT_REFUSED_END);
+        bin_set_label(c, done);
+        bt_release_local(c, 9);
+        bt_release_local(c, 7);
+        bt_release_local(c, 4);
+        bt_release_local(c, 6);
+        bt_release_local(c, 5);
+        bt_release_local(c, 3);
+        BN_LD(0, 10);
+    }
+    bn_epi(c, 1024);
+
+    /* client_hs(x0 fd, x1 host ptr, x2 host len) -> x0
+       context, x1 io state, or 0 and 0. Break on server
+       authentication makes trust evaluation mandatory
+       before the handshake continues and before any program
+       byte. Native hosts are IP literals, so no SNI is
+       sent; the trust policy still names the IP. */
+    bin_set_label(c, g_bt_lbl[BTL_CLIENT_HS]);
+    bn_pro(c, 256);
+    /* locals: 0 fd, 1 host, 2 len, 3 context, 4 io,
+       5 status, 6 deadline, 7 verified, 8 negotiated */
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3); BN_ZERO(4); BN_ZERO(7);
+    {
+        size_t cleanup = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_bl(c, g_bt_lbl[BTL_LOAD]);
+        size_t loaded = bin_new_label(c);
+        bin_cbnz(c, 0, loaded);
+        bt_log(c, BT_UNAVAILABLE);
+        bin_b(c, cleanup);
+        bin_set_label(c, loaded);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 1, 0);           /* client side */
+        bin_movz(c, 2, 0, 0);           /* stream */
+        bt_call(c, BT_SYM_SSLCreateContext);
+        BN_ST(0, 3);
+        bin_cbz(c, 0, cleanup);
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 4);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 4);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(9, 4); BN_LD(10, 0);
+        bin_str_off(c, 10, 9, 0);
+        BN_LD(0, 3);
+        bin_adr_code(c, 1, g_bt_lbl[BTL_READ_CB]);
+        bin_adr_code(c, 2, g_bt_lbl[BTL_WRITE_CB]);
+        bt_call(c, BT_SYM_SSLSetIOFuncs);
+        bt_sxtw(c, 0, 0);
+        bin_cbnz(c, 0, cleanup);
+        BN_LD(0, 3); BN_LD(1, 4);
+        bt_call(c, BT_SYM_SSLSetConnection);
+        bt_sxtw(c, 0, 0);
+        bin_cbnz(c, 0, cleanup);
+        BN_LD(0, 3);
+        bin_movz(c, 1, 0, 0);           /* break on server auth */
+        bin_movz(c, 2, 1, 0);
+        bt_call(c, BT_SYM_SSLSetSessionOption);
+        bt_sxtw(c, 0, 0);
+        bin_cbnz(c, 0, cleanup);
+        BN_LD(0, 3);
+        bin_movz(c, 1, 0, 0);
+        bin_bl(c, g_bt_lbl[BTL_CONFIGURE]);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 3); BN_LD(1, 4);
+        bin_movz(c, 2, 0, 0);
+        bin_bl(c, g_bt_lbl[BTL_SET_ALPN]);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 0);
+        bin_bl(c, g_bt_lbl[BTL_NONBLOCK]);
+        bin_cbz(c, 0, cleanup);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        bin_add_imm(c, 9, 0, 5000);
+        BN_ST(9, 6);
+        size_t loop = bin_new_label(c);
+        size_t hs_done = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 6);
+        bin_cmp_reg(c, 0, 9);
+        size_t in_time = bin_new_label(c);
+        bin_bcond(c, CC_LO, in_time);
+        bt_log(c, BT_HS_WITH);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_HS_TIMEOUT);
+        bin_b(c, cleanup);
+        bin_set_label(c, in_time);
+        BN_LD(9, 4);
+        bin_str_off(c, 31, 9, 24);
+        bin_str_off(c, 31, 9, 32);
+        bin_str_off(c, 31, 9, 40);
+        BN_LD(0, 3);
+        bt_call(c, BT_SYM_SSLHandshake);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 5);
+        bin_cbz(c, 0, hs_done);
+        bn_cmp_imm(c, 0, -9841);
+        size_t not_auth = bin_new_label(c);
+        bin_bcond(c, CC_NE, not_auth);
+        BN_LD(0, 3); BN_LD(1, 1); BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_VERIFY_PEER]);
+        bin_cbz(c, 0, cleanup);
+        bin_movz(c, 9, 1, 0);
+        BN_ST(9, 7);
+        bin_b(c, loop);
+        bin_set_label(c, not_auth);
+        BN_LD(9, 5);
+        bn_cmp_imm(c, 9, -9803);
+        size_t hs_fail = bin_new_label(c);
+        bin_bcond(c, CC_NE, hs_fail);
+        BN_LD(9, 4);
+        bin_ldr_off(c, 10, 9, 40);
+        bin_cbnz(c, 10, loop);
+        BN_LD(0, 4); BN_LD(1, 6);
+        bin_bl(c, g_bt_lbl[BTL_WAIT]);
+        bin_cbnz(c, 0, loop);
+        bin_set_label(c, hs_fail);
+        bt_log(c, BT_HS_WITH);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_FAILED_OPEN);
+        BN_LD(0, 5);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_SPACE);
+        BN_LD(0, 5);
+        bin_bl(c, g_bt_lbl[BTL_STATUS_NAME]);
+        bt_log_span(c);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, cleanup);
+        bin_set_label(c, hs_done);
+        BN_LD(9, 7);
+        size_t verified = bin_new_label(c);
+        bin_cbnz(c, 9, verified);
+        BN_LD(0, 3); BN_LD(1, 1); BN_LD(2, 2);
+        bin_bl(c, g_bt_lbl[BTL_VERIFY_PEER]);
+        bin_cbz(c, 0, cleanup);
+        bin_set_label(c, verified);
+        BN_ZERO(8);
+        BN_LD(0, 3);
+        bin_add_imm(c, 1, 31, 64);
+        bt_call(c, BT_SYM_SSLGetNegotiatedProtocolVersion);
+        bt_sxtw(c, 0, 0);
+        size_t version_bad = bin_new_label(c);
+        bin_cbnz(c, 0, version_bad);
+        BN_LD(9, 8);
+        bin_cmp_imm(c, 9, 8);
+        bin_bcond(c, CC_LT, version_bad);
+        bin_cmp_imm(c, 9, 9);
+        bin_bcond(c, CC_EQ, version_bad);
+        BN_LD(0, 3); BN_LD(1, 4);
+        bin_b(c, out);
+        bin_set_label(c, version_bad);
+        bt_log(c, BT_BELOW);
+        BN_LD(0, 1); BN_LD(1, 2);
+        bt_log_span(c);
+        bt_log(c, BT_COMMA_REFUSED);
+        bin_set_label(c, cleanup);
+        bt_release_local(c, 3);
+        BN_LD(9, 4);
+        size_t io_done = bin_new_label(c);
+        bin_cbz(c, 9, io_done);
+        bin_ldr_off(c, 0, 9, 16);
+        bt_release(c, 0);
+        BN_LD(9, 4);
+        bin_ldr_off(c, 0, 9, 8);
+        bt_release(c, 0);
+        BN_LD(0, 4);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, io_done);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 256);
+
+    /* server_hs(x0 fd, x1 identity array) -> x0 context,
+       x1 io state, or 0 and 0. Every setup stage names
+       itself on stderr when it refuses. Plain TCP lands in
+       the handshake failure: no plaintext is read or sent,
+       the caller closes the socket. */
+    bin_set_label(c, g_bt_lbl[BTL_SERVER_HS]);
+    bn_pro(c, 256);
+    /* locals: 0 fd, 1 array, 2 context, 3 io, 4 status,
+       5 deadline, 6 negotiated, 7 cipher, 8 cipher status */
+    BN_ST(0, 0); BN_ST(1, 1);
+    BN_ZERO(2); BN_ZERO(3);
+    {
+        size_t cleanup = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);           /* server side */
+        bin_movz(c, 2, 0, 0);
+        bt_call(c, BT_SYM_SSLCreateContext);
+        BN_ST(0, 2);
+        bin_movz(c, 0, 64, 0);
+        bin_bl(c, heap[HEAP_ALLOC_RAW]);
+        BN_ST(0, 3);
+        size_t io_ok = bin_new_label(c);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 3);
+        bin_movz(c, 1, 64, 0);
+        bin_bl(c, heap[HEAP_MEMSET0]);
+        BN_LD(9, 3); BN_LD(10, 0);
+        bin_str_off(c, 10, 9, 0);
+        bin_set_label(c, io_ok);
+        BN_LD(9, 2);
+        size_t ctx_ok = bin_new_label(c);
+        bin_cbnz(c, 9, ctx_ok);
+        bt_log(c, BT_SRV_CREATE_NULL);
+        bin_b(c, cleanup);
+        bin_set_label(c, ctx_ok);
+        BN_LD(0, 2);
+        bin_adr_code(c, 1, g_bt_lbl[BTL_READ_CB]);
+        bin_adr_code(c, 2, g_bt_lbl[BTL_WRITE_CB]);
+        bt_call(c, BT_SYM_SSLSetIOFuncs);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        size_t stage_ok = bin_new_label(c);
+        bin_cbz(c, 0, stage_ok);
+        bt_str(c, BT_STR_SYM_SSLSetIOFuncs, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLSetIOFuncs]), 0);
+        BN_LD(2, 4);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, cleanup);
+        bin_set_label(c, stage_ok);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bt_call(c, BT_SYM_SSLSetConnection);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        stage_ok = bin_new_label(c);
+        bin_cbz(c, 0, stage_ok);
+        bt_str(c, BT_STR_SYM_SSLSetConnection, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLSetConnection]), 0);
+        BN_LD(2, 4);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, cleanup);
+        bin_set_label(c, stage_ok);
+        BN_LD(0, 2); BN_LD(1, 1);
+        bt_call(c, BT_SYM_SSLSetCertificate);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        stage_ok = bin_new_label(c);
+        bin_cbz(c, 0, stage_ok);
+        bt_str(c, BT_STR_SYM_SSLSetCertificate, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLSetCertificate]), 0);
+        BN_LD(2, 4);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, cleanup);
+        bin_set_label(c, stage_ok);
+        BN_LD(0, 2);
+        bin_movz(c, 1, 0, 0);           /* never authenticate */
+        bt_call(c, BT_SYM_SSLSetClientSideAuthenticate);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        stage_ok = bin_new_label(c);
+        bin_cbz(c, 0, stage_ok);
+        bt_str(c, BT_STR_SYM_SSLSetClientSideAuthenticate, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLSetClientSideAuthenticate]),
+                 0);
+        BN_LD(2, 4);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, cleanup);
+        bin_set_label(c, stage_ok);
+        BN_LD(0, 2);
+        bin_movz(c, 1, 1, 0);
+        bin_bl(c, g_bt_lbl[BTL_CONFIGURE]);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bin_movz(c, 2, 1, 0);
+        bin_bl(c, g_bt_lbl[BTL_SET_ALPN]);
+        bin_cbz(c, 0, cleanup);
+        BN_LD(0, 0);
+        bin_bl(c, g_bt_lbl[BTL_NONBLOCK]);
+        size_t nonblock_ok = bin_new_label(c);
+        bin_cbnz(c, 0, nonblock_ok);
+        bt_log(c, BT_SRV_NONBLOCK);
+        bin_b(c, cleanup);
+        bin_set_label(c, nonblock_ok);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        bin_add_imm(c, 9, 0, 5000);
+        BN_ST(9, 5);
+        size_t loop = bin_new_label(c);
+        size_t hs_done = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 5);
+        bin_cmp_reg(c, 0, 9);
+        size_t in_time = bin_new_label(c);
+        bin_bcond(c, CC_LO, in_time);
+        bt_log(c, BT_SRV_HS_TIMEOUT);
+        bin_b(c, cleanup);
+        bin_set_label(c, in_time);
+        BN_LD(9, 3);
+        bin_str_off(c, 31, 9, 24);
+        bin_str_off(c, 31, 9, 32);
+        bin_str_off(c, 31, 9, 40);
+        BN_LD(0, 2);
+        bt_call(c, BT_SYM_SSLHandshake);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        bin_cbz(c, 0, hs_done);
+        bn_cmp_imm(c, 0, -9803);
+        size_t hs_fail = bin_new_label(c);
+        bin_bcond(c, CC_NE, hs_fail);
+        BN_LD(9, 3);
+        bin_ldr_off(c, 10, 9, 40);
+        bin_cbnz(c, 10, loop);
+        BN_LD(0, 3); BN_LD(1, 5);
+        bin_bl(c, g_bt_lbl[BTL_WAIT]);
+        bin_cbnz(c, 0, loop);
+        bin_set_label(c, hs_fail);
+        bt_str(c, BT_STR_SYM_SSLHandshake, 0);
+        bin_movz(c, 1, strlen(mac_tls_native_strings[
+                           BT_STR_SYM_SSLHandshake]), 0);
+        BN_LD(2, 4);
+        bin_bl(c, g_bt_lbl[BTL_STAGE_FAIL]);
+        bin_b(c, cleanup);
+        bin_set_label(c, hs_done);
+        BN_ZERO(6);
+        BN_LD(0, 2);
+        bin_add_imm(c, 1, 31, 48);
+        bt_call(c, BT_SYM_SSLGetNegotiatedProtocolVersion);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        size_t version_bad = bin_new_label(c);
+        bin_cbnz(c, 0, version_bad);
+        BN_LD(9, 6);
+        bin_cmp_imm(c, 9, 8);
+        bin_bcond(c, CC_LT, version_bad);
+        bin_cmp_imm(c, 9, 9);
+        bin_bcond(c, CC_EQ, version_bad);
+        size_t version_ok = bin_new_label(c);
+        bin_b(c, version_ok);
+        bin_set_label(c, version_bad);
+        bt_log(c, BT_SRV_NEGOTIATED);
+        BN_LD(0, 4);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_SPACE);
+        BN_LD(0, 4);
+        bin_bl(c, g_bt_lbl[BTL_STATUS_NAME]);
+        bt_log_span(c);
+        bt_log(c, BT_VERSION_WORD);
+        BN_LD(0, 6);
+        bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+        bt_log(c, BT_REFUSED_END);
+        bin_b(c, cleanup);
+        bin_set_label(c, version_ok);
+        BN_ZERO(7);
+        bin_imm(c, 9, (uint64_t)(int64_t)-50);
+        BN_ST(9, 8);
+        bt_load_global(c, 9, TG_FN +
+                       BT_SYM_SSLGetNegotiatedCipher * 8);
+        size_t cipher_log = bin_new_label(c);
+        bin_cbz(c, 9, cipher_log);
+        BN_LD(0, 2);
+        bin_add_imm(c, 1, 31, 56);
+        bt_call(c, BT_SYM_SSLGetNegotiatedCipher);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 8);
+        bin_set_label(c, cipher_log);
+        bt_log(c, BT_SRV_HS_OK);
+        BN_LD(9, 6);
+        bin_cmp_imm(c, 9, 10);
+        size_t log_12 = bin_new_label(c);
+        size_t log_proto_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, log_12);
+        bt_log(c, BT_TLS13);
+        bin_b(c, log_proto_done);
+        bin_set_label(c, log_12);
+        bt_log(c, BT_TLS12);
+        bin_set_label(c, log_proto_done);
+        bt_log(c, BT_CIPHER_WORD);
+        BN_LD(0, 7);
+        bin_and_mask(c, 0, 0, 16);
+        bin_bl(c, g_bt_lbl[BTL_LOG_HEX4]);
+        BN_LD(9, 8);
+        size_t cipher_ok = bin_new_label(c);
+        bin_cbz(c, 9, cipher_ok);
+        bt_log(c, BT_CIPHER_QUERY_FAILED);
+        bin_set_label(c, cipher_ok);
+        bt_log(c, BT_NEWLINE);
+        BN_LD(0, 2); BN_LD(1, 3);
+        bin_b(c, out);
+        bin_set_label(c, cleanup);
+        bt_release_local(c, 2);
+        BN_LD(9, 3);
+        size_t io_done = bin_new_label(c);
+        bin_cbz(c, 9, io_done);
+        bin_ldr_off(c, 0, 9, 16);
+        bt_release(c, 0);
+        BN_LD(9, 3);
+        bin_ldr_off(c, 0, 9, 8);
+        bt_release(c, 0);
+        BN_LD(0, 3);
+        bin_bl(c, heap[HEAP_FREE]);
+        bin_set_label(c, io_done);
+        bin_movz(c, 0, 0, 0);
+        bin_movz(c, 1, 0, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 256);
+
+    /* tls_read(x0 object, x1 buffer, x2 max) -> x0 bytes
+       or -1, inside one 5 second deadline checked before
+       every SSLRead, like the interpreter. */
+    bin_set_label(c, g_bt_lbl[BTL_TLS_READ]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bt_load_global(c, 9, TG_OK);
+        bin_cbz(c, 9, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 64);
+        bin_cbz(c, 10, fail);
+        bin_ldr_off(c, 10, 9, 72);
+        bin_cbz(c, 10, fail);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        bin_add_imm(c, 9, 0, 5000);
+        BN_ST(9, 3);
+        size_t loop = bin_new_label(c);
+        bin_set_label(c, loop);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 3);
+        bin_cmp_reg(c, 0, 9);
+        bin_bcond(c, CC_HS, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 72);
+        bin_str_off(c, 31, 9, 24);
+        bin_str_off(c, 31, 9, 32);
+        bin_str_off(c, 31, 9, 40);
+        BN_ZERO(4);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 64);
+        BN_LD(1, 1); BN_LD(2, 2);
+        bin_add_imm(c, 3, 31, 32);
+        bt_call(c, BT_SYM_SSLRead);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 5);
+        BN_LD(9, 4);
+        size_t retry = bin_new_label(c);
+        bin_cbnz(c, 9, out);
+        BN_LD(9, 5);
+        bn_cmp_imm(c, 9, -9803);
+        bin_bcond(c, CC_NE, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 72);
+        bin_ldr_off(c, 10, 9, 40);
+        bin_cbnz(c, 10, loop);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 72);
+        BN_LD(1, 3);
+        bin_bl(c, g_bt_lbl[BTL_WAIT]);
+        bin_cbnz(c, 0, loop);
+        bin_b(c, fail);
+        (void)retry;
+        bin_set_label(c, out);
+        BN_LD(0, 4);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, fail);
+        bin_imm(c, 0, (uint64_t)(int64_t)-1);
+        bin_set_label(c, done);
+    }
+    bn_epi(c, 128);
+
+    /* tls_write(x0 object, x1 buffer, x2 len) -> x0 sent
+       or -1 when nothing moved. One 5 second deadline for
+       this chunk; the caller chunks at 16384 bytes, like
+       the interpreter. */
+    bin_set_label(c, g_bt_lbl[BTL_TLS_WRITE]);
+    bn_pro(c, 128);
+    BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
+    BN_ZERO(3);
+    {
+        size_t fail = bin_new_label(c);
+        size_t out = bin_new_label(c);
+        bt_load_global(c, 9, TG_OK);
+        bin_cbz(c, 9, fail);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 64);
+        bin_cbz(c, 10, fail);
+        bin_ldr_off(c, 10, 9, 72);
+        bin_cbz(c, 10, fail);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        bin_add_imm(c, 9, 0, 5000);
+        BN_ST(9, 4);
+        size_t loop = bin_new_label(c);
+        size_t done_loop = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 3); BN_LD(10, 2);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, done_loop);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 4);
+        bin_cmp_reg(c, 0, 9);
+        size_t in_time = bin_new_label(c);
+        bin_bcond(c, CC_LO, in_time);
+        BN_LD(9, 3);
+        bin_cbnz(c, 9, out);
+        bin_b(c, fail);
+        bin_set_label(c, in_time);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 72);
+        bin_str_off(c, 31, 9, 24);
+        bin_str_off(c, 31, 9, 32);
+        bin_str_off(c, 31, 9, 40);
+        BN_ZERO(5);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 64);
+        BN_LD(1, 1); BN_LD(9, 3);
+        bin_add_reg(c, 1, 1, 9);
+        BN_LD(2, 2);
+        bin_sub_reg(c, 2, 2, 9);
+        bin_add_imm(c, 3, 31, 40);
+        bt_call(c, BT_SYM_SSLWrite);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 6);
+        BN_LD(9, 3); BN_LD(10, 5);
+        bin_add_reg(c, 9, 9, 10);
+        BN_ST(9, 3);
+        BN_LD(10, 2);
+        bin_cmp_reg(c, 9, 10);
+        bin_bcond(c, CC_HS, done_loop);
+        BN_LD(9, 6);
+        bn_cmp_imm(c, 9, -9803);
+        size_t check_progress = bin_new_label(c);
+        bin_bcond(c, CC_NE, check_progress);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 9, 9, 72);
+        bin_ldr_off(c, 10, 9, 40);
+        bin_cbnz(c, 10, loop);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 0, 9, 72);
+        BN_LD(1, 4);
+        bin_bl(c, g_bt_lbl[BTL_WAIT]);
+        bin_cbnz(c, 0, loop);
+        bin_set_label(c, check_progress);
+        BN_LD(9, 5);
+        bin_cbnz(c, 9, loop);
+        BN_LD(9, 3);
+        bin_cbnz(c, 9, out);
+        bin_b(c, fail);
+        bin_set_label(c, done_loop);
+        bin_set_label(c, out);
+        BN_LD(0, 3);
+        size_t done = bin_new_label(c);
+        bin_b(c, done);
+        bin_set_label(c, fail);
+        bin_imm(c, 0, (uint64_t)(int64_t)-1);
+        bin_set_label(c, done);
+    }
+    bn_epi(c, 128);
+
+    /* destroy_conn(x0 object): best effort close notify
+       inside one second, then release the context and ALPN
+       objects and free the callback state, exactly once.
+       The socket close by the caller is the guarantee. */
+    bin_set_label(c, g_bt_lbl[BTL_DESTROY_CONN]);
+    bn_pro(c, 128);
+    BN_ST(0, 0);
+    {
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 64);
+        BN_ST(10, 1);
+        bin_ldr_off(c, 10, 9, 72);
+        BN_ST(10, 2);
+        bt_load_global(c, 9, TG_OK);
+        size_t no_close = bin_new_label(c);
+        bin_cbz(c, 9, no_close);
+        BN_LD(9, 1);
+        bin_cbz(c, 9, no_close);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        bin_add_imm(c, 9, 0, 1000);
+        BN_ST(9, 3);
+        size_t loop = bin_new_label(c);
+        bin_set_label(c, loop);
+        BN_LD(9, 2);
+        size_t clear_done = bin_new_label(c);
+        bin_cbz(c, 9, clear_done);
+        bin_str_off(c, 31, 9, 24);
+        bin_str_off(c, 31, 9, 32);
+        bin_set_label(c, clear_done);
+        BN_LD(0, 1);
+        bt_call(c, BT_SYM_SSLClose);
+        bt_sxtw(c, 0, 0);
+        BN_ST(0, 4);
+        bn_cmp_imm(c, 0, -9803);
+        size_t close_done = bin_new_label(c);
+        bin_bcond(c, CC_NE, close_done);
+        BN_LD(9, 0);
+        bin_ldr_off(c, 10, 9, 0);
+        bin_cmp_imm0(c, 10);
+        bin_bcond(c, CC_LT, close_done);
+        bin_bl(c, g_bt_lbl[BTL_NOW_MS]);
+        BN_LD(9, 3);
+        bin_cmp_reg(c, 0, 9);
+        bin_bcond(c, CC_HS, close_done);
+        BN_LD(0, 2);
+        size_t wait_it = bin_new_label(c);
+        bin_cbnz(c, 0, wait_it);
+        bin_b(c, close_done);
+        bin_set_label(c, wait_it);
+        BN_LD(1, 3);
+        bin_bl(c, g_bt_lbl[BTL_WAIT]);
+        bin_cbnz(c, 0, loop);
+        bin_set_label(c, close_done);
+        bt_release_local(c, 1);
+        bin_set_label(c, no_close);
+        BN_LD(9, 0);
+        bin_str_off(c, 31, 9, 64);
+        BN_LD(9, 2);
+        size_t io_done = bin_new_label(c);
+        bin_cbz(c, 9, io_done);
+        bt_load_global(c, 10, TG_OK);
+        size_t free_io = bin_new_label(c);
+        bin_cbz(c, 10, free_io);
+        BN_LD(9, 2);
+        bin_ldr_off(c, 0, 9, 16);
+        bt_release(c, 0);
+        BN_LD(9, 2);
+        bin_ldr_off(c, 0, 9, 8);
+        bt_release(c, 0);
+        bin_set_label(c, free_io);
+        BN_LD(0, 2);
+        bin_bl(c, heap[HEAP_FREE]);
+        BN_LD(9, 0);
+        bin_str_off(c, 31, 9, 72);
+        bin_set_label(c, io_done);
+    }
+    bn_epi(c, 128);
+
+    /* release_array(x0 array): CFRelease a server identity
+       array when the library resolved, exactly once by the
+       caller ownership. */
+    bin_set_label(c, g_bt_lbl[BTL_RELEASE_ARRAY]);
+    bn_pro(c, 64);
+    BN_ST(0, 0);
+    bt_load_global(c, 9, TG_OK);
+    {
+        size_t out = bin_new_label(c);
+        bin_cbz(c, 9, out);
+        BN_LD(0, 0);
+        bt_release(c, 0);
+        bin_set_label(c, out);
+    }
+    bn_epi(c, 64);
+}
+
 static void bin_emit_network(BinCode *c, bool macos,
-                             const size_t *heap, size_t *net) {
+                             const size_t *heap, size_t *net,
+                             bool uses_tls,
+                             size_t tls_str_base) {
+    /* Native Mac TLS runtime is emitted only for a
+       macos-arm64 program using TLS opcodes. Every change
+       below is guarded by tls, so a program without them
+       emits its exact old bytes. */
+    bool tls = macos && uses_tls;
+    if (tls) bin_emit_mac_tls(c, heap, net, tls_str_base);
     size_t lbl_parse_dec = bin_new_label(c);
     size_t lbl_host_check = bin_new_label(c);
     size_t lbl_bad_grant = bin_new_label(c);
@@ -67330,8 +77621,9 @@ static void bin_emit_network(BinCode *c, bool macos,
     bin_str_off(c, 31, 10, 0);
     bin_ret(c);
 
-    /* dummy(x0 kind 0 to 3) -> object. Only kind 1, the TCP
-       listener, carries the listener type. */
+    /* dummy(x0 kind) -> object. Kind 1, the TCP listener,
+       and kind 5, the TLS listener in a TLS binary, carry
+       the listener type. */
     bin_set_label(c, net[NET_DUMMY]);
     bn_pro(c, 128);
     BN_ST(0, 0);
@@ -67349,10 +77641,22 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t conn = bin_new_label(c);
         size_t done = bin_new_label(c);
         BN_LD(9, 0);
-        bn_cmp_imm(c, 9, 1);
-        bin_bcond(c, CC_NE, conn);
-        bin_movz(c, 9, T_LISTENER, 0);
-        bin_b(c, done);
+        if (tls) {
+            size_t listener = bin_new_label(c);
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_EQ, listener);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, listener);
+            bin_b(c, conn);
+            bin_set_label(c, listener);
+            bin_movz(c, 9, T_LISTENER, 0);
+            bin_b(c, done);
+        } else {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_NE, conn);
+            bin_movz(c, 9, T_LISTENER, 0);
+            bin_b(c, done);
+        }
         bin_set_label(c, conn);
         bin_movz(c, 9, T_CONNECTION, 0);
         bin_set_label(c, done);
@@ -67835,6 +78139,9 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t is_effects = bin_new_label(c);
         size_t is_net = bin_new_label(c);
         size_t is_listen = bin_new_label(c);
+        size_t is_tls_ca = bin_new_label(c);
+        size_t is_tls_cert = bin_new_label(c);
+        size_t is_tls_key = bin_new_label(c);
         size_t grant_parse = bin_new_label(c);
         bin_set_label(c, scan_loop);
         BN_LD(9, 1); BN_LD(10, 0);
@@ -67852,6 +78159,17 @@ static void bin_emit_network(BinCode *c, bool macos,
         bn_tok_eq(c, "--allow-net", is_net);
         BN_LD(0, 2); BN_LD(1, 3);
         bn_tok_eq(c, "--allow-listen", is_listen);
+        if (tls) {
+            /* Runner-only TLS files. A program without TLS
+               opcodes carries no TLS runtime, so these tokens
+               stay program arguments there, like linux-x64. */
+            BN_LD(0, 2); BN_LD(1, 3);
+            bn_tok_eq(c, "--tls-ca", is_tls_ca);
+            BN_LD(0, 2); BN_LD(1, 3);
+            bn_tok_eq(c, "--tls-cert", is_tls_cert);
+            BN_LD(0, 2); BN_LD(1, 3);
+            bn_tok_eq(c, "--tls-key", is_tls_key);
+        }
         BN_LD(9, 1);
         bin_add_imm(c, 9, 9, 1);
         BN_ST(9, 1);
@@ -67885,6 +78203,35 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_set_label(c, is_listen);
         bin_movz(c, 9, 1, 0);
         BN_ST(9, 4);
+        if (tls) {
+            const struct { size_t label; int state; } tls_flags[3] = {
+                { is_tls_ca, NG_TLS_CA },
+                { is_tls_cert, NG_TLS_CERT },
+                { is_tls_key, NG_TLS_KEY }
+            };
+            for (int f = 0; f < 3; f++) {
+                size_t next_flag = bin_new_label(c);
+                bin_b(c, next_flag);
+                bin_set_label(c, tls_flags[f].label);
+                BN_LD(9, 1);
+                bin_add_imm(c, 9, 9, 1);
+                BN_ST(9, 1);
+                BN_LD(10, 0);
+                bin_cmp_reg(c, 9, 10);
+                bin_bcond(c, CC_HS, lbl_bad_grant);
+                BN_LD(10, 1);
+                bin_lsl_imm(c, 10, 10, 4);
+                bin_add_imm(c, 9, 31, 512);
+                bin_add_reg(c, 9, 9, 10);
+                bin_ldr_off(c, 9, 9, 0);
+                BN_STATE_ST(9, tls_flags[f].state);
+                BN_LD(9, 1);
+                bin_add_imm(c, 9, 9, 1);
+                BN_ST(9, 1);
+                bin_b(c, scan_loop);
+                bin_set_label(c, next_flag);
+            }
+        }
         bin_set_label(c, grant_parse);
         BN_LD(9, 1);
         bin_add_imm(c, 9, 9, 1);
@@ -67901,9 +78248,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_ST(0, 2); BN_ST(1, 3);
         bn_cmp_imm(c, 1, 9);
         bin_bcond(c, CC_LO, lbl_bad_grant);
-        /* PROTO:HOST:PORT exactly, PROTO tcp or udp; an IPv6
-           host is bracketed, tcp:[::1]:PORT, and the stored
-           host span sits inside the brackets */
+        /* PROTO:HOST:PORT exactly, PROTO tcp or udp, plus
+           tls in a TLS binary; an IPv6 host is bracketed,
+           tcp:[::1]:PORT, and the stored host span sits
+           inside the brackets */
         {
             size_t prefix_tcp = bin_new_label(c);
             size_t prefix_done = bin_new_label(c);
@@ -67926,12 +78274,40 @@ static void bin_emit_network(BinCode *c, bool macos,
             BN_ST(9, 4);
             bin_b(c, prefix_done);
             bin_set_label(c, prefix_tcp);
-            const char *tcp_rest = "cp:";
-            for (int i = 0; i < 3; i++) {
+            if (tls) {
+                size_t prefix_tls = bin_new_label(c);
                 BN_LD(9, 2);
-                bin_ldrb_off(c, 9, 9, i + 1);
-                bn_cmp_imm(c, 9, tcp_rest[i]);
-                bin_bcond(c, CC_NE, lbl_bad_grant);
+                bin_ldrb_off(c, 9, 9, 1);
+                bn_cmp_imm(c, 9, 'l');
+                bin_bcond(c, CC_EQ, prefix_tls);
+                const char *tcp_rest = "cp:";
+                for (int i = 0; i < 3; i++) {
+                    BN_LD(9, 2);
+                    bin_ldrb_off(c, 9, 9, i + 1);
+                    bn_cmp_imm(c, 9, tcp_rest[i]);
+                    bin_bcond(c, CC_NE, lbl_bad_grant);
+                }
+                bin_b(c, prefix_done);
+                bin_set_label(c, prefix_tls);
+                const char *tls_rest = "ls:";
+                for (int i = 0; i < 3; i++) {
+                    BN_LD(9, 2);
+                    bin_ldrb_off(c, 9, 9, i + 1);
+                    bn_cmp_imm(c, 9, tls_rest[i]);
+                    bin_bcond(c, CC_NE, lbl_bad_grant);
+                }
+                BN_LD(9, 4);
+                bin_movz(c, 10, 16, 0);
+                bin_orr_reg(c, 9, 9, 10);  /* TLS grant bit */
+                BN_ST(9, 4);
+            } else {
+                const char *tcp_rest = "cp:";
+                for (int i = 0; i < 3; i++) {
+                    BN_LD(9, 2);
+                    bin_ldrb_off(c, 9, 9, i + 1);
+                    bn_cmp_imm(c, 9, tcp_rest[i]);
+                    bin_bcond(c, CC_NE, lbl_bad_grant);
+                }
             }
             bin_set_label(c, prefix_done);
         }
@@ -68044,11 +78420,121 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_b(c, scan_loop);
         bin_set_label(c, scan_done);
     }
+    if (tls) {
+        /* Startup validation, mirroring the interpreter and
+           native linux-x64: an unreadable --tls-ca, one of
+           --tls-cert and --tls-key without the other, an
+           unreadable cert or key, or a bad or mismatched
+           pair exits 2 before the entry function. A key file
+           readable by group or others warns. The library is
+           loaded eagerly on this thread; a missing framework
+           with no cert and key still starts the program and
+           the first TLS open answers a dummy. Readability is
+           proved by opening the file, the proved openat
+           route, never by trusting a name. */
+        size_t start_exit2 = bin_new_label(c);
+        size_t start_done = bin_new_label(c);
+        BN_STATE_LD(9, NG_TLS_CA);
+        size_t ca_done = bin_new_label(c);
+        bin_cbz(c, 9, ca_done);
+        bin_imm(c, 0, (uint64_t)(int64_t)-2);
+        BN_STATE_LD(1, NG_TLS_CA);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);
+        bin_syscall(c, true, 257, 463); /* openat */
+        size_t ca_ok = bin_new_label(c);
+        bin_bcond(c, CC_LO, ca_ok);
+        bt_log(c, BT_START_CA);
+        BN_STATE_LD(0, NG_TLS_CA);
+        bin_bl(c, g_bt_lbl[BTL_LOG_CSTR]);
+        bt_log(c, BT_NOT_READABLE);
+        bin_b(c, start_exit2);
+        bin_set_label(c, ca_ok);
+        bin_syscall(c, true, 3, 6);     /* close */
+        bin_set_label(c, ca_done);
+        BN_STATE_LD(9, NG_TLS_CERT);
+        BN_STATE_LD(10, NG_TLS_KEY);
+        size_t pair_check = bin_new_label(c);
+        bin_cbz(c, 9, pair_check);
+        size_t have_cert = bin_new_label(c);
+        bin_cbnz(c, 10, have_cert);
+        bt_log(c, BT_START_TOGETHER);
+        bin_b(c, start_exit2);
+        bin_set_label(c, pair_check);
+        size_t no_pair = bin_new_label(c);
+        bin_cbz(c, 10, no_pair);
+        bt_log(c, BT_START_TOGETHER);
+        bin_b(c, start_exit2);
+        bin_set_label(c, have_cert);
+        const int pair_states[2] = { NG_TLS_CERT, NG_TLS_KEY };
+        for (int f = 0; f < 2; f++) {
+            bin_imm(c, 0, (uint64_t)(int64_t)-2);
+            BN_STATE_LD(1, pair_states[f]);
+            bin_movz(c, 2, 0, 0);
+            bin_movz(c, 3, 0, 0);
+            bin_syscall(c, true, 257, 463);
+            size_t file_ok = bin_new_label(c);
+            bin_bcond(c, CC_LO, file_ok);
+            bt_log(c, BT_START_CERT_KEY_READABLE);
+            bin_b(c, start_exit2);
+            bin_set_label(c, file_ok);
+            bin_syscall(c, true, 3, 6);
+        }
+        /* warn on a group or other readable key file:
+           fstat64 into scratch at sp+2560, mode is the
+           16-bit field at offset 4 in Darwin struct stat */
+        bin_imm(c, 0, (uint64_t)(int64_t)-2);
+        BN_STATE_LD(1, NG_TLS_KEY);
+        bin_movz(c, 2, 0, 0);
+        bin_movz(c, 3, 0, 0);
+        bin_syscall(c, true, 257, 463);
+        size_t warn_done = bin_new_label(c);
+        bin_bcond(c, CC_HS, warn_done);
+        BN_ST(0, 11);
+        bin_add_imm(c, 1, 31, 2560);
+        bin_syscall(c, true, 5, 339);   /* fstat64 */
+        size_t stat_ok = bin_new_label(c);
+        bin_bcond(c, CC_LO, stat_ok);
+        BN_LD(0, 11);
+        bin_syscall(c, true, 3, 6);
+        bin_b(c, warn_done);
+        bin_set_label(c, stat_ok);
+        BN_LD(0, 11);
+        bin_syscall(c, true, 3, 6);
+        bin_add_imm(c, 9, 31, 2564);
+        bin_word(c, 0x79400000u | (9u << 5) | 10u);
+        /* ldrh w10, [x9] */
+        bin_movz(c, 11, 0077, 0);
+        bin_and_reg(c, 10, 10, 11);
+        bin_cbz(c, 10, warn_done);
+        bt_log(c, BT_START_KEY_WARN);
+        BN_STATE_LD(0, NG_TLS_KEY);
+        bin_bl(c, g_bt_lbl[BTL_LOG_CSTR]);
+        bt_log(c, BT_KEY_WARN_END);
+        bin_set_label(c, warn_done);
+        bin_bl(c, g_bt_lbl[BTL_SERVER_CERTS]);
+        size_t identity_ok = bin_new_label(c);
+        bin_cbnz(c, 0, identity_ok);
+        bt_log(c, BT_START_BAD_MATCH);
+        bin_b(c, start_exit2);
+        bin_set_label(c, identity_ok);
+        bin_bl(c, g_bt_lbl[BTL_RELEASE_ARRAY]);
+        bin_b(c, start_done);
+        bin_set_label(c, no_pair);
+        bin_bl(c, g_bt_lbl[BTL_LOAD]);
+        bin_set_label(c, start_done);
+        size_t start_out = bin_new_label(c);
+        bin_b(c, start_out);
+        bin_set_label(c, start_exit2);
+        bin_movz(c, 0, 2, 0);
+        bin_syscall(c, true, 231, 1);   /* exit */
+        bin_set_label(c, start_out);
+    }
     bn_epi(c, 3200);
 
     /* release(x0 kind): one live slot back, under the lock.
-       Kinds 1 and 2 hold a listener slot, 0 and 3 a
-       connection slot. */
+       Kinds 1, 2, and 5 hold a listener slot, 0, 3, and 4
+       a connection slot. */
     bin_set_label(c, lbl_release);
     bn_pro(c, 128);
     BN_ST(0, 0);
@@ -68061,6 +78547,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, listener);
         bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_EQ, listener);
+        if (tls) {
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, listener);
+        }
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bin_sub_imm(c, 9, 9, 1);
         BN_STATE_ST(9, NG_LIVE_CONNS);
@@ -68211,6 +78701,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, port_ok);
         bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_EQ, port_ok);
+        if (tls) {
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, port_ok);
+        }
         BN_LD(9, 2);
         bin_cbz(c, 9, no);
         bin_set_label(c, port_ok);
@@ -68268,6 +78762,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, bind_kind);
         bn_cmp_imm(c, 10, 2);
         bin_bcond(c, CC_EQ, bind_kind);
+        if (tls) {
+            bn_cmp_imm(c, 10, 5);
+            bin_bcond(c, CC_EQ, bind_kind);
+        }
         bin_movz(c, 10, 0, 0);
         bin_b(c, listen_cmp);
         bin_set_label(c, bind_kind);
@@ -68279,10 +78777,19 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_lsr_imm(c, 9, 9, 2);
         bin_and_mask(c, 9, 9, 1);        /* UDP bit */
         BN_LD(10, 0);
-        bn_cmp_imm(c, 10, 2);
         size_t udp_kind = bin_new_label(c);
         size_t udp_cmp = bin_new_label(c);
-        bin_bcond(c, CC_HS, udp_kind);
+        if (tls) {
+            /* UDP kinds are 2 and 3 only; TLS kinds 4 and
+               5 must not read as UDP here. */
+            bn_cmp_imm(c, 10, 2);
+            bin_bcond(c, CC_EQ, udp_kind);
+            bn_cmp_imm(c, 10, 3);
+            bin_bcond(c, CC_EQ, udp_kind);
+        } else {
+            bn_cmp_imm(c, 10, 2);
+            bin_bcond(c, CC_HS, udp_kind);
+        }
         bin_movz(c, 10, 0, 0);
         bin_b(c, udp_cmp);
         bin_set_label(c, udp_kind);
@@ -68290,6 +78797,25 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_set_label(c, udp_cmp);
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_NE, next);
+        if (tls) {
+            BN_LD(9, 11);
+            bin_lsr_imm(c, 9, 9, 4);
+            bin_and_mask(c, 9, 9, 1);    /* TLS bit */
+            BN_LD(10, 0);
+            size_t tls_kind = bin_new_label(c);
+            size_t tls_cmp = bin_new_label(c);
+            bn_cmp_imm(c, 10, 4);
+            bin_bcond(c, CC_EQ, tls_kind);
+            bn_cmp_imm(c, 10, 5);
+            bin_bcond(c, CC_EQ, tls_kind);
+            bin_movz(c, 10, 0, 0);
+            bin_b(c, tls_cmp);
+            bin_set_label(c, tls_kind);
+            bin_movz(c, 10, 1, 0);
+            bin_set_label(c, tls_cmp);
+            bin_cmp_reg(c, 9, 10);
+            bin_bcond(c, CC_NE, next);
+        }
         BN_LD(9, 6);
         bin_ldr_off(c, 9, 9, 16);
         bin_lsr_imm(c, 9, 9, 32);
@@ -68334,6 +78860,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, next);       /* bind: exact only */
         bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_EQ, next);
+        if (tls) {
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, next);
+        }
         BN_LD(9, 6);
         bin_ldr_off(c, 9, 9, 8);
         bin_cbnz(c, 9, next);
@@ -68364,6 +78894,16 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_imm(c, 10, 1ULL << 49);
         bin_orr_reg(c, 9, 9, 10);
         bin_set_label(c, eph_v4);
+        if (tls) {
+            BN_LD(10, 11);
+            bin_lsr_imm(c, 10, 10, 4);
+            bin_and_mask(c, 10, 10, 1);
+            size_t eph_plain = bin_new_label(c);
+            bin_cbz(c, 10, eph_plain);
+            bin_imm(c, 10, 1ULL << 50);
+            bin_orr_reg(c, 9, 9, 10);
+            bin_set_label(c, eph_plain);
+        }
         BN_ST(9, 8);
         BN_ZERO(7);
         size_t eph_loop = bin_new_label(c);
@@ -68432,7 +78972,10 @@ static void bin_emit_network(BinCode *c, bool macos,
        Grant first, socket second, always. Kinds 1 and 2 bind
        (TCP also listens), kind 0 connects with a bounded
        wait, kind 3 connects a datagram socket at once and
-       learns its bound port. */
+       learns its bound port. In a Mac TLS binary kind 4 is
+       the TLS client and a kind 1 listen under a tls grant
+       becomes kind 5, the TLS listener, with the server
+       identity built before the socket exists. */
     bin_set_label(c, net[NET_OPEN]);
     bn_pro(c, 320);
     BN_ST(0, 0); BN_ST(1, 1); BN_ST(2, 2);
@@ -68441,10 +78984,152 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t fail = bin_new_label(c);
         size_t fail_sock = bin_new_label(c);
         size_t make = bin_new_label(c);
+        size_t open_span = bin_new_label(c);
+        if (tls) {
+            /* locals 15 context, 16 io state or identity
+               array, 17 and 18 grant probes, 19 errno */
+            BN_ZERO(15); BN_ZERO(16);
+            /* stripped host span early, for stage logs */
+            BN_LD(9, 1);
+            bin_ldr_off(c, 10, 9, 0);
+            bin_add_imm(c, 9, 9, 32);
+            BN_ST(9, 10); BN_ST(10, 11);
+            size_t span_plain = bin_new_label(c);
+            bn_cmp_imm(c, 10, 2);
+            bin_bcond(c, CC_LO, span_plain);
+            BN_LD(9, 10);
+            bin_ldrb_off(c, 9, 9, 0);
+            bn_cmp_imm(c, 9, '[');
+            bin_bcond(c, CC_NE, span_plain);
+            BN_LD(9, 10); BN_LD(10, 11);
+            bin_sub_imm(c, 10, 10, 1);
+            bin_ldrb_reg(c, 9, 9, 10);
+            bn_cmp_imm(c, 9, ']');
+            bin_bcond(c, CC_NE, span_plain);
+            BN_LD(9, 10);
+            bin_add_imm(c, 9, 9, 1);
+            BN_ST(9, 10);
+            BN_LD(9, 11);
+            bin_sub_imm(c, 9, 9, 2);
+            BN_ST(9, 11);
+            bin_set_label(c, span_plain);
+            /* A plain listen probes both grants, like the
+               interpreter: both is ambiguous and refuses, a
+               tls grant alone makes a TLS listener, neither
+               refuses before any socket. */
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 1);
+            size_t normal_open = bin_new_label(c);
+            bin_bcond(c, CC_NE, normal_open);
+            bin_movz(c, 0, 5, 0);
+            BN_LD(1, 1); BN_LD(2, 2);
+            bin_bl(c, net[NET_MATCH]);
+            BN_ST(0, 17);
+            bin_movz(c, 0, 1, 0);
+            BN_LD(1, 1); BN_LD(2, 2);
+            bin_bl(c, net[NET_MATCH]);
+            BN_ST(0, 18);
+            BN_LD(9, 17);
+            size_t probe_tls_only = bin_new_label(c);
+            bin_cbz(c, 9, probe_tls_only);
+            BN_LD(9, 18);
+            size_t tls_listen = bin_new_label(c);
+            bin_cbz(c, 9, tls_listen);
+            bt_log(c, BT_BOTH_GRANTS);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_AMBIGUOUS);
+            bin_movz(c, 9, 5, 0);
+            BN_ST(9, 0);
+            bin_b(c, dummy);
+            bin_set_label(c, probe_tls_only);
+            BN_LD(9, 18);
+            bin_cbnz(c, 9, normal_open);
+            bt_log(c, BT_NO_LISTEN_GRANT);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_REFUSING_SOCKET);
+            bin_b(c, dummy);
+            bin_set_label(c, tls_listen);
+            bt_log(c, BT_GRANT_MATCHED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_COLON);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_NEWLINE);
+            bin_movz(c, 9, 5, 0);
+            BN_ST(9, 0);
+            bin_movz(c, 0, 5, 0);
+            BN_LD(1, 1); BN_LD(2, 2);
+            bin_bl(c, net[NET_MATCH]);
+            size_t tls_granted = bin_new_label(c);
+            bin_cbnz(c, 0, tls_granted);
+            bt_log(c, BT_NO_TLS_GRANT);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_REFUSING_SOCKET);
+            bin_b(c, dummy);
+            bin_set_label(c, tls_granted);
+            BN_ST(1, 3); BN_ST(2, 4);
+            bt_log(c, BT_LOADING_IDENTITY);
+            size_t needs_files = bin_new_label(c);
+            size_t have_files = bin_new_label(c);
+            BN_STATE_LD(9, NG_TLS_CERT);
+            bin_cbz(c, 9, needs_files);
+            BN_STATE_LD(9, NG_TLS_KEY);
+            bin_cbz(c, 9, needs_files);
+            bin_b(c, have_files);
+            bin_set_label(c, needs_files);
+            bt_log(c, BT_NEEDS_CERT_KEY);
+            bin_b(c, dummy);
+            bin_set_label(c, have_files);
+            bin_bl(c, g_bt_lbl[BTL_SERVER_CERTS]);
+            BN_ST(0, 16);
+            size_t identity_ok = bin_new_label(c);
+            bin_cbnz(c, 0, identity_ok);
+            bt_log(c, BT_CANNOT_LOAD_IDENTITY);
+            bin_b(c, dummy);
+            bin_set_label(c, identity_ok);
+            bt_log(c, BT_IDENTITY_LOADED);
+            BN_LD(9, 4);
+            bin_cbnz(c, 9, open_span);
+            bt_log(c, BT_HOSTNAME_REFUSED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_COMMA_REFUSED);
+            bin_b(c, dummy);
+            bin_set_label(c, normal_open);
+            BN_LD(0, 0); BN_LD(1, 1); BN_LD(2, 2);
+        }
         bin_bl(c, net[NET_MATCH]);
         bin_cbz(c, 0, dummy);
         BN_ST(1, 3); BN_ST(2, 4);
-        bin_cbz(c, 2, dummy);            /* no native resolver */
+        if (tls) {
+            size_t family_ok = bin_new_label(c);
+            bin_cbnz(c, 2, family_ok);
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 4);
+            bin_bcond(c, CC_NE, dummy);
+            bt_log(c, BT_HOSTNAME_REFUSED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_COMMA_REFUSED);
+            bin_b(c, dummy);
+            bin_set_label(c, family_ok);
+        } else {
+            bin_cbz(c, 2, dummy);        /* no native resolver */
+        }
+        bin_set_label(c, open_span);
         /* stripped host span in locals 10 and 11, for the
            IPv6 address parse; addrlen in local 9 */
         BN_LD(9, 1);
@@ -68492,6 +79177,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, reserve_listener);
         bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_EQ, reserve_listener);
+        if (tls) {
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, reserve_listener);
+        }
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
         bin_bcond(c, CC_HS, reserve_full);
@@ -68529,10 +79218,19 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_movz(c, 0, 2, 0);            /* AF_INET */
         bin_set_label(c, sock_fam_done);
         BN_LD(9, 0);
-        bn_cmp_imm(c, 9, 2);
         size_t sock_stream = bin_new_label(c);
         size_t sock_type_done = bin_new_label(c);
-        bin_bcond(c, CC_LO, sock_stream);
+        if (tls) {
+            bn_cmp_imm(c, 9, 2);
+            size_t sock_dgram = bin_new_label(c);
+            bin_bcond(c, CC_EQ, sock_dgram);
+            bn_cmp_imm(c, 9, 3);
+            bin_bcond(c, CC_NE, sock_stream);
+            bin_set_label(c, sock_dgram);
+        } else {
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_LO, sock_stream);
+        }
         bin_movz(c, 1, 2, 0);            /* SOCK_DGRAM */
         bin_b(c, sock_type_done);
         bin_set_label(c, sock_stream);
@@ -68541,7 +79239,45 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_movz(c, 2, 0, 0);
         bin_syscall(c, macos, 198, 97);  /* socket */
         BN_ST(0, 5);
-        bin_syscall_fail(c, macos, fail);
+        if (tls) {
+            size_t sock_ok = bin_new_label(c);
+            bin_bcond(c, CC_LO, sock_ok);
+            BN_ST(0, 19);
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 1);
+            size_t sock_log = bin_new_label(c);
+            bin_bcond(c, CC_EQ, sock_log);
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_EQ, sock_log);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_NE, fail);
+            bin_set_label(c, sock_log);
+            bt_log(c, BT_SOCKET_FAILED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_OPEN_PAREN);
+            BN_LD(9, 4);
+            bn_cmp_imm(c, 9, 2);
+            size_t sock_v6 = bin_new_label(c);
+            size_t sock_fam_done2 = bin_new_label(c);
+            bin_bcond(c, CC_EQ, sock_v6);
+            bt_log(c, BT_IPV4);
+            bin_b(c, sock_fam_done2);
+            bin_set_label(c, sock_v6);
+            bt_log(c, BT_IPV6);
+            bin_set_label(c, sock_fam_done2);
+            bt_log(c, BT_ERROR_WORD);
+            BN_LD(0, 19);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_CLOSE_PAREN_NL);
+            bin_b(c, fail);
+            bin_set_label(c, sock_ok);
+        } else {
+            bin_syscall_fail(c, macos, fail);
+        }
         /* sockaddr at sp+192: sockaddr_in, or sockaddr_in6
            with flowinfo and scope zero. Scratch at sp+224,
            past the 28-byte form. */
@@ -68671,6 +79407,10 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_EQ, bind_path);
         bn_cmp_imm(c, 9, 2);
         bin_bcond(c, CC_EQ, bind_path);
+        if (tls) {
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, bind_path);
+        }
         bin_b(c, connect_path);
         bin_set_label(c, bind_path);
         /* bind path: TCP listens after bind, UDP does not */
@@ -68686,15 +79426,78 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_add_imm(c, 1, 31, 192);
         BN_LD(2, 9);
         bin_syscall(c, macos, 200, 104); /* bind */
-        bin_syscall_fail(c, macos, fail_sock);
+        if (tls) {
+            size_t bind_ok = bin_new_label(c);
+            bin_bcond(c, CC_LO, bind_ok);
+            BN_ST(0, 19);
+            bt_log(c, BT_BIND_FAILED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_OPEN_PAREN);
+            BN_LD(9, 4);
+            bn_cmp_imm(c, 9, 2);
+            size_t bind_v6 = bin_new_label(c);
+            size_t bind_fam_done = bin_new_label(c);
+            bin_bcond(c, CC_EQ, bind_v6);
+            bt_log(c, BT_IPV4);
+            bin_b(c, bind_fam_done);
+            bin_set_label(c, bind_v6);
+            bt_log(c, BT_IPV6);
+            bin_set_label(c, bind_fam_done);
+            bt_log(c, BT_ERROR_WORD);
+            BN_LD(0, 19);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_CLOSE_PAREN_NL);
+            bin_b(c, fail_sock);
+            bin_set_label(c, bind_ok);
+        } else {
+            bin_syscall_fail(c, macos, fail_sock);
+        }
         BN_LD(9, 0);
-        bn_cmp_imm(c, 9, 1);
         size_t bind_no_listen = bin_new_label(c);
-        bin_bcond(c, CC_NE, bind_no_listen);
+        if (tls) {
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_EQ, bind_no_listen);
+        } else {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_NE, bind_no_listen);
+        }
         BN_LD(0, 5);
         bin_movz(c, 1, 16, 0);
         bin_syscall(c, macos, 201, 106); /* listen */
-        bin_syscall_fail(c, macos, fail_sock);
+        if (tls) {
+            size_t listen_ok = bin_new_label(c);
+            bin_bcond(c, CC_LO, listen_ok);
+            BN_ST(0, 19);
+            bt_log(c, BT_LISTEN_FAILED);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 2);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_OPEN_PAREN);
+            BN_LD(9, 4);
+            bn_cmp_imm(c, 9, 2);
+            size_t listen_v6 = bin_new_label(c);
+            size_t listen_fam_done = bin_new_label(c);
+            bin_bcond(c, CC_EQ, listen_v6);
+            bt_log(c, BT_IPV4);
+            bin_b(c, listen_fam_done);
+            bin_set_label(c, listen_v6);
+            bt_log(c, BT_IPV6);
+            bin_set_label(c, listen_fam_done);
+            bt_log(c, BT_ERROR_WORD);
+            BN_LD(0, 19);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_CLOSE_PAREN_NL);
+            bin_b(c, fail_sock);
+            bin_set_label(c, listen_ok);
+        } else {
+            bin_syscall_fail(c, macos, fail_sock);
+        }
         bin_set_label(c, bind_no_listen);
         BN_LD(0, 5);
         bin_bl(c, lbl_timeouts);
@@ -68733,6 +79536,15 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_imm(c, 11, 1ULL << 48);
         bin_orr_reg(c, 10, 10, 11);
         bin_set_label(c, eph_tcp);
+        if (tls) {
+            BN_LD(11, 0);
+            bn_cmp_imm(c, 11, 5);
+            size_t eph_plain = bin_new_label(c);
+            bin_bcond(c, CC_NE, eph_plain);
+            bin_imm(c, 11, 1ULL << 50);
+            bin_orr_reg(c, 10, 10, 11);
+            bin_set_label(c, eph_plain);
+        }
         BN_LD(11, 4);
         bn_cmp_imm(c, 11, 2);
         size_t eph_v4 = bin_new_label(c);
@@ -68814,6 +79626,17 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_cbz(c, 0, fail_sock);
         BN_LD(9, 2);
         BN_ST(9, 6);
+        if (tls) {
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 4);
+            size_t plain_connect = bin_new_label(c);
+            bin_bcond(c, CC_NE, plain_connect);
+            BN_LD(0, 5); BN_LD(1, 10); BN_LD(2, 11);
+            bin_bl(c, g_bt_lbl[BTL_CLIENT_HS]);
+            BN_ST(0, 15); BN_ST(1, 16);
+            bin_cbz(c, 0, fail_sock);
+            bin_set_label(c, plain_connect);
+        }
         bin_b(c, make);
         /* UDP connect: plain connect, timeouts, then the
            bound port, best effort like the interpreter */
@@ -68859,10 +79682,22 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_str_off(c, 9, 0, 48);        /* kind */
         size_t make_conn = bin_new_label(c);
         size_t make_done = bin_new_label(c);
-        bn_cmp_imm(c, 9, 1);
-        bin_bcond(c, CC_NE, make_conn);
-        bin_movz(c, 9, T_LISTENER, 0);
-        bin_b(c, make_done);
+        if (tls) {
+            size_t make_listener = bin_new_label(c);
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_EQ, make_listener);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, make_listener);
+            bin_b(c, make_conn);
+            bin_set_label(c, make_listener);
+            bin_movz(c, 9, T_LISTENER, 0);
+            bin_b(c, make_done);
+        } else {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_NE, make_conn);
+            bin_movz(c, 9, T_LISTENER, 0);
+            bin_b(c, make_done);
+        }
         bin_set_label(c, make_conn);
         bin_movz(c, 9, T_CONNECTION, 0);
         bin_set_label(c, make_done);
@@ -68871,6 +79706,50 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_str_off(c, 9, 0, 40);
         BN_LD(9, 4);
         bin_str_off(c, 9, 0, 56);        /* family code */
+        if (tls) {
+            BN_LD(9, 15);
+            bin_str_off(c, 9, 0, 64);    /* TLS context */
+            BN_LD(9, 16);
+            bin_str_off(c, 9, 0, 72);    /* io or identity */
+            BN_ZERO(15); BN_ZERO(16);
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 1);
+            size_t listening = bin_new_label(c);
+            size_t listening_done = bin_new_label(c);
+            bin_bcond(c, CC_EQ, listening);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_NE, listening_done);
+            bin_set_label(c, listening);
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 5);
+            size_t net_listening = bin_new_label(c);
+            size_t listening_word_done = bin_new_label(c);
+            bin_bcond(c, CC_NE, net_listening);
+            bt_log(c, BT_TLS_LISTENING);
+            bin_b(c, listening_word_done);
+            bin_set_label(c, net_listening);
+            bt_log(c, BT_NET_LISTENING);
+            bin_set_label(c, listening_word_done);
+            BN_LD(0, 10); BN_LD(1, 11);
+            bt_log_span(c);
+            bt_log(c, BT_PORT_WORD);
+            BN_LD(0, 6);
+            bin_bl(c, g_bt_lbl[BTL_LOG_INT]);
+            bt_log(c, BT_OPEN_PAREN);
+            BN_LD(9, 4);
+            bn_cmp_imm(c, 9, 2);
+            size_t listening_v6 = bin_new_label(c);
+            size_t listening_fam_done = bin_new_label(c);
+            bin_bcond(c, CC_EQ, listening_v6);
+            bt_log(c, BT_IPV4);
+            bin_b(c, listening_fam_done);
+            bin_set_label(c, listening_v6);
+            bt_log(c, BT_IPV6);
+            bin_set_label(c, listening_fam_done);
+            bt_log(c, BT_CLOSE_PAREN_NL);
+            bin_set_label(c, listening_done);
+            BN_LD(0, 8);
+        }
         bin_movz(c, 1, 1, 0);
         bn_epi(c, 320);
         bin_set_label(c, fail_sock);
@@ -68880,16 +79759,36 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(0, 0);
         bin_bl(c, lbl_release);
         bin_set_label(c, dummy);
+        if (tls) {
+            /* A server identity built before a later failure
+               is released exactly once here. */
+            BN_LD(9, 0);
+            bn_cmp_imm(c, 9, 5);
+            size_t dummy_go = bin_new_label(c);
+            bin_bcond(c, CC_NE, dummy_go);
+            BN_LD(0, 16);
+            BN_ZERO(16);
+            bin_bl(c, g_bt_lbl[BTL_RELEASE_ARRAY]);
+            bin_set_label(c, dummy_go);
+        }
         BN_LD(0, 0);
         bin_bl(c, net[NET_DUMMY]);
         bin_movz(c, 1, 0, 0);
         bn_epi(c, 320);
     }
 
-    /* accept(x0 listener) -> connection, ok */
+    /* accept(x0 listener, x1 mode in a TLS binary) ->
+       connection, ok. Mode 0 is plain accept on kind 1,
+       mode 1 is TLS accept on kind 5 with the handshake
+       completed before the program sees the connection.
+       A mismatch answers a dummy, never plain. */
     bin_set_label(c, net[NET_ACCEPT]);
     bn_pro(c, 256);
     BN_ST(0, 0);
+    if (tls) {
+        BN_ST(1, 3);                    /* mode */
+        BN_ZERO(4); BN_ZERO(5);
+    }
     {
         size_t dummy = bin_new_label(c);
         size_t fail = bin_new_label(c);
@@ -68899,8 +79798,22 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_bcond(c, CC_LT, dummy);
         BN_LD(9, 0);
         bin_ldr_off(c, 9, 9, 48);        /* kind */
-        bn_cmp_imm(c, 9, 1);
-        bin_bcond(c, CC_NE, dummy);
+        if (tls) {
+            BN_LD(10, 3);
+            size_t plain_accept = bin_new_label(c);
+            size_t kind_ok = bin_new_label(c);
+            bin_cbz(c, 10, plain_accept);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, kind_ok);
+            bin_b(c, dummy);
+            bin_set_label(c, plain_accept);
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_NE, dummy);
+            bin_set_label(c, kind_ok);
+        } else {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_NE, dummy);
+        }
         bin_bl(c, net[NET_LOCK]);
         BN_STATE_LD(9, NG_LIVE_CONNS);
         bn_cmp_imm(c, 9, MAX_NET_CONNECTIONS);
@@ -68926,16 +79839,108 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 0, 9, 0);
         bin_movz(c, 1, 0, 0);
         bin_bl(c, lbl_wait);
-        bin_cbz(c, 0, fail);
+        if (tls) {
+            size_t wait_ok = bin_new_label(c);
+            bin_cbnz(c, 0, wait_ok);
+            BN_LD(9, 3);
+            bin_cbz(c, 9, fail);
+            bt_log(c, BT_SRV_ACCEPT_TIMEOUT);
+            bin_b(c, fail);
+            bin_set_label(c, wait_ok);
+        } else {
+            bin_cbz(c, 0, fail);
+        }
         BN_LD(9, 0);
         bin_ldr_off(c, 0, 9, 0);
         bin_movz(c, 1, 0, 0);
         bin_movz(c, 2, 0, 0);
         bin_syscall(c, macos, 202, 30);  /* accept */
         BN_ST(0, 1);
-        bin_syscall_fail(c, macos, fail);
+        if (tls) {
+            size_t accept_ok = bin_new_label(c);
+            bin_bcond(c, CC_LO, accept_ok);
+            BN_LD(9, 3);
+            bin_cbz(c, 9, fail);
+            bt_log(c, BT_SRV_BEFORE_SETUP);
+            bt_log(c, BT_INVALID_WORD);
+            bt_log(c, BT_LIBRARY_WORD);
+            bt_load_global(c, 9, TG_OK);
+            size_t lib_ok = bin_new_label(c);
+            size_t lib_done = bin_new_label(c);
+            bin_cbnz(c, 9, lib_ok);
+            bt_log(c, BT_UNAVAILABLE_WORD);
+            bin_b(c, lib_done);
+            bin_set_label(c, lib_ok);
+            bt_log(c, BT_OK_WORD);
+            bin_set_label(c, lib_done);
+            bt_log(c, BT_IDENTITY_WORD);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 72);
+            size_t id_ok = bin_new_label(c);
+            size_t id_done = bin_new_label(c);
+            bin_cbnz(c, 9, id_ok);
+            bt_log(c, BT_MISSING_WORD);
+            bin_b(c, id_done);
+            bin_set_label(c, id_ok);
+            bt_log(c, BT_OK_WORD);
+            bin_set_label(c, id_done);
+            bt_log(c, BT_NEWLINE);
+            bin_b(c, fail);
+            bin_set_label(c, accept_ok);
+        } else {
+            bin_syscall_fail(c, macos, fail);
+        }
+        if (tls) BN_LD(0, 1);
         bin_bl(c, lbl_timeouts);
         bin_cbz(c, 0, fail_sock);
+        if (tls) {
+            BN_LD(9, 3);
+            size_t plain_done = bin_new_label(c);
+            bin_cbz(c, 9, plain_done);
+            bt_load_global(c, 9, TG_OK);
+            size_t setup_ok = bin_new_label(c);
+            bin_cbz(c, 9, setup_ok);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 72);
+            bin_cbnz(c, 9, plain_done);
+            bin_set_label(c, setup_ok);
+            bt_log(c, BT_SRV_BEFORE_SETUP);
+            bt_log(c, BT_OK_WORD);
+            bt_log(c, BT_LIBRARY_WORD);
+            bt_load_global(c, 9, TG_OK);
+            size_t lib_ok2 = bin_new_label(c);
+            size_t lib_done2 = bin_new_label(c);
+            bin_cbnz(c, 9, lib_ok2);
+            bt_log(c, BT_UNAVAILABLE_WORD);
+            bin_b(c, lib_done2);
+            bin_set_label(c, lib_ok2);
+            bt_log(c, BT_OK_WORD);
+            bin_set_label(c, lib_done2);
+            bt_log(c, BT_IDENTITY_WORD);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 72);
+            size_t id_ok2 = bin_new_label(c);
+            size_t id_done2 = bin_new_label(c);
+            bin_cbnz(c, 9, id_ok2);
+            bt_log(c, BT_MISSING_WORD);
+            bin_b(c, id_done2);
+            bin_set_label(c, id_ok2);
+            bt_log(c, BT_OK_WORD);
+            bin_set_label(c, id_done2);
+            bt_log(c, BT_NEWLINE);
+            bin_b(c, fail_sock);
+            bin_set_label(c, plain_done);
+            BN_LD(9, 3);
+            size_t hs_done = bin_new_label(c);
+            bin_cbz(c, 9, hs_done);
+            BN_LD(0, 1);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 1, 9, 72);
+            bin_bl(c, g_bt_lbl[BTL_SERVER_HS]);
+            BN_ST(0, 4); BN_ST(1, 5);
+            bin_cbz(c, 0, fail_sock);
+            bin_set_label(c, hs_done);
+        }
         bin_movz(c, 0, 128, 0);
         bin_bl(c, heap[HEAP_ALLOC]);
         BN_ST(0, 2);
@@ -68946,7 +79951,25 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_str_off(c, 9, 0, 0);
         bin_movz(c, 9, T_CONNECTION, 0);
         bin_str_off(c, 9, 0, 24);
-        bin_str_off(c, 31, 0, 48);       /* kind */
+        if (tls) {
+            BN_LD(9, 3);
+            size_t plain_kind = bin_new_label(c);
+            size_t kind_done = bin_new_label(c);
+            bin_cbz(c, 9, plain_kind);
+            bin_movz(c, 9, 4, 0);
+            bin_b(c, kind_done);
+            bin_set_label(c, plain_kind);
+            bin_movz(c, 9, 0, 0);
+            bin_set_label(c, kind_done);
+            BN_LD(0, 2);
+            bin_str_off(c, 9, 0, 48);    /* kind */
+            BN_LD(9, 4);
+            bin_str_off(c, 9, 0, 64);
+            BN_LD(9, 5);
+            bin_str_off(c, 9, 0, 72);
+        } else {
+            bin_str_off(c, 31, 0, 48);   /* kind */
+        }
         BN_LD(9, 0);
         bin_ldr_off(c, 9, 9, 56);        /* listener family */
         BN_LD(0, 2);
@@ -68960,7 +79983,19 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_movz(c, 0, 0, 0);
         bin_bl(c, lbl_release);
         bin_set_label(c, dummy);
-        bin_movz(c, 0, 0, 0);
+        if (tls) {
+            BN_LD(9, 3);
+            size_t plain_dummy = bin_new_label(c);
+            size_t dummy_done = bin_new_label(c);
+            bin_cbz(c, 9, plain_dummy);
+            bin_movz(c, 0, 4, 0);
+            bin_b(c, dummy_done);
+            bin_set_label(c, plain_dummy);
+            bin_movz(c, 0, 0, 0);
+            bin_set_label(c, dummy_done);
+        } else {
+            bin_movz(c, 0, 0, 0);
+        }
         bin_bl(c, net[NET_DUMMY]);
         bin_movz(c, 1, 0, 0);
         bn_epi(c, 256);
@@ -68985,8 +80020,15 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t udp_kind = bin_new_label(c);
         size_t kind_ok = bin_new_label(c);
         bin_cbnz(c, 10, udp_kind);
-        bn_cmp_imm(c, 9, 0);
-        bin_bcond(c, CC_NE, empty);
+        if (tls) {
+            bn_cmp_imm(c, 9, 0);
+            bin_bcond(c, CC_EQ, kind_ok);
+            bn_cmp_imm(c, 9, 4);
+            bin_bcond(c, CC_NE, empty);
+        } else {
+            bn_cmp_imm(c, 9, 0);
+            bin_bcond(c, CC_NE, empty);
+        }
         bin_b(c, kind_ok);
         bin_set_label(c, udp_kind);
         bn_cmp_imm(c, 9, 2);
@@ -69020,6 +80062,21 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(0, 1);
         bin_bl(c, heap[HEAP_ALLOC_RAW]);
         BN_ST(0, 2);
+        size_t tls_got = bin_new_label(c);
+        if (tls) {
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 48);
+            bn_cmp_imm(c, 9, 4);
+            size_t plain_read = bin_new_label(c);
+            bin_bcond(c, CC_NE, plain_read);
+            BN_LD(0, 0); BN_LD(1, 2); BN_LD(2, 1);
+            bin_bl(c, g_bt_lbl[BTL_TLS_READ]);
+            BN_ST(0, 3);
+            bin_cmp_imm0(c, 0);
+            bin_bcond(c, CC_LE, fail);
+            bin_b(c, tls_got);
+            bin_set_label(c, plain_read);
+        }
         size_t retry = bin_new_label(c);
         bin_set_label(c, retry);
         BN_LD(9, 0);
@@ -69050,6 +80107,7 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(9, 7);
         bin_cbz(c, 9, fail);             /* TCP end of stream */
         bin_set_label(c, got);
+        bin_set_label(c, tls_got);
         BN_LD(9, 0);
         bin_ldr_off(c, 10, 9, 16);
         BN_LD(11, 3);
@@ -69132,8 +80190,15 @@ static void bin_emit_network(BinCode *c, bool macos,
         size_t udp_kind = bin_new_label(c);
         size_t kind_ok = bin_new_label(c);
         bin_cbnz(c, 10, udp_kind);
-        bn_cmp_imm(c, 9, 0);
-        bin_bcond(c, CC_NE, zero);
+        if (tls) {
+            bn_cmp_imm(c, 9, 0);
+            bin_bcond(c, CC_EQ, kind_ok);
+            bn_cmp_imm(c, 9, 4);
+            bin_bcond(c, CC_NE, zero);
+        } else {
+            bn_cmp_imm(c, 9, 0);
+            bin_bcond(c, CC_NE, zero);
+        }
         bin_b(c, kind_ok);
         bin_set_label(c, udp_kind);
         bn_cmp_imm(c, 9, 2);
@@ -69157,6 +80222,36 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_ldr_off(c, 10, 10, 0);
         bin_cmp_reg(c, 9, 10);
         bin_bcond(c, CC_HS, done);
+        if (tls) {
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 48);
+            bn_cmp_imm(c, 9, 4);
+            size_t plain_write = bin_new_label(c);
+            bin_bcond(c, CC_NE, plain_write);
+            BN_LD(0, 0);
+            BN_LD(9, 1);
+            bin_add_imm(c, 1, 9, 32);
+            BN_LD(9, 2);
+            bin_add_reg(c, 1, 1, 9);
+            BN_LD(9, 1);
+            bin_ldr_off(c, 2, 9, 0);
+            BN_LD(9, 2);
+            bin_sub_reg(c, 2, 2, 9);
+            bn_cmp_imm(c, 2, 16384);
+            size_t chunk_ok = bin_new_label(c);
+            bin_bcond(c, CC_LS, chunk_ok);
+            bin_movz(c, 2, 16384, 0);
+            bin_set_label(c, chunk_ok);
+            bin_bl(c, g_bt_lbl[BTL_TLS_WRITE]);
+            BN_ST(0, 3);
+            bin_cmp_imm0(c, 0);
+            bin_bcond(c, CC_LE, fail);
+            BN_LD(9, 2); BN_LD(10, 3);
+            bin_add_reg(c, 9, 9, 10);
+            BN_ST(9, 2);
+            bin_b(c, loop);
+            bin_set_label(c, plain_write);
+        }
         size_t retry = bin_new_label(c);
         bin_set_label(c, retry);
         BN_LD(9, 0);
@@ -69278,11 +80373,21 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_LD(9, 0);
         bin_ldr_off(c, 9, 9, 48);        /* kind */
         size_t conn = bin_new_label(c);
-        bn_cmp_imm(c, 9, 1);
         size_t bind = bin_new_label(c);
-        bin_bcond(c, CC_EQ, bind);
-        bn_cmp_imm(c, 9, 2);
-        bin_bcond(c, CC_NE, conn);
+        if (tls) {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_EQ, bind);
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_EQ, bind);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_EQ, bind);
+            bin_b(c, conn);
+        } else {
+            bn_cmp_imm(c, 9, 1);
+            bin_bcond(c, CC_EQ, bind);
+            bn_cmp_imm(c, 9, 2);
+            bin_bcond(c, CC_NE, conn);
+        }
         bin_set_label(c, bind);
         BN_ZERO(2);
         size_t eph_loop = bin_new_label(c);
@@ -69311,6 +80416,16 @@ static void bin_emit_network(BinCode *c, bool macos,
         bin_imm(c, 11, 1ULL << 48);
         bin_orr_reg(c, 10, 10, 11);
         bin_set_label(c, eph_tcp);
+        if (tls) {
+            BN_LD(11, 0);
+            bin_ldr_off(c, 11, 11, 48);
+            bn_cmp_imm(c, 11, 5);
+            size_t eph_plain = bin_new_label(c);
+            bin_bcond(c, CC_NE, eph_plain);
+            bin_imm(c, 11, 1ULL << 50);
+            bin_orr_reg(c, 10, 10, 11);
+            bin_set_label(c, eph_plain);
+        }
         BN_LD(11, 0);
         bin_ldr_off(c, 11, 11, 56);
         bn_cmp_imm(c, 11, 2);
@@ -69349,6 +80464,28 @@ static void bin_emit_network(BinCode *c, bool macos,
         BN_STATE_ST(9, NG_LIVE_CONNS);
         bin_set_label(c, unlock);
         bin_bl(c, net[NET_UNLOCK]);
+        if (tls) {
+            /* TLS teardown before the socket closes, exactly
+               once: close notify for kind 4, identity array
+               release for kind 5. */
+            BN_LD(9, 0);
+            bin_ldr_off(c, 9, 9, 48);
+            bn_cmp_imm(c, 9, 4);
+            size_t close_listener = bin_new_label(c);
+            size_t close_done = bin_new_label(c);
+            bin_bcond(c, CC_NE, close_listener);
+            BN_LD(0, 0);
+            bin_bl(c, g_bt_lbl[BTL_DESTROY_CONN]);
+            bin_b(c, close_done);
+            bin_set_label(c, close_listener);
+            bn_cmp_imm(c, 9, 5);
+            bin_bcond(c, CC_NE, close_done);
+            BN_LD(9, 0);
+            bin_ldr_off(c, 0, 9, 72);
+            bin_str_off(c, 31, 9, 72);
+            bin_bl(c, g_bt_lbl[BTL_RELEASE_ARRAY]);
+            bin_set_label(c, close_done);
+        }
         BN_LD(9, 0);
         bin_ldr_off(c, 0, 9, 0);
         bin_bl(c, lbl_close_sock);
@@ -69415,12 +80552,19 @@ static int emit_bin(Program *prog, const char *out_path,
        ELF. mac_window gates the Mach-O layout changes only. */
     bool uses_window = prog_uses_window(prog);
     bool uses_audio = prog_uses_audio(prog);
+    /* Native Mac TLS, iteration 46: only a macos-arm64
+       program using TLS_CONNECT or TLS_ACCEPT carries the
+       TLS runtime and strings. Every other Mac program keeps
+       its exact old bytes. */
+    bool uses_tls = macos &&
+        prog_uses_op(prog, OP_TLS_CONNECT, OP_TLS_ACCEPT, 0, 0);
     /* mac_window now means the Mach-O carries the dlopen and
-       dlsym binding, for a window, for audio, or for both. The
-       layout is the window layout from iteration 19; audio
-       globals sit after the window globals in the same page. */
+       dlsym binding, for a window, audio, concurrency, TLS,
+       or any mix. The layout is the window layout from
+       iteration 19; audio, concurrency, and TLS globals sit
+       after the window globals in the same page. */
     bool mac_window = macos && (uses_window || uses_audio ||
-                                uses_concurrency);
+                                uses_concurrency || uses_tls);
     BinCode c;
     memset(&c, 0, sizeof c);
     size_t lbl_trap = bin_new_label(&c);
@@ -69630,6 +80774,8 @@ static int emit_bin(Program *prog, const char *out_path,
     size_t sine_label = aud_str_base +
         (uses_audio ? (macos ? AS_COUNT : 1) : 0);
     size_t conc_str_base = sine_label + (uses_audio ? 1 : 0);
+    size_t tls_str_base = conc_str_base +
+        ((uses_concurrency && macos) ? CS_COUNT : 0);
     if (uses_heap) {
         bin_emit_heap(&c, macos, lbl_trap_stub, heap,
                       shape_meta_label, prog_uses_maps(prog),
@@ -69667,7 +80813,8 @@ static int emit_bin(Program *prog, const char *out_path,
                              conc_str_base);
     }
     if (uses_network) {
-        bin_emit_network(&c, macos, heap, net);
+        bin_emit_network(&c, macos, heap, net, uses_tls,
+                         tls_str_base);
     }
     if (prog_uses_cli(prog)) {
         Ce ce = { macos ? CE_ARM_MAC : CE_ARM_LINUX, &c, NULL,
@@ -71459,10 +82606,12 @@ static int emit_bin(Program *prog, const char *out_path,
                     break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
                 case OP_UDP_BIND: case OP_UDP_CONNECT:
+                case OP_TLS_CONNECT:
                     bin_movz(&c, 0,
                              in->op == OP_NET_LISTEN ? 1 :
                              in->op == OP_UDP_BIND ? 2 :
-                             in->op == OP_UDP_CONNECT ? 3 : 0, 0);
+                             in->op == OP_UDP_CONNECT ? 3 :
+                             in->op == OP_TLS_CONNECT ? 4 : 0, 0);
                     bin_sub_imm(&c, 9, 20, 2);
                     bin_ldr_stack(&c, 1, 19, 9);
                     bin_sub_imm(&c, 9, 20, 1);
@@ -71478,9 +82627,14 @@ static int emit_bin(Program *prog, const char *out_path,
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_str_stack(&c, 1, 19, 9);
                     break;
-                case OP_NET_ACCEPT:
+                case OP_NET_ACCEPT: case OP_TLS_ACCEPT:
                     bin_sub_imm(&c, 9, 20, 1);
                     bin_ldr_stack(&c, 0, 19, 9);
+                    if (uses_tls) {
+                        bin_movz(&c, 1,
+                                 in->op == OP_TLS_ACCEPT
+                                     ? 1 : 0, 0);
+                    }
                     bin_bl(&c, net[NET_ACCEPT]);
                     bin_str_stack(&c, 0, 19, 20);
                     bin_add_imm(&c, 20, 20, 1);
@@ -71576,7 +82730,8 @@ static int emit_bin(Program *prog, const char *out_path,
                         (uses_audio
                              ? (macos ? AS_COUNT : 1) + 1 : 0) +
                         ((uses_concurrency && macos)
-                             ? CS_COUNT : 0);
+                             ? CS_COUNT : 0) +
+                        (uses_tls ? BT_COUNT : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define DATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -71664,6 +82819,18 @@ static int emit_bin(Program *prog, const char *out_path,
         for (int i = 0; i < CS_COUNT; i++) {
             data_offset[conc_str_base + (size_t)i] = data_len;
             const char *str = conc_strings[i];
+            for (const char *q = str; *q; q++) DATA_PUSH(*q);
+            DATA_PUSH(0);
+        }
+    }
+    /* Native Mac TLS strings, only in TLS binaries: framework
+       paths, symbol and constant names, PEM markers, and the
+       stage log fragments. A program without TLS opcodes
+       carries none of them and keeps its exact data layout. */
+    if (uses_tls) {
+        for (int i = 0; i < BT_COUNT; i++) {
+            data_offset[tls_str_base + (size_t)i] = data_len;
+            const char *str = mac_tls_native_strings[i];
             for (const char *q = str; *q; q++) DATA_PUSH(*q);
             DATA_PUSH(0);
         }
@@ -71817,14 +82984,16 @@ static int emit_bin(Program *prog, const char *out_path,
         memcpy(image + data_file_offset, data, data_len);
         if (macos) {
             /* Mach-O 64, ARM64, written byte by byte. Without a
-               window there are no imports: the program talks to
-               the kernel with syscalls, so dyld only has to load
-               __TEXT and call LC_MAIN. With a window, exactly two
+               window, audio, concurrency, or TLS there are no
+               imports: the program talks to the kernel with
+               syscalls, so dyld only has to load __TEXT and
+               call LC_MAIN. With any of them, exactly two
                symbols are bound from libSystem, _dlopen and
                _dlsym, into GOT slots in __DATA; AppKit,
-               CoreGraphics, and libobjc are dlopened from fixed
-               system paths by the emitted runtime. Nothing else
-               is bound, and the bind stream is 24 bytes. */
+               CoreGraphics, libobjc, AudioToolbox, Security,
+               and CoreFoundation are dlopened from fixed system
+               paths by the emitted runtime. Nothing else is
+               bound, and the bind stream is 24 bytes. */
             const uint64_t vm_base = 0x100000000ULL;
             PUT32(0, 0xFEEDFACFu);       /* MH_MAGIC_64 */
             PUT32(4, 0x0100000Cu);       /* CPU_TYPE_ARM64 */
@@ -71880,7 +83049,9 @@ static int emit_bin(Program *prog, const char *out_path,
                 memcpy(image + lc + 152, "__data", 7);
                 memcpy(image + lc + 168, "__DATA", 7);
                 PUT64(lc + 184, vm_base + text_size + 16);
-                PUT64(lc + 192, (uses_concurrency
+                PUT64(lc + 192, (uses_tls
+                                     ? TG_GLOBALS_SIZE
+                                     : uses_concurrency
                                      ? CGM_GLOBALS_SIZE
                                      : uses_audio ? AG_GLOBALS_SIZE
                                                   : WG_GLOBALS_SIZE)
@@ -75237,7 +86408,9 @@ static void usage(void) {
            "to connect, IPv6 bracketed tcp:[::1]:PORT,\n"
            "--allow-listen tcp|udp|tls:HOST:PORT to listen,\n"
            "bind, or serve TLS. TLS server (Linux, macOS, Windows\n"
-           "interpreter, native linux-x64) needs runner\n"
+           "interpreter, native linux-x64, macos-arm64, and\n"
+           "windows-x64) needs\n"
+           "runner\n"
            "--tls-cert FILE and --tls-key FILE; the key never\n"
            "enters the program. Windows TLS server through\n"
            "Schannel, proved in GitHub Actions.\n"
@@ -75248,11 +86421,16 @@ static void usage(void) {
            "interpreter TLS through OpenSSL, macOS through\n"
            "SecureTransport (proved on a real Mac), Windows\n"
            "through Schannel (proved in GitHub Actions).\n"
-           "Native TLS on linux-x64 only: a dynamic ELF that\n"
-           "needs libc and loads OpenSSL at run time through\n"
-           "dlopen and dlsym, IP literal hosts only; other\n"
-           "native targets refuse TLS_CONNECT (963) and\n"
-           "TLS_ACCEPT (964) with E300, never plain fallback.\n"
+           "Native TLS: linux-x64 is a dynamic ELF that needs\n"
+           "libc and loads OpenSSL at run time through dlopen\n"
+           "and dlsym; macos-arm64 binds dlopen and dlsym only\n"
+           "and loads SecureTransport and Security at run time\n"
+           "(built, MacBook verdict pending); windows-x64 is a\n"
+           "PE that loads Schannel, crypt32, ncrypt, and\n"
+           "advapi32 at run time (built, GitHub Actions verdict\n"
+           "pending). IP literal hosts only; linux-arm64\n"
+           "refuses TLS_CONNECT (963) and TLS_ACCEPT (964)\n"
+           "with E300, never plain fallback.\n"
            "No grant means no network.\n"
            "Signing: the seal proves untouched, a signature proves\n"
            "untouched and author. --require-signature KEY, a public\n"
@@ -75557,9 +86735,17 @@ int main(int argc, char **argv) {
                        "                   Actions), native "
                        "linux-x64 dynamic ELF\n"
                        "                   with libc dlopen "
-                       "OpenSSL, other native\n"
-                       "                   targets refuse "
-                       "TLS_ACCEPT (964) with E300\n");
+                       "OpenSSL and native\n"
+                       "                   macos-arm64 Mach-O "
+                       "SecureTransport\n"
+                       "                   (built, MacBook "
+                       "verdict pending) and\n"
+                       "                   windows-x64 PE "
+                       "Schannel (built, GitHub\n"
+                       "                   Actions verdict "
+                       "pending), linux-arm64\n"
+                       "                   refuses TLS_ACCEPT "
+                       "(964) with E300\n");
             }
             if (prog_uses_op(&prog, OP_TLS_CONNECT, 0, 0, 0)) {
                 printf("  tls              NOTE  encrypted TLS "
@@ -75575,9 +86761,17 @@ int main(int argc, char **argv) {
                        "                   Actions), native "
                        "linux-x64 dynamic ELF\n"
                        "                   with libc dlopen "
-                       "OpenSSL and IP literal\n"
-                       "                   hosts only, other "
-                       "native targets refuse\n"
+                       "OpenSSL and native\n"
+                       "                   macos-arm64 Mach-O "
+                       "SecureTransport\n"
+                       "                   (built, MacBook "
+                       "verdict pending) and\n"
+                       "                   windows-x64 PE "
+                       "Schannel (built, GitHub\n"
+                       "                   Actions verdict "
+                       "pending), IP literal\n"
+                       "                   hosts only, "
+                       "linux-arm64 refuses\n"
                        "                   TLS_CONNECT (963) "
                        "with E300\n");
             }
@@ -75622,14 +86816,15 @@ int main(int argc, char **argv) {
         }
         if (tls_only_blocked) {
             printf("  native parity    NOTE  emit-bin "
-                   "linux-x64 only for:");
+                   "linux-x64, macos-arm64, and windows-x64 "
+                   "only for:");
             for (size_t k = 0; k < blocked_count; k++) {
                 printf(" %s (%" PRIu64 ")%s",
                        opcode_name(blocked_ops[k]),
                        blocked_ops[k],
                        k + 1 < blocked_count ? "," : "");
             }
-            printf("; other targets refuse with E300\n");
+            printf("; linux-arm64 refuses with E300\n");
         } else if (blocked_count == 0) {
             printf("  native parity    PASS  emit-bin ready for "
                    "linux-arm64, macos-arm64, windows-x64, "
@@ -75692,7 +86887,13 @@ int main(int argc, char **argv) {
                                      OP_TLS_ACCEPT, 0, 0);
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
-        if (strcmp(target, "windows-x64") == 0) {
+        if (strcmp(target, "windows-x64") == 0 && uses_tls) {
+            printf("numeric x86-64 PE32+, no assembler, no linker, "
+                   "imports written by Machina (kernel32, "
+                   "ws2_32, bcrypt), TLS runtime loads "
+                   "secur32, crypt32, ncrypt, and advapi32 "
+                   "at run time\n");
+        } else if (strcmp(target, "windows-x64") == 0) {
             printf("numeric x86-64 PE32+, no assembler, no linker, "
                    "imports written by Machina%s\n",
                    uses_window
@@ -75718,7 +86919,22 @@ int main(int argc, char **argv) {
         } else if (strcmp(target, "macos-arm64") == 0) {
             printf("numeric ARM64 Mach-O, no assembler, no "
                    "linker%s\n",
-                   uses_window && uses_audio
+                   uses_tls && uses_window && uses_audio
+                       ? ", ad-hoc signed by Machina, "
+                         "window, audio, and TLS binding for "
+                         "dlopen and dlsym only"
+                       : uses_tls && uses_window
+                       ? ", ad-hoc signed by Machina, "
+                         "window and TLS binding for dlopen "
+                         "and dlsym only"
+                       : uses_tls && uses_audio
+                       ? ", ad-hoc signed by Machina, "
+                         "audio and TLS binding for dlopen "
+                         "and dlsym only"
+                       : uses_tls
+                       ? ", ad-hoc signed by Machina, "
+                         "TLS binding for dlopen and dlsym only"
+                       : uses_window && uses_audio
                        ? ", ad-hoc signed by Machina, "
                          "window and audio binding for dlopen "
                          "and dlsym only"

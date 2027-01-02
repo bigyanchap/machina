@@ -883,25 +883,67 @@ key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
 Mac server proved on a real Mac 2027-01-02:
 `make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials. Administrator rights may be required on Windows for the TLS server identity; without them the import falls back to the user store, logged, and Schannel refusal stays honest. A crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Proved in the GitHub Actions Windows run 2027-01-02: the extended check script passes client and server cases, encrypted pong, plain refused, ungranted blank, all green.
-Native TLS, iteration 45, is linux-x64 only. A program
-that uses TLS_CONNECT (963) or TLS_ACCEPT (964) emits a
+Native TLS landed for linux-x64 in iteration 45, for
+macos-arm64 in iteration 46, and for windows-x64 in
+iteration 47. A linux-x64 program that
+uses TLS_CONNECT (963) or TLS_ACCEPT (964) emits a
 dynamic ELF whose only needed library is libc.so.6 and
 whose only imports are dlopen and dlsym; OpenSSL libssl
 and libcrypto resolve at run time like the Linux
-interpreter, and a missing library or symbol answers a
-dummy handle and ok false, never plain TCP. The trust
-trade is plain: a native TLS program depends on the
-system dynamic loader, libc, and OpenSSL, where every
-other linux-x64 program is a static ELF with raw
-syscalls and no imports, byte for byte unchanged.
-Native TLS hosts are IP literals only; a hostname is
-refused honestly. Other native targets refuse the TLS
+interpreter. A macos-arm64 program that uses them
+carries the Mach-O binding for dlopen and dlsym only
+from libSystem and resolves SecureTransport and
+Security from fixed framework paths at run time, like
+the Mac interpreter, with the server identity built in
+memory and no keychain. The Mac native route is built
+and its Mach-O structure is checked in the suite; the
+MacBook run verdict is pending, so it is not proved on
+a real Mac yet. Prove it there with one command:
+`make native-tls-mac-test` emits native client and
+server binaries, runs ungranted, self-signed, CA,
+encrypted pong, and plain refused cases, prints one
+PASS line each, and deletes the test certificate, key,
+and binaries. A windows-x64 program that uses them emits a PE
+that imports kernel32, ws2_32, and bcrypt only, and
+loads secur32, crypt32, ncrypt, and advapi32 at run
+time through LoadLibraryA and GetProcAddress, like
+the Windows interpreter: Schannel client with manual
+chain and IP SAN verification, no SNI for an IP
+literal, ALPN http/1.1, TLS 1.2 floor, and the same
+server identity ladder as iteration 44, named random
+NCrypt key in the machine key store, export policy
+set before finalize, v5, v4, PFX, and CryptoAPI
+forms each logged, first success cached, key and
+container deleted on close, mismatch refused by
+public half compare. The Windows native route is
+built and its PE structure, imports, TLS strings,
+and non-TLS byte identity are checked in the suite;
+the GitHub Actions run verdict is pending, so it is
+not proved on Windows yet. The same CI step runs
+tests/windows-tls-check.py, which now emits the TLS
+examples for windows-x64 with machina.exe and runs
+the native client and server cases there, with no
+workflow change. A missing library, framework, DLL, or symbol
+answers a dummy handle and ok false, never plain TCP,
+and the program still starts unless runner cert and
+key validation cannot pass at startup. The trust trade
+is plain: a native TLS program depends on the system
+loader and the operating system TLS stack, where every
+other native program keeps its exact old bytes and
+import surface, byte for byte unchanged. Native TLS
+hosts are IP literals only; a hostname is refused
+honestly. Linux-arm64 refuses the TLS
 opcodes by name with E300, and emit-asm refuses them
 too. Grant checks still run before any socket, identity
-is built before the listener socket, and certificate
-verification stays mandatory with no insecure bypass.
-TLS calls from spawned native threads are not proved;
-use TLS on the main thread. `examples/tls-server.machina` listens on
+is built before the listener socket, startup validation
+exits 2 on bad or mismatched runner files, and
+certificate verification stays mandatory with no
+insecure bypass. A program must use 963 or 964 to carry
+the native TLS runtime: a plain-only native program
+given a tls grant answers a bad grant, and the TLS file
+flags stay program arguments there. TLS calls from
+spawned native threads are not proved; use TLS on the
+main thread. `examples/tls-server.machina` listens on
 127.0.0.1 port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,
 `make tls-server-test`: fresh 127.0.0.1 test certificate,

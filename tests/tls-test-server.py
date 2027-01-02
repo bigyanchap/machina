@@ -36,10 +36,10 @@ def make_certificate():
         ["openssl", "req", "-x509", "-newkey", "rsa:2048",
          "-keyout", KEY, "-out", CERT, "-days", "2", "-nodes",
          "-subj", "/CN=localhost",
-         "-addext", "subjectAltName=DNS:localhost",
+         "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
          "-addext", "basicConstraints=critical,CA:TRUE",
          "-addext",
-         "keyUsage=critical,keyCertSign,digitalSignature",
+         "keyUsage=critical,keyCertSign,digitalSignature,keyEncipherment",
          "-addext", "extendedKeyUsage=serverAuth"],
         capture_output=True, text=True)
     if made.returncode != 0:

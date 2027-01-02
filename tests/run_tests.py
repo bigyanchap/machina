@@ -6059,7 +6059,7 @@ def main():
               and "--allow-net tls:HOST:PORT" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
         got = run(["verify", str(tls_path)])
-        check("tls verify notes route and native linux-x64",
+        check("tls verify notes route and native targets",
               "tls" in got.stdout
               and "no insecure" in got.stdout
               and "TLS_CONNECT (963)" in got.stdout
@@ -6217,14 +6217,27 @@ def main():
               and "proved in GitHub" in got.stdout
               and "Actions" in got.stdout,
               got.stdout)
-        for target in ("linux-arm64", "macos-arm64",
-                       "windows-x64"):
+        for target in ("linux-arm64",):
             out = tmp / f"tls-{target}"
             got = run(["emit-bin", "--target", target,
                        str(tls_path), str(out)])
             check(f"tls emit-bin {target} refuses E300 named",
                   got.returncode != 0 and "E300" in got.stderr
                   and "TLS_CONNECT" in got.stderr, got.stderr)
+        out = tmp / "tls-macos-arm64"
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(tls_path), str(out)])
+        check("tls emit-bin macos-arm64 Mach-O TLS binding",
+              got.returncode == 0 and out.exists()
+              and "TLS binding for dlopen and dlsym only"
+                  in got.stdout, got.stdout + got.stderr)
+        out = tmp / "tls-windows-x64.exe"
+        got = run(["emit-bin", "--target", "windows-x64",
+                   str(tls_path), str(out)])
+        check("tls emit-bin windows-x64 PE TLS runtime",
+              got.returncode == 0 and out.exists()
+              and "TLS runtime loads secur32" in got.stdout,
+              got.stdout + got.stderr)
         out = tmp / "tls-linux-x64"
         got = run(["emit-bin", "--target", "linux-x64",
                    str(tls_path), str(out)])
@@ -6444,14 +6457,33 @@ def main():
               and "--tls-cert" in got.stdout
               and "TLS_ACCEPT (964)" in got.stdout
               and "verify: PASS" in got.stdout, got.stdout)
-        for target in ("linux-arm64", "macos-arm64",
-                       "windows-x64"):
+        for target in ("linux-arm64",):
             out = tmp / f"tls-server-{target}"
             got = run(["emit-bin", "--target", target,
                        str(tls_server_path), str(out)])
             check(f"tls server emit-bin {target} refuses E300",
                   got.returncode != 0 and "E300" in got.stderr
                   and "TLS_ACCEPT" in got.stderr, got.stderr)
+        out = tmp / "tls-server-macos-arm64"
+        got = run(["emit-bin", "--target", "macos-arm64",
+                   str(tls_server_path), str(out)])
+        check("tls server emit-bin macos-arm64 Mach-O",
+              got.returncode == 0 and out.exists()
+              and "TLS binding for dlopen and dlsym only"
+                  in got.stdout, got.stdout + got.stderr)
+        out = tmp / "tls-server-windows-x64.exe"
+        got = run(["emit-bin", "--target", "windows-x64",
+                   str(tls_server_path), str(out)])
+        check("tls server emit-bin windows-x64 PE",
+              got.returncode == 0 and out.exists()
+              and "TLS runtime loads secur32" in got.stdout,
+              got.stdout + got.stderr)
+        got = run(["emit-asm", str(tls_server_path),
+                   str(tmp / "tls-server.s")])
+        check("tls server emit-asm refuses E300 named",
+              got.returncode != 0 and "E300" in got.stderr
+              and ("TLS_ACCEPT" in got.stderr
+                   or "NET_LISTEN" in got.stderr), got.stderr)
         out = tmp / "tls-server-linux-x64"
         got = run(["emit-bin", "--target", "linux-x64",
                    str(tls_server_path), str(out)])
@@ -7229,6 +7261,483 @@ def main():
                       and "GET" not in sout
                       and "handshake failed" in serr,
                       f"{plain_reply!r} {sout!r} {serr!r}")
+
+
+        # Native Mac TLS (iteration 46): macos-arm64 TLS
+        # programs carry the Mach-O dlopen and dlsym binding
+        # only and resolve SecureTransport and Security at
+        # run time. Built here, MacBook verdict pending: the
+        # structure, strings, constant audit, and non-TLS
+        # byte identity are proved here, the run is proved
+        # by make native-tls-mac-test on the MacBook.
+        import hashlib as _hashlib46
+        mac_tls_bins = {}
+        for name, example in (("client", "tls"),
+                              ("server", "tls-server")):
+            out = tmp / f"native-tls-mac-{name}"
+            got = run(["emit-bin", "--target", "macos-arm64",
+                       str(ROOT / "examples" /
+                           f"{example}.machina"), str(out)])
+            mac_tls_bins[name] = out.read_bytes() \
+                if out.exists() else b""
+            check(f"native tls mac {name} emits Mach-O",
+                  got.returncode == 0
+                  and "TLS binding for dlopen and dlsym only"
+                      in got.stdout
+                  and len(mac_tls_bins[name]) > 32768,
+                  got.stdout + got.stderr)
+        out2 = tmp / "native-tls-mac-server-2"
+        run(["emit-bin", "--target", "macos-arm64",
+             str(ROOT / "examples" / "tls-server.machina"),
+             str(out2)])
+        check("native tls mac emit deterministic",
+              out2.exists()
+              and out2.read_bytes() == mac_tls_bins["server"])
+        img = mac_tls_bins["server"]
+        magic, cpu, sub, ftype, ncmds, sizeofcmds, flags, _r = \
+            _struct.unpack_from("<8I", img, 0)
+        cmds = []
+        off = 32
+        for _i in range(ncmds):
+            cmd, size = _struct.unpack_from("<II", img, off)
+            cmds.append((cmd, size, off))
+            off += size
+        segments = {}
+        seg_index = {}
+        dyld_info = None
+        dylib_path = None
+        entryoff = None
+        sig_off = sig_size = None
+        for cmd, size, coff in cmds:
+            if cmd == 0x19:
+                name = img[coff + 8:coff + 24].split(b"\0")[0]
+                seg_index[name] = len(seg_index)
+                vmaddr, vmsize, fileoff, filesize = \
+                    _struct.unpack_from("<4Q", img, coff + 24)
+                maxp, initp, nsects, sflags = \
+                    _struct.unpack_from("<4I", img, coff + 56)
+                sects = []
+                for si in range(nsects):
+                    so = coff + 72 + si * 80
+                    sects.append((
+                        img[so:so + 16].split(b"\0")[0],
+                        _struct.unpack_from("<2Q", img, so + 32),
+                        _struct.unpack_from("<5I", img, so + 48)))
+                segments[name] = (vmaddr, vmsize, fileoff,
+                                  filesize, maxp, initp, sects)
+            elif cmd == 0x22:
+                dyld_info = _struct.unpack_from("<10I", img,
+                                                coff + 8)
+            elif cmd == 0xC:
+                dylib_path = img[coff + 24:coff + size] \
+                    .split(b"\0")[0]
+            elif cmd == 0x80000028:
+                entryoff = _struct.unpack_from("<Q", img,
+                                               coff + 8)[0]
+            elif cmd == 0x1D:
+                sig_off, sig_size = _struct.unpack_from(
+                    "<2I", img, coff + 8)
+        text = segments.get(b"__TEXT", (0,) * 7)
+        data_seg = segments.get(b"__DATA", (0,) * 7)
+        check("native tls mac Mach-O load commands",
+              magic == 0xFEEDFACF and cpu == 0x0100000C
+              and ncmds == 10 and sizeofcmds == 680
+              and off == 712 and entryoff == 712
+              and [c for c, _s, _o in cmds] ==
+                  [0x19, 0x19, 0x19, 0x22, 0xC, 0xE, 0x1B,
+                   0x32, 0x80000028, 0x1D]
+              and dylib_path == b"/usr/lib/libSystem.B.dylib"
+              and text[4] == 5 and text[5] == 5,
+              f"ncmds {ncmds} sizeofcmds {sizeofcmds} "
+              f"dylib {dylib_path}")
+        got_sect = data_seg[6][0] if data_seg[6] else None
+        data_sect = data_seg[6][1] \
+            if len(data_seg[6]) > 1 else None
+        check("native tls mac DATA segment and GOT",
+              data_seg[3] == 16384 and data_seg[4] == 3
+              and data_seg[5] == 3
+              and got_sect is not None
+              and got_sect[0] == b"__got"
+              and got_sect[1][1] == 16
+              and data_sect is not None
+              and data_sect[0] == b"__data"
+              and data_sect[1][1] == 1424
+              and img[data_seg[2]:data_seg[2] + 16]
+                  == b"\0" * 16,
+              f"data {data_seg}")
+        bind_off, bind_size = dyld_info[2], dyld_info[3]
+        stream = img[bind_off:bind_off + bind_size]
+        bound = []
+        ordinal = seg = offset = typ = None
+        pos = 0
+        done_seen = False
+        symbol = None
+        while pos < len(stream):
+            byte = stream[pos]
+            pos += 1
+            opcode, imm = byte & 0xF0, byte & 0x0F
+            if opcode == 0x00:
+                done_seen = True
+                break
+            elif opcode == 0x10:
+                ordinal = imm
+            elif opcode == 0x40:
+                end = stream.index(b"\0", pos)
+                symbol = stream[pos:end].decode()
+                pos = end + 1
+            elif opcode == 0x50:
+                typ = imm
+            elif opcode == 0x70:
+                seg = imm
+                shift = 0
+                offset = 0
+                while True:
+                    b = stream[pos]
+                    pos += 1
+                    offset |= (b & 0x7F) << shift
+                    shift += 7
+                    if not b & 0x80:
+                        break
+            elif opcode == 0x90:
+                bound.append((symbol, ordinal, typ, seg,
+                              offset))
+                offset += 8
+            else:
+                bound.append(("bad opcode", opcode))
+                break
+        check("native tls mac bind stream dlopen dlsym only",
+              done_seen and pos == len(stream)
+              and bound == [("_dlopen", 1, 1,
+                             seg_index[b"__DATA"], 0),
+                            ("_dlsym", 1, 1,
+                             seg_index[b"__DATA"], 8)]
+              and dyld_info[0] == 0 and dyld_info[1] == 0
+              and dyld_info[4:] == (0, 0, 0, 0, 0, 0)
+              and sig_off + sig_size == len(img),
+              f"bound {bound} dyld {dyld_info}")
+        cd = sig_off + 20
+        hash_off = _struct.unpack_from(">I", img, cd + 16)[0]
+        slots = _struct.unpack_from(">I", img, cd + 28)[0]
+        code_limit = _struct.unpack_from(">I", img, cd + 32)[0]
+        exec_limit = _struct.unpack_from(">Q", img, cd + 72)[0]
+        hashes_ok = all(
+            _hashlib46.sha256(
+                img[pg * 16384:min((pg + 1) * 16384,
+                                   code_limit)]).digest()
+            == img[cd + hash_off + pg * 32:
+                   cd + hash_off + (pg + 1) * 32]
+            for pg in range(slots))
+        check("native tls mac signature covers bind data",
+              code_limit == sig_off and exec_limit == text[3]
+              and slots == (code_limit + 16383) // 16384
+              and hashes_ok,
+              f"codeLimit {code_limit} sig {sig_off}")
+        tls_strings = [
+            b"/System/Library/Frameworks/Security.framework/"
+            b"Security",
+            b"/System/Library/Frameworks/CoreFoundation."
+            b"framework/CoreFoundation",
+            b"SSLCreateContext", b"SSLSetIOFuncs",
+            b"SSLSetConnection", b"SSLSetPeerDomainName",
+            b"SSLSetSessionOption",
+            b"SSLSetProtocolVersionMin",
+            b"SSLSetProtocolVersionMax", b"SSLSetALPNProtocols",
+            b"SSLHandshake", b"SSLRead", b"SSLWrite",
+            b"SSLClose", b"SSLCopyPeerCertificates",
+            b"SSLGetNegotiatedProtocolVersion",
+            b"SSLGetSupportedCiphers", b"SSLSetEnabledCiphers",
+            b"SecPolicyCreateSSL",
+            b"SecTrustSetAnchorCertificates",
+            b"SecTrustSetAnchorCertificatesOnly",
+            b"SecTrustEvaluateWithError",
+            b"SecCertificateCreateWithData",
+            b"SecTrustCreateWithCertificates",
+            b"SSLSetCertificate",
+            b"SSLSetClientSideAuthenticate",
+            b"SecKeyCreateWithData", b"SecIdentityCreate",
+            b"SSLGetNegotiatedCipher", b"CFRelease",
+            b"CFStringCreateWithCString", b"CFDataCreate",
+            b"CFArrayCreate", b"CFDictionaryCreate",
+            b"CFNumberCreate", b"CFErrorCopyDescription",
+            b"CFErrorGetCode", b"CFStringGetCString",
+            b"kSecAttrKeyType", b"kSecAttrKeyClass",
+            b"kSecAttrKeyTypeRSA",
+            b"kSecAttrKeyTypeECSECPrimeRandom",
+            b"kSecAttrKeyClassPrivate", b"kSecAttrKeySizeInBits",
+            b"kSecAttrCanSign", b"kCFBooleanTrue",
+            b"kCFTypeArrayCallBacks",
+            b"kCFTypeDictionaryKeyCallBacks",
+            b"kCFTypeDictionaryValueCallBacks",
+            b"http/1.1", b"-----BEGIN CERTIFICATE-----",
+            b"tls: operating system TLS library unavailable",
+            b"tls: mac server handshake ok",
+            b"tls: native TLS needs an IP literal host",
+            b"machina: --tls-cert or --tls-key is bad"]
+        check("native tls mac strings in TLS binaries only",
+              all(t in mac_tls_bins["client"]
+                  and t in mac_tls_bins["server"]
+                  for t in tls_strings),
+              "tls string missing from a TLS binary")
+        baseline = {
+            "hello":
+                "e522bdc9697fb71e6bae7f54fb0f0539ea038ff8a4c0336a8581eb3cdbaeeec4",
+            "fib":
+                "6b03d3a652206bfc09fe42b1ee638d2d626484205d37458453d079ea779c1aa7",
+            "window":
+                "eefdbff1d61503c8b6366fa7f12914c6ee90fb9c267dfcced2d366b05187b6e5",
+            "server":
+                "e84ec908c5ef43c1eabb6753aacead9311959d8d81e35807a3da6065509e6f41",
+            "audio":
+                "274560e8e9903ef6ea854a70b8bdf9539b8bacccb0fe62dc17d53d5572151d11"}
+        for name, want in baseline.items():
+            out = tmp / f"baseline-{name}.mac"
+            got = run(["emit-bin", "--target", "macos-arm64",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            check(f"non-tls mac {name} byte identical",
+                  got.returncode == 0
+                  and _hashlib46.sha256(data).hexdigest() == want
+                  and b"SecureTransport" not in data
+                  and b"SSLCreateContext" not in data
+                  and b"kSecAttrKeyType" not in data,
+                  f"{name} hash "
+                  f"{_hashlib46.sha256(data).hexdigest()}")
+        check("native tls mac constant dereference audit",
+              "bt_sym_kind" in mac_source
+              and mac_source.count("'D'") >= 8
+              and mac_source.count("'T'") >= 3
+              and "Variable holding a CF pointer" in mac_source
+              and "callback struct table" in mac_source
+              and "bin_emit_mac_tls" in mac_source,
+              "constant dereference audit missing")
+        got = run(["verify",
+                   str(ROOT / "examples" / "tls-server.machina")])
+        check("native tls mac verify verdict pending",
+              "macos-arm64 Mach-O SecureTransport" in got.stdout
+              and "MacBook verdict pending" in got.stdout
+              and "emit-bin linux-x64, macos-arm64, and "
+                  "windows-x64 only for:" in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        mac_script = (ROOT / "tests" /
+                      "native-tls-mac-test.py").read_text()
+        check("native tls mac test script and target",
+              "native-tls-mac-test:" in makefile
+              and "tests/native-tls-mac-test.py" in makefile
+              and "PASS {name}" in mac_script
+              and "native tls mac client ungranted blank"
+                  in mac_script
+              and "native tls mac client self-signed rejected"
+                  in mac_script
+              and "native tls mac client with CA pong"
+                  in mac_script
+              and "native tls mac server encrypted pong"
+                  in mac_script
+              and "native tls mac server plain refused"
+                  in mac_script
+              and "shutil.rmtree" in mac_script
+              and "0o600" in mac_script
+              and "Darwin" in mac_script,
+              "native tls mac test script incomplete")
+
+        # Native Windows TLS (iteration 47): windows-x64 TLS
+        # programs are PE binaries that import kernel32,
+        # ws2_32, and bcrypt, and load secur32, crypt32,
+        # ncrypt, and advapi32 at run time through
+        # LoadLibraryA and GetProcAddress. Built here,
+        # GitHub Actions verdict pending: structure, strings,
+        # and non-TLS byte identity are proved here, the run
+        # is proved by tests/windows-tls-check.py on Windows.
+        win_tls_bins = {}
+        for name, example in (("client", "tls"),
+                              ("server", "tls-server")):
+            out = tmp / f"native-tls-win-{name}.exe"
+            got = run(["emit-bin", "--target", "windows-x64",
+                       str(ROOT / "examples" /
+                           f"{example}.machina"), str(out)])
+            win_tls_bins[name] = out.read_bytes() \
+                if out.exists() else b""
+            check(f"native tls windows {name} emits PE",
+                  got.returncode == 0
+                  and "TLS runtime loads secur32, crypt32, "
+                      "ncrypt, and advapi32 at run time"
+                      in got.stdout
+                  and len(win_tls_bins[name]) > 32768,
+                  got.stdout + got.stderr)
+        out2 = tmp / "native-tls-win-server-2.exe"
+        run(["emit-bin", "--target", "windows-x64",
+             str(ROOT / "examples" / "tls-server.machina"),
+             str(out2)])
+        check("native tls windows emit deterministic",
+              out2.exists()
+              and out2.read_bytes() == win_tls_bins["server"])
+
+        def pe_imports(img):
+            pe = _struct.unpack_from("<I", img, 0x3C)[0]
+            nsec = _struct.unpack_from("<H", img, pe + 6)[0]
+            optsz = _struct.unpack_from("<H", img, pe + 20)[0]
+            opt = pe + 24
+            imp_rva = _struct.unpack_from(
+                "<I", img, opt + 112 + 8)[0]
+            secs = []
+            names = []
+            for i in range(nsec):
+                off = opt + optsz + i * 40
+                names.append(
+                    img[off:off + 8].split(b"\0")[0])
+                vs, va, rs, rp = _struct.unpack_from(
+                    "<IIII", img, off + 8)
+                secs.append((va, vs, rp, rs))
+
+            def to_off(rva):
+                for va, vs, rp, rs in secs:
+                    if va <= rva < va + max(vs, rs):
+                        return rp + rva - va
+                raise ValueError(hex(rva))
+
+            def cstr(rva):
+                start = to_off(rva)
+                return img[start:img.index(b"\0", start)] \
+                    .decode()
+
+            imports = []
+            off = to_off(imp_rva)
+            while True:
+                ilt, _ts, _fwd, name_rva, _iat = \
+                    _struct.unpack_from("<IIIII", img, off)
+                if ilt == 0 and name_rva == 0:
+                    break
+                funcs = []
+                thunk = to_off(ilt)
+                while True:
+                    value = _struct.unpack_from(
+                        "<Q", img, thunk)[0]
+                    if value == 0:
+                        break
+                    funcs.append(cstr(value + 2))
+                    thunk += 8
+                imports.append((cstr(name_rva), funcs))
+                off += 20
+            machine = _struct.unpack_from(
+                "<H", img, pe + 4)[0]
+            magic = _struct.unpack_from("<H", img, opt)[0]
+            return machine, magic, names, imports
+
+        machine, magic, sec_names, imports = \
+            pe_imports(win_tls_bins["server"])
+        check("native tls windows PE structure",
+              win_tls_bins["server"][:2] == b"MZ"
+              and machine == 0x8664 and magic == 0x20B
+              and sec_names == [b".text", b".rdata",
+                                b".reloc"],
+              f"machine {machine:#x} magic {magic:#x} "
+              f"sections {sec_names}")
+        dlls = [dll for dll, _f in imports]
+        funcs = [f for _d, fs in imports for f in fs]
+        check("native tls windows PE imports runtime loaded",
+              set(dlls) == {"kernel32.dll", "ws2_32.dll",
+                            "bcrypt.dll"}
+              and "secur32.dll" not in dlls
+              and "crypt32.dll" not in dlls
+              and "ncrypt.dll" not in dlls
+              and "advapi32.dll" not in dlls
+              and "LoadLibraryA" in funcs
+              and "GetProcAddress" in funcs
+              and "CreateFileA" in funcs
+              and "BCryptGenRandom" in funcs
+              and "WSAStartup" in funcs
+              and "socket" in funcs
+              and "accept" in funcs,
+              f"dlls {dlls} funcs {funcs}")
+        win_tls_strings = [
+            b"secur32.dll", b"crypt32.dll", b"ncrypt.dll",
+            b"advapi32.dll",
+            b"AcquireCredentialsHandleA",
+            b"InitializeSecurityContextA",
+            b"AcceptSecurityContext",
+            b"CertGetCertificateChain",
+            b"CertVerifyCertificateChainPolicy",
+            b"NCryptImportKey", b"NCryptDeleteKey",
+            b"CryptAcquireContextA",
+            b"Microsoft Unified Security Protocol Provider",
+            b"Microsoft Software Key Storage Provider",
+            b"http/1.1", b"-----BEGIN CERTIFICATE-----",
+            b"-----BEGIN RSA PRIVATE KEY-----",
+            b"v5 tls-params alpn strong",
+            b"v5 no-params strong",
+            b"v4 tls1.2 flags0",
+            b"pfx no-persist v5 tls-params",
+            b"pfx persisted v5 tls-params",
+            b"capi v4 tls1.2 flags0",
+            b"capi v5 tls-params",
+            b"tls: native TLS needs an IP literal host",
+            b"tls: operating system TLS library unavailable",
+            b"machina: --tls-cert or --tls-key is bad"]
+        check("native tls windows strings in TLS binaries",
+              all(t in win_tls_bins["client"]
+                  and t in win_tls_bins["server"]
+                  for t in win_tls_strings),
+              "tls string missing from a TLS PE binary")
+        win_baseline = {
+            "hello":
+                "c44dab133937eb0a1c4a09cf606ef0b0181f6be2eb48f017208acb7ad90b5101",
+            "fib":
+                "a2fcbbca34f67650b29f2f0137881fb3181b816dcb2ca79747aebf64a0ae5ced",
+            "window":
+                "d826d990eb994db6df6cea2f2c4e385cd0dcf3078ce858d175f73ee30b4dabb4",
+            "server":
+                "6d81b2bf9f8fa3f353a1960ff7488133bc4dd67a33cbbece271bedfdb5a184f6",
+            "audio":
+                "e866972a9ffeb38c2e53193a1c20b3fc586018797ea418503b6094acbf73b65c"}
+        for name, want in win_baseline.items():
+            out = tmp / f"baseline-{name}.exe"
+            got = run(["emit-bin", "--target", "windows-x64",
+                       str(ROOT / "examples" / f"{name}.machina"),
+                       str(out)])
+            data = out.read_bytes() if out.exists() else b""
+            check(f"non-tls windows {name} byte identical",
+                  got.returncode == 0
+                  and _hashlib46.sha256(data).hexdigest() == want
+                  and b"secur32.dll" not in data
+                  and b"AcquireCredentialsHandleA" not in data
+                  and b"LoadLibraryA" not in data,
+                  f"{name} hash "
+                  f"{_hashlib46.sha256(data).hexdigest()}")
+        got = run(["verify",
+                   str(ROOT / "examples" / "tls-server.machina")])
+        check("native tls windows verify verdict pending",
+              "windows-x64 PE Schannel" in got.stdout
+              and "GitHub" in got.stdout
+              and "Actions verdict pending" in got.stdout
+              and "MacBook verdict pending" in got.stdout
+              and "linux-arm64" in got.stdout
+              and "refuses TLS_ACCEPT (964) with E300"
+                  in got.stdout
+              and "verify: PASS" in got.stdout, got.stdout)
+        got = run(["emit-bin", "--target", "linux-arm64",
+                   str(ROOT / "examples" / "tls.machina"),
+                   str(tmp / "tls-arm64.bin")])
+        check("native tls linux-arm64 still E300",
+              got.returncode != 0
+              and "E300" in got.stderr
+              and "TLS_CONNECT (963)" in got.stderr,
+              got.stdout + got.stderr)
+        win_script = (ROOT / "tests" /
+                      "windows-tls-check.py").read_text()
+        check("native tls windows check script cases",
+              "native_cases" in win_script
+              and '"emit-bin", "--target",' in win_script
+              and '"windows-x64"' in win_script
+              and "native-ungranted" in win_script
+              and "native-no-ca" in win_script
+              and "native-with-ca" in win_script
+              and "native-server-encrypted" in win_script
+              and "native-server-plain" in win_script
+              and "native-server-ungranted" in win_script
+              and "keyEncipherment" in win_script
+              and "shutil.rmtree" in win_script
+              and "os.remove" in win_script,
+              "native tls windows check script incomplete")
 
         # Feature-split native runtime (iteration 31): programs
         # carry only the helpers they use. Scalar fib has no heap
