@@ -1,7 +1,6 @@
 # The Machina checker
 
-Machina code is written by machines and read by no human, so the
-checker is the safety net. It runs before sealing and before running.
+Machina code is written by machines and basically not for humans to read (although there is decoding the opcodes feature using explain), so the checker is the safety net. It runs before sealing and before running.
 A program that fails a check does not run and cannot be sealed.
 
 The design follows modern checked languages: a
