@@ -6559,8 +6559,8 @@ def main():
                   in mac_source,
               "CF constant loaded without dereference")
         # Windows server, iteration 44: Schannel accept
-        # loop, ephemeral NCrypt identity in memory, no
-        # persisted store entry, mismatch refused by
+        # loop, named NCrypt identity in the user key
+        # store, deleted on release, mismatch refused by
         # public half compare before Schannel runs.
         # Unproved until the GitHub Actions Windows run;
         # the stub compile above covers syntax only.
@@ -6571,6 +6571,7 @@ def main():
                   "NCryptOpenStorageProvider",
                   "NCryptImportKey", "NCryptExportKey",
                   "NCryptSetProperty", "NCryptFreeObject",
+                  "NCryptFinalizeKey", "NCryptDeleteKey",
                   "Microsoft Software Key Storage Provider",
                   "RSAPRIVATEBLOB", "ECCPRIVATEBLOB",
                   "RSAPUBLICBLOB", "ECCPUBLICBLOB",
@@ -6587,7 +6588,7 @@ def main():
               and "SCH_CRED_DISABLE_RECONNECTS" in mac_source
               and "SECPKG_ATTR_CONNECTION_INFO" in mac_source
               and "no client certificate is" in mac_source
-              and "ephemeral" in mac_source
+              and "random name" in mac_source
               and "does not match leaf" in mac_source
               and "windows server handshake ok" in mac_source
               and "windows server handshake" in mac_source
@@ -6595,6 +6596,28 @@ def main():
               and "memset(key_bytes, 0, key_len)"
                   in mac_source,
               "windows server guard missing")
+        # Windows server CI round 1, 2027-01-02: client
+        # cases pass, server acquire fails
+        # SEC_E_NO_CREDENTIALS 0x8009030e. Cause: Schannel
+        # in LSASS cannot use an ephemeral unnamed NCrypt
+        # key for server credentials. Guards: random named
+        # persisted import, finalize before use, delete on
+        # release, provider info property, and a logged
+        # acquire ladder that never drops below TLS 1.2.
+        check("tls windows server named key ladder",
+              "NCRYPTBUFFER_PKCS_KEY_NAME" in mac_source
+              and "machina-tls-" in mac_source
+              and "os_random(name_bytes" in mac_source
+              and "ncrypt_finalize_key" in mac_source
+              and "ncrypt_delete_key" in mac_source
+              and "key_persisted" in mac_source
+              and "CERT_KEY_PROV_INFO_PROP_ID" in mac_source
+              and "credentials acquired" in mac_source
+              and "acquire form" in mac_source
+              and "tls1.2+tls1.3 min128 strong"
+                  in mac_source
+              and "0x400u | 0x1000u" in mac_source,
+              "windows named key or ladder guard missing")
         win_check = (ROOT / "tests" /
                      "windows-tls-check.py").read_text()
         check("tls windows check covers server",

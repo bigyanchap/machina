@@ -65,11 +65,15 @@ the test waits for the listening line and retries curl
 for up to 5 seconds. Iteration 44 builds the Windows
 server through Schannel AcceptSecurityContext, identity
 in memory: chain in a memory certificate store, key as
-an ephemeral NCrypt import (RSA or EC, PKCS#8, PKCS#1,
+an NCrypt import under a random name in the user key
+store (RSA or EC, PKCS#8, PKCS#1,
 or SEC1; encrypted keys refuse), joined to the leaf by
 CERT_NCRYPT_KEY_HANDLE_PROP_ID, mismatched pair refused
-by public half compare, nothing persisted to the Windows
-store, key bytes wiped after import. The check script
+by public half compare, finalized, never exportable,
+deleted on close, because Schannel in LSASS cannot use
+an ephemeral unnamed key for server credentials, and
+a crash can orphan the named key; key bytes wiped
+after import. The check script
 gained server cases in the same CI step, so no workflow
 change is needed. Built and stub-compiled on Linux,
 unproved until the GitHub Actions Windows run. Native

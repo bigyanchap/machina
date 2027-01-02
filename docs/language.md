@@ -883,7 +883,7 @@ memory from the PEM certificate and RSA or EC private
 key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
 Mac server proved on a real Mac 2027-01-02:
-`make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an ephemeral NCrypt import with no name and no persisted store entry, key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Built and stub-compiled on Linux, unproved until the GitHub Actions Windows run of the extended check script, which now also runs the server cases: encrypted pong, plain refused, ungranted blank.
+`make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an NCrypt import under a random name in the user key store, finalized, never exportable, deleted on close, because Schannel cannot use an ephemeral key for server credentials, and a crash can orphan the named key; key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Built and stub-compiled on Linux, unproved until the GitHub Actions Windows run of the extended check script, which now also runs the server cases: encrypted pong, plain refused, ungranted blank.
 Native emit refuses TLS_ACCEPT by
 name with E300. `examples/tls-server.machina` listens on
 127.0.0.1 port 18444 and answers one HTTPS request with a

@@ -262,8 +262,11 @@ source is a security bug, not a cosmetic bug.
   SecIdentityCreate, no keychain, and key bytes are wiped
   after import; encrypted private keys refuse. On
   Windows the chain lives in a memory certificate store
-  and the key is an ephemeral NCrypt import with no name
-  and no persisted store entry, key bytes wiped after
+  and the key is an NCrypt import under a random name in
+  the user key store, finalized, never exportable,
+  deleted on close, because Schannel in LSASS cannot
+  use an ephemeral unnamed key for server credentials;
+  a crash can orphan the named key. Key bytes wiped after
   import, mismatched pair refused by public half compare
   before Schannel runs; built and stub-compiled on Linux,
   unproved until the GitHub Actions Windows run. Native

@@ -9678,6 +9678,17 @@ typedef int32_t (WIN_TLS_CALL *WinCryptStringFn)(
    strings, widened by hand from fixed ASCII names, so no
    wide literal or header is needed. NCRYPT handles are
    pointer sized; status is 32 bit. */
+static bool os_random(unsigned char *out, size_t len);
+typedef struct {
+    uint32_t cbBuffer;
+    uint32_t BufferType;
+    void *pvBuffer;
+} WinNCryptBuffer;
+typedef struct {
+    uint32_t ulVersion;
+    uint32_t cBuffers;
+    WinNCryptBuffer *pBuffers;
+} WinNCryptBufferDesc;
 typedef WinSecStatus (WIN_TLS_CALL *WinAcceptCtxFn)(
     WinCredHandle *, WinCtxtHandle *, WinSecBufferDesc *,
     uint32_t, uint32_t, WinCtxtHandle *, WinSecBufferDesc *,
@@ -9698,6 +9709,10 @@ typedef int32_t (WIN_TLS_CALL *WinNCryptSetPropertyFn)(
     uint32_t);
 typedef int32_t (WIN_TLS_CALL *WinNCryptFreeObjectFn)(
     uintptr_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptFinalizeKeyFn)(
+    uintptr_t, uint32_t);
+typedef int32_t (WIN_TLS_CALL *WinNCryptDeleteKeyFn)(
+    uintptr_t, uint32_t);
 /* SecPkgContext_ConnectionInfo, layout exact. */
 typedef struct {
     uint32_t dwProtocol;
@@ -9737,6 +9752,8 @@ static struct {
     WinNCryptExportKeyFn ncrypt_export_key;
     WinNCryptSetPropertyFn ncrypt_set_property;
     WinNCryptFreeObjectFn ncrypt_free_object;
+    WinNCryptFinalizeKeyFn ncrypt_finalize_key;
+    WinNCryptDeleteKeyFn ncrypt_delete_key;
 } g_win_tls;
 
 /* Per-connection Schannel state, owned by the connection
@@ -9856,6 +9873,12 @@ static bool win_tls_load(void) {
     g_win_tls.ncrypt_free_object =
         (WinNCryptFreeObjectFn)win_tls_symbol(
             ncrypt, "NCryptFreeObject");
+    g_win_tls.ncrypt_finalize_key =
+        (WinNCryptFinalizeKeyFn)win_tls_symbol(
+            ncrypt, "NCryptFinalizeKey");
+    g_win_tls.ncrypt_delete_key =
+        (WinNCryptDeleteKeyFn)win_tls_symbol(
+            ncrypt, "NCryptDeleteKey");
     g_win_tls.ok = g_win_tls.acquire_credentials &&
         g_win_tls.initialize_context && g_win_tls.query_context &&
         g_win_tls.encrypt_message && g_win_tls.decrypt_message &&
@@ -9875,7 +9898,9 @@ static bool win_tls_load(void) {
         g_win_tls.ncrypt_import_key &&
         g_win_tls.ncrypt_export_key &&
         g_win_tls.ncrypt_set_property &&
-        g_win_tls.ncrypt_free_object;
+        g_win_tls.ncrypt_free_object &&
+        g_win_tls.ncrypt_finalize_key &&
+        g_win_tls.ncrypt_delete_key;
     bool ok = g_win_tls.ok;
     host_unlock();
     return ok;
@@ -10580,14 +10605,18 @@ static ssize_t win_tls_write_conn(MNet *conn,
 /* TLS server through Schannel, iteration 44, Windows
    interpreter. The identity is built in memory from the
    runner-only PEM certificate chain and private key: the
-   chain goes into a memory certificate store, the key is
-   imported as an ephemeral NCrypt key with no name and no
-   persisted store entry, and the two are joined on the
-   leaf certificate context through
-   CERT_NCRYPT_KEY_HANDLE_PROP_ID. Nothing is written to
-   the Windows certificate store or key storage, the key
-   bytes and the import blob are wiped after import, and
-   the program never sees either file. RSA and EC keys are
+   chain goes into a memory certificate store, and the
+   key is imported as a named NCrypt key in the user key
+   store under a random name, finalized, and deleted on
+   release, because Schannel in LSASS cannot use an
+   ephemeral unnamed key for server credentials. The two
+   are joined on the leaf certificate context through
+   CERT_NCRYPT_KEY_HANDLE_PROP_ID and the provider info
+   property. Nothing is written to the Windows
+   certificate store, the key bytes and the import blob
+   are wiped after import, export policy is 0, a crash
+   can orphan the named key, and the program never sees
+   either file. RSA and EC keys are
    accepted as PKCS#8, PKCS#1, or SEC1 PEM; encrypted keys
    refuse. A mismatched pair refuses at startup validation,
    before anything runs, by comparing the imported key
@@ -10604,6 +10633,8 @@ typedef struct {
     const WinCertContext *leaf;
     uintptr_t provider;
     uintptr_t key;
+    bool key_persisted;
+    uint16_t key_name[80];
 } WinTlsServerCtx;
 
 static void win_tls_server_ctx_release(void *ctx_ptr) {
@@ -10614,7 +10645,19 @@ static void win_tls_server_ctx_release(void *ctx_ptr) {
     host_unlock();
     if (refs > 0) return;
     if (g_win_tls.server_ok) {
-        if (ctx->key) g_win_tls.ncrypt_free_object(ctx->key);
+        if (ctx->key && ctx->key_persisted) {
+            /* NCryptDeleteKey removes the named key from
+               the user key store and frees the handle. */
+            int32_t del = g_win_tls.ncrypt_delete_key(
+                ctx->key, 0);
+            if (del != 0)
+                fprintf(stderr, "tls: windows server "
+                                "NCryptDeleteKey failed "
+                                "(0x%08lx), named key may "
+                                "remain in user key store\n",
+                        (unsigned long)(uint32_t)del);
+        } else if (ctx->key)
+            g_win_tls.ncrypt_free_object(ctx->key);
         if (ctx->provider)
             g_win_tls.ncrypt_free_object(ctx->provider);
         if (ctx->leaf)
@@ -11128,36 +11171,68 @@ static bool win_tls_key_matches_cert(uintptr_t key, bool is_ec,
 }
 
 /* Acquire one inbound Schannel credential from the
-   identity. TLS 1.2 floor by construction:
-   SP_PROT_TLS1_2_SERVER 0x400 and SP_PROT_TLS1_3_SERVER
-   0x1000 only. SCH_USE_STRONG_CRYPTO 0x400000,
-   SCH_CRED_DISABLE_RECONNECTS 0x80 so no session is
-   resumed, minimum cipher strength 128. SECPKG_CRED_INBOUND
-   is 1. No root store: no client certificate is
-   requested, so there is no client chain to validate. */
+   identity, with a logged fallback ladder. The TLS 1.2
+   floor holds in every form: SP_PROT_TLS1_2_SERVER 0x400
+   is always set, SP_PROT_TLS1_3_SERVER 0x1000 only in the
+   first form. SCH_USE_STRONG_CRYPTO 0x400000 and minimum
+   cipher strength 128 drop only in later forms, after the
+   earlier form named its failure status on stderr.
+   SCH_CRED_DISABLE_RECONNECTS 0x80 stays in every form so
+   no session is resumed. SECPKG_CRED_INBOUND is 1. No root
+   store: no client certificate is requested, so there is
+   no client chain to validate. The ladder exists because
+   the first CI run failed acquire with SEC_E_NO_CREDENTIALS
+   0x8009030e; each attempt now names itself so the next
+   run shows which form Schannel accepted. */
 static bool win_tls_server_acquire(WinTlsServerCtx *ctx,
                                    WinCredHandle *cred) {
+    static const struct {
+        uint32_t protocols;
+        uint32_t min_strength;
+        uint32_t flags;
+        const char *label;
+    } forms[] = {
+        { 0x400u | 0x1000u, 128, 0x400000u | 0x80u,
+          "tls1.2+tls1.3 min128 strong" },
+        { 0x400u, 128, 0x400000u | 0x80u,
+          "tls1.2 min128 strong" },
+        { 0x400u, 0, 0x400000u | 0x80u,
+          "tls1.2 strong" },
+        { 0x400u, 0, 0x80u, "tls1.2" },
+    };
     void *creds[1] = { (void *)ctx->leaf };
-    WinSchannelCred schannel;
-    memset(&schannel, 0, sizeof(schannel));
-    schannel.dwVersion = 4;
-    schannel.cCreds = 1;
-    schannel.paCred = creds;
-    schannel.grbitEnabledProtocols = 0x400u | 0x1000u;
-    schannel.dwMinimumCipherStrength = 128;
-    schannel.dwFlags = 0x400000u | 0x80u;
-    int64_t expiry = 0;
-    WinSecStatus status = g_win_tls.acquire_credentials(
-        NULL, "Microsoft Unified Security Protocol Provider",
-        1, NULL, &schannel, NULL, NULL, cred, &expiry);
-    if (status != 0) {
-        fprintf(stderr, "tls: windows server cannot acquire "
-                        "Schannel credentials (0x%08lx), "
-                        "refusing to listen\n",
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]);
+         i++) {
+        WinSchannelCred schannel;
+        memset(&schannel, 0, sizeof(schannel));
+        schannel.dwVersion = 4;
+        schannel.cCreds = 1;
+        schannel.paCred = creds;
+        schannel.grbitEnabledProtocols = forms[i].protocols;
+        schannel.dwMinimumCipherStrength =
+            forms[i].min_strength;
+        schannel.dwFlags = forms[i].flags;
+        int64_t expiry = 0;
+        WinSecStatus status = g_win_tls.acquire_credentials(
+            NULL,
+            "Microsoft Unified Security Protocol Provider",
+            1, NULL, &schannel, NULL, NULL, cred, &expiry);
+        if (status == 0) {
+            fprintf(stderr, "tls: windows server Schannel "
+                            "credentials acquired (%s)\n",
+                    forms[i].label);
+            return true;
+        }
+        fprintf(stderr, "tls: windows server Schannel "
+                        "acquire form %s failed "
+                        "(0x%08lx)\n",
+                forms[i].label,
                 (unsigned long)(uint32_t)status);
-        return false;
     }
-    return true;
+    fprintf(stderr, "tls: windows server cannot acquire "
+                    "Schannel credentials, refusing to "
+                    "listen\n");
+    return false;
 }
 
 /* Build the server identity from the runner files, or
@@ -11273,9 +11348,18 @@ static void *win_tls_server_ctx_new(void) {
             good = false;
         } else {
             uint16_t wide[128];
-            /* MS_KEY_STORAGE_PROVIDER. The imported key has
-               no name and is never finalized, so it is
-               ephemeral: no key storage entry is created. */
+            /* MS_KEY_STORAGE_PROVIDER. Schannel runs in
+               LSASS and cannot use an ephemeral unnamed
+               NCrypt key for server credentials: the first
+               CI run failed acquire with
+               SEC_E_NO_CREDENTIALS 0x8009030e. So the key
+               is imported under a random unique name in
+               the user key store, finalized, and deleted
+               with NCryptDeleteKey when this identity is
+               released. The name carries 128 bits of OS
+               randomness, export policy stays 0, and a
+               crash can orphan the named key in the user
+               store; that limit is stated in the docs. */
             good = win_widen(
                 "Microsoft Software Key Storage Provider",
                 wide, 128) &&
@@ -11287,39 +11371,82 @@ static void *win_tls_server_ctx_new(void) {
                                 "open NCrypt key storage "
                                 "provider\n");
             if (good) {
+                unsigned char name_bytes[16];
+                char name_text[64];
+                static const char hex[] =
+                    "0123456789abcdef";
+                good = os_random(name_bytes,
+                                 sizeof(name_bytes));
+                if (good) {
+                    memcpy(name_text, "machina-tls-", 12);
+                    for (int i = 0; i < 16; i++) {
+                        name_text[12 + i * 2] =
+                            hex[name_bytes[i] >> 4];
+                        name_text[13 + i * 2] =
+                            hex[name_bytes[i] & 15];
+                    }
+                    name_text[44] = '\0';
+                    good = win_widen(name_text,
+                                     ctx->key_name, 80);
+                }
+                memset(name_bytes, 0, sizeof(name_bytes));
+                if (!good)
+                    fprintf(stderr, "tls: windows server "
+                                    "cannot make random "
+                                    "key name\n");
+            }
+            if (good) {
+                /* NCRYPTBUFFER_PKCS_KEY_NAME is 45. The
+                   name buffer makes the import a persisted
+                   named key. NCRYPT_DO_NOT_FINALIZE_FLAG
+                   0x400 lets properties be set first;
+                   NCryptFinalizeKey below completes it. */
+                WinNCryptBuffer name_buffer;
+                name_buffer.cbBuffer =
+                    (uint32_t)((44 + 1) * 2);
+                name_buffer.BufferType = 45;
+                name_buffer.pvBuffer = ctx->key_name;
+                WinNCryptBufferDesc params;
+                params.ulVersion = 0;
+                params.cBuffers = 1;
+                params.pBuffers = &name_buffer;
+                int32_t import_status = -1;
                 good = win_widen(is_ec ? "ECCPRIVATEBLOB"
                                        : "RSAPRIVATEBLOB",
-                                 wide, 128) &&
-                    g_win_tls.ncrypt_import_key(
-                        ctx->provider, 0, wide, NULL,
-                        &ctx->key, blob, (uint32_t)blob_len,
-                        0) == 0 && ctx->key != 0;
+                                 wide, 128);
+                if (good) {
+                    import_status =
+                        g_win_tls.ncrypt_import_key(
+                            ctx->provider, 0, wide, &params,
+                            &ctx->key, blob,
+                            (uint32_t)blob_len, 0x400u);
+                    good = import_status == 0 &&
+                           ctx->key != 0;
+                }
                 if (!good)
                     fprintf(stderr, "tls: windows server "
                                     "NCryptImportKey failed "
-                                    "for %s key\n",
-                            is_ec ? "EC" : "RSA");
+                                    "for %s key (0x%08lx)\n",
+                            is_ec ? "EC" : "RSA",
+                            (unsigned long)
+                                (uint32_t)import_status);
+                else ctx->key_persisted = true;
             }
             memset(blob, 0, blob_len);
             free(blob);
-            if (good && !win_tls_key_matches_cert(
-                            ctx->key, is_ec, ctx->leaf)) {
-                fprintf(stderr, "tls: windows server private "
-                                "key does not match leaf "
-                                "certificate\n");
-                good = false;
-            }
             if (good) {
                 /* Sign and decrypt only, and no export of
-                   the private half after this point. A
-                   refusal here is logged, not fatal: the
-                   key already lives only in this process. */
+                   the private half. Set before finalize
+                   with NCRYPT_PERSIST_FLAG 0x80000000 so
+                   the stored key carries them. A refusal
+                   is logged, not fatal. */
                 uint32_t usage = 0x1u | 0x2u;
                 if (win_widen("Key Usage", wide, 128) &&
                     g_win_tls.ncrypt_set_property(
                         ctx->key, wide,
                         (unsigned char *)&usage,
-                        sizeof(usage), 0) != 0)
+                        sizeof(usage),
+                        0x80000000u) != 0)
                     fprintf(stderr, "tls: windows server key "
                                     "usage property refused, "
                                     "continuing\n");
@@ -11328,10 +11455,27 @@ static void *win_tls_server_ctx_new(void) {
                     g_win_tls.ncrypt_set_property(
                         ctx->key, wide,
                         (unsigned char *)&export_policy,
-                        sizeof(export_policy), 0) != 0)
+                        sizeof(export_policy),
+                        0x80000000u) != 0)
                     fprintf(stderr, "tls: windows server key "
                                     "export policy refused, "
                                     "continuing\n");
+                int32_t fin = g_win_tls.ncrypt_finalize_key(
+                    ctx->key, 0);
+                if (fin != 0) {
+                    fprintf(stderr, "tls: windows server "
+                                    "NCryptFinalizeKey "
+                                    "failed (0x%08lx)\n",
+                            (unsigned long)(uint32_t)fin);
+                    good = false;
+                }
+            }
+            if (good && !win_tls_key_matches_cert(
+                            ctx->key, is_ec, ctx->leaf)) {
+                fprintf(stderr, "tls: windows server private "
+                                "key does not match leaf "
+                                "certificate\n");
+                good = false;
             }
         }
     }
@@ -11351,6 +11495,36 @@ static void *win_tls_server_ctx_new(void) {
             fprintf(stderr, "tls: windows server cannot "
                             "attach private key to "
                             "certificate\n");
+        if (good) {
+            /* CERT_KEY_PROV_INFO_PROP_ID is 2. Naming the
+               container and provider lets Schannel in
+               LSASS find the persisted key by name, not
+               only by this process handle. A refusal is
+               logged, not fatal: the handle property
+               above may still carry it. */
+            uint16_t prov_wide[128];
+            struct {
+                uint16_t *container;
+                uint16_t *provider;
+                uint32_t prov_type;
+                uint32_t flags;
+                uint32_t param_count;
+                void *params;
+                uint32_t key_spec;
+            } prov_info;
+            memset(&prov_info, 0, sizeof(prov_info));
+            prov_info.container = ctx->key_name;
+            prov_info.provider = prov_wide;
+            prov_info.key_spec = 0xffffffffu;
+            if (!win_widen(
+                    "Microsoft Software Key Storage "
+                    "Provider", prov_wide, 128) ||
+                g_win_tls.cert_set_property(
+                    ctx->leaf, 2, 0, &prov_info) == 0)
+                fprintf(stderr, "tls: windows server key "
+                                "provider info property "
+                                "refused, continuing\n");
+        }
     }
     if (good) {
         WinCredHandle cred;

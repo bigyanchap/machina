@@ -121,8 +121,10 @@ it with `make tls-server-test`, one command on Linux or
 Mac. The macOS server builds its identity in memory from
 the PEM files, no keychain; proved on a real Mac
 2027-01-02, all three test stages pass. The Windows
-server uses Schannel with an ephemeral NCrypt key import
-in memory, nothing persisted to the Windows store;
+server uses Schannel; the key sits temporarily in the
+user key store under a random name, never exportable,
+deleted on close, because Schannel cannot use an
+ephemeral key for server credentials;
 built, unproved until the GitHub Actions Windows run.
 The plain
 example serves a tiny HTTP response to itself on loopback
