@@ -1,20 +1,15 @@
 # Machina roadmap
 
-The goal, in the founder's words: a programming language in full
-numbers such that AI only understands it, fast, memory efficient,
-lightweight software, with strong checking mechanisms, iterated
-through demo programs until the compiler is error-free by proof.
+The goal: a programming language in full numbers basically made for AI agents to understand it quickly and the compiled code is fast, memory efficient, lightweight software, with strong checking mechanisms. 
+
+It is built in iterations through demo programs until the compiler is error-free by proof.
 The full blueprint is in [blueprint.md](blueprint.md).
 
-Machina is a general-purpose language. It is not just for the
-racing game: it should be useful for everything Python and Rust
-are useful for. The beautiful car racing game as a Mac desktop
-app is a proof demo, not the limit. Roadmap domains, named
+Machina is a general-purpose language useful for everything Python and Rust are useful for. The beautiful car racing game as a Mac desktop app is a proof demo, not the limit. Roadmap domains, named
 honestly as future work and not claimed as done: CLI and
 automation, data and text processing, servers under the locked
 network rule below, JSON and dates, GUI, and
-systems programs. Modules and local packages landed in
-iteration 28. Concurrency landed in iteration 29.
+systems programs.
 
 ## Done so far
 

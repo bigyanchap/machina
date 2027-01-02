@@ -1,6 +1,6 @@
 # Machina TLS design
 
-Status: design approved by Bigyan, Route A. Iteration 39
+Iteration 39
 built the Linux interpreter TLS client from this design:
 opcode 963 TLS_CONNECT, grant word tls:, mandatory chain,
 expiry, and hostname verification, runner-only --tls-ca, no

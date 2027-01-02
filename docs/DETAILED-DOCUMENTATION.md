@@ -50,16 +50,14 @@ the truth, and the document that is wrong gets fixed.
 
 Machina is a programming language in full numbers. A Machina
 program is digits and whitespace only. No letters. No keywords. No
-names. No comments. AI agents write Machina programs. Humans read
-them back with the explain command, in plain words.
+names. No comments. 
+
+In Machina programming language, AI coding agents will write programs in numerical opcodes. This programming language is made basically for AI agents. Nevertheless, humans can read them back with the explain command, in plain words.
 
 Machina is a general-purpose language. It should be useful for
-everything Python and Rust are useful for: command line tools,
+everything Python, Rust, and Blood are useful for: command line tools,
 automation, data and text work, servers, systems programs, games,
-and graphical apps. The beautiful car racing game on a Mac desktop
-is a proof demo, not the limit. The racing game will live in its
-own separate repository, created by the maintainer, and will be
-built using Machina.
+and graphical apps. The beautiful car racing game (another repo in my GitHub) on a Mac desktop is a proof demo, not the limit. 
 
 Design principles:
 
