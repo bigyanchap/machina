@@ -8391,6 +8391,20 @@ typedef struct {
     size_t moved;
 } MacTlsConn;
 
+/* A CF constant such as kSecAttrKeyType or kCFBooleanTrue
+   is a variable holding a CF object pointer. dlsym returns
+   the address of that variable, so the value must be read
+   through it. Passing the variable address itself to
+   CFDictionaryCreate crashed the Mac TLS server with
+   SIGBUS on 2027-01-02, before any log line, because
+   startup validation builds the identity first. Callback
+   tables such as kCFTypeArrayCallBacks are structs, and
+   their address is the value, so those stay direct. */
+static void *mac_tls_const(void *handle, const char *name) {
+    void **slot = (void **)dlsym(handle, name);
+    return slot ? *slot : NULL;
+}
+
 static bool mac_tls_load(void) {
     host_lock();
     if (g_mac_tls.tried) {
@@ -8442,16 +8456,21 @@ static bool mac_tls_load(void) {
                 "SSLSetClientSideAuthenticate");
     MAC_TLS_SYM(sec_key_create, "SecKeyCreateWithData");
     MAC_TLS_SYM(identity_create, "SecIdentityCreate");
-    g_mac_tls.attr_key_type = dlsym(sec, "kSecAttrKeyType");
-    g_mac_tls.attr_key_class = dlsym(sec, "kSecAttrKeyClass");
-    g_mac_tls.key_type_rsa = dlsym(sec, "kSecAttrKeyTypeRSA");
+    g_mac_tls.attr_key_type =
+        mac_tls_const(sec, "kSecAttrKeyType");
+    g_mac_tls.attr_key_class =
+        mac_tls_const(sec, "kSecAttrKeyClass");
+    g_mac_tls.key_type_rsa =
+        mac_tls_const(sec, "kSecAttrKeyTypeRSA");
     g_mac_tls.key_type_ec =
-        dlsym(sec, "kSecAttrKeyTypeECSECPrimeRandom");
+        mac_tls_const(sec,
+                          "kSecAttrKeyTypeECSECPrimeRandom");
     g_mac_tls.key_class_private =
-        dlsym(sec, "kSecAttrKeyClassPrivate");
+        mac_tls_const(sec, "kSecAttrKeyClassPrivate");
     g_mac_tls.attr_key_size =
-        dlsym(sec, "kSecAttrKeySizeInBits");
-    g_mac_tls.attr_can_sign = dlsym(sec, "kSecAttrCanSign");
+        mac_tls_const(sec, "kSecAttrKeySizeInBits");
+    g_mac_tls.attr_can_sign =
+        mac_tls_const(sec, "kSecAttrCanSign");
     MAC_TLS_SYM(negotiated_cipher, "SSLGetNegotiatedCipher");
 #undef MAC_TLS_SYM
     g_mac_tls.cf_release = (MacCfReleaseFn)dlsym(cf, "CFRelease");
@@ -8471,7 +8490,8 @@ static bool mac_tls_load(void) {
         dlsym(cf, "kCFTypeDictionaryValueCallBacks");
     g_mac_tls.cf_number_create = (MacCfNumberFn)
         dlsym(cf, "CFNumberCreate");
-    g_mac_tls.cf_boolean_true = dlsym(cf, "kCFBooleanTrue");
+    g_mac_tls.cf_boolean_true =
+        mac_tls_const(cf, "kCFBooleanTrue");
     g_mac_tls.cf_error_description = (MacCfErrorDescFn)
         dlsym(cf, "CFErrorCopyDescription");
     g_mac_tls.cf_error_code = (MacCfErrorCodeFn)

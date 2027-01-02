@@ -6542,6 +6542,22 @@ def main():
               and "wait_listening" in tls_server_test
               and "server poll" in tls_server_test,
               "listen stage logging guard missing")
+        # Mac server round 3, 2027-01-02: poll -10 SIGBUS,
+        # both streams empty. Cause: CF constants loaded by
+        # dlsym give the address of the variable, and that
+        # address was passed as the CF object itself.
+        # Startup identity validation crashed before any
+        # log. Guard: every CF object constant goes through
+        # mac_tls_const, which reads through the slot.
+        # Callback struct tables keep their direct address.
+        check("tls mac CF constants dereferenced",
+              "mac_tls_const" in mac_source
+              and 'dlsym(sec, "kSecAttr' not in mac_source
+              and 'dlsym(cf, "kCFBooleanTrue")'
+                  not in mac_source
+              and 'dlsym(cf, "kCFTypeArrayCallBacks")'
+                  in mac_source,
+              "CF constant loaded without dereference")
 
         def tls_server_program(port):
             body = [
