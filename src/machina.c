@@ -286,11 +286,13 @@ enum {
     OP_UDP_BIND = 958, OP_UDP_CONNECT = 959,
     OP_UDP_SEND = 960, OP_UDP_RECV = 961, OP_UDP_PORT = 962,
     /* TLS client, iteration 39, Route A operating system TLS.
-       Interpreter only for now; native emit refuses it by name. */
+       Native linux-x64 since iteration 45; other native
+       targets refuse it by name with E300. */
     OP_TLS_CONNECT = 963,
-    /* TLS server, iteration 42 Linux, 43 macOS.
+    /* TLS server, iteration 42 Linux, 43 macOS, 44 Windows.
        NET_LISTEN under a tls listen grant makes a TLS
-       listener; TLS_ACCEPT handshakes one connection. */
+       listener; TLS_ACCEPT handshakes one connection.
+       Native linux-x64 since iteration 45. */
     OP_TLS_ACCEPT = 964
 };
 
@@ -7641,10 +7643,14 @@ static bool count_alloc(uint64_t bytes) {
 /* macOS interpreter TLS through SecureTransport, iteration 40,  */
 /* proved on the maintainer MacBook 2027-01-01: ungranted blank, */
 /* self-signed rejected, --tls-ca accepted, pong received.       */
-/* Windows interpreter TLS through Schannel, iteration 41,       */
-/* built and stub-compiled on Linux, unproved until a real       */
-/* Windows verdict. Native emit refuses TLS_CONNECT by name      */
-/* with E300 for now.                                            */
+/* Windows interpreter TLS through Schannel, iteration 41,     */
+/* proved in GitHub Actions. Native TLS, iteration 45: a       */
+/* linux-x64 program using TLS_CONNECT or TLS_ACCEPT is a       */
+/* dynamic ELF that needs libc, imports only dlopen and        */
+/* dlsym, and resolves OpenSSL at run time like the Linux       */
+/* interpreter; every other native target refuses the TLS      */
+/* opcodes by name with E300, never a plain fallback. Native   */
+/* TLS hosts are IP literals only; a hostname is refused.      */
 /*                                                                    */
 /* A connect grant with port 0 allows connecting only to a listener  */
 /* or UDP bind this same run created under a port 0 listen grant     */
@@ -23433,9 +23439,14 @@ static bool emit_supported(uint64_t op) {
    device /dev/dsp with raw syscalls and stays static, and the
    Windows PE imports winmm only for audio programs. Linux
    ALSA is interpreter-only through dlopen; verify names that. */
-/* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64. */
+/* Target kinds: 0 linux-arm64, 1 macos-arm64, 2 windows-x64,
+   3 linux-x64. TLS opcodes are native only on linux-x64,
+   iteration 45, through a dynamic ELF that imports dlopen
+   and dlsym from libc and resolves OpenSSL at run time.
+   Every other target refuses them by name with E300. */
 static bool emit_bin_supported_target(uint64_t op, int target) {
-    (void)target;   /* window and audio are native everywhere */
+    if (op == OP_TLS_CONNECT || op == OP_TLS_ACCEPT)
+        return target == 3;
     if (op >= OP_GFX_WINDOW_OPEN && op <= OP_GFX_SLEEP_MS)
         return true;
     if (op >= OP_AUDIO_OPEN && op <= OP_AUDIO_TONE)
@@ -23749,7 +23760,7 @@ static bool prog_uses_network(Program *prog) {
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
             if (op >= OP_NET_CONNECT &&
-                op <= OP_UDP_PORT)
+                op <= OP_TLS_ACCEPT)
                 return true;
         }
     }
@@ -24244,12 +24255,13 @@ static void propagate_stack_types(Program *prog, Function *fn,
                 case OP_THREAD_YIELD: break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
                 case OP_UDP_BIND: case OP_UDP_CONNECT:
+                case OP_TLS_CONNECT:
                     cur[d - 2] = (uint16_t)(
                         in->op == OP_NET_LISTEN ? T_LISTENER
                                                  : T_CONNECTION);
                     cur[d - 1] = T_BOOL;
                     break;
-                case OP_NET_ACCEPT:
+                case OP_NET_ACCEPT: case OP_TLS_ACCEPT:
                     cur[d++] = T_CONNECTION; cur[d++] = T_BOOL;
                     break;
                 case OP_NET_READ:
@@ -26294,8 +26306,12 @@ enum { CG_ALLOC_LOCK = 1024, CG_HOST_LOCK = 1152,
    low-32 address and host length, host pointer into the
    command line, inside the brackets for an IPv6 grant), then
    ephemeral entries (16 words: low-32 address, port at bit 32,
-   UDP at bit 48, IPv6 at bit 49). Object kinds: 0 TCP
-   connection, 1 TCP listener, 2 UDP bound, 3 UDP connected.
+   UDP at bit 48, IPv6 at bit 49, TLS at bit 50). Grant kind
+   bits add 16 for TLS. Object kinds: 0 TCP
+   connection, 1 TCP listener, 2 UDP bound, 3 UDP connected,
+   4 TLS connection, 5 TLS listener. For kinds 4 and 5 the
+   peer sockaddr field holds the OpenSSL SSL pointer at 64
+   and the SSL_CTX pointer at 72; peer fields are UDP only.
    A network object is 128 bytes: socket at 0, bound port at 8,
    bytes in at 16, type at 24, bytes out at 32, bound low-32
    address at 40, kind at 48, family code at 56 (1 IPv4,
@@ -26308,7 +26324,13 @@ enum { NG_LOCK = 1296, NG_LIVE_CONNS = 1312,
        NG_LIVE_LISTENERS = 1320, NG_TOTAL_CONNS = 1328,
        NG_GRANT_COUNT = 1336, NG_EFFECTS_OK = 1344,
        NG_GRANTS = 1352, NG_EPH_COUNT = 1864,
-       NG_EPHEMERAL = 1872 };
+       NG_EPHEMERAL = 1872,
+       /* Native TLS, iteration 45, in the free words before
+          the trap table at 2048: runner file paths, the
+          resolved OpenSSL symbol table, tried, and ok. */
+       NG_TLS_CA = 2000, NG_TLS_CERT = 2008,
+       NG_TLS_KEY = 2016, NG_TLS_TABLE = 2024,
+       NG_TLS_TRIED = 2032, NG_TLS_OK = 2040 };
 enum { MATH_ABS_FLOAT = 0, MATH_MIN_FLOAT, MATH_MAX_FLOAT,
        MATH_TRUNC, MATH_FLOOR, MATH_CEIL, MATH_ROUND, MATH_SQRT,
        MATH_SIN_POLY, MATH_COS_POLY, MATH_SIN_COS, MATH_EXP_POLY,
@@ -59842,8 +59864,268 @@ static void xn_hex_digit(X64Code *c, size_t bad) {
     x_set_label(c, done);
 }
 
+
+/* Native TLS for linux-x64, iteration 45. A program that
+   uses TLS_CONNECT (963) or TLS_ACCEPT (964) is emitted as a
+   dynamic ELF whose only DT_NEEDED entry is libc.so.6 and
+   whose only PLT imports are dlopen and dlsym. OpenSSL is
+   resolved at run time exactly like the Linux interpreter:
+   libssl.so.3 then libssl.so, libcrypto.so.3 then
+   libcrypto.so, every symbol checked, and a missing library
+   or symbol answers a dummy handle and ok false, never
+   plain TCP. The trust trade is stated plainly: a TLS
+   program depends on the system dynamic loader, libc, and
+   OpenSSL, where every other linux-x64 program is a static
+   ELF with raw syscalls and no imports. Non-TLS programs
+   keep the static form byte for byte.
+   The symbol table order below mirrors the interpreter
+   g_tls table: 36 OpenSSL symbols, the last two from
+   libcrypto, the rest from libssl. */
+enum { XT_SYM_CLIENT_METHOD = 0, XT_SYM_SERVER_METHOD,
+       XT_SYM_CTX_CHAIN_FILE, XT_SYM_CTX_KEY_FILE,
+       XT_SYM_CTX_CHECK_KEY, XT_SYM_SSL_ACCEPT,
+       XT_SYM_CTX_ALPN_CB, XT_SYM_SELECT_NEXT_PROTO,
+       XT_SYM_CTX_NEW, XT_SYM_CTX_FREE, XT_SYM_CTX_SET_VERIFY,
+       XT_SYM_CTX_DEFAULT_PATHS, XT_SYM_CTX_LOAD_LOCATIONS,
+       XT_SYM_CTX_CTRL, XT_SYM_CTX_SET_OPTIONS,
+       XT_SYM_CTX_CIPHER_LIST, XT_SYM_CTX_CIPHERSUITES,
+       XT_SYM_CTX_VERIFY_DEPTH, XT_SYM_SSL_NEW,
+       XT_SYM_SSL_FREE, XT_SYM_SSL_SET_FD, XT_SYM_SSL_CTRL,
+       XT_SYM_SSL_SET1_HOST, XT_SYM_SSL_SET_HOSTFLAGS,
+       XT_SYM_SSL_SET_ALPN, XT_SYM_SSL_CONNECT,
+       XT_SYM_SSL_SHUTDOWN, XT_SYM_SSL_READ, XT_SYM_SSL_WRITE,
+       XT_SYM_SSL_GET_ERROR, XT_SYM_SSL_VERIFY_RESULT,
+       XT_SYM_SSL_VERSION, XT_SYM_SSL_PEER_CERT,
+       XT_SYM_SSL_GET0_PARAM, XT_SYM_PARAM_SET1_IP,
+       XT_SYM_X509_FREE, XT_SYM_COUNT };
+/* Data strings for native TLS, emitted only in TLS
+   programs: library names, symbol names in table order,
+   cipher lists, the ALPN offer, then stderr fragments.
+   Stage logs mirror the interpreter TLS lines. */
+enum { XTLS_LIBSSL3 = 0, XTLS_LIBSSL, XTLS_LIBCRYPTO3,
+       XTLS_LIBCRYPTO, XTLS_SYM0 = 4,
+       XTLS_CIPHER_LIST = 40, XTLS_CIPHERSUITES, XTLS_ALPN,
+       XTLS_LOG_UNAVAILABLE, XTLS_LOG_CA_LOAD,
+       XTLS_LOG_REFUSED_END, XTLS_LOG_NO_TRUST,
+       XTLS_LOG_HANDSHAKE_WITH, XTLS_LOG_HANDSHAKE_FAILED,
+       XTLS_LOG_NO_CERT, XTLS_LOG_BELOW_TLS12,
+       XTLS_LOG_VERIFY_NOT_YET, XTLS_LOG_VERIFY_EXPIRED,
+       XTLS_LOG_VERIFY_CHAIN, XTLS_LOG_VERIFY_NAME,
+       XTLS_LOG_VERIFY_FAILED, XTLS_LOG_BOTH_GRANTS,
+       XTLS_LOG_PORT, XTLS_LOG_AMBIGUOUS,
+       XTLS_LOG_GRANT_MATCHED, XTLS_LOG_COLON, XTLS_LOG_NL,
+       XTLS_LOG_NO_TLS_GRANT, XTLS_LOG_BEFORE_SOCKET,
+       XTLS_LOG_NO_LISTEN_GRANT, XTLS_LOG_LOADING_IDENTITY,
+       XTLS_LOG_NEEDS_CERT_KEY, XTLS_LOG_CANNOT_LOAD_IDENTITY,
+       XTLS_LOG_IDENTITY_LOADED, XTLS_LOG_TLS_LISTENING,
+       XTLS_LOG_NET_LISTENING, XTLS_LOG_LISTENING_PORT,
+       XTLS_LOG_FAMILY_OPEN, XTLS_LOG_FAMILY_CLOSE,
+       XTLS_LOG_IPV4, XTLS_LOG_IPV6,
+       XTLS_LOG_SOCKET_FAILED, XTLS_LOG_BIND_FAILED,
+       XTLS_LOG_LISTEN_FAILED, XTLS_LOG_ERROR_OPEN,
+       XTLS_LOG_SERVER_HS_FAILED, XTLS_LOG_HOSTNAME_REFUSED,
+       XTLS_LOG_CA_NOT_READABLE, XTLS_LOG_CERT_KEY_TOGETHER,
+       XTLS_LOG_CERT_KEY_NOT_READABLE, XTLS_LOG_KEY_WARNING,
+       XTLS_LOG_KEY_WARNING_END, XTLS_LOG_NOT_READABLE_END,
+       XTLS_LOG_CERT_KEY_BAD,
+       XTLS_STR_COUNT };
+static const char *const x_tls_strings[XTLS_STR_COUNT] = {
+    "libssl.so.3", "libssl.so", "libcrypto.so.3", "libcrypto.so",
+    "TLS_client_method", "TLS_server_method",
+    "SSL_CTX_use_certificate_chain_file",
+    "SSL_CTX_use_PrivateKey_file", "SSL_CTX_check_private_key",
+    "SSL_accept", "SSL_CTX_set_alpn_select_cb",
+    "SSL_select_next_proto", "SSL_CTX_new", "SSL_CTX_free",
+    "SSL_CTX_set_verify", "SSL_CTX_set_default_verify_paths",
+    "SSL_CTX_load_verify_locations", "SSL_CTX_ctrl",
+    "SSL_CTX_set_options", "SSL_CTX_set_cipher_list",
+    "SSL_CTX_set_ciphersuites", "SSL_CTX_set_verify_depth",
+    "SSL_new", "SSL_free", "SSL_set_fd", "SSL_ctrl",
+    "SSL_set1_host", "SSL_set_hostflags",
+    "SSL_set_alpn_protos", "SSL_connect", "SSL_shutdown",
+    "SSL_read", "SSL_write", "SSL_get_error",
+    "SSL_get_verify_result", "SSL_version",
+    "SSL_get1_peer_certificate", "SSL_get0_param",
+    "X509_VERIFY_PARAM_set1_ip_asc", "X509_free",
+    "ECDHE-ECDSA-AES128-GCM-SHA256:"
+    "ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:"
+    "ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:"
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    "TLS_AES_256_GCM_SHA384:"
+    "TLS_CHACHA20_POLY1305_SHA256:"
+    "TLS_AES_128_GCM_SHA256",
+    "\x08http/1.1",
+    "tls: operating system TLS library unavailable, "
+    "connection refused\n",
+    "tls: cannot load --tls-ca file ",
+    ", connection refused\n",
+    "tls: no system trust store, connection refused\n",
+    "tls: handshake with ",
+    " failed, connection refused\n",
+    "tls: server sent no certificate for ",
+    "tls: protocol below TLS 1.2 for ",
+    "tls: certificate is not yet valid for ",
+    "tls: certificate has expired for ",
+    "tls: certificate does not chain to a trusted root for ",
+    "tls: certificate does not name the host for ",
+    "tls: certificate verification failed for ",
+    "tls: both tcp and tls listen grants for ",
+    " port ",
+    ", refusing ambiguous listener\n",
+    "tls: listen grant matched tls:",
+    ":", "\n",
+    "tls: no tls listen grant for ",
+    ", refusing before any socket\n",
+    "net: no listen grant for ",
+    "tls: loading server identity from --tls-cert and "
+    "--tls-key\n",
+    "tls: TLS listener needs runner --tls-cert FILE and "
+    "--tls-key FILE, refusing\n",
+    "tls: cannot load --tls-cert or --tls-key, refusing "
+    "to listen\n",
+    "tls: server identity loaded\n",
+    "tls: listening on ",
+    "net: listening on ",
+    " port ",
+    " (", ")\n",
+    "IPv4", "IPv6",
+    "net: listen socket failed for ",
+    "net: listen bind failed for ",
+    "net: listen failed for ",
+    ", error ",
+    "tls: server handshake failed, connection refused\n",
+    "tls: native TLS needs an IP literal host, refusing "
+    "hostname ",
+    "machina: --tls-ca file ",
+    "machina: --tls-cert and --tls-key must be given "
+    "together\n",
+    "machina: --tls-cert or --tls-key file is not readable\n",
+    "machina: warning, --tls-key file ",
+    " is readable by group or others; chmod 600 it\n",
+    " is not readable\n",
+    "machina: --tls-cert or --tls-key is bad or they do "
+    "not match\n",
+};
+
+static size_t g_tls_str_base = 0;
+static size_t g_plt_dlopen = 0;
+static size_t g_plt_dlsym = 0;
+static size_t g_tls_lbl_log_write = 0;
+static size_t g_tls_lbl_log_cstr = 0;
+static size_t g_tls_lbl_log_int = 0;
+static size_t g_tls_lbl_load = 0;
+static size_t g_tls_lbl_server_ctx = 0;
+static size_t g_tls_lbl_client_hs = 0;
+static size_t g_tls_lbl_server_hs = 0;
+static size_t g_tls_lbl_read = 0;
+static size_t g_tls_lbl_write = 0;
+
+static void xt_lea_str(X64Code *c, int reg, int index) {
+    x_lea_data(c, reg, g_tls_str_base + (size_t)index);
+}
+/* Write one fixed fragment to stderr. Clobbers caller-saved
+   registers; callers keep live values in locals. */
+static void xt_log_str(X64Code *c, int index) {
+    xt_lea_str(c, X_RCX, index);
+    x_mov_ri(c, X_RDX, strlen(x_tls_strings[index]));
+    x_call(c, g_tls_lbl_log_write);
+}
+/* Write the span in rcx and rdx to stderr. */
+static void xt_log_span(X64Code *c) {
+    x_call(c, g_tls_lbl_log_write);
+}
+/* Write the NUL-terminated string in reg to stderr. */
+static void xt_log_cstr(X64Code *c, int reg) {
+    if (reg != X_RCX) x_mov_rr(c, X_RCX, reg);
+    x_call(c, g_tls_lbl_log_cstr);
+}
+/* Write the signed integer in reg to stderr. */
+static void xt_log_int(X64Code *c, int reg) {
+    if (reg != X_RCX) x_mov_rr(c, X_RCX, reg);
+    x_call(c, g_tls_lbl_log_int);
+}
+/* Call one resolved OpenSSL symbol through the table.
+   Arguments follow the System V convention in rdi, rsi,
+   rdx, rcx, r8, r9; the caller frame keeps rsp 16-byte
+   aligned, as every x_io_prologue frame does. */
+static void xt_call_sym(X64Code *c, int sym) {
+    xn_state_load(c, X_RAX, NG_TLS_TABLE);
+    x_byte(c, 0xFF);                    /* call [rax + disp32] */
+    x_byte(c, x_modrm(2, 2, X_RAX));
+    x_u32(c, (uint32_t)(sym * 8));
+}
+/* Same, for an int result: sign-extend eax into rax, since
+   only eax is defined by the ABI for an int return. */
+static void xt_call_sym_int(X64Code *c, int sym) {
+    xt_call_sym(c, sym);
+    x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+    /* movsxd rax, eax */
+}
+
+
+/* NET_OPEN stage logs. The open frame keeps the stripped
+   host span at rsp+288 and rsp+296, the port in local 2,
+   the family code in local 4, and a saved errno at
+   rsp+304. */
+static void xt_log_open_span(X64Code *c) {
+    x_load_mem(c, X_RCX, X_RSP, 288);
+    x_load_mem(c, X_RDX, X_RSP, 296);
+    xt_log_span(c);
+}
+static void xt_log_open_family(X64Code *c) {
+    x_loc_load(c, X_RAX, 4);
+    xn_cmp_imm(c, X_RAX, 2);
+    size_t v4 = x_new_label(c);
+    size_t done = x_new_label(c);
+    x_jcc(c, XCC_NE, v4);
+    xt_log_str(c, XTLS_LOG_IPV6);
+    x_jmp(c, done);
+    x_set_label(c, v4);
+    xt_log_str(c, XTLS_LOG_IPV4);
+    x_set_label(c, done);
+}
+static void xt_log_listen_fail(X64Code *c, int frag) {
+    xt_log_str(c, frag);
+    xt_log_open_span(c);
+    xt_log_str(c, XTLS_LOG_PORT);
+    x_loc_load(c, X_RCX, 2);
+    xt_log_int(c, X_RCX);
+    xt_log_str(c, XTLS_LOG_FAMILY_OPEN);
+    xt_log_open_family(c);
+    xt_log_str(c, XTLS_LOG_ERROR_OPEN);
+    x_load_mem(c, X_RCX, X_RSP, 304);
+    xt_log_int(c, X_RCX);
+    xt_log_str(c, XTLS_LOG_FAMILY_CLOSE);
+}
+
 static void x_emit_network(X64Code *c, const size_t *heap,
-                           size_t *net) {
+                           size_t *net, bool uses_tls,
+                           size_t tls_str_base) {
+    /* Native TLS, iteration 45, linux-x64 only. tls_probe
+       also covers Windows, which shares this emitter: a
+       plain listener there must still see a tls listen grant
+       and answer a dummy TLS listener, never plain TCP, even
+       though TLS opcodes themselves refuse on Windows with
+       E300 before emission. Linux programs without TLS
+       opcodes emit exactly the old bytes. */
+    bool tls_native = g_x64_linux && uses_tls;
+    bool tls_probe = !g_x64_linux || uses_tls;
+    g_tls_str_base = tls_str_base;
+    g_tls_lbl_log_write = x_new_label(c);
+    g_tls_lbl_log_cstr = x_new_label(c);
+    g_tls_lbl_log_int = x_new_label(c);
+    g_tls_lbl_load = x_new_label(c);
+    g_tls_lbl_server_ctx = x_new_label(c);
+    g_tls_lbl_client_hs = x_new_label(c);
+    g_tls_lbl_server_hs = x_new_label(c);
+    g_tls_lbl_read = x_new_label(c);
+    g_tls_lbl_write = x_new_label(c);
+    size_t lbl_tls_deadline = x_new_label(c);
+    size_t lbl_tls_wait = x_new_label(c);
+    size_t lbl_tls_nonblock = x_new_label(c);
+    size_t lbl_tls_alpn_cb = x_new_label(c);
     size_t lbl_parse_dec = x_new_label(c);
     size_t lbl_host_check = x_new_label(c);
     size_t lbl_bad_grant = x_new_label(c);
@@ -59876,10 +60158,11 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_dword_imm(c, X_R14, NG_LOCK, 0);
     x_ret(c);
 
-    /* dummy(rcx kind 0 to 3) -> rax object. Socket -1, every
-       operation on it fails, close succeeds. Only kind 1, the
-       TCP listener, carries the listener type; UDP sockets
-       carry the connection type, like the interpreter. */
+    /* dummy(rcx kind 0 to 5) -> rax object. Socket -1, every
+       operation on it fails, close succeeds. Kinds 1 and 5,
+       the TCP and TLS listeners, carry the listener type;
+       UDP sockets carry the connection type, like the
+       interpreter. */
     x_set_label(c, net[NET_DUMMY]);
     x_push(c, X_RBP);
     x_mov_rr(c, X_RBP, X_RSP);
@@ -59898,10 +60181,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_mem(c, X_RDX, X_RAX, 0);
     x_loc_load(c, X_RDX, 0);
     x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
-    xn_cmp_imm(c, X_RDX, 1);
     size_t dummy_conn = x_new_label(c);
     size_t dummy_done = x_new_label(c);
-    x_jcc(c, XCC_NE, dummy_conn);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RDX, 1);
+        size_t dummy_maybe_tls = x_new_label(c);
+        x_jcc(c, XCC_E, dummy_maybe_tls);
+        xn_cmp_imm(c, X_RDX, 5);
+        x_jcc(c, XCC_NE, dummy_conn);
+        x_set_label(c, dummy_maybe_tls);
+    } else {
+        xn_cmp_imm(c, X_RDX, 1);
+        x_jcc(c, XCC_NE, dummy_conn);
+    }
     x_mov_ri(c, X_RDX, T_LISTENER);
     x_jmp(c, dummy_done);
     x_set_label(c, dummy_conn);
@@ -60387,6 +60679,980 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         }
     }
 
+    if (tls_native) {
+        /* log_write(rcx ptr, rdx len): write the span to
+           stderr, retrying short writes and EINTR. Stage
+           logs mirror the interpreter TLS lines; the program
+           sees only ok false. */
+        x_set_label(c, g_tls_lbl_log_write);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_zero(c, 2);                /* done */
+        {
+            size_t loop = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_set_label(c, loop);
+            x_loc_load(c, X_RAX, 2);
+            x_loc_load(c, X_RDX, 1);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            x_jcc(c, XCC_AE, out);
+            x_mov_ri(c, X_RDI, 2);
+            x_loc_load(c, X_RSI, 0);
+            x_loc_load(c, X_RAX, 2);
+            x_alu_rr(c, 0x01, X_RSI, X_RAX);
+            x_loc_load(c, X_RDX, 1);
+            x_alu_rr(c, 0x29, X_RDX, X_RAX);
+            x_syscall(c, 1);             /* write */
+            xn_cmp_imm(c, X_RAX, -4);    /* EINTR */
+            x_jcc(c, XCC_E, loop);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_LE, out);
+            x_loc_load(c, X_RDX, 2);
+            x_alu_rr(c, 0x01, X_RDX, X_RAX);
+            x_loc_store(c, X_RDX, 2);
+            x_jmp(c, loop);
+            x_set_label(c, out);
+        }
+        x_io_epilogue(c);
+
+        /* log_cstr(rcx ptr): write a NUL-terminated string. */
+        x_set_label(c, g_tls_lbl_log_cstr);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_zero(c, 1);
+        {
+            size_t loop = x_new_label(c);
+            size_t done = x_new_label(c);
+            x_set_label(c, loop);
+            x_loc_load(c, X_RCX, 0);
+            x_loc_load(c, X_R8, 1);
+            x_load_byte(c, X_RAX, X_RCX, X_R8);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, done);
+            x_loc_load(c, X_RAX, 1);
+            x_alu_ri(c, 0, X_RAX, 1);
+            x_loc_store(c, X_RAX, 1);
+            x_jmp(c, loop);
+            x_set_label(c, done);
+        }
+        x_loc_load(c, X_RCX, 0);
+        x_loc_load(c, X_RDX, 1);
+        x_call(c, g_tls_lbl_log_write);
+        x_io_epilogue(c);
+
+        /* log_int(rcx value): signed decimal to stderr. */
+        x_set_label(c, g_tls_lbl_log_int);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_zero(c, 1);                /* negative */
+        x_loc_load(c, X_RAX, 0);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        {
+            size_t nonneg = x_new_label(c);
+            size_t digits = x_new_label(c);
+            size_t sign = x_new_label(c);
+            x_jcc(c, XCC_GE, nonneg);
+            x_mov_ri(c, X_RAX, 1);
+            x_loc_store(c, X_RAX, 1);
+            x_loc_load(c, X_RAX, 0);
+            x_byte(c, 0x48); x_byte(c, 0xF7);
+            x_byte(c, 0xD8);             /* neg rax */
+            x_loc_store(c, X_RAX, 0);
+            x_set_label(c, nonneg);
+            x_mov_ri(c, X_R8, 127);      /* write position */
+            x_set_label(c, digits);
+            x_loc_load(c, X_RAX, 0);
+            x_mov_ri(c, X_R9, 10);
+            x_udiv(c, X_R9);             /* rax quot, rdx rem */
+            x_loc_store(c, X_RAX, 0);
+            x_alu_ri(c, 0, X_RDX, '0');
+            x_store_byte(c, X_RDX, X_RSP, X_R8);
+            x_alu_ri(c, 5, X_R8, 1);
+            x_loc_load(c, X_RAX, 0);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, digits);
+            x_loc_load(c, X_RAX, 1);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, sign);
+            x_mov_ri(c, X_RAX, '-');
+            x_store_byte(c, X_RAX, X_RSP, X_R8);
+            x_alu_ri(c, 5, X_R8, 1);
+            x_set_label(c, sign);
+            x_lea_mem(c, X_RCX, X_RSP, 0);
+            x_alu_rr(c, 0x01, X_RCX, X_R8);
+            x_alu_ri(c, 0, X_RCX, 1);
+            x_mov_ri(c, X_RDX, 127);
+            x_alu_rr(c, 0x29, X_RDX, X_R8);
+            x_call(c, g_tls_lbl_log_write);
+        }
+        x_io_epilogue(c);
+
+        /* tls_load() -> rax 1 when OpenSSL resolved, else 0.
+           Mirrors the Linux interpreter: libssl.so.3 then
+           libssl.so, libcrypto.so.3 then libcrypto.so, every
+           one of the 36 symbols required, fail closed. The
+           caller must not hold the network lock. SIGPIPE is
+           ignored first, as the interpreter does, because
+           OpenSSL writes can raise it. */
+        x_set_label(c, g_tls_lbl_load);
+        x_io_prologue(c, 256);
+        /* locals: 0 libssl, 1 libcrypto, 2 table, 3 result */
+        x_loc_zero(c, 3);
+        x_call(c, net[NET_LOCK]);
+        xn_state_load(c, X_RAX, NG_TLS_TRIED);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        {
+            size_t fresh = x_new_label(c);
+            size_t out = x_new_label(c);
+            size_t fail = x_new_label(c);
+            x_jcc(c, XCC_E, fresh);
+            xn_state_load(c, X_RAX, NG_TLS_OK);
+            x_loc_store(c, X_RAX, 3);
+            x_jmp(c, out);
+            x_set_label(c, fresh);
+            x_mov_ri(c, X_RAX, 1);
+            xn_state_store(c, X_RAX, NG_TLS_TRIED);
+            /* rt_sigaction(SIGPIPE 13, SIG_IGN, NULL, 8).
+               The action struct sits at rsp+128: handler 1,
+               flags 0, restorer 0, mask 0. */
+            for (int i = 0; i < 4; i++) {
+                x_mov_ri(c, X_RAX, i == 0 ? 1 : 0);
+                x_store_mem(c, X_RAX, X_RSP, 128 + i * 8);
+            }
+            x_mov_ri(c, X_RDI, 13);
+            x_lea_mem(c, X_RSI, X_RSP, 128);
+            x_mov_ri(c, X_RDX, 0);
+            x_mov_ri(c, X_R10, 8);
+            x_syscall(c, 13);            /* rt_sigaction */
+            /* dlopen libssl, RTLD_NOW 2. */
+            xt_lea_str(c, X_RDI, XTLS_LIBSSL3);
+            x_mov_ri(c, X_RSI, 2);
+            x_call(c, g_plt_dlopen);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t ssl_done = x_new_label(c);
+            x_jcc(c, XCC_NE, ssl_done);
+            xt_lea_str(c, X_RDI, XTLS_LIBSSL);
+            x_mov_ri(c, X_RSI, 2);
+            x_call(c, g_plt_dlopen);
+            x_set_label(c, ssl_done);
+            x_loc_store(c, X_RAX, 0);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            xt_lea_str(c, X_RDI, XTLS_LIBCRYPTO3);
+            x_mov_ri(c, X_RSI, 2);
+            x_call(c, g_plt_dlopen);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t cry_done = x_new_label(c);
+            x_jcc(c, XCC_NE, cry_done);
+            xt_lea_str(c, X_RDI, XTLS_LIBCRYPTO);
+            x_mov_ri(c, X_RSI, 2);
+            x_call(c, g_plt_dlopen);
+            x_set_label(c, cry_done);
+            x_loc_store(c, X_RAX, 1);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_mov_ri(c, X_RCX, XT_SYM_COUNT * 8);
+            x_call(c, heap[HEAP_ALLOC]);
+            x_loc_store(c, X_RAX, 2);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            xn_state_store(c, X_RAX, NG_TLS_TABLE);
+            for (int i = 0; i < XT_SYM_COUNT; i++) {
+                x_loc_load(c, X_RDI,
+                           i >= XT_SYM_PARAM_SET1_IP ? 1 : 0);
+                xt_lea_str(c, X_RSI, XTLS_SYM0 + i);
+                x_call(c, g_plt_dlsym);
+                x_alu_rr(c, 0x85, X_RAX, X_RAX);
+                x_jcc(c, XCC_E, fail);
+                x_loc_load(c, X_RCX, 2);
+                x_store_mem(c, X_RAX, X_RCX, i * 8);
+            }
+            x_mov_ri(c, X_RAX, 1);
+            xn_state_store(c, X_RAX, NG_TLS_OK);
+            x_loc_store(c, X_RAX, 3);
+            x_jmp(c, out);
+            x_set_label(c, fail);
+            x_loc_zero(c, 3);
+            x_set_label(c, out);
+        }
+        x_call(c, net[NET_UNLOCK]);
+        x_loc_load(c, X_RAX, 3);
+        x_io_epilogue(c);
+
+        /* tls_deadline() -> rax monotonic milliseconds plus
+           5000, the one deadline a handshake, read, or write
+           chunk may spend, like the interpreter. */
+        x_set_label(c, lbl_tls_deadline);
+        x_io_prologue(c, 128);
+        x_mov_ri(c, X_RDI, 1);           /* CLOCK_MONOTONIC */
+        x_lea_mem(c, X_RSI, X_RSP, 96);
+        x_syscall(c, 228);               /* clock_gettime */
+        x_load_mem(c, X_RAX, X_RSP, 96);
+        x_mov_ri(c, X_R9, 1000);
+        x_imul_rr(c, X_RAX, X_R9);
+        x_load_mem(c, X_RDX, X_RSP, 104);
+        x_mov_rr(c, X_R8, X_RDX);
+        x_mov_rr(c, X_RAX, X_RDX);
+        x_mov_ri(c, X_R9, 1000000);
+        x_udiv(c, X_R9);
+        x_mov_rr(c, X_RDX, X_RAX);
+        x_load_mem(c, X_RAX, X_RSP, 96);
+        x_mov_ri(c, X_R9, 1000);
+        x_imul_rr(c, X_RAX, X_R9);
+        x_alu_rr(c, 0x01, X_RAX, X_RDX);
+        x_alu_ri(c, 0, X_RAX, 5000);
+        x_io_epilogue(c);
+
+        /* tls_wait(rcx fd, rdx want, r8 deadline) -> rax 1
+           when poll says ready before the deadline. Want is
+           the OpenSSL error: 3 waits for write, else read. */
+        x_set_label(c, lbl_tls_wait);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_store(c, X_R8, 2);
+        {
+            size_t loop = x_new_label(c);
+            size_t ready = x_new_label(c);
+            size_t out0 = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_set_label(c, loop);
+            /* left = deadline - (now); reuse deadline helper
+               shape inline through a fresh call: deadline
+               helper returns now+5000, so now is that minus
+               5000. */
+            x_call(c, lbl_tls_deadline);
+            x_alu_ri(c, 5, X_RAX, 5000);
+            x_loc_load(c, X_RDX, 2);
+            x_alu_rr(c, 0x29, X_RDX, X_RAX);   /* left */
+            x_alu_rr(c, 0x85, X_RDX, X_RDX);
+            x_jcc(c, XCC_LE, out0);
+            xn_cmp_imm(c, X_RDX, 5000);
+            size_t cap_ok = x_new_label(c);
+            x_jcc(c, XCC_LE, cap_ok);
+            x_mov_ri(c, X_RDX, 5000);
+            x_set_label(c, cap_ok);
+            x_loc_store(c, X_RDX, 3);
+            x_loc_load(c, X_RAX, 0);
+            x_store_dword_reg(c, X_RAX, X_RSP, 96);
+            x_loc_load(c, X_RAX, 1);
+            xn_cmp_imm(c, X_RAX, 3);
+            size_t ev_read = x_new_label(c);
+            size_t ev_done = x_new_label(c);
+            x_jcc(c, XCC_NE, ev_read);
+            x_store_word_imm(c, X_RSP, 100, 4);  /* POLLOUT */
+            x_jmp(c, ev_done);
+            x_set_label(c, ev_read);
+            x_store_word_imm(c, X_RSP, 100, 1);  /* POLLIN */
+            x_set_label(c, ev_done);
+            x_store_word_imm(c, X_RSP, 102, 0);
+            x_lea_mem(c, X_RDI, X_RSP, 96);
+            x_mov_ri(c, X_RSI, 1);
+            x_loc_load(c, X_RDX, 3);
+            x_syscall(c, 7);             /* poll */
+            xn_cmp_imm(c, X_RAX, -4);    /* EINTR */
+            x_jcc(c, XCC_E, loop);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_G, ready);
+            x_jmp(c, out0);
+            x_set_label(c, ready);
+            x_mov_ri(c, X_RAX, 1);
+            x_jmp(c, out);
+            x_set_label(c, out0);
+            x_mov_ri(c, X_RAX, 0);
+            x_set_label(c, out);
+        }
+        x_io_epilogue(c);
+
+        /* tls_nonblock(rcx fd, rdx on) -> rax 1 on success. */
+        x_set_label(c, lbl_tls_nonblock);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_load(c, X_RDI, 0);
+        x_mov_ri(c, X_RSI, 3);           /* F_GETFL */
+        x_mov_ri(c, X_RDX, 0);
+        x_syscall(c, 72);                /* fcntl */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        {
+            size_t bad = x_new_label(c);
+            size_t set = x_new_label(c);
+            size_t done = x_new_label(c);
+            x_jcc(c, XCC_L, bad);
+            x_loc_store(c, X_RAX, 2);
+            x_loc_load(c, X_RAX, 1);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, set);
+            x_loc_load(c, X_RAX, 2);
+            x_alu_ri(c, 1, X_RAX, 2048); /* O_NONBLOCK */
+            x_jmp(c, done);
+            x_set_label(c, set);
+            x_loc_load(c, X_RAX, 2);
+            x_mov_ri(c, X_R9, ~2048);
+            x_alu_rr(c, 0x21, X_RAX, X_R9);
+            x_set_label(c, done);
+            x_loc_load(c, X_RDI, 0);
+            x_mov_ri(c, X_RSI, 4);       /* F_SETFL */
+            x_mov_rr(c, X_RDX, X_RAX);
+            x_syscall(c, 72);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_L, bad);
+            x_mov_ri(c, X_RAX, 1);
+            x_io_epilogue(c);
+            x_set_label(c, bad);
+            x_mov_ri(c, X_RAX, 0);
+        }
+        x_io_epilogue(c);
+
+        /* ALPN select callback, called by OpenSSL with the
+           System V convention. Offer http/1.1 only; no
+           overlap answers NOACK 3, never another protocol.
+           The symbol table pointer arrives in r9, the
+           callback argument: r14 holds OpenSSL's own value
+           during the callback, not the state page, so the
+           callback must not read state through it. It
+           preserves every callee-saved register it touches,
+           which is only rbp. */
+        x_set_label(c, lbl_tls_alpn_cb);
+        x_push(c, X_RBP);
+        x_mov_rr(c, X_RBP, X_RSP);
+        x_alu_ri(c, 5, X_RSP, 48);
+        x_store_mem(c, X_RSI, X_RBP, -8);    /* out */
+        x_store_mem(c, X_RDX, X_RBP, -16);   /* out_len */
+        x_store_mem(c, X_RCX, X_RBP, -24);   /* in */
+        x_store_mem(c, X_R8, X_RBP, -32);    /* in_len */
+        x_store_mem(c, X_R9, X_RBP, -48);    /* table arg */
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RBP, -40);   /* chosen */
+        x_lea_mem(c, X_RDI, X_RBP, -40);
+        x_load_mem(c, X_RSI, X_RBP, -16);
+        xt_lea_str(c, X_RDX, XTLS_ALPN);
+        x_mov_ri(c, X_RCX, 9);
+        x_load_mem(c, X_R8, X_RBP, -24);
+        x_load_mem(c, X_R9, X_RBP, -32);
+        x_load_mem(c, X_RAX, X_RBP, -48);    /* table */
+        x_byte(c, 0xFF);                    /* call [rax+56] */
+        x_byte(c, x_modrm(2, 2, X_RAX));
+        x_u32(c, XT_SYM_SELECT_NEXT_PROTO * 8);
+        x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
+        /* movsxd rax, eax */
+        xn_cmp_imm(c, X_RAX, 1);         /* NEGOTIATED */
+        {
+            size_t noack = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_jcc(c, XCC_NE, noack);
+            x_load_mem(c, X_RAX, X_RBP, -40);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, noack);
+            x_load_mem(c, X_RCX, X_RBP, -8);
+            x_store_mem(c, X_RAX, X_RCX, 0);
+            x_mov_ri(c, X_RAX, 0);
+            x_jmp(c, out);
+            x_set_label(c, noack);
+            x_mov_ri(c, X_RAX, 3);
+            x_set_label(c, out);
+        }
+        x_mov_rr(c, X_RSP, X_RBP);
+        x_pop(c, X_RBP);
+        x_ret(c);
+
+        /* tls_server_ctx() -> rax context or 0. Mirrors the
+           interpreter server context: TLS 1.2 floor, TLS 1.3
+           ceiling, no compression, no old versions, no
+           renegotiation, no tickets, no session cache,
+           forward-secret authenticated suites only, runner
+           certificate chain and key, ALPN http/1.1. */
+        x_set_label(c, g_tls_lbl_server_ctx);
+        x_io_prologue(c, 128);
+        x_loc_zero(c, 0);                /* ctx */
+        {
+            size_t fail = x_new_label(c);
+            size_t out = x_new_label(c);
+            xn_state_load(c, X_RAX, NG_TLS_CERT);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            xn_state_load(c, X_RAX, NG_TLS_KEY);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_call(c, g_tls_lbl_load);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            xt_call_sym(c, XT_SYM_SERVER_METHOD);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_NEW);
+            x_loc_store(c, X_RAX, 0);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            /* floor and ceiling */
+            for (int i = 0; i < 2; i++) {
+                x_loc_load(c, X_RDI, 0);
+                x_mov_ri(c, X_RSI, i == 0 ? 123 : 124);
+                x_mov_ri(c, X_RDX, i == 0 ? 0x0303 : 0x0304);
+                x_mov_ri(c, X_RCX, 0);
+                xt_call_sym_int(c, XT_SYM_CTX_CTRL);
+                xn_cmp_imm(c, X_RAX, 1);
+                x_jcc(c, XCC_NE, fail);
+            }
+            x_loc_load(c, X_RDI, 0);
+            x_mov_ri(c, X_RSI, 0x56024000);
+            xt_call_sym(c, XT_SYM_CTX_SET_OPTIONS);
+            x_loc_load(c, X_RDI, 0);
+            x_mov_ri(c, X_RSI, 44);      /* session cache off */
+            x_mov_ri(c, X_RDX, 0);
+            x_mov_ri(c, X_RCX, 0);
+            xt_call_sym_int(c, XT_SYM_CTX_CTRL);
+            x_loc_load(c, X_RDI, 0);
+            xt_lea_str(c, X_RSI, XTLS_CIPHER_LIST);
+            xt_call_sym_int(c, XT_SYM_CTX_CIPHER_LIST);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 0);
+            xt_lea_str(c, X_RSI, XTLS_CIPHERSUITES);
+            xt_call_sym_int(c, XT_SYM_CTX_CIPHERSUITES);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 0);
+            xn_state_load(c, X_RSI, NG_TLS_CERT);
+            x_mov_ri(c, X_RDX, 1);       /* PEM */
+            xt_call_sym_int(c, XT_SYM_CTX_CHAIN_FILE);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 0);
+            xn_state_load(c, X_RSI, NG_TLS_KEY);
+            x_mov_ri(c, X_RDX, 1);       /* PEM */
+            xt_call_sym_int(c, XT_SYM_CTX_KEY_FILE);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 0);
+            xt_call_sym_int(c, XT_SYM_CTX_CHECK_KEY);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 0);
+            x_lea_code(c, X_RSI, lbl_tls_alpn_cb);
+            xn_state_load(c, X_RDX, NG_TLS_TABLE);
+            xt_call_sym(c, XT_SYM_CTX_ALPN_CB);
+            x_loc_load(c, X_RAX, 0);
+            x_jmp(c, out);
+            x_set_label(c, fail);
+            x_loc_load(c, X_RAX, 0);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t zero = x_new_label(c);
+            x_jcc(c, XCC_E, zero);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_FREE);
+            x_set_label(c, zero);
+            x_mov_ri(c, X_RAX, 0);
+            x_set_label(c, out);
+        }
+        x_io_epilogue(c);
+    }
+    if (tls_native) {
+        /* tls_client_hs(rcx fd, rdx host ptr, r8 host len,
+           r9 family) -> rax 1, rdx ssl, r8 ctx on success;
+           rax 0 and zero ssl and ctx on failure, with the
+           reason on stderr. Mirrors the Linux interpreter
+           client: verify peer, depth 16, TLS 1.2 floor and
+           TLS 1.3 ceiling, no compression or renegotiation,
+           forward-secret authenticated suites only, system
+           trust plus the runner --tls-ca file, IP literal
+           name check with no SNI, ALPN http/1.1, one 5 second
+           deadline for the whole handshake, then verify
+           result, peer certificate, and version checks. A
+           hostname never reaches here in a native binary;
+           the SNI path stays honest if it ever does. */
+        x_set_label(c, g_tls_lbl_client_hs);
+        x_io_prologue(c, 512);
+        /* locals: 0 fd, 1 host ptr, 2 host len, 3 family,
+           4 ctx, 5 ssl, 6 deadline, 7 verify, 8 paths.
+           Host copy at rsp+256, at most 253 bytes. */
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_store(c, X_R8, 2);
+        x_loc_store(c, X_R9, 3);
+        x_loc_zero(c, 4);
+        x_loc_zero(c, 5);
+        {
+            size_t fail = x_new_label(c);
+            size_t out = x_new_label(c);
+            size_t hs_fail = x_new_label(c);
+            /* copy and lowercase the host span */
+            x_loc_zero(c, 7);
+            size_t copy_loop = x_new_label(c);
+            size_t copy_done = x_new_label(c);
+            x_set_label(c, copy_loop);
+            x_loc_load(c, X_RAX, 7);
+            x_loc_load(c, X_RDX, 2);
+            x_alu_rr(c, 0x39, X_RAX, X_RDX);
+            x_jcc(c, XCC_AE, copy_done);
+            xn_cmp_imm(c, X_RAX, 253);
+            x_jcc(c, XCC_AE, fail);
+            x_loc_load(c, X_RCX, 1);
+            x_mov_rr(c, X_R8, X_RAX);
+            x_load_byte(c, X_RAX, X_RCX, X_R8);
+            xn_cmp_imm(c, X_RAX, 'A');
+            size_t keep = x_new_label(c);
+            x_jcc(c, XCC_B, keep);
+            xn_cmp_imm(c, X_RAX, 'Z');
+            x_jcc(c, XCC_A, keep);
+            x_alu_ri(c, 0, X_RAX, 32);
+            x_set_label(c, keep);
+            x_loc_load(c, X_R8, 7);
+            x_alu_ri(c, 0, X_R8, 256);
+            x_store_byte(c, X_RAX, X_RSP, X_R8);
+            x_loc_load(c, X_RAX, 7);
+            x_alu_ri(c, 0, X_RAX, 1);
+            x_loc_store(c, X_RAX, 7);
+            x_jmp(c, copy_loop);
+            x_set_label(c, copy_done);
+            x_loc_load(c, X_R8, 7);
+            x_alu_ri(c, 0, X_R8, 256);
+            x_mov_ri(c, X_RAX, 0);
+            x_store_byte(c, X_RAX, X_RSP, X_R8);
+            x_call(c, g_tls_lbl_load);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t loaded = x_new_label(c);
+            x_jcc(c, XCC_NE, loaded);
+            xt_log_str(c, XTLS_LOG_UNAVAILABLE);
+            x_jmp(c, fail);
+            x_set_label(c, loaded);
+            xt_call_sym(c, XT_SYM_CLIENT_METHOD);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_NEW);
+            x_loc_store(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RDI, 4);
+            x_mov_ri(c, X_RSI, 1);       /* VERIFY_PEER */
+            x_mov_ri(c, X_RDX, 0);
+            xt_call_sym(c, XT_SYM_CTX_SET_VERIFY);
+            x_loc_load(c, X_RDI, 4);
+            x_mov_ri(c, X_RSI, 16);
+            xt_call_sym(c, XT_SYM_CTX_VERIFY_DEPTH);
+            for (int i = 0; i < 2; i++) {
+                x_loc_load(c, X_RDI, 4);
+                x_mov_ri(c, X_RSI, i == 0 ? 123 : 124);
+                x_mov_ri(c, X_RDX, i == 0 ? 0x0303 : 0x0304);
+                x_mov_ri(c, X_RCX, 0);
+                xt_call_sym_int(c, XT_SYM_CTX_CTRL);
+                xn_cmp_imm(c, X_RAX, 1);
+                x_jcc(c, XCC_NE, fail);
+            }
+            x_loc_load(c, X_RDI, 4);
+            x_mov_ri(c, X_RSI, 0x56020000);
+            xt_call_sym(c, XT_SYM_CTX_SET_OPTIONS);
+            x_loc_load(c, X_RDI, 4);
+            xt_lea_str(c, X_RSI, XTLS_CIPHER_LIST);
+            xt_call_sym_int(c, XT_SYM_CTX_CIPHER_LIST);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 4);
+            xt_lea_str(c, X_RSI, XTLS_CIPHERSUITES);
+            xt_call_sym_int(c, XT_SYM_CTX_CIPHERSUITES);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 4);
+            xt_call_sym_int(c, XT_SYM_CTX_DEFAULT_PATHS);
+            x_loc_store(c, X_RAX, 8);
+            xn_state_load(c, X_RAX, NG_TLS_CA);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t no_ca = x_new_label(c);
+            size_t trust_done = x_new_label(c);
+            x_jcc(c, XCC_E, no_ca);
+            x_loc_load(c, X_RDI, 4);
+            xn_state_load(c, X_RSI, NG_TLS_CA);
+            x_mov_ri(c, X_RDX, 0);
+            xt_call_sym_int(c, XT_SYM_CTX_LOAD_LOCATIONS);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_E, trust_done);
+            xt_log_str(c, XTLS_LOG_CA_LOAD);
+            xn_state_load(c, X_RCX, NG_TLS_CA);
+            xt_log_cstr(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_REFUSED_END);
+            x_jmp(c, fail);
+            x_set_label(c, no_ca);
+            x_loc_load(c, X_RAX, 8);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_E, trust_done);
+            xt_log_str(c, XTLS_LOG_NO_TRUST);
+            x_jmp(c, fail);
+            x_set_label(c, trust_done);
+            x_loc_load(c, X_RDI, 4);
+            xt_call_sym(c, XT_SYM_SSL_NEW);
+            x_loc_store(c, X_RAX, 5);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RDI, 5);
+            x_loc_load(c, X_RSI, 0);
+            xt_call_sym_int(c, XT_SYM_SSL_SET_FD);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RAX, 3);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t hostname = x_new_label(c);
+            size_t named = x_new_label(c);
+            x_jcc(c, XCC_E, hostname);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym(c, XT_SYM_SSL_GET0_PARAM);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_mov_rr(c, X_RDI, X_RAX);
+            x_lea_mem(c, X_RSI, X_RSP, 256);
+            xt_call_sym_int(c, XT_SYM_PARAM_SET1_IP);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_jmp(c, named);
+            x_set_label(c, hostname);
+            x_loc_load(c, X_RDI, 5);
+            x_mov_ri(c, X_RSI, 55);      /* SNI */
+            x_mov_ri(c, X_RDX, 0);
+            x_lea_mem(c, X_RCX, X_RSP, 256);
+            xt_call_sym_int(c, XT_SYM_SSL_CTRL);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RDI, 5);
+            x_mov_ri(c, X_RSI, 0x24);
+            xt_call_sym(c, XT_SYM_SSL_SET_HOSTFLAGS);
+            x_loc_load(c, X_RDI, 5);
+            x_lea_mem(c, X_RSI, X_RSP, 256);
+            xt_call_sym_int(c, XT_SYM_SSL_SET1_HOST);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_set_label(c, named);
+            x_loc_load(c, X_RDI, 5);
+            xt_lea_str(c, X_RSI, XTLS_ALPN);
+            x_mov_ri(c, X_RDX, 9);
+            xt_call_sym_int(c, XT_SYM_SSL_SET_ALPN);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, fail);
+            x_loc_load(c, X_RCX, 0);
+            x_mov_ri(c, X_RDX, 1);
+            x_call(c, lbl_tls_nonblock);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_call(c, lbl_tls_deadline);
+            x_loc_store(c, X_RAX, 6);
+            size_t hs_loop = x_new_label(c);
+            size_t hs_done = x_new_label(c);
+            x_set_label(c, hs_loop);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym_int(c, XT_SYM_SSL_CONNECT);
+            x_loc_store(c, X_RAX, 7);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_E, hs_done);
+            x_loc_load(c, X_RDI, 5);
+            x_loc_load(c, X_RSI, 7);
+            xt_call_sym_int(c, XT_SYM_SSL_GET_ERROR);
+            x_loc_store(c, X_RAX, 7);
+            xn_cmp_imm(c, X_RAX, 2);
+            size_t want = x_new_label(c);
+            x_jcc(c, XCC_E, want);
+            xn_cmp_imm(c, X_RAX, 3);
+            x_jcc(c, XCC_NE, hs_fail);
+            x_set_label(c, want);
+            x_loc_load(c, X_RCX, 0);
+            x_loc_load(c, X_RDX, 7);
+            x_loc_load(c, X_R8, 6);
+            x_call(c, lbl_tls_wait);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, hs_fail);
+            x_jmp(c, hs_loop);
+            x_set_label(c, hs_fail);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym(c, XT_SYM_SSL_VERIFY_RESULT);
+            x_loc_store(c, X_RAX, 7);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t plain_fail = x_new_label(c);
+            x_jcc(c, XCC_E, plain_fail);
+            /* reason by verify code, fragments mirror the
+               interpreter refuse reason */
+            x_loc_load(c, X_RAX, 7);
+            struct { int code; int frag; } reasons[] = {
+                {9, XTLS_LOG_VERIFY_NOT_YET},
+                {10, XTLS_LOG_VERIFY_EXPIRED},
+                {18, XTLS_LOG_VERIFY_CHAIN},
+                {19, XTLS_LOG_VERIFY_CHAIN},
+                {20, XTLS_LOG_VERIFY_CHAIN},
+                {21, XTLS_LOG_VERIFY_CHAIN},
+                {62, XTLS_LOG_VERIFY_NAME},
+            };
+            size_t reason_done = x_new_label(c);
+            for (size_t i = 0;
+                 i < sizeof(reasons) / sizeof(reasons[0]);
+                 i++) {
+                size_t next = x_new_label(c);
+                xn_cmp_imm(c, X_RAX, reasons[i].code);
+                x_jcc(c, XCC_NE, next);
+                xt_log_str(c, reasons[i].frag);
+                x_jmp(c, reason_done);
+                x_set_label(c, next);
+            }
+            xt_log_str(c, XTLS_LOG_VERIFY_FAILED);
+            x_set_label(c, reason_done);
+            x_lea_mem(c, X_RCX, X_RSP, 256);
+            xt_log_cstr(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_REFUSED_END);
+            x_jmp(c, fail);
+            x_set_label(c, plain_fail);
+            xt_log_str(c, XTLS_LOG_HANDSHAKE_WITH);
+            x_lea_mem(c, X_RCX, X_RSP, 256);
+            xt_log_cstr(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_HANDSHAKE_FAILED);
+            x_jmp(c, fail);
+            x_set_label(c, hs_done);
+            x_loc_load(c, X_RCX, 0);
+            x_mov_ri(c, X_RDX, 0);
+            x_call(c, lbl_tls_nonblock);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RCX, 0);
+            x_call(c, lbl_timeouts);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym(c, XT_SYM_SSL_VERIFY_RESULT);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, hs_fail);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym(c, XT_SYM_SSL_PEER_CERT);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t have_cert = x_new_label(c);
+            x_jcc(c, XCC_NE, have_cert);
+            xt_log_str(c, XTLS_LOG_NO_CERT);
+            x_lea_mem(c, X_RCX, X_RSP, 256);
+            xt_log_cstr(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_REFUSED_END);
+            x_jmp(c, fail);
+            x_set_label(c, have_cert);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_X509_FREE);
+            x_loc_load(c, X_RDI, 5);
+            xt_call_sym_int(c, XT_SYM_SSL_VERSION);
+            xn_cmp_imm(c, X_RAX, 0x0303);
+            x_jcc(c, XCC_GE, out);
+            xt_log_str(c, XTLS_LOG_BELOW_TLS12);
+            x_lea_mem(c, X_RCX, X_RSP, 256);
+            xt_log_cstr(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_REFUSED_END);
+            x_set_label(c, fail);
+            x_loc_load(c, X_RAX, 5);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t no_ssl = x_new_label(c);
+            x_jcc(c, XCC_E, no_ssl);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_SSL_FREE);
+            x_set_label(c, no_ssl);
+            x_loc_load(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t no_ctx = x_new_label(c);
+            x_jcc(c, XCC_E, no_ctx);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_CTX_FREE);
+            x_set_label(c, no_ctx);
+            x_mov_ri(c, X_RAX, 0);
+            x_mov_ri(c, X_RDX, 0);
+            x_mov_ri(c, X_R8, 0);
+            x_io_epilogue(c);
+            x_set_label(c, out);
+            x_mov_ri(c, X_RAX, 1);
+            x_loc_load(c, X_RDX, 5);
+            x_loc_load(c, X_R8, 4);
+        }
+        x_io_epilogue(c);
+
+        /* tls_server_hs(rcx fd, rdx listener ctx) -> rax 1,
+           rdx ssl. One 5 second deadline; a plain TCP client
+           fails the handshake and is refused, with the log
+           line the interpreter prints. */
+        x_set_label(c, g_tls_lbl_server_hs);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_zero(c, 2);                /* ssl */
+        {
+            size_t fail = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_loc_load(c, X_RCX, 0);
+            x_mov_ri(c, X_RDX, 1);
+            x_call(c, lbl_tls_nonblock);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RDI, 1);
+            xt_call_sym(c, XT_SYM_SSL_NEW);
+            x_loc_store(c, X_RAX, 2);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RDI, 2);
+            x_loc_load(c, X_RSI, 0);
+            xt_call_sym_int(c, XT_SYM_SSL_SET_FD);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, fail);
+            x_call(c, lbl_tls_deadline);
+            x_loc_store(c, X_RAX, 3);
+            size_t loop = x_new_label(c);
+            size_t done = x_new_label(c);
+            x_set_label(c, loop);
+            x_loc_load(c, X_RDI, 2);
+            xt_call_sym_int(c, XT_SYM_SSL_ACCEPT);
+            x_loc_store(c, X_RAX, 4);
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_E, done);
+            x_loc_load(c, X_RDI, 2);
+            x_loc_load(c, X_RSI, 4);
+            xt_call_sym_int(c, XT_SYM_SSL_GET_ERROR);
+            x_loc_store(c, X_RAX, 4);
+            xn_cmp_imm(c, X_RAX, 2);
+            size_t want = x_new_label(c);
+            x_jcc(c, XCC_E, want);
+            xn_cmp_imm(c, X_RAX, 3);
+            x_jcc(c, XCC_NE, fail);
+            x_set_label(c, want);
+            x_loc_load(c, X_RCX, 0);
+            x_loc_load(c, X_RDX, 4);
+            x_loc_load(c, X_R8, 3);
+            x_call(c, lbl_tls_wait);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_jmp(c, loop);
+            x_set_label(c, done);
+            x_loc_load(c, X_RDI, 2);
+            xt_call_sym_int(c, XT_SYM_SSL_VERSION);
+            xn_cmp_imm(c, X_RAX, 0x0303);
+            x_jcc(c, XCC_L, fail);
+            x_loc_load(c, X_RCX, 0);
+            x_mov_ri(c, X_RDX, 0);
+            x_call(c, lbl_tls_nonblock);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_loc_load(c, X_RCX, 0);
+            x_call(c, lbl_timeouts);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_E, fail);
+            x_mov_ri(c, X_RAX, 1);
+            x_loc_load(c, X_RDX, 2);
+            x_jmp(c, out);
+            x_set_label(c, fail);
+            xt_log_str(c, XTLS_LOG_SERVER_HS_FAILED);
+            x_loc_load(c, X_RAX, 2);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t no_ssl = x_new_label(c);
+            x_jcc(c, XCC_E, no_ssl);
+            x_mov_rr(c, X_RDI, X_RAX);
+            xt_call_sym(c, XT_SYM_SSL_FREE);
+            x_set_label(c, no_ssl);
+            x_mov_ri(c, X_RAX, 0);
+            x_mov_ri(c, X_RDX, 0);
+            x_set_label(c, out);
+        }
+        x_io_epilogue(c);
+
+        /* tls_read(rcx object, rdx buf, r8 max) -> rax bytes
+           or -1. Fresh 5 second deadline per call. */
+        x_set_label(c, g_tls_lbl_read);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_store(c, X_R8, 2);
+        x_call(c, lbl_tls_deadline);
+        x_loc_store(c, X_RAX, 3);
+        {
+            size_t loop = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_set_label(c, loop);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RDI, X_RCX, 64);   /* ssl */
+            x_loc_load(c, X_RSI, 1);
+            x_loc_load(c, X_RDX, 2);
+            xt_call_sym_int(c, XT_SYM_SSL_READ);
+            x_loc_store(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_G, out);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RDI, X_RCX, 64);
+            x_loc_load(c, X_RSI, 4);
+            xt_call_sym_int(c, XT_SYM_SSL_GET_ERROR);
+            x_loc_store(c, X_RAX, 5);
+            xn_cmp_imm(c, X_RAX, 2);
+            size_t want = x_new_label(c);
+            x_jcc(c, XCC_E, want);
+            xn_cmp_imm(c, X_RAX, 3);
+            size_t bad = x_new_label(c);
+            x_jcc(c, XCC_NE, bad);
+            x_set_label(c, want);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RCX, X_RCX, 0);    /* fd */
+            x_loc_load(c, X_RDX, 5);
+            x_loc_load(c, X_R8, 3);
+            x_call(c, lbl_tls_wait);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, loop);
+            x_set_label(c, bad);
+            x_mov_ri(c, X_RAX, (uint64_t)-1);
+            x_loc_store(c, X_RAX, 4);
+            x_set_label(c, out);
+            x_loc_load(c, X_RAX, 4);
+        }
+        x_io_epilogue(c);
+
+        /* tls_write(rcx object, rdx buf, r8 len) -> rax
+           bytes or -1. One chunk of at most 16384 bytes,
+           fresh 5 second deadline per chunk. */
+        x_set_label(c, g_tls_lbl_write);
+        x_io_prologue(c, 128);
+        x_loc_store(c, X_RCX, 0);
+        x_loc_store(c, X_RDX, 1);
+        x_loc_store(c, X_R8, 2);
+        x_loc_load(c, X_RAX, 2);
+        xn_cmp_imm(c, X_RAX, 16384);
+        {
+            size_t cap_ok = x_new_label(c);
+            x_jcc(c, XCC_LE, cap_ok);
+            x_mov_ri(c, X_RAX, 16384);
+            x_loc_store(c, X_RAX, 2);
+            x_set_label(c, cap_ok);
+        }
+        x_call(c, lbl_tls_deadline);
+        x_loc_store(c, X_RAX, 3);
+        {
+            size_t loop = x_new_label(c);
+            size_t out = x_new_label(c);
+            x_set_label(c, loop);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RDI, X_RCX, 64);
+            x_loc_load(c, X_RSI, 1);
+            x_loc_load(c, X_RDX, 2);
+            xt_call_sym_int(c, XT_SYM_SSL_WRITE);
+            x_loc_store(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_G, out);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RDI, X_RCX, 64);
+            x_loc_load(c, X_RSI, 4);
+            xt_call_sym_int(c, XT_SYM_SSL_GET_ERROR);
+            x_loc_store(c, X_RAX, 5);
+            xn_cmp_imm(c, X_RAX, 2);
+            size_t want = x_new_label(c);
+            x_jcc(c, XCC_E, want);
+            xn_cmp_imm(c, X_RAX, 3);
+            size_t bad = x_new_label(c);
+            x_jcc(c, XCC_NE, bad);
+            x_set_label(c, want);
+            x_loc_load(c, X_RCX, 0);
+            x_load_mem(c, X_RCX, X_RCX, 0);
+            x_loc_load(c, X_RDX, 5);
+            x_loc_load(c, X_R8, 3);
+            x_call(c, lbl_tls_wait);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, loop);
+            x_set_label(c, bad);
+            x_mov_ri(c, X_RAX, (uint64_t)-1);
+            x_loc_store(c, X_RAX, 4);
+            x_set_label(c, out);
+            x_loc_load(c, X_RAX, 4);
+        }
+        x_io_epilogue(c);
+    }
+
     /* init: parse the grant flags. Linux reads argc and argv
        from the state page, captured at entry. Windows splits
        the command line into token spans; grant values hold no
@@ -60396,7 +61662,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
        stay visible to ARG_GET, unlike the interpreter where
        runner flags sit before the double dash. */
     x_set_label(c, net[NET_INIT]);
-    x_io_prologue(c, 3200);
+    x_io_prologue(c, tls_native ? 3584 : 3200);
     /* locals: 0 count, 1 i, 2 token ptr, 3 token len,
        4 kind bits, 5 host ptr, 6 host len, 7 port, 8 packed
        address, 9 family code, 10 colon index, 11 value,
@@ -60550,6 +61816,9 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         size_t is_effects = x_new_label(c);
         size_t is_net = x_new_label(c);
         size_t is_listen = x_new_label(c);
+        size_t is_tls_ca = x_new_label(c);
+        size_t is_tls_cert = x_new_label(c);
+        size_t is_tls_key = x_new_label(c);
         size_t grant_parse = x_new_label(c);
         x_set_label(c, scan_loop);
         x_loc_load(c, X_RAX, 1);
@@ -60569,6 +61838,17 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_loc_load(c, X_RCX, 2);
         x_loc_load(c, X_RDX, 3);
         xn_tok_eq(c, "--allow-listen", is_listen);
+        if (tls_native) {
+            x_loc_load(c, X_RCX, 2);
+            x_loc_load(c, X_RDX, 3);
+            xn_tok_eq(c, "--tls-ca", is_tls_ca);
+            x_loc_load(c, X_RCX, 2);
+            x_loc_load(c, X_RDX, 3);
+            xn_tok_eq(c, "--tls-cert", is_tls_cert);
+            x_loc_load(c, X_RCX, 2);
+            x_loc_load(c, X_RDX, 3);
+            xn_tok_eq(c, "--tls-key", is_tls_key);
+        }
         /* program argument, ignore */
         x_loc_load(c, X_RAX, 1);
         x_alu_ri(c, 0, X_RAX, 1);
@@ -60614,9 +61894,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_load_mem(c, X_RDX, X_RAX, 8);
         x_loc_store(c, X_RCX, 2);
         x_loc_store(c, X_RDX, 3);
-        /* PROTO:HOST:PORT exactly, PROTO tcp or udp; an IPv6
-           host is bracketed, tcp:[::1]:PORT, and the stored
-           host span sits inside the brackets */
+        /* PROTO:HOST:PORT exactly, PROTO tcp, udp, or tls;
+           an IPv6 host is bracketed, tcp:[::1]:PORT, and the
+           stored host span sits inside the brackets. A tls
+           grant carries bit 16 and never allows plain TCP. */
         xn_cmp_imm(c, X_RDX, 9);
         x_jcc(c, XCC_B, lbl_bad_grant);
         {
@@ -60625,6 +61906,42 @@ static void x_emit_network(X64Code *c, const size_t *heap,
             x_loc_load(c, X_RCX, 2);
             x_load_byte_disp(c, X_RAX, X_RCX, 0);
             xn_cmp_imm(c, X_RAX, 't');
+            if (tls_probe) {
+                size_t prefix_t = x_new_label(c);
+                x_jcc(c, XCC_E, prefix_t);
+                xn_cmp_imm(c, X_RAX, 'u');
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+                const char *udp_rest = "dp:";
+                for (int i = 0; i < 3; i++) {
+                    x_loc_load(c, X_RCX, 2);
+                    x_load_byte_disp(c, X_RAX, X_RCX, i + 1);
+                    xn_cmp_imm(c, X_RAX, udp_rest[i]);
+                    x_jcc(c, XCC_NE, lbl_bad_grant);
+                }
+                x_loc_load(c, X_RAX, 4);
+                x_alu_ri(c, 1, X_RAX, 4);
+                x_loc_store(c, X_RAX, 4);
+                x_jmp(c, prefix_done);
+                x_set_label(c, prefix_t);
+                x_loc_load(c, X_RCX, 2);
+                x_load_byte_disp(c, X_RAX, X_RCX, 1);
+                xn_cmp_imm(c, X_RAX, 'c');
+                x_jcc(c, XCC_E, prefix_tcp);
+                xn_cmp_imm(c, X_RAX, 'l');
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+                x_loc_load(c, X_RCX, 2);
+                x_load_byte_disp(c, X_RAX, X_RCX, 2);
+                xn_cmp_imm(c, X_RAX, 's');
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+                x_loc_load(c, X_RCX, 2);
+                x_load_byte_disp(c, X_RAX, X_RCX, 3);
+                xn_cmp_imm(c, X_RAX, ':');
+                x_jcc(c, XCC_NE, lbl_bad_grant);
+                x_loc_load(c, X_RAX, 4);
+                x_alu_ri(c, 1, X_RAX, 16);  /* TLS grant bit */
+                x_loc_store(c, X_RAX, 4);
+                x_jmp(c, prefix_done);
+            }
             x_jcc(c, XCC_E, prefix_tcp);
             xn_cmp_imm(c, X_RAX, 'u');
             x_jcc(c, XCC_NE, lbl_bad_grant);
@@ -60767,7 +62084,125 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_alu_ri(c, 0, X_RAX, 1);
         x_loc_store(c, X_RAX, 1);
         x_jmp(c, scan_loop);
+        if (tls_native) {
+            /* --tls-ca, --tls-cert, --tls-key each consume
+               the next token and store its argv pointer.
+               A missing value is a bad grant, exit 2. The
+               last flag wins, like the interpreter. */
+            size_t tls_flag[3] = { is_tls_ca, is_tls_cert,
+                                   is_tls_key };
+            int tls_state[3] = { NG_TLS_CA, NG_TLS_CERT,
+                                 NG_TLS_KEY };
+            for (int i = 0; i < 3; i++) {
+                x_set_label(c, tls_flag[i]);
+                x_loc_load(c, X_RAX, 1);
+                x_alu_ri(c, 0, X_RAX, 1);
+                x_loc_store(c, X_RAX, 1);
+                x_loc_load(c, X_RDX, 0);
+                x_alu_rr(c, 0x39, X_RAX, X_RDX);
+                x_jcc(c, XCC_AE, lbl_bad_grant);
+                x_loc_load(c, X_R8, 1);
+                xn_lea_pair(c, X_RAX, X_R8, 512);
+                x_load_mem(c, X_RAX, X_RAX, 0);
+                xn_state_store(c, X_RAX, tls_state[i]);
+                x_loc_load(c, X_RAX, 1);
+                x_alu_ri(c, 0, X_RAX, 1);
+                x_loc_store(c, X_RAX, 1);
+                x_jmp(c, scan_loop);
+            }
+        }
         x_set_label(c, scan_done);
+    }
+    if (tls_native) {
+        /* Runner TLS files, validated at startup like the
+           interpreter main: the CA file must be readable,
+           certificate and key come together and readable, a
+           group or other readable key warns, and a throwaway
+           server context proves the pair loads and matches,
+           exit 2 otherwise. OpenSSL loads eagerly here, on
+           the main thread, because this program uses TLS;
+           a missing library alone does not stop startup, it
+           answers dummy and ok false at the first TLS open,
+           never plain. */
+        size_t init_ok = x_new_label(c);
+        size_t exit2 = x_new_label(c);
+        xn_state_load(c, X_RAX, NG_TLS_CA);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t ca_done = x_new_label(c);
+        x_jcc(c, XCC_E, ca_done);
+        x_mov_rr(c, X_RDI, X_RAX);
+        x_mov_ri(c, X_RSI, 4);           /* R_OK */
+        x_syscall(c, 21);                /* access */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, ca_done);
+        xt_log_str(c, XTLS_LOG_CA_NOT_READABLE);
+        xn_state_load(c, X_RCX, NG_TLS_CA);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, XTLS_LOG_NOT_READABLE_END);
+        x_jmp(c, exit2);
+        x_set_label(c, ca_done);
+        xn_state_load(c, X_RAX, NG_TLS_CERT);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t cert_yes = x_new_label(c);
+        size_t cert_no = x_new_label(c);
+        x_jcc(c, XCC_NE, cert_yes);
+        xn_state_load(c, X_RAX, NG_TLS_KEY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, init_ok);
+        x_jmp(c, cert_no);
+        x_set_label(c, cert_yes);
+        xn_state_load(c, X_RAX, NG_TLS_KEY);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pair_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, pair_ok);
+        x_set_label(c, cert_no);
+        xt_log_str(c, XTLS_LOG_CERT_KEY_TOGETHER);
+        x_jmp(c, exit2);
+        x_set_label(c, pair_ok);
+        for (int i = 0; i < 2; i++) {
+            xn_state_load(c, X_RDI,
+                          i == 0 ? NG_TLS_CERT : NG_TLS_KEY);
+            x_mov_ri(c, X_RSI, 4);
+            x_syscall(c, 21);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t readable = x_new_label(c);
+            x_jcc(c, XCC_E, readable);
+            xt_log_str(c, XTLS_LOG_CERT_KEY_NOT_READABLE);
+            x_jmp(c, exit2);
+            x_set_label(c, readable);
+        }
+        /* key mode warning: stat, st_mode at offset 24 */
+        xn_state_load(c, X_RDI, NG_TLS_KEY);
+        x_lea_mem(c, X_RSI, X_RSP, 3200);
+        x_syscall(c, 4);                 /* stat */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t mode_done = x_new_label(c);
+        x_jcc(c, XCC_NE, mode_done);
+        x_load_dword_disp(c, X_RAX, X_RSP, 3224);
+        x_alu_ri(c, 4, X_RAX, 0077);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, mode_done);
+        xt_log_str(c, XTLS_LOG_KEY_WARNING);
+        xn_state_load(c, X_RCX, NG_TLS_KEY);
+        xt_log_cstr(c, X_RCX);
+        xt_log_str(c, XTLS_LOG_KEY_WARNING_END);
+        x_set_label(c, mode_done);
+        x_call(c, g_tls_lbl_server_ctx);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t pair_good = x_new_label(c);
+        x_jcc(c, XCC_NE, pair_good);
+        xt_log_str(c, XTLS_LOG_CERT_KEY_BAD);
+        x_jmp(c, exit2);
+        x_set_label(c, pair_good);
+        x_mov_rr(c, X_RDI, X_RAX);
+        xt_call_sym(c, XT_SYM_CTX_FREE);
+        x_jmp(c, init_ok);
+        x_set_label(c, exit2);
+        x_mov_ri(c, X_RDI, 2);
+        x_syscall(c, 60);                /* exit */
+        x_byte(c, 0xCC);
+        x_set_label(c, init_ok);
+        x_call(c, g_tls_lbl_load);
     }
     if (!g_x64_linux) {
         /* WSAStartup once. Failure clears every grant, so the
@@ -60786,7 +62221,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_io_epilogue(c);
 
     /* release(rcx kind): one live slot back, under the lock.
-       Kinds 1 and 2 hold a listener slot, 0 and 3 a
+       Kinds 1, 2, and 5 hold a listener slot, 0, 3, and 4 a
        connection slot, like the interpreter. */
     x_set_label(c, lbl_release);
     x_io_prologue(c, 128);
@@ -60795,10 +62230,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RAX, 0);
     size_t rel_listener = x_new_label(c);
     size_t rel_done = x_new_label(c);
-    xn_cmp_imm(c, X_RAX, 1);
-    x_jcc(c, XCC_E, rel_listener);
-    xn_cmp_imm(c, X_RAX, 2);
-    x_jcc(c, XCC_E, rel_listener);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_E, rel_listener);
+        xn_cmp_imm(c, X_RAX, 2);
+        x_jcc(c, XCC_E, rel_listener);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, rel_listener);
+    } else {
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_E, rel_listener);
+        xn_cmp_imm(c, X_RAX, 2);
+        x_jcc(c, XCC_E, rel_listener);
+    }
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     x_alu_ri(c, 5, X_RAX, 1);
     xn_state_store(c, X_RAX, NG_LIVE_CONNS);
@@ -61014,6 +62458,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, match_port_ok);
     xn_cmp_imm(c, X_RAX, 2);
     x_jcc(c, XCC_E, match_port_ok);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, match_port_ok);
+    }
     x_loc_load(c, X_RAX, 2);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     x_jcc(c, XCC_E, match_no);           /* connect port 0 */
@@ -61077,6 +62525,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, match_bind_kind);
     xn_cmp_imm(c, X_RDX, 2);
     x_jcc(c, XCC_E, match_bind_kind);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RDX, 5);
+        x_jcc(c, XCC_E, match_bind_kind);
+    }
     x_mov_ri(c, X_RDX, 0);
     x_jmp(c, match_listen_cmp);
     x_set_label(c, match_bind_kind);
@@ -61087,10 +62539,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RAX, 11);
     x_alu_ri(c, 4, X_RAX, 4);            /* UDP bit */
     x_loc_load(c, X_RDX, 0);
-    xn_cmp_imm(c, X_RDX, 2);
     size_t match_udp_kind = x_new_label(c);
     size_t match_udp_cmp = x_new_label(c);
-    x_jcc(c, XCC_AE, match_udp_kind);
+    if (tls_probe) {
+        /* UDP kinds are 2 and 3 only; TLS kinds 4 and 5
+           are stream kinds and must not read as UDP. */
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_E, match_udp_kind);
+        xn_cmp_imm(c, X_RDX, 3);
+        x_jcc(c, XCC_E, match_udp_kind);
+    } else {
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_AE, match_udp_kind);
+    }
     x_mov_ri(c, X_RDX, 0);
     x_jmp(c, match_udp_cmp);
     x_set_label(c, match_udp_kind);
@@ -61098,6 +62559,27 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_set_label(c, match_udp_cmp);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_NE, match_next);
+    if (tls_probe) {
+        /* TLS bit: grant bit 16 must equal kind 4 or 5, so
+           a TCP grant never allows TLS and a TLS grant
+           never allows plain TCP or UDP. */
+        x_loc_load(c, X_RAX, 11);
+        x_alu_ri(c, 4, X_RAX, 16);
+        x_loc_load(c, X_RDX, 0);
+        size_t match_tls_kind = x_new_label(c);
+        size_t match_tls_cmp = x_new_label(c);
+        xn_cmp_imm(c, X_RDX, 4);
+        x_jcc(c, XCC_E, match_tls_kind);
+        xn_cmp_imm(c, X_RDX, 5);
+        x_jcc(c, XCC_E, match_tls_kind);
+        x_mov_ri(c, X_RDX, 0);
+        x_jmp(c, match_tls_cmp);
+        x_set_label(c, match_tls_kind);
+        x_mov_ri(c, X_RDX, 16);
+        x_set_label(c, match_tls_cmp);
+        x_alu_rr(c, 0x39, X_RAX, X_RDX);
+        x_jcc(c, XCC_NE, match_next);
+    }
     /* host length and bytes, lowercased on the program side */
     x_loc_load(c, X_RCX, 6);
     x_load_mem(c, X_RAX, X_RCX, 16);
@@ -61145,6 +62627,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, match_next);         /* bind: exact only */
     xn_cmp_imm(c, X_RAX, 2);
     x_jcc(c, XCC_E, match_next);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, match_next);
+    }
     x_loc_load(c, X_RCX, 6);
     x_load_mem(c, X_RAX, X_RCX, 8);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
@@ -61175,6 +62661,15 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RDX, 1ULL << 49);      /* IPv6 ephemeral */
     x_alu_rr(c, 0x09, X_RAX, X_RDX);
     x_set_label(c, match_eph_v4);
+    if (tls_probe) {
+        x_loc_load(c, X_RDX, 11);
+        x_alu_ri(c, 4, X_RDX, 16);
+        size_t match_eph_plain = x_new_label(c);
+        x_jcc(c, XCC_E, match_eph_plain);
+        x_mov_ri(c, X_RDX, 1ULL << 50);  /* TLS ephemeral */
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_set_label(c, match_eph_plain);
+    }
     x_loc_store(c, X_RAX, 8);
     x_loc_zero(c, 7);
     size_t eph_loop = x_new_label(c);
@@ -61243,6 +62738,11 @@ static void x_emit_network(X64Code *c, const size_t *heap,
        2 bind (TCP also listens), kind 0 connects with a
        bounded wait, kind 3 connects a datagram socket at
        once and learns its bound port. */
+    /* open(rcx kind, rdx host, r8 port) -> rax object, rdx
+       ok. Kinds 0 to 5; kind 1 probes the tls listen grant
+       first, kind 4 handshakes after TCP connect, kind 5
+       builds its identity after the grant and before the
+       socket. Grant checks always precede any socket. */
     x_set_label(c, net[NET_OPEN]);
     x_io_prologue(c, 320);
     x_loc_store(c, X_RCX, 0);
@@ -61251,13 +62751,192 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t open_dummy = x_new_label(c);
     size_t open_fail = x_new_label(c);
     size_t open_fail_sock = x_new_label(c);
+    size_t open_normal = x_new_label(c);
+    size_t open_tls_listen = x_new_label(c);
+    size_t open_span = x_new_label(c);
+    if (tls_native) {
+        /* Scratch past the sockaddr: ssl at rsp+256, ctx at
+           rsp+264, probe answers at 272 and 280, stripped
+           host span at 288 and 296, errno at 304. */
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 256);
+        x_store_mem(c, X_RAX, X_RSP, 264);
+        x_loc_load(c, X_RCX, 1);
+        x_load_mem(c, X_RDX, X_RCX, 0);
+        x_lea_mem(c, X_RCX, X_RCX, 32);
+        x_store_mem(c, X_RCX, X_RSP, 288);
+        x_store_mem(c, X_RDX, X_RSP, 296);
+        size_t span_plain = x_new_label(c);
+        xn_cmp_imm(c, X_RDX, 2);
+        x_jcc(c, XCC_B, span_plain);
+        x_load_mem(c, X_RCX, X_RSP, 288);
+        x_load_byte_disp(c, X_RAX, X_RCX, 0);
+        xn_cmp_imm(c, X_RAX, '[');
+        x_jcc(c, XCC_NE, span_plain);
+        x_load_mem(c, X_RCX, X_RSP, 288);
+        x_load_mem(c, X_R8, X_RSP, 296);
+        x_alu_ri(c, 5, X_R8, 1);
+        x_load_byte(c, X_RAX, X_RCX, X_R8);
+        xn_cmp_imm(c, X_RAX, ']');
+        x_jcc(c, XCC_NE, span_plain);
+        x_load_mem(c, X_RAX, X_RSP, 288);
+        x_alu_ri(c, 0, X_RAX, 1);
+        x_store_mem(c, X_RAX, X_RSP, 288);
+        x_load_mem(c, X_RAX, X_RSP, 296);
+        x_alu_ri(c, 5, X_RAX, 2);
+        x_store_mem(c, X_RAX, X_RSP, 296);
+        x_set_label(c, span_plain);
+    }
+    if (tls_probe) {
+        /* A plain listener first probes both grants, like
+           the interpreter: both tcp and tls listen grants is
+           ambiguous and refused, a tls grant alone converts
+           to a TLS listener, neither refuses before any
+           socket. On Windows the conversion answers a dummy
+           TLS listener, never plain TCP. */
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_NE, open_normal);
+        x_mov_ri(c, X_RCX, 5);
+        x_loc_load(c, X_RDX, 1);
+        x_loc_load(c, X_R8, 2);
+        x_call(c, net[NET_MATCH]);
+        x_store_mem(c, X_RAX, X_RSP, 272);
+        x_mov_ri(c, X_RCX, 1);
+        x_loc_load(c, X_RDX, 1);
+        x_loc_load(c, X_R8, 2);
+        x_call(c, net[NET_MATCH]);
+        x_store_mem(c, X_RAX, X_RSP, 280);
+        x_load_mem(c, X_RAX, X_RSP, 272);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t probe_no_tls = x_new_label(c);
+        x_jcc(c, XCC_E, probe_no_tls);
+        x_load_mem(c, X_RAX, X_RSP, 280);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t probe_tls_only = x_new_label(c);
+        x_jcc(c, XCC_E, probe_tls_only);
+        if (tls_native) {
+            xt_log_str(c, XTLS_LOG_BOTH_GRANTS);
+            xt_log_open_span(c);
+            xt_log_str(c, XTLS_LOG_PORT);
+            x_loc_load(c, X_RCX, 2);
+            xt_log_int(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_AMBIGUOUS);
+        }
+        x_mov_ri(c, X_RAX, 5);
+        x_loc_store(c, X_RAX, 0);
+        x_jmp(c, open_dummy);
+        x_set_label(c, probe_tls_only);
+        if (tls_native) {
+            xt_log_str(c, XTLS_LOG_GRANT_MATCHED);
+            xt_log_open_span(c);
+            xt_log_str(c, XTLS_LOG_COLON);
+            x_loc_load(c, X_RCX, 2);
+            xt_log_int(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_NL);
+        }
+        x_mov_ri(c, X_RAX, 5);
+        x_loc_store(c, X_RAX, 0);
+        if (tls_native) {
+            x_jmp(c, open_tls_listen);
+        } else {
+            x_jmp(c, open_dummy);
+        }
+        x_set_label(c, probe_no_tls);
+        x_load_mem(c, X_RAX, X_RSP, 280);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_NE, open_normal);
+        if (tls_native) {
+            xt_log_str(c, XTLS_LOG_NO_LISTEN_GRANT);
+            xt_log_open_span(c);
+            xt_log_str(c, XTLS_LOG_PORT);
+            x_loc_load(c, X_RCX, 2);
+            xt_log_int(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_BEFORE_SOCKET);
+        }
+        x_jmp(c, open_dummy);
+        if (tls_native) {
+            /* TLS listener: grant first, then identity from
+               the runner files, both before any socket. */
+            x_set_label(c, open_tls_listen);
+            x_mov_ri(c, X_RCX, 5);
+            x_loc_load(c, X_RDX, 1);
+            x_loc_load(c, X_R8, 2);
+            x_call(c, net[NET_MATCH]);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t tls_granted = x_new_label(c);
+            x_jcc(c, XCC_NE, tls_granted);
+            xt_log_str(c, XTLS_LOG_NO_TLS_GRANT);
+            xt_log_open_span(c);
+            xt_log_str(c, XTLS_LOG_PORT);
+            x_loc_load(c, X_RCX, 2);
+            xt_log_int(c, X_RCX);
+            xt_log_str(c, XTLS_LOG_BEFORE_SOCKET);
+            x_jmp(c, open_dummy);
+            x_set_label(c, tls_granted);
+            x_loc_store(c, X_RDX, 3);
+            x_loc_store(c, X_R8, 4);
+            xt_log_str(c, XTLS_LOG_LOADING_IDENTITY);
+            xn_state_load(c, X_RAX, NG_TLS_CERT);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t identity_missing = x_new_label(c);
+            x_jcc(c, XCC_E, identity_missing);
+            xn_state_load(c, X_RAX, NG_TLS_KEY);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t identity_present = x_new_label(c);
+            x_jcc(c, XCC_NE, identity_present);
+            x_set_label(c, identity_missing);
+            xt_log_str(c, XTLS_LOG_NEEDS_CERT_KEY);
+            x_jmp(c, open_dummy);
+            x_set_label(c, identity_present);
+            x_call(c, g_tls_lbl_server_ctx);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            size_t identity_good = x_new_label(c);
+            x_jcc(c, XCC_NE, identity_good);
+            xt_log_str(c, XTLS_LOG_CANNOT_LOAD_IDENTITY);
+            x_jmp(c, open_dummy);
+            x_set_label(c, identity_good);
+            x_store_mem(c, X_RAX, X_RSP, 264);
+            xt_log_str(c, XTLS_LOG_IDENTITY_LOADED);
+            x_loc_load(c, X_RAX, 4);
+            x_alu_rr(c, 0x85, X_RAX, X_RAX);
+            x_jcc(c, XCC_NE, open_span);
+            xt_log_str(c, XTLS_LOG_HOSTNAME_REFUSED);
+            xt_log_open_span(c);
+            xt_log_str(c, XTLS_LOG_REFUSED_END);
+            x_jmp(c, open_dummy);
+        }
+    }
+    x_set_label(c, open_normal);
+    if (tls_probe) {
+        x_loc_load(c, X_RCX, 0);
+        x_loc_load(c, X_RDX, 1);
+        x_loc_load(c, X_R8, 2);
+    }
     x_call(c, net[NET_MATCH]);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     x_jcc(c, XCC_E, open_dummy);
     x_loc_store(c, X_RDX, 3);            /* packed address */
     x_loc_store(c, X_R8, 4);             /* family code */
     x_alu_rr(c, 0x85, X_R8, X_R8);
-    x_jcc(c, XCC_E, open_dummy);         /* no native resolver */
+    if (tls_native) {
+        /* No native resolver. A TLS hostname is refused by
+           name; native TLS needs an IP literal. Plain kinds
+           keep the silent dummy. */
+        size_t open_ip = x_new_label(c);
+        x_jcc(c, XCC_NE, open_ip);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, open_dummy);
+        xt_log_str(c, XTLS_LOG_HOSTNAME_REFUSED);
+        xt_log_open_span(c);
+        xt_log_str(c, XTLS_LOG_REFUSED_END);
+        x_jmp(c, open_dummy);
+        x_set_label(c, open_ip);
+    } else {
+        x_jcc(c, XCC_E, open_dummy);     /* no native resolver */
+    }
+    x_set_label(c, open_span);
     /* stripped host span in locals 10 and 11, for the IPv6
        address parse; addrlen in local 9 */
     x_loc_load(c, X_RCX, 1);
@@ -61308,6 +62987,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, reserve_listener);
     xn_cmp_imm(c, X_RAX, 2);
     x_jcc(c, XCC_E, reserve_listener);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, reserve_listener);
+    }
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
     x_jcc(c, XCC_AE, reserve_full);
@@ -61347,10 +63030,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_mov_ri(c, X_RDI, 2);           /* AF_INET */
         x_set_label(c, sock_fam_done);
         x_loc_load(c, X_RAX, 0);
-        xn_cmp_imm(c, X_RAX, 2);
         size_t sock_stream = x_new_label(c);
         size_t sock_type_done = x_new_label(c);
-        x_jcc(c, XCC_B, sock_stream);
+        if (tls_probe) {
+            size_t sock_dgram = x_new_label(c);
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_E, sock_dgram);
+            xn_cmp_imm(c, X_RAX, 3);
+            x_jcc(c, XCC_NE, sock_stream);
+            x_set_label(c, sock_dgram);
+        } else {
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_B, sock_stream);
+        }
         x_mov_ri(c, X_RSI, 2);           /* SOCK_DGRAM */
         x_jmp(c, sock_type_done);
         x_set_label(c, sock_stream);
@@ -61370,10 +63062,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_mov_ri(c, X_RCX, 2);           /* AF_INET */
         x_set_label(c, sock_fam_done);
         x_loc_load(c, X_RAX, 0);
-        xn_cmp_imm(c, X_RAX, 2);
         size_t sock_stream = x_new_label(c);
         size_t sock_type_done = x_new_label(c);
-        x_jcc(c, XCC_B, sock_stream);
+        if (tls_probe) {
+            size_t sock_dgram = x_new_label(c);
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_E, sock_dgram);
+            xn_cmp_imm(c, X_RAX, 3);
+            x_jcc(c, XCC_NE, sock_stream);
+            x_set_label(c, sock_dgram);
+        } else {
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_B, sock_stream);
+        }
         x_mov_ri(c, X_RDX, 2);           /* SOCK_DGRAM */
         x_jmp(c, sock_type_done);
         x_set_label(c, sock_stream);
@@ -61384,7 +63085,27 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     }
     x_loc_store(c, X_RAX, 5);            /* socket */
     xn_cmp_imm(c, X_RAX, 0);
-    x_jcc(c, XCC_L, open_fail);
+    if (tls_native) {
+        size_t sock_ok = x_new_label(c);
+        x_jcc(c, XCC_GE, sock_ok);
+        x_byte(c, 0x48); x_byte(c, 0xF7);
+        x_byte(c, 0xD8);                 /* neg rax: errno */
+        x_store_mem(c, X_RAX, X_RSP, 304);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t sock_log = x_new_label(c);
+        x_jcc(c, XCC_E, sock_log);
+        xn_cmp_imm(c, X_RAX, 2);
+        x_jcc(c, XCC_E, sock_log);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, open_fail);
+        x_set_label(c, sock_log);
+        xt_log_listen_fail(c, XTLS_LOG_SOCKET_FAILED);
+        x_jmp(c, open_fail);
+        x_set_label(c, sock_ok);
+    } else {
+        x_jcc(c, XCC_L, open_fail);
+    }
     /* sockaddr at rsp+192: sockaddr_in, or sockaddr_in6 with
        flowinfo and scope zero. Family, port and address in
        network byte order, zero padding. Scratch moves to
@@ -61508,6 +63229,10 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_jcc(c, XCC_E, open_bind);
     xn_cmp_imm(c, X_RAX, 2);
     x_jcc(c, XCC_E, open_bind);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_E, open_bind);
+    }
     x_jmp(c, open_connect);
     x_set_label(c, open_bind);
     /* bind path: TCP listens after bind, UDP does not */
@@ -61524,16 +63249,43 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_loc_load(c, X_RDX, 9);
         x_syscall(c, 49);                /* bind */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
-        x_jcc(c, XCC_NE, open_fail_sock);
+        if (tls_native) {
+            size_t bind_ok = x_new_label(c);
+            x_jcc(c, XCC_E, bind_ok);
+            x_byte(c, 0x48); x_byte(c, 0xF7);
+            x_byte(c, 0xD8);
+            x_store_mem(c, X_RAX, X_RSP, 304);
+            xt_log_listen_fail(c, XTLS_LOG_BIND_FAILED);
+            x_jmp(c, open_fail_sock);
+            x_set_label(c, bind_ok);
+        } else {
+            x_jcc(c, XCC_NE, open_fail_sock);
+        }
         x_loc_load(c, X_RAX, 0);
-        xn_cmp_imm(c, X_RAX, 1);
         size_t bind_no_listen = x_new_label(c);
-        x_jcc(c, XCC_NE, bind_no_listen);
+        if (tls_probe) {
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_E, bind_no_listen);
+        } else {
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, bind_no_listen);
+        }
         x_loc_load(c, X_RDI, 5);
         x_mov_ri(c, X_RSI, 16);
         x_syscall(c, 50);                /* listen */
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
-        x_jcc(c, XCC_NE, open_fail_sock);
+        if (tls_native) {
+            size_t listen_ok = x_new_label(c);
+            x_jcc(c, XCC_E, listen_ok);
+            x_byte(c, 0x48); x_byte(c, 0xF7);
+            x_byte(c, 0xD8);
+            x_store_mem(c, X_RAX, X_RSP, 304);
+            xt_log_listen_fail(c, XTLS_LOG_LISTEN_FAILED);
+            x_jmp(c, open_fail_sock);
+            x_set_label(c, listen_ok);
+        } else {
+            x_jcc(c, XCC_NE, open_fail_sock);
+        }
         x_set_label(c, bind_no_listen);
     } else {
         x_store_dword_imm(c, X_RSP, 224, 1);
@@ -61551,9 +63303,14 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_alu_rr(c, 0x85, X_RAX, X_RAX);
         x_jcc(c, XCC_NE, open_fail_sock);
         x_loc_load(c, X_RAX, 0);
-        xn_cmp_imm(c, X_RAX, 1);
         size_t bind_no_listen = x_new_label(c);
-        x_jcc(c, XCC_NE, bind_no_listen);
+        if (tls_probe) {
+            xn_cmp_imm(c, X_RAX, 2);
+            x_jcc(c, XCC_E, bind_no_listen);
+        } else {
+            xn_cmp_imm(c, X_RAX, 1);
+            x_jcc(c, XCC_NE, bind_no_listen);
+        }
         x_loc_load(c, X_RCX, 5);
         x_mov_ri(c, X_RDX, 16);
         x_call_iat(c, XIMP_LISTEN);
@@ -61622,6 +63379,15 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RDX, 1ULL << 49);
     x_alu_rr(c, 0x09, X_RAX, X_RDX);
     x_set_label(c, eph_v4);
+    if (tls_probe) {
+        x_loc_load(c, X_RDX, 0);
+        xn_cmp_imm(c, X_RDX, 5);
+        size_t eph_plain = x_new_label(c);
+        x_jcc(c, XCC_NE, eph_plain);
+        x_mov_ri(c, X_RDX, 1ULL << 50);
+        x_alu_rr(c, 0x09, X_RAX, X_RDX);
+        x_set_label(c, eph_plain);
+    }
     x_store_mem(c, X_RAX, X_RCX, 0);
     xn_state_load(c, X_RAX, NG_EPH_COUNT);
     x_alu_ri(c, 0, X_RAX, 1);
@@ -61733,6 +63499,26 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_call(c, lbl_timeouts);
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     x_jcc(c, XCC_E, open_fail_sock);
+    if (tls_native) {
+        /* TLS connect: TCP first, then the handshake, grant
+           already checked before the socket existed. A
+           failed handshake closes the socket and answers a
+           dummy, with no program bytes sent. */
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t open_plain_conn = x_new_label(c);
+        x_jcc(c, XCC_NE, open_plain_conn);
+        x_loc_load(c, X_RCX, 5);
+        x_load_mem(c, X_RDX, X_RSP, 288);
+        x_load_mem(c, X_R8, X_RSP, 296);
+        x_loc_load(c, X_R9, 4);
+        x_call(c, g_tls_lbl_client_hs);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, open_fail_sock);
+        x_store_mem(c, X_RDX, X_RSP, 256);
+        x_store_mem(c, X_R8, X_RSP, 264);
+        x_set_label(c, open_plain_conn);
+    }
     x_loc_load(c, X_RAX, 2);
     x_loc_store(c, X_RAX, 6);
     x_jmp(c, open_make);
@@ -61809,10 +63595,19 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_mem(c, X_RDX, X_RAX, 8);
     x_loc_load(c, X_RDX, 0);
     x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
-    xn_cmp_imm(c, X_RDX, 1);
     size_t make_conn = x_new_label(c);
     size_t make_done = x_new_label(c);
-    x_jcc(c, XCC_NE, make_conn);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RDX, 1);
+        size_t make_listener = x_new_label(c);
+        x_jcc(c, XCC_E, make_listener);
+        xn_cmp_imm(c, X_RDX, 5);
+        x_jcc(c, XCC_NE, make_conn);
+        x_set_label(c, make_listener);
+    } else {
+        xn_cmp_imm(c, X_RDX, 1);
+        x_jcc(c, XCC_NE, make_conn);
+    }
     x_mov_ri(c, X_RDX, T_LISTENER);
     x_jmp(c, make_done);
     x_set_label(c, make_conn);
@@ -61823,6 +63618,42 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_mem(c, X_RDX, X_RAX, 40);
     x_loc_load(c, X_RDX, 4);
     x_store_mem(c, X_RDX, X_RAX, 56);    /* family code */
+    if (tls_native) {
+        /* SSL at 64, context at 72 for TLS kinds; both zero
+           for plain kinds in a TLS program. */
+        x_loc_load(c, X_RAX, 8);
+        x_load_mem(c, X_RDX, X_RSP, 256);
+        x_store_mem(c, X_RDX, X_RAX, 64);
+        x_load_mem(c, X_RDX, X_RSP, 264);
+        x_store_mem(c, X_RDX, X_RAX, 72);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 1);
+        size_t make_log = x_new_label(c);
+        size_t make_no_log = x_new_label(c);
+        x_jcc(c, XCC_E, make_log);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, make_no_log);
+        x_set_label(c, make_log);
+        x_loc_load(c, X_RAX, 0);
+        xn_cmp_imm(c, X_RAX, 5);
+        size_t make_net_log = x_new_label(c);
+        size_t make_log_span = x_new_label(c);
+        x_jcc(c, XCC_NE, make_net_log);
+        xt_log_str(c, XTLS_LOG_TLS_LISTENING);
+        x_jmp(c, make_log_span);
+        x_set_label(c, make_net_log);
+        xt_log_str(c, XTLS_LOG_NET_LISTENING);
+        x_set_label(c, make_log_span);
+        xt_log_open_span(c);
+        xt_log_str(c, XTLS_LOG_LISTENING_PORT);
+        x_loc_load(c, X_RCX, 6);
+        xt_log_int(c, X_RCX);
+        xt_log_str(c, XTLS_LOG_FAMILY_OPEN);
+        xt_log_open_family(c);
+        xt_log_str(c, XTLS_LOG_FAMILY_CLOSE);
+        x_set_label(c, make_no_log);
+        x_loc_load(c, X_RAX, 8);
+    }
     x_mov_ri(c, X_RDX, 1);
     x_io_epilogue(c);
     /* failure with a socket: close it, release, dummy */
@@ -61838,23 +63669,59 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RCX, 0);
     x_call(c, lbl_release);
     x_set_label(c, open_dummy);
+    if (tls_native) {
+        /* A server context built before a later failure is
+           freed here, exactly once. */
+        x_load_mem(c, X_RAX, X_RSP, 264);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t dummy_no_ctx = x_new_label(c);
+        x_jcc(c, XCC_E, dummy_no_ctx);
+        x_mov_rr(c, X_RDI, X_RAX);
+        xt_call_sym(c, XT_SYM_CTX_FREE);
+        x_mov_ri(c, X_RAX, 0);
+        x_store_mem(c, X_RAX, X_RSP, 264);
+        x_set_label(c, dummy_no_ctx);
+    }
     x_loc_load(c, X_RCX, 0);
     x_call(c, net[NET_DUMMY]);
     x_mov_ri(c, X_RDX, 0);
     x_io_epilogue(c);
 
-    /* accept(rcx listener) -> rax connection, rdx ok */
+    /* accept(rcx listener, rdx mode 0 plain 1 TLS) -> rax
+       connection, rdx ok. Mode 1 expects a kind 5 TLS
+       listener and handshakes before the object exists; a
+       plain client fails there and is refused. The accepted
+       connection carries no context; the listener owns it. */
     x_set_label(c, net[NET_ACCEPT]);
     x_io_prologue(c, 256);
     x_loc_store(c, X_RCX, 0);
+    if (tls_probe) {
+        x_loc_store(c, X_RDX, 3);        /* mode */
+        x_loc_zero(c, 4);                /* ssl */
+    }
     size_t accept_dummy = x_new_label(c);
     x_load_mem(c, X_RAX, X_RCX, 0);
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_L, accept_dummy);
     x_loc_load(c, X_RCX, 0);
     x_load_mem(c, X_RAX, X_RCX, 48);     /* kind */
-    xn_cmp_imm(c, X_RAX, 1);
-    x_jcc(c, XCC_NE, accept_dummy);
+    if (tls_probe) {
+        x_loc_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        size_t accept_want_tls = x_new_label(c);
+        size_t accept_kind_ok = x_new_label(c);
+        x_jcc(c, XCC_NE, accept_want_tls);
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_E, accept_kind_ok);
+        x_jmp(c, accept_dummy);
+        x_set_label(c, accept_want_tls);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, accept_dummy);
+        x_set_label(c, accept_kind_ok);
+    } else {
+        xn_cmp_imm(c, X_RAX, 1);
+        x_jcc(c, XCC_NE, accept_dummy);
+    }
     x_call(c, net[NET_LOCK]);
     xn_state_load(c, X_RAX, NG_LIVE_CONNS);
     xn_cmp_imm(c, X_RAX, MAX_NET_CONNECTIONS);
@@ -61904,6 +63771,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_alu_rr(c, 0x85, X_RAX, X_RAX);
     size_t accept_fail_sock = x_new_label(c);
     x_jcc(c, XCC_E, accept_fail_sock);
+    if (tls_native) {
+        x_loc_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t accept_plain = x_new_label(c);
+        x_jcc(c, XCC_E, accept_plain);
+        x_loc_load(c, X_RCX, 1);
+        x_loc_load(c, X_RDX, 0);
+        x_load_mem(c, X_RDX, X_RDX, 72); /* listener ctx */
+        x_call(c, g_tls_lbl_server_hs);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, accept_fail_sock);
+        x_loc_store(c, X_RDX, 4);
+        x_set_label(c, accept_plain);
+    }
     x_mov_ri(c, X_RCX, 128);
     x_call(c, heap[HEAP_ALLOC]);
     x_loc_store(c, X_RAX, 2);
@@ -61915,8 +63796,25 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_store_mem(c, X_RDX, X_RAX, 0);
     x_mov_ri(c, X_RDX, T_CONNECTION);
     x_store_mem(c, X_RDX, X_RAX, 24);
-    x_mov_ri(c, X_RDX, 0);
+    if (tls_probe) {
+        x_loc_load(c, X_RDX, 3);
+        x_alu_rr(c, 0x85, X_RDX, X_RDX);
+        size_t accept_kind0 = x_new_label(c);
+        size_t accept_kind_done = x_new_label(c);
+        x_jcc(c, XCC_E, accept_kind0);
+        x_mov_ri(c, X_RDX, 4);
+        x_jmp(c, accept_kind_done);
+        x_set_label(c, accept_kind0);
+        x_mov_ri(c, X_RDX, 0);
+        x_set_label(c, accept_kind_done);
+    } else {
+        x_mov_ri(c, X_RDX, 0);
+    }
     x_store_mem(c, X_RDX, X_RAX, 48);    /* kind */
+    if (tls_native) {
+        x_loc_load(c, X_RDX, 4);
+        x_store_mem(c, X_RDX, X_RAX, 64);    /* ssl */
+    }
     x_loc_load(c, X_RCX, 0);
     x_load_mem(c, X_RDX, X_RCX, 56);     /* listener family */
     x_store_mem(c, X_RDX, X_RAX, 56);
@@ -61929,7 +63827,20 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_RCX, 0);
     x_call(c, lbl_release);
     x_set_label(c, accept_dummy);
-    x_mov_ri(c, X_RCX, 0);
+    if (tls_probe) {
+        x_loc_load(c, X_RAX, 3);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t accept_dummy0 = x_new_label(c);
+        size_t accept_dummy_done = x_new_label(c);
+        x_jcc(c, XCC_E, accept_dummy0);
+        x_mov_ri(c, X_RCX, 4);
+        x_jmp(c, accept_dummy_done);
+        x_set_label(c, accept_dummy0);
+        x_mov_ri(c, X_RCX, 0);
+        x_set_label(c, accept_dummy_done);
+    } else {
+        x_mov_ri(c, X_RCX, 0);
+    }
     x_call(c, net[NET_DUMMY]);
     x_mov_ri(c, X_RDX, 0);
     x_io_epilogue(c);
@@ -61956,8 +63867,15 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t read_udp_kind = x_new_label(c);
     size_t read_kind_ok = x_new_label(c);
     x_jcc(c, XCC_NE, read_udp_kind);
-    xn_cmp_imm(c, X_RAX, 0);
-    x_jcc(c, XCC_NE, read_empty);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_E, read_kind_ok);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, read_empty);
+    } else {
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_NE, read_empty);
+    }
     x_jmp(c, read_kind_ok);
     x_set_label(c, read_udp_kind);
     xn_cmp_imm(c, X_RAX, 2);
@@ -61991,6 +63909,21 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_loc_load(c, X_RCX, 1);
     x_call(c, heap[HEAP_ALLOC_RAW]);
     x_loc_store(c, X_RAX, 2);            /* buffer */
+    size_t read_have_got = x_new_label(c);
+    if (tls_native) {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 48);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t read_plain = x_new_label(c);
+        x_jcc(c, XCC_NE, read_plain);
+        x_loc_load(c, X_RCX, 0);
+        x_loc_load(c, X_RDX, 2);
+        x_loc_load(c, X_R8, 1);
+        x_call(c, g_tls_lbl_read);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, read_have_got);
+        x_set_label(c, read_plain);
+    }
     if (g_x64_linux) {
         size_t read_retry = x_new_label(c);
         x_set_label(c, read_retry);
@@ -62050,6 +63983,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         /* movsxd rax, eax */
         x_loc_store(c, X_RAX, 3);
     }
+    x_set_label(c, read_have_got);
     x_loc_load(c, X_RAX, 3);
     xn_cmp_imm(c, X_RAX, 0);
     size_t read_fail = x_new_label(c);
@@ -62150,8 +64084,15 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t write_udp_kind = x_new_label(c);
     size_t write_kind_ok = x_new_label(c);
     x_jcc(c, XCC_NE, write_udp_kind);
-    xn_cmp_imm(c, X_RAX, 0);
-    x_jcc(c, XCC_NE, write_zero);
+    if (tls_probe) {
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_E, write_kind_ok);
+        xn_cmp_imm(c, X_RAX, 4);
+        x_jcc(c, XCC_NE, write_zero);
+    } else {
+        xn_cmp_imm(c, X_RAX, 0);
+        x_jcc(c, XCC_NE, write_zero);
+    }
     x_jmp(c, write_kind_ok);
     x_set_label(c, write_udp_kind);
     xn_cmp_imm(c, X_RAX, 2);
@@ -62179,6 +64120,28 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_load_mem(c, X_RDX, X_RCX, 0);
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     x_jcc(c, XCC_AE, write_done);
+    size_t write_have_n = x_new_label(c);
+    if (tls_native) {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 48);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t write_plain = x_new_label(c);
+        x_jcc(c, XCC_NE, write_plain);
+        x_loc_load(c, X_RCX, 0);
+        x_loc_load(c, X_RDX, 1);
+        x_lea_mem(c, X_RDX, X_RDX, 32);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x01, X_RDX, X_RAX);
+        x_loc_load(c, X_RCX, 1);
+        x_load_mem(c, X_R8, X_RCX, 0);
+        x_loc_load(c, X_RAX, 2);
+        x_alu_rr(c, 0x29, X_R8, X_RAX);
+        x_loc_load(c, X_RCX, 0);
+        x_call(c, g_tls_lbl_write);
+        x_loc_store(c, X_RAX, 3);
+        x_jmp(c, write_have_n);
+        x_set_label(c, write_plain);
+    }
     if (g_x64_linux) {
         size_t write_retry = x_new_label(c);
         x_set_label(c, write_retry);
@@ -62217,6 +64180,7 @@ static void x_emit_network(X64Code *c, const size_t *heap,
         x_byte(c, 0x48); x_byte(c, 0x63); x_byte(c, 0xC0);
         x_loc_store(c, X_RAX, 3);
     }
+    x_set_label(c, write_have_n);
     x_loc_load(c, X_RAX, 3);
     xn_cmp_imm(c, X_RAX, 0);
     x_jcc(c, XCC_LE, write_fail);
@@ -62352,7 +64316,13 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     size_t close_bind = x_new_label(c);
     x_jcc(c, XCC_E, close_bind);
     xn_cmp_imm(c, X_RAX, 2);
-    x_jcc(c, XCC_NE, close_conn);
+    if (tls_probe) {
+        x_jcc(c, XCC_E, close_bind);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, close_conn);
+    } else {
+        x_jcc(c, XCC_NE, close_conn);
+    }
     x_set_label(c, close_bind);
     /* remove the ephemeral registry entry, if any */
     x_loc_zero(c, 2);
@@ -62389,6 +64359,16 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     x_mov_ri(c, X_R8, 1ULL << 49);
     x_alu_rr(c, 0x09, X_RDX, X_R8);
     x_set_label(c, close_eph_v4);
+    if (tls_probe) {
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_R8, X_RCX, 48);
+        xn_cmp_imm(c, X_R8, 5);
+        size_t close_eph_plain = x_new_label(c);
+        x_jcc(c, XCC_NE, close_eph_plain);
+        x_mov_ri(c, X_R8, 1ULL << 50);
+        x_alu_rr(c, 0x09, X_RDX, X_R8);
+        x_set_label(c, close_eph_plain);
+    }
     x_alu_rr(c, 0x39, X_RAX, X_RDX);
     size_t close_eph_next = x_new_label(c);
     x_jcc(c, XCC_NE, close_eph_next);
@@ -62420,6 +64400,50 @@ static void x_emit_network(X64Code *c, const size_t *heap,
     xn_state_store(c, X_RAX, NG_LIVE_CONNS);
     x_set_label(c, close_unlock);
     x_call(c, net[NET_UNLOCK]);
+    if (tls_native) {
+        /* TLS close, exactly once: shutdown and free the
+           SSL, free the context this object owns (a client
+           connection or a listener; an accepted connection
+           owns none), then close the socket. Guarded on a
+           loaded table so a dummy never calls through null. */
+        xn_state_load(c, X_RAX, NG_TLS_OK);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t close_no_tls = x_new_label(c);
+        x_jcc(c, XCC_E, close_no_tls);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 48);
+        xn_cmp_imm(c, X_RAX, 4);
+        size_t close_tls_listener = x_new_label(c);
+        x_jcc(c, XCC_NE, close_tls_listener);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 64);     /* ssl */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        size_t close_tls_ctx = x_new_label(c);
+        x_jcc(c, XCC_E, close_tls_ctx);
+        x_mov_rr(c, X_RDI, X_RAX);
+        x_loc_store(c, X_RAX, 2);
+        xt_call_sym_int(c, XT_SYM_SSL_SHUTDOWN);
+        x_loc_load(c, X_RDI, 2);
+        xt_call_sym(c, XT_SYM_SSL_FREE);
+        x_set_label(c, close_tls_ctx);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 72);     /* ctx */
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, close_no_tls);
+        x_mov_rr(c, X_RDI, X_RAX);
+        xt_call_sym(c, XT_SYM_CTX_FREE);
+        x_jmp(c, close_no_tls);
+        x_set_label(c, close_tls_listener);
+        xn_cmp_imm(c, X_RAX, 5);
+        x_jcc(c, XCC_NE, close_no_tls);
+        x_loc_load(c, X_RCX, 0);
+        x_load_mem(c, X_RAX, X_RCX, 72);
+        x_alu_rr(c, 0x85, X_RAX, X_RAX);
+        x_jcc(c, XCC_E, close_no_tls);
+        x_mov_rr(c, X_RDI, X_RAX);
+        xt_call_sym(c, XT_SYM_CTX_FREE);
+        x_set_label(c, close_no_tls);
+    }
     x_loc_load(c, X_RCX, 0);
     x_load_mem(c, X_RCX, X_RCX, 0);
     x_call(c, lbl_close_sock);
@@ -62449,6 +64473,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     bool uses_audio = prog_uses_audio(prog);
     bool uses_concurrency = prog_uses_concurrency(prog);
     bool uses_network = prog_uses_network(prog);
+    /* Native TLS, iteration 45: linux-x64 only. Windows
+       programs with TLS opcodes were refused by name before
+       this emitter ran, so uses_tls is false there. */
+    bool uses_tls = linux &&
+        prog_uses_op(prog, OP_TLS_CONNECT, OP_TLS_ACCEPT, 0, 0);
     bool uses_io = prog_uses_io(prog);
     /* Input and files need the heap runtime. Clock and random
        helpers sit beside it, so any host service brings it. */
@@ -62565,6 +64594,11 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     for (int i = 0; i < CONC_COUNT; i++) conc[i] = x_new_label(&c);
     size_t net[NET_COUNT];
     for (int i = 0; i < NET_COUNT; i++) net[i] = x_new_label(&c);
+    size_t lbl_plt0 = x_new_label(&c);
+    size_t lbl_plt_dlopen = x_new_label(&c);
+    size_t lbl_plt_dlsym = x_new_label(&c);
+    g_plt_dlopen = lbl_plt_dlopen;
+    g_plt_dlsym = lbl_plt_dlsym;
     size_t lbl_stats = x_new_label(&c);
     size_t lbl_cli = x_new_label(&c);
     size_t *lbl_fn = xmalloc(prog->func_count * sizeof(size_t));
@@ -62826,6 +64860,8 @@ static int emit_bin_x64(Program *prog, const char *out_path,
     size_t win_str_count = uses_window ? (linux ? LS_COUNT : 1) : 0;
     size_t sine_label = win_str_base + win_str_count;
     size_t dsp_label = sine_label + (uses_audio ? 1 : 0);
+    size_t tls_str_base = dsp_label +
+        ((linux && uses_audio) ? 1 : 0);
     if (uses_heap) {
         x_emit_heap(&c, lbl_trap_stub, heap, shape_meta_label,
                     uses_maps, io, uses_files, win, uses_window,
@@ -62837,7 +64873,7 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                            shape_meta_label);
     }
     if (uses_network) {
-        x_emit_network(&c, heap, net);
+        x_emit_network(&c, heap, net, uses_tls, tls_str_base);
     }
     if (prog_uses_stats(prog)) {
         x_emit_stats(&c, lbl_stats, heap, &feat);
@@ -64373,10 +66409,12 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     break;
                 case OP_NET_CONNECT: case OP_NET_LISTEN:
                 case OP_UDP_BIND: case OP_UDP_CONNECT:
+                case OP_TLS_CONNECT:
                     x_mov_ri(&c, X_RCX,
                              in->op == OP_NET_LISTEN ? 1 :
                              in->op == OP_UDP_BIND ? 2 :
-                             in->op == OP_UDP_CONNECT ? 3 : 0);
+                             in->op == OP_UDP_CONNECT ? 3 :
+                             in->op == OP_TLS_CONNECT ? 4 : 0);
                     x_load_at(&c, X_RDX, 2);
                     x_load_at(&c, X_R8, 1);
                     x_call(&c, net[NET_OPEN]);
@@ -64389,8 +66427,13 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                     x_store_at(&c, X_RAX, 2);
                     x_store_at(&c, X_RDX, 1);
                     break;
-                case OP_NET_ACCEPT:
+                case OP_NET_ACCEPT: case OP_TLS_ACCEPT:
                     x_top_val(&c, X_RCX);
+                    if (!linux || uses_tls) {
+                        x_mov_ri(&c, X_RDX,
+                                 in->op == OP_TLS_ACCEPT
+                                     ? 1 : 0);
+                    }
                     x_call(&c, net[NET_ACCEPT]);
                     x_push_val(&c, X_RAX);
                     x_push_val(&c, X_RDX);
@@ -64467,13 +66510,39 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         x_jmp(&c, lbl_trap);
     }
 
+    /* PLT stubs, only in native TLS programs: PLT0 plus one
+       16-byte stub each for dlopen and dlsym. Fixup kind 3
+       points at a GOT slot by index; the dynamic ELF writer
+       resolves it. GOT[1] and GOT[2] are filled by the
+       dynamic loader, GOT[3] and GOT[4] start at the push
+       instruction in each stub for lazy binding. */
+    if (uses_tls) {
+        x_set_label(&c, lbl_plt0);
+        x_byte(&c, 0xFF); x_byte(&c, 0x35);   /* push GOT[1] */
+        x_fixup(&c, 3, 1);
+        x_byte(&c, 0xFF); x_byte(&c, 0x25);   /* jmp *GOT[2] */
+        x_fixup(&c, 3, 2);
+        x_byte(&c, 0x0F); x_byte(&c, 0x1F);
+        x_byte(&c, 0x40); x_byte(&c, 0x00);   /* nop padding */
+        for (int i = 0; i < 2; i++) {
+            x_set_label(&c, i == 0 ? lbl_plt_dlopen
+                                   : lbl_plt_dlsym);
+            x_byte(&c, 0xFF); x_byte(&c, 0x25);
+            x_fixup(&c, 3, (size_t)(3 + i));  /* jmp *GOT[3+i] */
+            x_byte(&c, 0x68); x_u32(&c, (uint32_t)i);
+            x_byte(&c, 0xE9);                 /* jmp PLT0 */
+            x_fixup(&c, 0, lbl_plt0);
+        }
+    }
+
     /* Data bytes: fixed strings, then program string literals. */
     size_t data_cap = 256, data_len = 0;
     uint8_t *data = xmalloc(data_cap);
     size_t data_total = DATA_FIXED_COUNT + string_count + 1 +
                         win_str_count +
                         (uses_audio ? 1 : 0) +
-                        (linux && uses_audio ? 1 : 0);
+                        (linux && uses_audio ? 1 : 0) +
+                        (uses_tls ? XTLS_STR_COUNT : 0);
     size_t *data_offset = xmalloc(data_total * sizeof(size_t));
     #define XDATA_PUSH(byte) do { \
         if (data_len == data_cap) { \
@@ -64562,19 +66631,66 @@ static int emit_bin_x64(Program *prog, const char *out_path,
         for (const char *p = "/dev/dsp"; *p; p++) XDATA_PUSH(*p);
         XDATA_PUSH(0);
     }
+    /* Native TLS strings, only in TLS programs. */
+    if (uses_tls) {
+        for (int i = 0; i < XTLS_STR_COUNT; i++) {
+            data_offset[tls_str_base + (size_t)i] = data_len;
+            for (const char *p = x_tls_strings[i]; *p; p++) {
+                XDATA_PUSH(*p);
+            }
+            XDATA_PUSH(0);
+        }
+    }
     #undef XDATA_PUSH
 
     if (linux) {
-        /* ELF64 x86-64, static, one PT_LOAD read plus execute,
-           no PT_INTERP. Headers in the first 128 bytes, code
-           after, data after code. Every address is
-           RIP-relative, so the fixed base is only a formality
-           the loader maps at. No libc, no imports. */
+        /* ELF64 x86-64. A non-TLS program is static, one
+           PT_LOAD read plus execute, no PT_INTERP, headers in
+           the first 128 bytes, code after, data after code,
+           no libc, no imports, byte for byte as before
+           iteration 45. A TLS program, iteration 45, is a
+           dynamic ET_EXEC at the same fixed base: PT_PHDR,
+           PT_INTERP, an R+X PT_LOAD holding headers, dynamic
+           symbol and string tables, JUMP_SLOT relocations,
+           code, PLT stubs, and data, then an R+W PT_LOAD on
+           the next page holding PT_DYNAMIC and the GOT, and
+           PT_GNU_STACK. The only DT_NEEDED entry is
+           libc.so.6 and the only imports are dlopen and
+           dlsym; OpenSSL is resolved at run time and a
+           missing library fails closed, never plain. No
+           section headers and no version references are
+           needed. GOT[0] holds the dynamic address, GOT[1]
+           and GOT[2] are filled by the loader, and each
+           import slot starts at its PLT push instruction
+           for lazy binding, with no RELATIVE relocations
+           against the GOT. */
         const uint64_t base = 0x400000;
-        const size_t code_off = 128;
+        const char *dyn_interp = "/lib64/ld-linux-x86-64.so.2";
+        const size_t dyn_phnum = 6;
+        size_t dyn_interp_off = 64 + dyn_phnum * 56;
+        size_t dyn_hash_off = (dyn_interp_off +
+            strlen(dyn_interp) + 1 + 7) & ~(size_t)7;
+        const size_t dyn_nbucket = 3;
+        size_t dyn_hash_sz = (2 + dyn_nbucket + 3) * 4;
+        size_t dyn_sym_off = dyn_hash_off + dyn_hash_sz;
+        size_t dyn_str_off = dyn_sym_off + 3 * 24;
+        static const char dyn_str[] =
+            "\0libc.so.6\0dlopen\0dlsym\0";
+        const size_t dyn_str_len = sizeof(dyn_str) - 1;
+        size_t dyn_jmprel_off = dyn_str_off + dyn_str_len;
+        dyn_jmprel_off = (dyn_jmprel_off + 7) & ~(size_t)7;
+        const size_t code_off = uses_tls
+            ? ((dyn_jmprel_off + 2 * 24 + 15) & ~(size_t)15)
+            : 128;
         size_t data_off = code_off + c.count;
         data_off = (data_off + 7) & ~(size_t)7;
-        size_t total = data_off + data_len;
+        size_t dyn_rw_off = (data_off + data_len + 0xFFF) &
+                            ~(size_t)0xFFF;
+        const size_t dyn_ndyn = 11;
+        size_t dyn_off = dyn_rw_off;
+        size_t dyn_got_off = dyn_off + dyn_ndyn * 16;
+        size_t total = uses_tls ? dyn_got_off + 5 * 8
+                                : data_off + data_len;
         int rc = 0;
         for (size_t i = 0; i < c.fixup_count && rc == 0; i++) {
             size_t at = c.fixups[i].at;
@@ -64590,6 +66706,10 @@ static int emit_bin_x64(Program *prog, const char *out_path,
                 disp = c.labels[label] - (int64_t)(at + 4);
             } else if (kind == 1) {
                 disp = (int64_t)(data_off + data_offset[label]) -
+                       (int64_t)(code_off + at + 4);
+            } else if (kind == 3 && uses_tls) {
+                /* GOT slot by index, native TLS PLT only. */
+                disp = (int64_t)(dyn_got_off + label * 8) -
                        (int64_t)(code_off + at + 4);
             } else {
                 rc = fail("E303: emit-bin internal import "
@@ -64640,18 +66760,136 @@ static int emit_bin_x64(Program *prog, const char *out_path,
             LPUT32(48, 0);
             LPUT16(52, 64);             /* header size */
             LPUT16(54, 56);             /* phdr size */
-            LPUT16(56, 1);              /* one phdr */
-            LPUT16(58, 64);
-            LPUT16(60, 0);
-            LPUT16(62, 0);
-            LPUT32(64, 1);              /* PT_LOAD */
-            LPUT32(68, 5);              /* R+X */
-            LPUT64(72, 0);              /* offset */
-            LPUT64(80, base);           /* vaddr */
-            LPUT64(88, base);           /* paddr */
-            LPUT64(96, total);          /* filesz */
-            LPUT64(104, total);         /* memsz */
-            LPUT64(112, 0x1000);        /* align */
+            if (!uses_tls) {
+                LPUT16(56, 1);          /* one phdr */
+                LPUT16(58, 64);
+                LPUT16(60, 0);
+                LPUT16(62, 0);
+                LPUT32(64, 1);          /* PT_LOAD */
+                LPUT32(68, 5);          /* R+X */
+                LPUT64(72, 0);          /* offset */
+                LPUT64(80, base);       /* vaddr */
+                LPUT64(88, base);       /* paddr */
+                LPUT64(96, total);      /* filesz */
+                LPUT64(104, total);     /* memsz */
+                LPUT64(112, 0x1000);    /* align */
+            } else {
+                LPUT16(56, dyn_phnum);
+                LPUT16(58, 0);
+                LPUT16(60, 0);
+                LPUT16(62, 0);
+                struct { uint32_t type, flags; uint64_t off;
+                         uint64_t fsz, msz, al; } ph[6] = {
+                    {6, 4, 64, dyn_phnum * 56,
+                     dyn_phnum * 56, 8},          /* PT_PHDR */
+                    {3, 4, dyn_interp_off,
+                     strlen(dyn_interp) + 1,
+                     strlen(dyn_interp) + 1, 1},  /* PT_INTERP */
+                    {1, 5, 0, dyn_rw_off, dyn_rw_off,
+                     0x1000},                     /* PT_LOAD RX */
+                    {1, 6, dyn_rw_off, total - dyn_rw_off,
+                     total - dyn_rw_off, 0x1000}, /* PT_LOAD RW */
+                    {2, 6, dyn_off, dyn_ndyn * 16,
+                     dyn_ndyn * 16, 8},           /* PT_DYNAMIC */
+                    {0x6474e551, 6, 0, 0, 0, 0x10},
+                                                  /* PT_GNU_STACK */
+                };
+                for (int i = 0; i < 6; i++) {
+                    size_t o = 64 + (size_t)i * 56;
+                    uint64_t va = ph[i].type == 0x6474e551
+                        ? 0 : base + ph[i].off;
+                    LPUT32(o, ph[i].type);
+                    LPUT32(o + 4, ph[i].flags);
+                    LPUT64(o + 8, ph[i].off);
+                    LPUT64(o + 16, va);
+                    LPUT64(o + 24, va);
+                    LPUT64(o + 32, ph[i].fsz);
+                    LPUT64(o + 40, ph[i].msz);
+                    LPUT64(o + 48, ph[i].al);
+                }
+                memcpy(image + dyn_interp_off, dyn_interp,
+                       strlen(dyn_interp) + 1);
+                memcpy(image + dyn_str_off, dyn_str,
+                       dyn_str_len);
+                /* SysV hash over the two imports. */
+                LPUT32(dyn_hash_off, dyn_nbucket);
+                LPUT32(dyn_hash_off + 4, 3);
+                {
+                    const char *names[2] = { "dlopen",
+                                             "dlsym" };
+                    for (int i = 0; i < 2; i++) {
+                        uint32_t h = 0;
+                        for (const char *p = names[i]; *p;
+                             p++) {
+                            h = (h << 4) +
+                                (uint8_t)*p;
+                            uint32_t g = h & 0xf0000000u;
+                            if (g) h ^= g >> 24;
+                            h &= ~g;
+                        }
+                        size_t bucket = dyn_hash_off + 8 +
+                            (h % dyn_nbucket) * 4;
+                        uint32_t old = 0;
+                        for (int b = 0; b < 4; b++)
+                            old |= (uint32_t)
+                                image[bucket + b] << (8 * b);
+                        LPUT32(dyn_hash_off + 8 +
+                               dyn_nbucket * 4 +
+                               (size_t)(i + 1) * 4, old);
+                        LPUT32(bucket, (uint32_t)(i + 1));
+                    }
+                }
+                /* Dynamic symbols: null, then the two
+                   undefined global function imports. Name
+                   offsets 11 and 18 in the string table. */
+                for (int i = 0; i < 2; i++) {
+                    size_t o = dyn_sym_off +
+                               (size_t)(i + 1) * 24;
+                    LPUT32(o, i == 0 ? 11 : 18);
+                    image[o + 4] = 0x12;  /* GLOBAL, FUNC */
+                }
+                /* JUMP_SLOT relocations for the GOT. */
+                for (int i = 0; i < 2; i++) {
+                    size_t o = dyn_jmprel_off +
+                               (size_t)i * 24;
+                    LPUT64(o, base + dyn_got_off +
+                           (size_t)(3 + i) * 8);
+                    LPUT64(o + 8,
+                           ((uint64_t)(i + 1) << 32) | 7);
+                    LPUT64(o + 16, 0);
+                }
+                /* GOT: dynamic address, loader slots, then
+                   each import slot at its PLT push. */
+                LPUT64(dyn_got_off, base + dyn_off);
+                LPUT64(dyn_got_off + 24, base + code_off +
+                       (uint64_t)c.labels[lbl_plt_dlopen] + 6);
+                LPUT64(dyn_got_off + 32, base + code_off +
+                       (uint64_t)c.labels[lbl_plt_dlsym] + 6);
+                /* Dynamic entries. */
+                {
+                    size_t d = dyn_off;
+                    const struct { int64_t tag;
+                                   uint64_t val; }
+                    dyn[11] = {
+                        {1, 1},                 /* NEEDED libc */
+                        {4, base + dyn_hash_off},
+                        {5, base + dyn_str_off},
+                        {6, base + dyn_sym_off},
+                        {10, dyn_str_len},
+                        {11, 24},
+                        {3, base + dyn_got_off},
+                        {2, 2 * 24},
+                        {20, 7},                /* PLTREL RELA */
+                        {23, base + dyn_jmprel_off},
+                        {0, 0},
+                    };
+                    for (int i = 0; i < 11; i++) {
+                        LPUT64(d, (uint64_t)dyn[i].tag);
+                        LPUT64(d + 8, dyn[i].val);
+                        d += 16;
+                    }
+                }
+            }
             memcpy(image + code_off, c.bytes, c.count);
             memcpy(image + data_off, data, data_len);
             #undef LPUT16
@@ -67151,7 +69389,8 @@ static int emit_bin(Program *prog, const char *out_path,
         for (size_t pc = 0; pc < fn->instr_count; pc++) {
             uint64_t op = fn->instrs[pc].op;
             if (!emit_bin_supported_target(op,
-                    macos ? 1 : windows ? 2 : 0)) {
+                    macos ? 1 : windows ? 2 :
+                    linux_x64 ? 3 : 0)) {
                 return fail("E300: emit-bin does not support %s (%"
                             PRIu64 ") yet; the interpreter runs it",
                             opcode_name(op), op);
@@ -72998,19 +75237,23 @@ static void usage(void) {
            "to connect, IPv6 bracketed tcp:[::1]:PORT,\n"
            "--allow-listen tcp|udp|tls:HOST:PORT to listen,\n"
            "bind, or serve TLS. TLS server (Linux, macOS, Windows\n"
-           "interpreter) needs runner --tls-cert FILE and\n"
-           "--tls-key FILE; the key never enters the program.\n"
-           "Windows TLS server through Schannel, built,\n"
-           "unproved until a GitHub Actions Windows run.\n"
+           "interpreter, native linux-x64) needs runner\n"
+           "--tls-cert FILE and --tls-key FILE; the key never\n"
+           "enters the program. Windows TLS server through\n"
+           "Schannel, proved in GitHub Actions.\n"
            "TLS is encrypted, certificate chain, expiry, and\n"
            "hostname checked, no insecure bypass. --tls-ca FILE\n"
            "names one extra runner-trusted CA for a private\n"
            "server; the program cannot set or widen it. Linux\n"
            "interpreter TLS through OpenSSL, macOS through\n"
            "SecureTransport (proved on a real Mac), Windows\n"
-           "through Schannel (proved in GitHub Actions);\n"
-           "native TLS refuses, never plain\n"
-           "fallback. No grant means no network.\n"
+           "through Schannel (proved in GitHub Actions).\n"
+           "Native TLS on linux-x64 only: a dynamic ELF that\n"
+           "needs libc and loads OpenSSL at run time through\n"
+           "dlopen and dlsym, IP literal hosts only; other\n"
+           "native targets refuse TLS_CONNECT (963) and\n"
+           "TLS_ACCEPT (964) with E300, never plain fallback.\n"
+           "No grant means no network.\n"
            "Signing: the seal proves untouched, a signature proves\n"
            "untouched and author. --require-signature KEY, a public\n"
            "key file or 64 hex characters, refuses unsigned, wrong-\n"
@@ -73309,12 +75552,14 @@ int main(int argc, char **argv) {
                        "--tls-key, key never in\n"
                        "                   the program; Linux,\n"
                        "                   macOS, and Windows\n"
-                       "                   interpreter (Windows\n"
-                       "                   built, unproved until\n"
-                       "                   a CI run), native emit\n"
-                       "                   refuses "
-                       "TLS_ACCEPT (964)\n"
-                       "                   by name for now\n");
+                       "                   interpreter (Windows "
+                       "proved in GitHub\n"
+                       "                   Actions), native "
+                       "linux-x64 dynamic ELF\n"
+                       "                   with libc dlopen "
+                       "OpenSSL, other native\n"
+                       "                   targets refuse "
+                       "TLS_ACCEPT (964) with E300\n");
             }
             if (prog_uses_op(&prog, OP_TLS_CONNECT, 0, 0, 0)) {
                 printf("  tls              NOTE  encrypted TLS "
@@ -73327,9 +75572,14 @@ int main(int argc, char **argv) {
                        "(proved on a real Mac),\n"
                        "                   Windows through Schannel "
                        "(proved in GitHub\n"
-                       "                   Actions), native emit "
-                       "refuses TLS_CONNECT\n"
-                       "                   by name for now\n");
+                       "                   Actions), native "
+                       "linux-x64 dynamic ELF\n"
+                       "                   with libc dlopen "
+                       "OpenSSL and IP literal\n"
+                       "                   hosts only, other "
+                       "native targets refuse\n"
+                       "                   TLS_CONNECT (963) "
+                       "with E300\n");
             }
         }
         if (declared & E_CONCURRENCY) {
@@ -73364,7 +75614,23 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (blocked_count == 0) {
+        bool tls_only_blocked = blocked_count > 0;
+        for (size_t k = 0; k < blocked_count; k++) {
+            if (blocked_ops[k] != OP_TLS_CONNECT &&
+                blocked_ops[k] != OP_TLS_ACCEPT)
+                tls_only_blocked = false;
+        }
+        if (tls_only_blocked) {
+            printf("  native parity    NOTE  emit-bin "
+                   "linux-x64 only for:");
+            for (size_t k = 0; k < blocked_count; k++) {
+                printf(" %s (%" PRIu64 ")%s",
+                       opcode_name(blocked_ops[k]),
+                       blocked_ops[k],
+                       k + 1 < blocked_count ? "," : "");
+            }
+            printf("; other targets refuse with E300\n");
+        } else if (blocked_count == 0) {
             printf("  native parity    PASS  emit-bin ready for "
                    "linux-arm64, macos-arm64, windows-x64, "
                    "and linux-x64\n");
@@ -73422,6 +75688,8 @@ int main(int argc, char **argv) {
         bool uses_maps = prog_uses_maps(&prog);
         bool uses_window = prog_uses_window(&prog);
         bool uses_audio = prog_uses_audio(&prog);
+        bool uses_tls = prog_uses_op(&prog, OP_TLS_CONNECT,
+                                     OP_TLS_ACCEPT, 0, 0);
         free_program(&prog); free_tokens(&tokens);
         printf("wrote %s\n", paths[1]);
         if (strcmp(target, "windows-x64") == 0) {
@@ -73461,6 +75729,11 @@ int main(int argc, char **argv) {
                        ? ", ad-hoc signed by Machina, "
                          "audio binding for dlopen and dlsym only"
                        : ", ad-hoc signed by Machina");
+        } else if (strcmp(target, "linux-x64") == 0 &&
+                   uses_tls) {
+            printf("numeric x86-64 dynamic ELF, no assembler, "
+                   "no linker, libc needed, dlopen and dlsym "
+                   "imports only, OpenSSL loaded at run time\n");
         } else if (strcmp(target, "linux-x64") == 0) {
             printf("numeric x86-64 ELF, no assembler, no linker, "
                    "raw syscalls, no imports%s\n",

@@ -850,8 +850,7 @@ blank, self-signed rejected, `--tls-ca` accepted, pong
 received), Windows through Schannel and the certificate
 chain API loaded at run time from secur32.dll and
 crypt32.dll, proved on a GitHub Actions Windows
-runner. Native emit refuses
-TLS_CONNECT by name with E300. Read, write, and close reuse 953, 954, and 955.
+runner. Read, write, and close reuse 953, 954, and 955.
 TLS server, iteration 42 Linux, iteration 43 macOS,
 iteration 44 Windows:
 NET_LISTEN (951) under an exact `--allow-listen
@@ -884,8 +883,25 @@ key, no keychain, key bytes wiped after import, same
 version floor, ciphers, ALPN, and 5 second handshake.
 Mac server proved on a real Mac 2027-01-02:
 `make tls-server-test` passes all three stages. Windows uses Schannel loaded at run time, iteration 44: the chain lives in a memory certificate store, the key is an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials. Administrator rights may be required on Windows for the TLS server identity; without them the import falls back to the user store, logged, and Schannel refusal stays honest. A crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. key bytes wiped after import, and a mismatched pair refuses by public half compare before Schannel runs. Proved in the GitHub Actions Windows run 2027-01-02: the extended check script passes client and server cases, encrypted pong, plain refused, ungranted blank, all green.
-Native emit refuses TLS_ACCEPT by
-name with E300. `examples/tls-server.machina` listens on
+Native TLS, iteration 45, is linux-x64 only. A program
+that uses TLS_CONNECT (963) or TLS_ACCEPT (964) emits a
+dynamic ELF whose only needed library is libc.so.6 and
+whose only imports are dlopen and dlsym; OpenSSL libssl
+and libcrypto resolve at run time like the Linux
+interpreter, and a missing library or symbol answers a
+dummy handle and ok false, never plain TCP. The trust
+trade is plain: a native TLS program depends on the
+system dynamic loader, libc, and OpenSSL, where every
+other linux-x64 program is a static ELF with raw
+syscalls and no imports, byte for byte unchanged.
+Native TLS hosts are IP literals only; a hostname is
+refused honestly. Other native targets refuse the TLS
+opcodes by name with E300, and emit-asm refuses them
+too. Grant checks still run before any socket, identity
+is built before the listener socket, and certificate
+verification stays mandatory with no insecure bypass.
+TLS calls from spawned native threads are not proved;
+use TLS on the main thread. `examples/tls-server.machina` listens on
 127.0.0.1 port 18444 and answers one HTTPS request with a
 tiny HTTP response. Prove it with one command,
 `make tls-server-test`: fresh 127.0.0.1 test certificate,

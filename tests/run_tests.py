@@ -6059,7 +6059,7 @@ def main():
               and "--allow-net tls:HOST:PORT" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
         got = run(["verify", str(tls_path)])
-        check("tls verify notes route and native refusal",
+        check("tls verify notes route and native linux-x64",
               "tls" in got.stdout
               and "no insecure" in got.stdout
               and "TLS_CONNECT (963)" in got.stdout
@@ -6217,14 +6217,21 @@ def main():
               and "proved in GitHub" in got.stdout
               and "Actions" in got.stdout,
               got.stdout)
-        for target in ("linux-x64", "linux-arm64",
-                       "macos-arm64", "windows-x64"):
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64"):
             out = tmp / f"tls-{target}"
             got = run(["emit-bin", "--target", target,
                        str(tls_path), str(out)])
             check(f"tls emit-bin {target} refuses E300 named",
                   got.returncode != 0 and "E300" in got.stderr
                   and "TLS_CONNECT" in got.stderr, got.stderr)
+        out = tmp / "tls-linux-x64"
+        got = run(["emit-bin", "--target", "linux-x64",
+                   str(tls_path), str(out)])
+        check("tls emit-bin linux-x64 dynamic elf",
+              got.returncode == 0 and out.exists()
+              and "dynamic ELF" in got.stdout
+              and "libc" in got.stdout, got.stderr)
         got = run(["emit-asm", str(tls_path),
                    str(tmp / "tls.s")])
         check("tls emit-asm refuses E300 named",
@@ -6263,7 +6270,10 @@ def main():
                  "rsa:2048", "-keyout", str(key), "-out",
                  str(cert), "-days", "2", "-nodes", "-subj",
                  f"/CN={dns_name}", "-addext",
-                 f"subjectAltName=DNS:{dns_name}"],
+                 "subjectAltName=" + (
+                     f"IP:{dns_name}"
+                     if dns_name[0].isdigit()
+                     else f"DNS:{dns_name}")],
                 capture_output=True, text=True, timeout=60)
             return cert, key, made
 
@@ -6319,9 +6329,9 @@ def main():
                 self.thread.join(timeout=3)
                 self.sock.close()
 
-        def tls_echo_program(port):
+        def tls_echo_program(port, host="localhost"):
             body = [
-                ps("localhost"), push_int(port), [963],
+                ps(host), push_int(port), [963],
                 [402, 1], [402, 0],
                 [401, 0], ps("ping from Machina\n"), [954],
                 [402, 1], [105], [402, 0],
@@ -6429,18 +6439,25 @@ def main():
               and "plain TCP is refused" in got.stdout
               and "unknown value" not in got.stdout, got.stdout)
         got = run(["verify", str(tls_server_path)])
-        check("tls server verify notes platforms and native refusal",
+        check("tls server verify notes platforms and native",
               "tls server" in got.stdout
               and "--tls-cert" in got.stdout
               and "TLS_ACCEPT (964)" in got.stdout
               and "verify: PASS" in got.stdout, got.stdout)
-        for target in ("linux-x64", "windows-x64"):
+        for target in ("linux-arm64", "macos-arm64",
+                       "windows-x64"):
             out = tmp / f"tls-server-{target}"
             got = run(["emit-bin", "--target", target,
                        str(tls_server_path), str(out)])
             check(f"tls server emit-bin {target} refuses E300",
                   got.returncode != 0 and "E300" in got.stderr
                   and "TLS_ACCEPT" in got.stderr, got.stderr)
+        out = tmp / "tls-server-linux-x64"
+        got = run(["emit-bin", "--target", "linux-x64",
+                   str(tls_server_path), str(out)])
+        check("tls server emit-bin linux-x64 dynamic elf",
+              got.returncode == 0 and out.exists()
+              and "dynamic ELF" in got.stdout, got.stderr)
         expect_seal_reject(
             tmp, "tls accept needs listener",
             program([push_int(1), [964], [105], [955], [105],
@@ -6702,9 +6719,9 @@ def main():
               and "No workflow change is needed" in win_check,
               "windows check script misses server cases")
 
-        def tls_server_program(port):
+        def tls_server_program(port, host="localhost"):
             body = [
-                ps("localhost"), push_int(port), [951],
+                ps(host), push_int(port), [951],
                 [402, 1], [402, 0],
                 [401, 0], [964], [402, 1], [402, 2], [402, 0],
                 [401, 2], push_int(4096), [953],
@@ -6867,6 +6884,352 @@ def main():
                       and "handshake failed" in serr,
                       f"{plain_reply!r} {sout!r} {serr!r}")
 
+
+        # Native TLS linux-x64 (iteration 45): a program using
+        # TLS_CONNECT or TLS_ACCEPT emits a dynamic ELF that
+        # needs libc only, imports dlopen and dlsym only, and
+        # resolves OpenSSL at run time. Other targets refuse
+        # with E300. Native hosts are IP literals; a hostname
+        # is refused honestly, never plain.
+        import platform as _platform
+        if sys.platform.startswith("linux") and \
+                _platform.machine() in ("x86_64", "AMD64"):
+            def elf_dynamic(data):
+                import struct as _struct
+                if len(data) < 64 or data[:4] != b"\x7fELF":
+                    return None
+                phoff = _struct.unpack_from("<Q", data, 32)[0]
+                phentsize = _struct.unpack_from(
+                    "<H", data, 54)[0]
+                phnum = _struct.unpack_from("<H", data, 56)[0]
+                types = []
+                interp = None
+                dynamic = None
+                for i in range(phnum):
+                    off = phoff + i * phentsize
+                    ptype, _flags = _struct.unpack_from(
+                        "<II", data, off)
+                    poff, pvaddr = _struct.unpack_from(
+                        "<QQ", data, off + 8)
+                    pfilesz = _struct.unpack_from(
+                        "<Q", data, off + 32)[0]
+                    types.append(ptype)
+                    if ptype == 3:
+                        interp = data[poff:poff + pfilesz]
+                    if ptype == 2:
+                        dynamic = (poff, pvaddr, pfilesz)
+                needed = []
+                symbols = []
+                if dynamic is not None:
+                    doff, dvaddr, dsz = dynamic
+                    tags = {}
+                    for j in range(dsz // 16):
+                        tag, val = _struct.unpack_from(
+                            "<qQ", data, doff + j * 16)
+                        tags.setdefault(tag, []).append(val)
+                    def file_off(vaddr):
+                        for i in range(phnum):
+                            off = phoff + i * phentsize
+                            ptype = _struct.unpack_from(
+                                "<I", data, off)[0]
+                            if ptype != 1:
+                                continue
+                            poff, pvaddr = _struct.unpack_from(
+                                "<QQ", data, off + 8)
+                            pfilesz = _struct.unpack_from(
+                                "<Q", data, off + 32)[0]
+                            if pvaddr <= vaddr < \
+                                    pvaddr + pfilesz:
+                                return poff + (vaddr - pvaddr)
+                        return None
+                    strtab = file_off(tags[5][0])
+                    strsz = tags[10][0]
+                    strings = data[strtab:strtab + strsz]
+                    def dyn_str(index):
+                        end = strings.index(b"\0", index)
+                        return strings[index:end].decode()
+                    needed = [dyn_str(v)
+                              for v in tags.get(1, [])]
+                    symtab = file_off(tags[6][0])
+                    hash_off = file_off(tags[4][0])
+                    nchain = _struct.unpack_from(
+                        "<I", data, hash_off + 4)[0]
+                    for i in range(nchain):
+                        name = _struct.unpack_from(
+                            "<I", data, symtab + i * 24)[0]
+                        if name:
+                            symbols.append(dyn_str(name))
+                return types, interp, needed, symbols
+
+            def emit_native(name, text):
+                path = tmp / f"{name}.machina"
+                path.write_text(text)
+                sealed = run(["seal", str(path)])
+                out = tmp / f"{name}.bin"
+                got = run(["emit-bin", "--target", "linux-x64",
+                           str(path), str(out)])
+                return sealed, got, out
+
+            def run_native(out, args):
+                return subprocess.run(
+                    [str(out)] + args, capture_output=True,
+                    text=True, errors="replace", timeout=20)
+
+            ip_cert, ip_key, ip_made = make_cert(
+                "tls-native-ip", "127.0.0.1")
+            check("native tls ip certificate made",
+                  ip_made.returncode == 0 and ip_cert.exists(),
+                  ip_made.stderr)
+            if ip_made.returncode == 0:
+                import os as _os2
+                _os2.chmod(ip_key, 0o600)
+                with TlsEchoServer(ip_cert, ip_key) as server:
+                    sealed, got, client_bin = emit_native(
+                        "tls-native-client",
+                        tls_echo_program(server.port,
+                                         "127.0.0.1"))
+                    check("native tls client emits dynamic elf",
+                          sealed.returncode == 0
+                          and got.returncode == 0
+                          and "dynamic ELF" in got.stdout
+                          and "libc" in got.stdout
+                          and "dlopen" in got.stdout,
+                          f"{got.stdout!r} {got.stderr!r}")
+                    parsed = elf_dynamic(
+                        client_bin.read_bytes())
+                    check("native tls elf needs libc only",
+                          parsed is not None
+                          and 3 in parsed[0]
+                          and 2 in parsed[0]
+                          and parsed[1] ==
+                              b"/lib64/ld-linux-x86-64.so.2\0"
+                          and parsed[2] == ["libc.so.6"]
+                          and sorted(parsed[3]) ==
+                              ["dlopen", "dlsym"],
+                          f"{parsed!r}")
+                    got = run_native(
+                        client_bin, ["--allow-effects", "65"])
+                    check("native tls client ungranted blank",
+                          got.returncode == 0
+                          and got.stdout == "\n"
+                          and server.received == []
+                          and server.handshakes == [],
+                          f"{got.stdout!r} {got.stderr!r}")
+                    got = run_native(
+                        client_bin,
+                        ["--allow-effects", "65",
+                         "--allow-net",
+                         f"tcp:127.0.0.1:{server.port}"])
+                    check("native tls tcp grant sends no bytes",
+                          got.returncode == 0
+                          and got.stdout == "\n"
+                          and server.received == []
+                          and server.handshakes == [],
+                          f"{got.stdout!r} {got.stderr!r}")
+                    got = run_native(
+                        client_bin,
+                        ["--allow-effects", "65",
+                         "--allow-net",
+                         f"tls:127.0.0.1:{server.port}"])
+                    check("native tls self-signed rejected",
+                          got.returncode == 0
+                          and got.stdout == "\n"
+                          and "trusted root" in got.stderr
+                          and server.received == [],
+                          f"{got.stdout!r} {got.stderr!r}")
+                    got = run_native(
+                        client_bin,
+                        ["--allow-effects", "65",
+                         "--allow-net",
+                         f"tls:127.0.0.1:{server.port}",
+                         "--tls-ca", str(ip_cert)])
+                    check("native tls ca accept pong alpn",
+                          got.returncode == 0
+                          and got.stdout ==
+                              "ping from Machina\n\n"
+                          and server.received ==
+                              [b"ping from Machina\n"]
+                          and len(server.handshakes) == 1
+                          and server.handshakes[0][1] ==
+                              "http/1.1"
+                          and server.handshakes[0][0] in
+                              ("TLSv1.3", "TLSv1.2"),
+                          f"{got.stdout!r} {got.stderr!r} "
+                          f"{server.handshakes!r}")
+                    sealed, got, host_bin = emit_native(
+                        "tls-native-hostname",
+                        tls_echo_program(server.port))
+                    before = list(server.received)
+                    got = run_native(
+                        host_bin,
+                        ["--allow-effects", "65",
+                         "--allow-net",
+                         f"tls:localhost:{server.port}",
+                         "--tls-ca", str(ip_cert)])
+                    check("native tls hostname refused honest",
+                          got.returncode == 0
+                          and got.stdout == "\n"
+                          and "IP literal" in got.stderr
+                          and server.received == before,
+                          f"{got.stdout!r} {got.stderr!r}")
+                got = run_native(
+                    client_bin,
+                    ["--allow-effects", "65", "--tls-ca",
+                     str(tmp / "no-such-ca.pem")])
+                check("native tls missing ca exits 2",
+                      got.returncode == 2
+                      and "--tls-ca" in got.stderr,
+                      f"rc={got.returncode} {got.stderr!r}")
+                got = run_native(
+                    client_bin,
+                    ["--allow-effects", "65", "--tls-cert",
+                     str(ip_cert)])
+                check("native tls cert without key exits 2",
+                      got.returncode == 2
+                      and "--tls-cert" in got.stderr
+                      and "--tls-key" in got.stderr,
+                      f"rc={got.returncode} {got.stderr!r}")
+                got = run_native(
+                    client_bin,
+                    ["--allow-effects", "65", "--tls-cert",
+                     str(bad_cert), "--tls-key",
+                     str(bad_key)])
+                check("native tls bad cert key exits 2",
+                      got.returncode == 2
+                      and "bad or they do not match"
+                          in got.stderr,
+                      f"rc={got.returncode} {got.stderr!r}")
+
+                nport = free_port()
+                sealed, got, server_bin = emit_native(
+                    "tls-native-server",
+                    tls_server_program(nport, "127.0.0.1"))
+                check("native tls server emits dynamic elf",
+                      sealed.returncode == 0
+                      and got.returncode == 0
+                      and "dynamic ELF" in got.stdout,
+                      f"{got.stdout!r} {got.stderr!r}")
+                parsed = elf_dynamic(server_bin.read_bytes())
+                check("native tls server elf needs libc only",
+                      parsed is not None
+                      and parsed[2] == ["libc.so.6"]
+                      and sorted(parsed[3]) ==
+                          ["dlopen", "dlsym"],
+                      f"{parsed!r}")
+                got = run_native(
+                    server_bin, ["--allow-effects", "65"])
+                check("native tls server ungranted blank",
+                      got.returncode == 0
+                      and got.stdout == "\n"
+                      and "no listen grant" in got.stderr,
+                      f"{got.stdout!r} {got.stderr!r}")
+                got = run_native(
+                    server_bin,
+                    ["--allow-effects", "65",
+                     "--allow-listen",
+                     f"tls:127.0.0.1:{nport}"])
+                check("native tls server no cert refused",
+                      got.returncode == 0
+                      and got.stdout == "\n"
+                      and "--tls-cert" in got.stderr,
+                      f"{got.stdout!r} {got.stderr!r}")
+                got = run_native(
+                    server_bin,
+                    ["--allow-effects", "65",
+                     "--allow-listen",
+                     f"tcp:127.0.0.1:{nport}",
+                     "--allow-listen",
+                     f"tls:127.0.0.1:{nport}",
+                     "--tls-cert", str(ip_cert),
+                     "--tls-key", str(ip_key)])
+                check("native tls both grants ambiguous",
+                      got.returncode == 0
+                      and got.stdout == "\n"
+                      and "ambiguous" in got.stderr,
+                      f"{got.stdout!r} {got.stderr!r}")
+                got = run_native(
+                    server_bin,
+                    ["--allow-effects", "65",
+                     "--allow-listen",
+                     f"tcp:127.0.0.1:{nport}",
+                     "--tls-cert", str(ip_cert),
+                     "--tls-key", str(ip_key)])
+                check("native tls accept tcp grant blank",
+                      got.returncode == 0
+                      and got.stdout == "\n",
+                      f"{got.stdout!r} {got.stderr!r}")
+
+                def native_server_once(client):
+                    import time as _time2
+                    proc = subprocess.Popen(
+                        [str(server_bin),
+                         "--allow-effects", "65",
+                         "--allow-listen",
+                         f"tls:127.0.0.1:{nport}",
+                         "--tls-cert", str(ip_cert),
+                         "--tls-key", str(ip_key)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True)
+                    _time2.sleep(0.5)
+                    result = client()
+                    sout, serr = proc.communicate(timeout=10)
+                    return result, sout, serr
+
+                def encrypted_client():
+                    ctx = _ssl.create_default_context(
+                        cafile=str(ip_cert))
+                    ctx.minimum_version = \
+                        _ssl.TLSVersion.TLSv1_2
+                    ctx.set_alpn_protocols(["http/1.1"])
+                    try:
+                        with ctx.wrap_socket(
+                                _tls_socket.create_connection(
+                                    ("127.0.0.1", nport),
+                                    timeout=5),
+                                server_hostname="127.0.0.1") \
+                                as tls:
+                            meta = (tls.version(),
+                                    tls.selected_alpn_protocol())
+                            tls.sendall(b"ping from client\n")
+                            return meta, tls.recv(4096)
+                    except Exception as exc:
+                        return None, f"error {exc}".encode()
+
+                (meta, reply), sout, serr = \
+                    native_server_once(encrypted_client)
+                check("native tls server encrypted pong",
+                      reply == b"pong from Machina\n"
+                      and meta is not None
+                      and meta[0] in ("TLSv1.3", "TLSv1.2")
+                      and meta[1] == "http/1.1"
+                      and "ping from client" in sout
+                      and "tls: listening on 127.0.0.1"
+                          in serr,
+                      f"{reply!r} {meta!r} {sout!r} {serr!r}")
+
+                def plain_client():
+                    try:
+                        with _tls_socket.create_connection(
+                                ("127.0.0.1", nport),
+                                timeout=5) as plain:
+                            plain.sendall(
+                                b"GET / HTTP/1.0\r\n\r\n")
+                            plain.settimeout(5)
+                            try:
+                                return plain.recv(4096)
+                            except OSError:
+                                return b""
+                    except OSError:
+                        return b""
+
+                plain_reply, sout, serr = \
+                    native_server_once(plain_client)
+                check("native tls server plain refused",
+                      b"pong" not in plain_reply
+                      and "GET" not in sout
+                      and "handshake failed" in serr,
+                      f"{plain_reply!r} {sout!r} {serr!r}")
+
         # Feature-split native runtime (iteration 31): programs
         # carry only the helpers they use. Scalar fib has no heap
         # trap messages, string hello has no map or channel trap
@@ -6881,16 +7244,18 @@ def main():
             return got, data
         got, hello_bin = emit_size(
             "hello", ROOT / "examples" / "hello.machina")
-        check("split hello small, no map or channel traps",
-              got.returncode == 0 and len(hello_bin) < 2500
+        check("split hello exact 1616 static, no traps",
+              got.returncode == 0 and len(hello_bin) == 1616
+              and b"ld-linux" not in hello_bin
               and b"R011: allocation budget" in hello_bin
               and b"R015: map capacity" not in hello_bin
               and b"R030: channel capacity" not in hello_bin,
               f"len {len(hello_bin)} {got.stderr}")
         got, fib_bin = emit_size(
             "fib", ROOT / "examples" / "fib.machina")
-        check("split fib scalar, no heap traps",
-              got.returncode == 0 and len(fib_bin) < 1500
+        check("split fib exact 1152 static, no heap traps",
+              got.returncode == 0 and len(fib_bin) == 1152
+              and b"ld-linux" not in fib_bin
               and b"R004: call depth" in fib_bin
               and b"R011: allocation budget" not in fib_bin,
               f"len {len(fib_bin)} {got.stderr}")

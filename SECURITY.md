@@ -237,8 +237,7 @@ source is a security bug, not a cosmetic bug.
   http/1.1 only, and a client certificate request fails
   closed. Windows TLS client is proved on a GitHub
   Actions Windows runner; a missing library or symbol
-  answers ok false, never plain fallback. Native emit
-  refuses TLS_CONNECT by name.
+  answers ok false, never plain fallback.
   TLS server, iteration 42 Linux, iteration 43 macOS,
   iteration 44 Windows:
   NET_LISTEN under an exact tls listen grant makes a TLS
@@ -273,8 +272,26 @@ source is a security bug, not a cosmetic bug.
   named key. Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Key bytes wiped after
   import, mismatched pair refused by public half compare
   before Schannel runs; built and stub-compiled on Linux,
-  proved in the GitHub Actions Windows run 2027-01-02. Native
-  emit refuses TLS_ACCEPT by name.
+  proved in the GitHub Actions Windows run 2027-01-02.
+  Native TLS, iteration 45, is linux-x64 only. A program
+  that uses TLS_CONNECT (963) or TLS_ACCEPT (964) emits a
+  dynamic ELF whose only needed library is libc.so.6 and
+  whose only imports are dlopen and dlsym; OpenSSL libssl
+  and libcrypto resolve at run time like the Linux
+  interpreter, and a missing library or symbol answers a
+  dummy handle and ok false, never plain TCP. The trust
+  trade is plain: a native TLS program depends on the
+  system dynamic loader, libc, and OpenSSL, where every
+  other linux-x64 program is a static ELF with raw
+  syscalls and no imports, byte for byte unchanged.
+  Native TLS hosts are IP literals only; a hostname is
+  refused honestly. Other native targets refuse the TLS
+  opcodes by name with E300, and emit-asm refuses them
+  too. Grant checks still run before any socket, identity
+  is built before the listener socket, and certificate
+  verification stays mandatory with no insecure bypass.
+  TLS calls from spawned native threads are not proved;
+  use TLS on the main thread.
   Revocation is whatever the operating system stack does;
   Machina adds no side channel that breaks the grant rule.
   On Windows chain building is cache-only for URL

@@ -79,9 +79,17 @@ crash can orphan the named key. Credential acquire tries SCH_CREDENTIALS version
 after import. The check script
 gained server cases in the same CI step, so no workflow
 change is needed. Built and stub-compiled on Linux,
-proved in the GitHub Actions Windows run 2027-01-02. Native
-TLS is a later
-step. Plain TCP and
+proved in the GitHub Actions Windows run 2027-01-02.
+Iteration 45 builds native TLS for linux-x64: a program
+using TLS_CONNECT or TLS_ACCEPT emits a dynamic ELF whose
+only needed library is libc.so.6 and whose only imports
+are dlopen and dlsym, resolving OpenSSL libssl and
+libcrypto at run time like the Linux interpreter, fail
+closed when missing, never plain. Native hosts are IP
+literals only; a hostname is refused honestly. Other
+native targets still refuse the TLS opcodes by name with
+E300. Non-TLS linux-x64 programs stay static ELF, byte
+for byte unchanged. Plain TCP and
 UDP bytes remain visible on the wire; TLS bytes do not.
 
 ## Why TLS, and why carefully
@@ -314,18 +322,23 @@ below. Interpreter size grows by glue only; the TLS code
 itself lives in the operating system.
 
 Native binary problem, stated plainly: emitted native
-binaries today carry their own runtime and import almost
+binaries carry their own runtime and import almost
 nothing. A native TLS client must dlopen the same platform
 libraries from emitted code and call through function
 pointers, the way native Mac window code already dlopens
-libSystem. That is feasible on Linux and Mac, harder on
+libSystem. Iteration 45 solves it for linux-x64 with a
+dynamic ELF: PT_INTERP, PT_DYNAMIC, a SysV hash, dynamic
+symbols for dlopen and dlsym only, JUMP_SLOT relocations,
+and a GOT, all written by Machina with no assembler and
+no linker. The trust trade is dependence on the system
+dynamic loader, libc, and OpenSSL for TLS programs only.
+Mac and Windows native TLS remain later steps, harder on
 Windows where Schannel is a handle-and-buffer API with no
-socket ownership. Native TLS therefore lands after
-interpreter TLS, platform by platform, with verify NOTE
-lines naming exactly which targets have it. A native binary
-on a platform without TLS answers ok false for TLS_CONNECT,
-never plain TCP fallback. Fallback to plain would be a
-silent downgrade, and silent downgrade is refused.
+socket ownership. Verify NOTE lines name exactly which
+targets have it. A native binary on a platform without
+TLS refuses the TLS opcodes by name with E300, never plain
+TCP fallback. Fallback to plain would be a silent
+downgrade, and silent downgrade is refused.
 
 ### Route B: our own TLS 1.3 implementation
 

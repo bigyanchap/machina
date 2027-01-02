@@ -305,8 +305,11 @@ systems programs.
    --tls-cert and --tls-key, plain TCP refused, proved by
    make tls-server-test with curl, one command on Linux
    or Mac. Mac server proof pending a real Mac run.
-   Windows server and native TLS are later steps,
-   refusing honestly until built. Program signing landed in iteration 37:
+   Windows server proved in GitHub Actions 2027-01-02.
+   Native TLS landed for linux-x64 in iteration 45 as a
+   dynamic ELF needing libc only, importing dlopen and
+   dlsym, resolving OpenSSL at run time, IP literal hosts
+   only; other native targets refuse with E300. Program signing landed in iteration 37:
    Ed25519 from RFC 8032 in the tool, private key mode 0600
    and never overwritten, sidecar signature over the exact
    program bytes, and a require-signature gate that refuses

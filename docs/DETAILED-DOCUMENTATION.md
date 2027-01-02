@@ -567,9 +567,10 @@ top of stack rightmost. Operands follow the opcode number in the
 instruction. Borrow means the owner stays on the stack below the
 result. Native means emit-bin support on linux-arm64, macos-arm64,
 windows-x64, and linux-x64, plus emit-asm support where named.
-Almost every opcode is native in emit-bin. TLS_CONNECT
-(963) and TLS_ACCEPT (964) are interpreter only for now
-and refuse E300 named.
+Almost every opcode is native in emit-bin on all four
+targets. TLS_CONNECT (963) and TLS_ACCEPT (964) are
+native on linux-x64 only, iteration 45, and refuse E300
+named on the other targets and in emit-asm.
 
 #### Constants and stack
 
@@ -919,8 +920,8 @@ chapter 12.
 | 960 | UDP_SEND | `connection string -> connection int bool` | Send one datagram, at most 16384 bytes; larger writes nothing and answers 0 and ok false. Borrows the socket, consumes the string. A bound socket replies to the last sender and connects to it; with no sender yet it answers ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 961 | UDP_RECV | `connection int -> connection string bool` | Receive one datagram up to the given byte count, 1 to 65536, waiting up to 5 seconds. The sender is remembered for reply. A datagram larger than the count is truncated by the operating system. Timeout or error answers empty and ok false. | network 64 | emit-bin all 4; emit-asm E300 |
 | 962 | UDP_PORT | `connection -> connection int` | Bound local port of a UDP socket. Borrows. Dummy answers 0. | network 64 | emit-bin all 4; emit-asm E300 |
-| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. | network 64 | emit-bin E300 named; emit-asm E300 |
-| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain and on Windows as an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials, administrator rights may be required for the Windows TLS server identity with a logged user store fallback, and a crash can orphan the named key; Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Windows server built iteration 44, proved in the GitHub Actions Windows run 2027-01-02, never plain. | network 64 | emit-bin E300 named; emit-asm E300 |
+| 963 | TLS_CONNECT | `string int -> connection bool` | Connect encrypted TLS to the host and port, only when the runner granted that exact host, port, and protocol with `--allow-net tls:HOST:PORT` and effect 64 is granted. Certificate chain, expiry, and hostname verification are mandatory and complete, with no insecure bypass. Read, write, and close with NET_READ (953), NET_WRITE (954), and NET_CLOSE_CONN (955). Ungranted, unverified, or failed answers a dummy connection and ok false, sends no program bytes, and names the reason on stderr for the runner. Linux interpreter through OpenSSL, macOS interpreter through SecureTransport (proved on a real Mac on 2027-01-01), and Windows interpreter through Schannel, all loaded at run time; Windows proved on a GitHub Actions Windows runner on 2027-01-01, commit f020b6ec, both jobs green. Native linux-x64, iteration 45, emits a dynamic ELF needing libc.so.6 only, importing dlopen and dlsym only, resolving OpenSSL at run time, IP literal hosts only, hostname refused honestly, missing OpenSSL fails closed never plain. | network 64 | emit-bin linux-x64 only, other targets E300 named; emit-asm E300 |
+| 964 | TLS_ACCEPT | `listener -> listener connection bool` | Accept one encrypted TLS connection on a TLS listener made by NET_LISTEN under an exact `--allow-listen tls:HOST:PORT` grant, completing the server handshake inside 5 seconds before the program sees the connection. Runner `--tls-cert FILE` and `--tls-key FILE` together supply the certificate; the key never enters the program. TLS 1.3 preferred, TLS 1.2 floor, authenticated encryption with forward secrecy only, ALPN http/1.1, no renegotiation, no session tickets, SNI ignored, no client certificate requested. Plain TCP, a plain listener, timeout, or handshake failure answers a dummy connection and ok false, no plaintext read or sent. Linux interpreter through OpenSSL and macOS through SecureTransport, both loaded at run time, identity built in memory from PEM files on macOS with no keychain and on Windows as an NCrypt import under a random name in the machine key store, finalized, deleted on close, because Schannel runs as SYSTEM and cannot use an ephemeral key or a user store key for server credentials, administrator rights may be required for the Windows TLS server identity with a logged user store fallback, and a crash can orphan the named key; Credential acquire tries SCH_CREDENTIALS version 5 with TLS parameters disabling everything below TLS 1.2, then version 5 plain, then legacy version 4, then a PFX re-import route, then for RSA keys a legacy CryptoAPI machine container route, each form logged with its status and the winning form cached. Allow-export is set on the named key before finalize, because setting it after finalize is refused; that is the honest export window: if a direct form wins, the named key stays exportable in its store until deleted on close, and if the PFX or CryptoAPI route wins, the direct key is deleted at once. The PFX export uses a random password, blob and password are wiped, the imported key is set non-exportable, a persisted imported key is deleted on close, and the CryptoAPI container is random-named and deleted on close. Windows server built iteration 44, proved in the GitHub Actions Windows run 2027-01-02, never plain. Native linux-x64, iteration 45, emits a dynamic ELF needing libc.so.6 only, importing dlopen and dlsym only, resolving OpenSSL at run time, IP literal hosts only, missing OpenSSL fails closed never plain. | network 64 | emit-bin linux-x64 only, other targets E300 named; emit-asm E300 |
 ## 9. The checker
 
 Machina code is written by machines and read by no human, so the
@@ -2759,8 +2760,7 @@ NET_CLOSE_CONN, with the same byte caps counted on plaintext
 and the handshake inside one 5 second deadline. Revocation
 checking is whatever the operating system stack does; Machina
 adds no revocation side channel that would break the grant
-rule. Native emit refuses
-TLS_CONNECT by name with E300 for now; verify says so.
+rule.
 TLS server, iterations 42, 43, and 44: NET_LISTEN under
 an exact tls listen grant makes a TLS listener and
 TLS_ACCEPT (964) completes the server handshake inside
@@ -2784,7 +2784,34 @@ refused by public half compare; Windows server built,
 proved in the GitHub Actions Windows run
 2027-01-02, all green, extended check script server
 cases included, no workflow change needed. Prove it with
-make tls-server-test on Linux or Mac. To test the
+make tls-server-test on Linux or Mac.
+Native TLS, iteration 45, linux-x64 only: a program using
+TLS_CONNECT (963) or TLS_ACCEPT (964) emits a dynamic ELF
+whose only needed library is libc.so.6 and whose only
+imports are dlopen and dlsym. OpenSSL libssl and
+libcrypto resolve at run time like the Linux interpreter,
+every symbol checked, and a missing library or symbol
+answers a dummy handle and ok false, never plain TCP.
+The ELF carries PT_INTERP, PT_DYNAMIC, a SysV hash,
+dynamic symbols, JUMP_SLOT relocations, PLT stubs, and a
+GOT, all written by Machina with no assembler and no
+linker. The trust trade is plain: a native TLS program
+depends on the system dynamic loader, libc, and OpenSSL,
+where every other linux-x64 program is a static ELF with
+raw syscalls and no imports, byte for byte unchanged,
+hello 1616 bytes and fib 1152 bytes. Native TLS hosts
+are IP literals only; a hostname is refused honestly.
+Other native targets refuse the TLS opcodes by name with
+E300, and emit-asm refuses them too. The native binary
+parses --allow-net, --allow-listen, --tls-ca, --tls-cert,
+and --tls-key from its command line, validates the runner
+files at startup like the interpreter with exit 2 on bad
+or mismatched files, checks grants before any socket,
+builds server identity before the listener socket, and
+keeps certificate verification mandatory with no insecure
+bypass. Stage logs mirror the interpreter TLS lines.
+TLS calls from spawned native threads are not proved;
+use TLS on the main thread. To test the
 client by hand, run `make tls-test-server` in one terminal.
 It makes a fresh 127.0.0.1 test certificate with the CA marks
 macOS requires, listens on port 18443, prints the exact client
